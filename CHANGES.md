@@ -180,9 +180,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   across reads, or longer than the bytes tried first, is parsed twice up to
   the point where the first parse stopped. This needs a parseff later than
   0.5.0. Until a parseff release has `Source.of_chunks` without a read buffer,
-  `ache.opam` pins `parseff.dev` to the `main` branch of davesnx/parseff
-  (commit 57112b6, which has davesnx/parseff#64) with `pin-depends`, and ache
-  cannot be published to the opam repository.
+  `ache.opam` pins `parseff.dev` to the `v0.6` branch of davesnx/parseff
+  (commit cf5d208, the 0.6 pre-release, which has davesnx/parseff#64) with
+  `pin-depends`, and ache cannot be published to the opam repository.
 
 ### Runtimes
 

@@ -68,18 +68,8 @@ module Grammar = struct
     | '\t' | ' ' .. '\x7e' | '\x80' .. '\xff' -> true
     | _ -> false
 
-  (* [Parseff.consume] reads the whole literal before it compares any byte. *)
-  let crlf () =
-    ignore (Parseff.char '\r');
-    ignore (Parseff.char '\n')
-
-  let http_slash () =
-    ignore (Parseff.char 'H');
-    ignore (Parseff.char 'T');
-    ignore (Parseff.char 'T');
-    ignore (Parseff.char 'P');
-    ignore (Parseff.char '/')
-
+  let crlf () = ignore (Parseff.consume "\r\n")
+  let http_slash () = ignore (Parseff.consume "HTTP/")
   let eol () = Parseff.expect {|"\r\n"|} crlf
   let digit () = Char.code (Parseff.satisfy is_digit ~label:"digit") - 48
 

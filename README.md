@@ -40,7 +40,7 @@ opam pin add ache-eio-tls https://github.com/davesnx/ache.git  # or ache-lwt-tls
 
 ache needs a parseff later than 0.5.0, which is not released yet. The
 `pin-depends` field of `ache.opam` pins `parseff.dev` to a commit of parseff's
-`main` branch that has
+`v0.6` branch, the 0.6 pre-release, that has
 [davesnx/parseff#64](https://github.com/davesnx/parseff/pull/64), so the
 commands above fetch it. ache cannot be published to the opam repository
 until a parseff release contains that change.
