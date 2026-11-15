@@ -43,6 +43,6 @@ x-maintenance-intent: ["(latest)"]
 pin-depends: [
   [
     "parseff.dev"
-    "git+https://github.com/davesnx/parseff#cf5d208e1a034c06fd65d2935d4e51f52e6b2f19"
+    "git+https://github.com/davesnx/parseff#04d7e11a579bc4f6c05d340d440ecba01283e211"
   ]
 ]
