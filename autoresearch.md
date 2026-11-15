@@ -61,10 +61,15 @@ one window, at least 3 rounds, paired medians (shared machine, load about
 
 ## Stop Conditions
 
-- Target: none (report `losing_scenarios` and `worst_ratio`).
+- Target (user, 2026-11-15 during batch 1: "until it's the fastest"):
+  `worst_ratio` below 1.00, so `losing_scenarios` = 0, confirmed in
+  alternating rounds. The primary metric stays `core_geomean_ratio`; a
+  candidate that fixes a losing scenario may be kept when the geomean is
+  equal within noise.
 - Maximum experiments: 30.
 - Plateau: 3 consecutive batches without improvement.
-- Time budget: 2 hours from session start (2026-11-15, see worklog).
+- Time budget: lifted by the same request; the target, the experiment
+  limit and the plateau stop the session.
 - Parallel experiments: 3 workers implement; the coordinator measures one at
   a time.
 
@@ -83,4 +88,17 @@ parsers with int results and an `out` record; a reviewer saw unrelated cuts
 in `parse.ml` move timings 4-9 % (code layout), so confirm small gains with
 extra rounds.
 
-This session: see `experiments/worklog.md`.
+This session (stopped 2026-11-15 at the target after batch 1; record in
+`experiments/worklog.md`):
+- KEPT `parser-unsafe-get` (1e055d9): unchecked byte reads in the line
+  parsers after one range check per read, `HTTP` as one int32 compare;
+  split head 1.00 -> 0.94.
+- KEPT combination (dbc635d): chunk-length hex with `write_char` in place of
+  `Printf.sprintf "%x"` (streamed chunked 1.04 -> 0.76, words 2,064 ->
+  1,435); Host validation in one class-table pass, no closures.
+- Result: 0.6543 -> 0.5875 (final run 0.5961); worst 0.91 (split head);
+  ache faster than both baselines in all 14 scenarios.
+- Untested (see `autoresearch.ideas.md`): constant strings without
+  `write_gen`; current request in a field; small body buffer below the
+  tcache limit; skip unchanged `caml_modify`; no `Lazy` per request;
+  one-pass content-length; `IOVec.lengthv` loop; inline version checks.

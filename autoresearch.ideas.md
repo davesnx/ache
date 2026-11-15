@@ -18,6 +18,23 @@ Carried from the 2026-11-14 session, still open after the parser rewrite:
   `Request.index_from` / `is_reg_name_char`.
 - Needs the user: `Body.Reader` bytes valid only during `on_read`.
 
+From the 2026-11-15 profile (`scratchpad/ar2-profile/`), untested:
+
+- Small constant strings ("\r\n", ": ", status line) without `write_gen`
+  (write_gen + apply5 + blit about 10 % of a small GET).
+- Body buffer below the glibc tcache limit for small writes (malloc about
+  12 % of client_fixed_12).
+- Skip `caml_modify` when the value is unchanged (`Body.reset_callbacks`,
+  `Serialize.Writer.wakeup`, `Parse.Reader.wakeup`).
+- No `Lazy` and partial application per request in `Server_connection`
+  and `Respd`.
+- One-pass content-length in `response.ml` (about 2.9 %); `IOVec.lengthv`
+  as a direct loop; version checks inline; `is_token` with
+  `String.length s > 0`.
+
+Done in this session: chunk hex without Printf; Host one pass; parser
+unsafe reads.
+
 New after the rewrite:
 
 - Split head (ratio 0.99, +105 ns over get_small with the same words): the

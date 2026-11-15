@@ -1,0 +1,62 @@
+cpu=223 reps=9 seconds_per_rep=0.25 out=/home/me/workplace/davesnx/ache/.workplace/worktrees/ar2/experiments/final.json
+METRIC ratio_get_small=0.8910
+METRIC ns_get_small=702.7
+METRIC words_get_small=126.0
+INFO get_small: ache 714 ns, httpun 856 ns, httpaf 803 ns, paired ratio spread 0.051
+METRIC ratio_get_32_fields=0.3163
+METRIC ns_get_32_fields=2575.7
+METRIC words_get_32_fields=529.0
+INFO get_32_fields: ache 2600 ns, httpun 8424 ns, httpaf 8230 ns, paired ratio spread 0.044
+METRIC ratio_get_small_split_head=0.9162
+METRIC ns_get_small_split_head=774.3
+METRIC words_get_small_split_head=126.0
+INFO get_small_split_head: ache 786 ns, httpun 932 ns, httpaf 860 ns, paired ratio spread 0.052
+METRIC ratio_get_small_pipelined_8=0.6451
+METRIC ns_get_small_pipelined_8=3736.0
+METRIC words_get_small_pipelined_8=875.0
+INFO get_small_pipelined_8: ache 3801 ns, httpun 5832 ns, httpaf 6255 ns, paired ratio spread 0.055
+METRIC ratio_get_browser_head=0.4020
+METRIC ns_get_browser_head=1320.0
+METRIC words_get_browser_head=240.0
+INFO get_browser_head: ache 1338 ns, httpun 3632 ns, httpaf 3474 ns, paired ratio spread 0.052
+METRIC ratio_get_browser_head_pipelined_8=0.3258
+METRIC ns_get_browser_head_pipelined_8=8428.8
+METRIC words_get_browser_head_pipelined_8=1787.0
+INFO get_browser_head_pipelined_8: ache 8510 ns, httpun 27007 ns, httpaf 26855 ns, paired ratio spread 0.137
+METRIC ratio_post_1k_content_length=0.8023
+METRIC ns_post_1k_content_length=1161.3
+METRIC words_post_1k_content_length=189.0
+INFO post_1k_content_length: ache 1178 ns, httpun 1604 ns, httpaf 1458 ns, paired ratio spread 0.471
+METRIC ratio_post_64k_content_length=0.6363
+METRIC ns_post_64k_content_length=4294.3
+METRIC words_post_64k_content_length=461.0
+INFO post_64k_content_length: ache 4370 ns, httpun 7018 ns, httpaf 10420 ns, paired ratio spread 0.135
+METRIC ratio_post_64k_chunked=0.4505
+METRIC ns_post_64k_chunked=5485.2
+METRIC words_post_64k_chunked=750.0
+INFO post_64k_chunked: ache 5543 ns, httpun 12582 ns, httpaf 16581 ns, paired ratio spread 0.135
+METRIC ratio_get_fixed_64k=0.8876
+METRIC ns_get_fixed_64k=712.4
+METRIC words_get_fixed_64k=126.0
+INFO get_fixed_64k: ache 723 ns, httpun 862 ns, httpaf 812 ns, paired ratio spread 0.041
+METRIC ratio_get_stream_chunked_16x4k=0.7556
+METRIC ns_get_stream_chunked_16x4k=5807.5
+METRIC words_get_stream_chunked_16x4k=1435.0
+INFO get_stream_chunked_16x4k: ache 5887 ns, httpun 7843 ns, httpaf 8121 ns, paired ratio spread 0.592
+METRIC ratio_client_fixed_12=0.7654
+METRIC ns_client_fixed_12=1054.8
+METRIC words_client_fixed_12=289.0
+INFO client_fixed_12: ache 1074 ns, httpun 1602 ns, httpaf 1405 ns, paired ratio spread 0.093
+METRIC ratio_client_fixed_64k=0.6190
+METRIC ns_client_fixed_64k=4369.2
+METRIC words_client_fixed_64k=673.0
+INFO client_fixed_64k: ache 4460 ns, httpun 7175 ns, httpaf 10041 ns, paired ratio spread 0.109
+METRIC ratio_client_chunked_16x4k=0.4487
+METRIC ns_client_chunked_16x4k=5730.2
+METRIC words_client_chunked_16x4k=963.0
+INFO client_chunked_16x4k: ache 5781 ns, httpun 12846 ns, httpaf 16697 ns, paired ratio spread 0.089
+METRIC core_geomean_ratio=0.5961
+METRIC worst_ratio=0.9162
+METRIC losing_scenarios=0
+METRIC words_geomean_ratio=0.2064
+INFO worst scenario: get_small_split_head
