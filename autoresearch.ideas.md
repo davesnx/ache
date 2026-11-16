@@ -33,7 +33,13 @@ From the 2026-11-15 profile (`scratchpad/ar2-profile/`), untested:
   `String.length s > 0`.
 
 Done in this session: chunk hex without Printf; Host one pass; parser
-unsafe reads.
+unsafe reads; constant writes; no Lazy per request; skip unchanged
+`caml_modify`; one-pass content-length; version field tests.
+Tried, no gain: body buffer sized to the body; one-pass request header
+scan with a bitmask (lost twice, do not retry).
+Still open: `IOVec.lengthv` loop; `is_token` length check; split head
+(unfinished line copied and parsed from the reader buffer, worst ratio
+0.83); request queue as field + queue (client queue type is in a .mli).
 
 New after the rewrite:
 

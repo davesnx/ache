@@ -1,0 +1,18 @@
+opam exec -- dune build --root . --profile=release @benchmarks/vs/all
+_build/default/benchmarks/vs/core_bench.exe --check benchmarks/vs/expectations.txt --reps 11 --time 0.12
+scenario                         ache ns vs httpun vs httpaf  bound  verdict
+get_small                            644      0.74      0.78   1.01  faster
+get_32_fields                       2555      0.30      0.31   0.44  faster
+get_small_split_head                 771      0.79      0.83   1.07  faster
+get_small_pipelined_8               3453      0.59      0.53   0.80  faster
+get_browser_head                    1264      0.36      0.37   0.55  faster
+get_browser_head_pipelined_8        8358      0.31      0.31   0.51  faster
+post_1k_content_length              1050      0.64      0.69   0.93  faster
+post_64k_content_length             4270      0.62      0.42   0.70  faster
+post_64k_chunked                    5627      0.44      0.34   0.50  faster
+get_fixed_64k                        673      0.76      0.79   1.02  faster
+get_stream_chunked_16x4k            5985      0.76      0.73   1.13  faster
+client_fixed_12                     1008      0.60      0.68   0.86  faster
+client_fixed_64k                    4351      0.60      0.42   0.69  faster
+client_chunked_16x4k                5658      0.43      0.34   0.48  faster
+14 faster, 0 slower (known), 0 failed

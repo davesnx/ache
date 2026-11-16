@@ -98,7 +98,15 @@ This session (stopped 2026-11-15 at the target after batch 1; record in
   1,435); Host validation in one class-table pass, no closures.
 - Result: 0.6543 -> 0.5875 (final run 0.5961); worst 0.91 (split head);
   ache faster than both baselines in all 14 scenarios.
-- Untested (see `autoresearch.ideas.md`): constant strings without
-  `write_gen`; current request in a field; small body buffer below the
-  tcache limit; skip unchanged `caml_modify`; no `Lazy` per request;
-  one-pass content-length; `IOVec.lengthv` loop; inline version checks.
+- Continued on the user's request (batches 2-3, 2026-11-16):
+  - KEPT `per-request-overhead` (45e79a2): no `Lazy` and no closure per
+    request in `Server_connection` and `Respd`; queues unchanged.
+  - KEPT `serialize-const-writes` on top (5f04ccb): CRLF, ": ", version and
+    3-digit status as fixed-width Faraday writes.
+  - KEPT `skip-unchanged-modify` (43c2778) and `content-length-and-version`
+    on top (5ce64da).
+  - DISCARDED `small-body-alloc` (no gain; malloc of the 4 KiB body buffer
+    is not what client_fixed_12 pays for in time) and
+    `request-header-scan` (slower, second time; do not retry).
+- Final: 0.6543 -> 0.5497 (final run 0.5558), worst 0.83 (split head),
+  0 losing scenarios. Untested ideas in `autoresearch.ideas.md`.
