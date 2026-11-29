@@ -378,10 +378,10 @@ end
 
 module Timeout = struct
   (* Deadlines are in microseconds, so that a [set] neither allocates nor calls
-     [caml_modify]. A [set] of a queued timeout only moves [at]; the queue keeps
-     it at [queued_at] until [run] meets it and puts it back in order. All
-     timeouts of a queue have one length, so a [set] never moves a deadline
-     earlier. *)
+     [caml_modify]. They need a 63-bit [int]: ache-lwt is 64-bit only (decision
+     0027). A [set] of a queued timeout only moves [at]; the queue keeps it at
+     [queued_at] until [run] meets it and puts it back in order. All timeouts of
+     a queue have one length, so a [set] never moves a deadline earlier. *)
   type t =
     { queue : queue
     ; mutable at : int

@@ -87,7 +87,8 @@ module type Client = Ache_lwt_intf.Client
 
     The servers of [ache-lwt] and [ache-lwt-tls] use [Timeout] for
     [idle_timeout], [head_timeout], [close_timeout] and the TLS handshake.
-    Use it only from the thread that runs Lwt. *)
+    Use it only from the thread that runs Lwt. Deadlines are [int]
+    microseconds, so [ache-lwt] needs a 64-bit platform. *)
 module Timeout : sig
   type t
 
@@ -324,8 +325,9 @@ end
     written the connection calls [shutdown_send]. When it stops reading
     while the client may still be sending
     ({!Ache.Server_connection.lingers}: a 408 or 413 while the client still
-    sends a body, input left after the last request, a WebSocket closed
-    without the client's close frame), it reads and drops input
+    sends a body, input left after the last request, a close that the
+    client did not ask for, a WebSocket closed without the client's close
+    frame), it reads and drops input
     until the end of input, or until [idle_timeout] (2 s when [None]) after
     [shutdown_send], so that the close does not reset the connection under
     unread input and the client can read the response. Then it calls

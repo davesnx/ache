@@ -547,12 +547,14 @@ end as the end of input.
 
 When the read loop gets `Close` (after a response that closes the
 connection) and the client may still be sending
-(`Server_connection.lingers`: a request partly read, or input left after the
-last one), it does not close at once. It reads and drops input until
+(`Server_connection.lingers`: a request partly read, input left after the
+last one, or a close that the client did not ask for), it does not close at
+once. It reads and drops input until
 the peer closes, for at most `idle_timeout` (2 s without one). If the server
 closed with unread input, the kernel would reset the connection, and the
-peer could lose the response. When every request was read whole, or after
-a completed WebSocket close handshake, it closes at once.
+peer could lose the response. When every request was read whole and the
+client asked to close, or after a completed WebSocket close handshake, it
+closes at once.
 
 The time limit is set once, when the linger starts: input from the peer
 does not extend it. If the limit ends while the response is still being

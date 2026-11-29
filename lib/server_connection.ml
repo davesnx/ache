@@ -688,8 +688,15 @@ let read_timeout t =
 
 (* Decision 0023: the client may still be sending when a message is partly read
    (an unread or dropped body, a parse error, an error response before the
-   request ended), when input is left after the last request, or when it
-   pipelined requests past the one that closes the connection. *)
+   request ended), when input is left after the last request, when it pipelined
+   requests past the one that closes the connection, or when the server closes a
+   connection that the client kept open: a request the client pipelined may
+   still be unread. *)
+let closes_kept_connection t =
+  match t.current with
+  | Some reqd -> Request.persistent_connection (Request_descriptor.request reqd)
+  | None -> false
+
 let lingers t =
   (not t.input_ended)
   &&
@@ -698,7 +705,8 @@ let lingers t =
   | None ->
     t.unread_input
     || (not (Queue.is_empty t.pipelined))
-    || not (Reader.between_messages t.reader)
+    || (not (Reader.between_messages t.reader))
+    || closes_kept_connection t
 
 let upgrade_state t =
   match t.upgraded with

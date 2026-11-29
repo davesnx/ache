@@ -5140,13 +5140,40 @@ let test_lingers () =
          (get_close ^ "GET /next HTTP/1.1\r\nHost: a\r\n\r\n");
        List.iter respond !pending;
        check (label "a request pipelined after it") true t;
+       (* The server closes a connection the client kept open: a request the
+          client pipelined may still be in the kernel. *)
+       let get = "GET / HTTP/1.1\r\nHost: a\r\n\r\n" in
+       let t = Raw.create respond in
+       Raw.feed ~chunk t get;
+       check (label "response closes a kept connection") true t;
+       let t =
+         Raw.create
+           ~config:{ Config.default with max_requests_per_connection = Some 1 }
+           (respond ~headers:Headers.empty)
+       in
+       Raw.feed ~chunk t get;
+       check (label "max_requests reached") true t;
+       let t = Raw.create synchronous_raise in
+       Raw.feed ~chunk t get;
+       check (label "500 after a handler exception") true t;
+       let t = Raw.create (respond ~headers:Headers.empty) in
+       Raw.feed ~chunk t "GET / HTTP/1.0\r\n\r\n";
+       check (label "HTTP/1.0 request read whole") false t;
        let events = ref [] in
        let t =
          Raw.create (fun reqd ->
            record_body events (Request_descriptor.request_body reqd);
            respond reqd)
        in
-       Raw.feed ~chunk t (post_head 5 ^ "abcde");
+       Raw.feed
+         ~chunk
+         t
+         "POST / HTTP/1.1\r\n\
+          Host: a\r\n\
+          Connection: close\r\n\
+          content-length: 5\r\n\
+          \r\n\
+          abcde";
        check (label "body read whole") false t;
        let t =
          Raw.create (respond ~headers:Headers.empty ~status:`Content_too_large)
@@ -5178,7 +5205,14 @@ let test_lingers () =
   (match Server_connection.read_timeout t.conn with
   | Some (`Idle, close) -> close ()
   | _ -> Alcotest.fail "expected an idle timeout");
-  check "idle timeout" false t
+  check "idle timeout" false t;
+  let t = Raw.create (respond ~headers:Headers.empty) in
+  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  ignore (Raw.write_all t);
+  (match Server_connection.read_timeout t.conn with
+  | Some (`Idle, close) -> close ()
+  | _ -> Alcotest.fail "expected an idle timeout");
+  check "idle timeout after a request" false t
 
 (* A connection gives its write buffer back once its writer is closed, and only
    once. A handler that responds after that writes nothing into the buffer,

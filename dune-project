@@ -50,7 +50,7 @@
   cstruct
   (eio
    (and
-    (>= 1.0)
+    (>= 1.2)
     (< 2.0)))
   (eio_main :with-test)
   (alcotest :with-test)))
