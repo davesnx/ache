@@ -331,6 +331,7 @@ module Writer = struct
     encoder_has_output || additional_encoding_output
 
   let requires_output t = (not (is_closed t)) || has_pending_output t
+  let has_pending_flushes t = Encoder.has_pending_flushes t.encoder
 
   let write_final_chunk t =
     match t.encoding with

@@ -340,6 +340,7 @@ let pending_bytes t =
   t.write_pos - t.scheduled_pos + (t.bytes_received - t.bytes_written)
 
 let has_pending_output t = pending_bytes t <> 0
+let has_pending_flushes t = not (Flushes.is_empty t.flushed)
 let yield t = t.yield <- true
 
 let rec shift_buffers t written =

@@ -578,3 +578,14 @@ let flush_request_body t =
     try Body.Reader.execute_read t.request_body with exn -> report_exn t exn
 
 let flush_response_body t = Response_state.flush_response_body t.response_state
+
+(* A write of the connection calls the application back: a scheduled read of the
+   request body gets its bytes or end, or a flush of the response body gets its
+   result. *)
+let write_calls_back t =
+  Body.Reader.is_read_scheduled t.request_body
+  ||
+  match t.response_state with
+  | Streaming (_, response_body) ->
+    Body.Writer.has_pending_flushes response_body
+  | Waiting | Fixed _ | Upgrade _ -> false

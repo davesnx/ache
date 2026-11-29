@@ -105,6 +105,10 @@ module Reader : sig
       response does not switch. *)
 
   val next : (_, 'error) t -> [> `Read | `Start | `Close | `Error of 'error ]
+
+  val has_failed : (_, _) t -> bool
+  (** [has_failed t] is [true] when {!next} is [`Error _]. *)
+
   val on_wakeup : (_, _) t -> (unit -> unit) -> unit
   val wakeup : (_, _) t -> unit
 end

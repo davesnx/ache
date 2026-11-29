@@ -1286,6 +1286,13 @@ module Ache_private : sig
         its writer is closed (every later write raises). Call it after the
         runtime stopped reading and writing [t]; it does nothing after the
         first time, or when the writer is open. *)
+
+    val write_calls_back : Server_connection.t -> bool
+    (** [write_calls_back t] is [false] when the next
+        [Server_connection.next_write_operation] and the
+        [Server_connection.report_write_result] after it call no code of the
+        application: no flush callback, request body callback, request or
+        error handler, or protocol that took over the connection. *)
   end
 
   module Buffer_pool : sig

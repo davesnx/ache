@@ -582,6 +582,20 @@ let report_write_result t result =
     t.reader_waits_for_output <- false;
     wakeup_reader t)
 
+(* [next_write_operation] or the [report_write_result] after it may call code of
+   the application: a flush callback (an upgrade's runs at the end of its
+   response), a callback of the request body, the request handler of a pipelined
+   request, the error handler, or a protocol that took over. *)
+let write_calls_back t =
+  Option.is_some t.upgraded
+  || (match t.error_code with Error _ -> true | No_error -> false)
+  || (not (Queue.is_empty t.pipelined))
+  || Encoder.has_pending_flushes (Writer.encoder t.writer)
+  ||
+  match t.current with
+  | Some reqd -> Request_descriptor.write_calls_back reqd
+  | None -> Reader.has_failed t.reader
+
 let next_read_operation t =
   match t.upgraded with
   | None -> next_read_operation t

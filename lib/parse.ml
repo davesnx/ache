@@ -1288,6 +1288,11 @@ module Reader = struct
     | Done -> true
     | Head | Head_done | Body _ | Fail _ | Cancelled_parse -> false
 
+  let has_failed t =
+    match t.state with
+    | Fail _ -> true
+    | Done | Head | Head_done | Body _ | Cancelled_parse -> false
+
   let next t =
     match t.state with
     | Fail failure -> `Error failure

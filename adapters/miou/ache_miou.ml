@@ -407,8 +407,10 @@ struct
        connection. The first write that would wait starts a write task, which
        runs the write loop from then on, so the main task never waits in a
        write: the timers, the sessions and the write timeout do not wait behind
-       a peer that stops reading. Without [try_writev], the write task starts at
-       once. *)
+       a peer that stops reading. The write task also starts before a step of
+       the loop that may call the application ([write_calls_back]), which may
+       wait. Without [try_writev] or [write_calls_back], the write task starts
+       at once. *)
     let start : type t.
       (module Ache.Runtime.ENGINE with type t = t)
       -> read_buffer:Buffer.t
@@ -417,6 +419,7 @@ struct
       -> timeout:timeouts
       -> linger:(unit -> bool)
       -> ?write_timeout:float
+      -> ?write_calls_back:(t -> bool)
       -> ?interrupt:(unit -> unit) ref
       -> ?sessions:Sessions.t
       -> ?graceful:graceful
@@ -433,6 +436,7 @@ struct
        ~timeout
        ~linger:lingers
        ?write_timeout
+       ?write_calls_back
        ?interrupt
        ?sessions
        ?graceful
@@ -777,7 +781,7 @@ struct
           stop ())
       in
       let writing = ref None in
-      let start_writing () =
+      let start_writing write_task =
         writing :=
           Some
             (Miou.async (fun () ->
@@ -789,34 +793,42 @@ struct
          runs in the write task or ended. *)
       let write_ready = ref false in
       let write_now =
-        match Write_now.try_writev with
-        | None ->
-          start_writing ();
+        match Write_now.try_writev, write_calls_back with
+        | None, _ | _, None ->
+          start_writing write_task;
           fun () -> ()
-        | Some try_writev ->
+        | Some try_writev, Some write_calls_back ->
           write_ready := true;
           let woken () =
             write_ready := true;
             Signal.wake main
           in
           let rec write_loop () =
-            match Runtime.next_write_operation t with
-            | `Write io_vectors ->
-              (match try_writev socket io_vectors with
-              | `Would_block -> start_writing ()
-              | (`Ok _ | `Closed) as result ->
-                Runtime.report_write_result t result;
-                write_loop ())
-            | `Yield -> Runtime.yield_writer t woken
-            | `Close _ ->
-              shutdown_once SHUTDOWN_SEND;
-              stop ()
+            if write_calls_back t
+            then start_writing write_task
+            else
+              match Runtime.next_write_operation t with
+              | `Write io_vectors ->
+                (match try_writev socket io_vectors with
+                | `Would_block -> start_writing write_task
+                | (`Ok _ | `Closed) as result ->
+                  Runtime.report_write_result t result;
+                  write_loop ())
+              | `Yield -> Runtime.yield_writer t woken
+              | `Close _ ->
+                shutdown_once SHUTDOWN_SEND;
+                stop ()
           in
           fun () ->
             if !write_ready
             then (
               write_ready := false;
-              match write_loop () with () -> () | exception exn -> fail exn)
+              match write_loop () with
+              | () -> ()
+              | exception (Miou.Cancelled as exn) -> raise exn
+              | exception exn ->
+                (* The error handler may wait: it runs in the write task. *)
+                start_writing (fun () -> fail exn))
       in
       let watcher =
         Option.map
@@ -853,7 +865,8 @@ struct
                still leads then. *)
             Miou.yield ();
             (* The response may have come meanwhile: writing it may end the
-               connection. *)
+               connection. [write_now] does not wait, so the ticker of the
+               domain does not wait behind the application. *)
             write_now ();
             if
               entry.lead
@@ -1198,6 +1211,7 @@ struct
           ~linger:(fun () ->
             (not !close_aborted) && Ache.Server_connection.lingers connection)
           ?write_timeout
+          ~write_calls_back:Ache.Ache_private.Server_connection.write_calls_back
           ~interrupt
           ~sessions
           ~main:sessions.added
