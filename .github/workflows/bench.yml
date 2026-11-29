@@ -1,9 +1,7 @@
 name: Benchmark
 
+# Run by hand. The per-commit history is bench-history.yml.
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
