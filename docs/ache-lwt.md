@@ -261,7 +261,8 @@ It creates the core connection and starts the two loops:
   shared.
 - **Lingering close.** When a server connection stops reading while the
   client may still be sending (`Server_connection.lingers`: a body not read
-  to its end, input left after the last request, a WebSocket closed without
+  to its end, input left after the last request, a close that the client
+  did not ask for, a WebSocket closed without
   the client's close frame), the read loop reads and drops input until the
   end of input, or until the write loop has shut the send side and
   `idle_timeout` (2 s when it is `None`) has passed (RFC 9112 §9.6). Closing

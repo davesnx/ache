@@ -476,13 +476,14 @@ client connection closes, and `Client.request` on it after that time gets
 `` `Connection_closed `` before anything is written.
 Timeouts use `Miou_unix.sleep` and need no clock. When the server stops
 reading while the client may still be sending (`Server_connection.lingers`:
-a request partly read, or input left after the last one), it reads and
+a request partly read, input left after the last one, or a close that the
+client did not ask for), it reads and
 drops input until the peer stops sending. It waits at most
 `idle_timeout` (2 s without one) after it stops reading or after its last
 write, whichever is later; input that arrives does not extend this limit.
 A peer that stops sending still gets the rest of the response. When every
-request was read whole, or after a completed WebSocket close handshake, it
-closes at once. Handlers and body
+request was read whole and the client asked to close, or after a completed
+WebSocket close handshake, it closes at once. Handlers and body
 callbacks run in the connection tasks and must not leave a child task that
 they do not await. `Client.shutdown` must be called by the task that
 created the connection.

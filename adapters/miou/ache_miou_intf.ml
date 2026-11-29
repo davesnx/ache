@@ -92,17 +92,18 @@ module type Server = sig
       Closing: when the connection stops reading (after a response with
       [Connection: close], an error response, or a timeout) while the peer
       may still be sending ({!Ache.Server_connection.lingers}: a request
-      partly read, input or pipelined requests left after the last one, or
-      a WebSocket closed without the client's close frame), it reads and discards
+      partly read, input or pipelined requests left after the last one, a
+      close that the client did not ask for, or a WebSocket closed without
+      the client's close frame), it reads and discards
       input until the peer stops sending, so that unread input does not make
       the kernel reset the connection before the peer has read the response
       (RFC 9112 §9.6). It waits at most [idle_timeout], or
       {!linger_without_idle_timeout} without [idle_timeout], after it stops
       reading or after its last write, whichever is later. Input that arrives
       does not extend this limit. When the peer stops sending, the response
-      in progress is still written. When every request was read whole, or
-      after a completed WebSocket close handshake, it does not wait: it shuts
-      down reading at once.
+      in progress is still written. When every request was read whole and
+      the client asked to close, or after a completed WebSocket close
+      handshake, it does not wait: it shuts down reading at once.
 
       When [error_handler] raises, or the connection gets an exception that
       it cannot give to [error_handler], the connection closes and the

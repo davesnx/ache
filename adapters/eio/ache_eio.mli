@@ -112,8 +112,9 @@ module Server : sig
       Closing: when the connection stops reading (after a response with
       [Connection: close], an error response, or a timeout) while the peer
       may still be sending ({!Ache.Server_connection.lingers}: a request
-      partly read, input or pipelined requests left after the last one, or
-      a WebSocket closed without the client's close frame), it reads and discards
+      partly read, input or pipelined requests left after the last one, a
+      close that the client did not ask for, or a WebSocket closed without
+      the client's close frame), it reads and discards
       input until the peer closes, so that unread input does not
       make the kernel reset the connection before the peer has read the
       response (RFC 9112 §9.6). It waits at most [idle_timeout], or
@@ -125,8 +126,8 @@ module Server : sig
       [`Receive] shutdown does not end a pending read, such as a plain
       [Tls_eio] flow, keeps that read until input arrives;
       [Ache_eio_tls.Server] passes this shutdown to the TCP flow. When every
-      request was read whole, or after a completed WebSocket close
-      handshake, it closes at once.
+      request was read whole and the client asked to close, or after a
+      completed WebSocket close handshake, it closes at once.
 
       A [shutdown] of [flow] that raises is ignored, so a flow without
       half-close (for example some TLS flows) ends the connection normally.

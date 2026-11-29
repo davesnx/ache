@@ -82,6 +82,7 @@ let pending_body_failed = ref false
 let pending_body_bytes = Stdlib.Buffer.create 16
 let later_reqd : Request_descriptor.t option ref = ref None
 let big_size = 16 * 1024 * 1024
+let big_close_size = 8 * 1024 * 1024
 
 exception Respond_later
 
@@ -280,6 +281,18 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
   | `GET, "/later" ->
     Body.Reader.close body;
     later_reqd := Some reqd
+  | `GET, "/big-close" ->
+    Body.Reader.close body;
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create
+         ~headers:
+           (Headers.of_list
+              [ "content-length", string_of_int big_close_size
+              ; "connection", "close"
+              ])
+         `OK)
+      (String.make big_close_size 'x')
   | `GET, "/big" ->
     Body.Reader.close body;
     let response_body =
@@ -1735,6 +1748,43 @@ let test_close_request_read_whole () =
       (Eio.Buf_read.at_end_of_input reader);
     check_done_within 0.1 ~from;
     Eio.Flow.close socket)
+
+(* The server closes a connection the client kept open, while a request the
+   client pipelined is unread: the server lingers, so the client gets the whole
+   response and the end of input, not a reset (decision 0023). The small receive
+   buffer keeps the response in flight when the server closes. *)
+let test_server_close_lingers () =
+  with_server (fun ~sw:_ ~net:_ addr ->
+    let port =
+      match addr with `Tcp (_, port) -> port | `Unix _ -> assert false
+    in
+    let received, ending =
+      Eio_unix.run_in_systhread (fun () ->
+        let s = Unix.socket PF_INET SOCK_STREAM 0 in
+        Fun.protect
+          ~finally:(fun () -> Unix.close s)
+          (fun () ->
+             Unix.setsockopt_int s SO_RCVBUF 4096;
+             Unix.connect s (ADDR_INET (Unix.inet_addr_loopback, port));
+             let send str =
+               ignore (Unix.write_substring s str 0 (String.length str) : int)
+             in
+             send "GET /big-close HTTP/1.1\r\nhost: localhost\r\n\r\n";
+             Unix.sleepf 0.2;
+             send "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n";
+             Unix.sleepf 0.1;
+             let buf = Bytes.create 65536 in
+             let rec loop n =
+               match Unix.read s buf 0 65536 with
+               | 0 -> n, "end of input"
+               | k -> loop (n + k)
+               | exception Unix.Unix_error (e, _, _) -> n, Unix.error_message e
+             in
+             loop 0))
+    in
+    Alcotest.(check string) "ending" "end of input" ending;
+    Alcotest.(check bool) "whole body" true (received > big_close_size);
+    Eio.Stream.take connections_done)
 
 let test_linger_bounded_without_idle_timeout () =
   close_without_reading_eof ~clock:(Eio_mock.Clock.make ()) ~head_timeout:5. ()
@@ -4083,6 +4133,9 @@ let () =
         ; ( "a Connection: close request read whole closes at once"
           , `Quick
           , test_close_request_read_whole )
+        ; ( "a server close with a pipelined request unread lingers"
+          , `Quick
+          , test_server_close_lingers )
         ; ( "without idle_timeout lingering is bounded"
           , `Quick
           , test_linger_bounded_without_idle_timeout )

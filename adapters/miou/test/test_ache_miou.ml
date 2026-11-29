@@ -171,6 +171,7 @@ let ws_session = function
 let ws_gates : unit Miou.Computation.t list ref = ref []
 let body_failed = ref false
 let stream_closed : unit Miou.Computation.t option ref = ref None
+let big_close_size = 8 * 1024 * 1024
 
 let request_handler (_ : Unix.sockaddr) reqd =
   incr requests_seen;
@@ -236,6 +237,18 @@ let request_handler (_ : Unix.sockaddr) reqd =
       reqd
       (Response.create ~headers:(Headers.of_list [ "content-length", "5" ]) `OK)
       "stuck"
+  | `GET, "/big-close" ->
+    Body.Reader.close body;
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create
+         ~headers:
+           (Headers.of_list
+              [ "content-length", string_of_int big_close_size
+              ; "connection", "close"
+              ])
+         `OK)
+      (String.make big_close_size 'x')
   | `GET, "/hello" ->
     Body.Reader.close body;
     Request_descriptor.respond_with_string
@@ -1723,6 +1736,32 @@ let test_linger_bounded_without_timeouts () =
     ~after:"GET /next"
     ~linger:Ache_miou.Server.linger_without_idle_timeout
     ()
+
+(* The server closes a connection the client kept open, while a request the
+   client pipelined is unread: the server lingers, so the client gets the whole
+   response and the end of input, not a reset (decision 0023). The small receive
+   buffer keeps the response in flight when the server closes. *)
+let test_server_close_lingers () =
+  with_server (fun addr ->
+    let socket = Miou_unix.tcpv4 () in
+    Unix.setsockopt_int (Miou_unix.to_file_descr socket) SO_RCVBUF 4096;
+    Miou_unix.connect socket addr;
+    send socket "GET /big-close HTTP/1.1\r\nhost: localhost\r\n\r\n";
+    Miou_unix.sleep 0.2;
+    send socket "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n";
+    Miou_unix.sleep 0.1;
+    let buf = Bytes.create 65536 in
+    let rec loop n =
+      match Miou_unix.read socket buf with
+      | 0 -> n, "end of input"
+      | k -> loop (n + k)
+      | exception Unix.Unix_error (e, _, _) -> n, Unix.error_message e
+    in
+    let received, ending = loop 0 in
+    Alcotest.(check string) "ending" "end of input" ending;
+    Alcotest.(check bool) "whole body" true (received > big_close_size);
+    Miou_unix.close socket;
+    wait_connection_done ())
 
 let test_linger_ends_at_peer_close () =
   with_server ~idle_timeout:5. (fun addr ->
@@ -3685,6 +3724,9 @@ let () =
         ; ( "a Connection: close request read whole closes at once"
           , `Quick
           , test_no_linger_without_timeouts )
+        ; ( "a server close with a pipelined request unread lingers"
+          , `Quick
+          , test_server_close_lingers )
         ; ( "a request read whole closes at once with idle_timeout"
           , `Quick
           , test_no_linger_with_idle_timeout )

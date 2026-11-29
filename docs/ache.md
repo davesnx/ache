@@ -640,15 +640,20 @@ the response is written.
 `Server_connection.lingers` tells the runtime whether the client may still
 be sending. It is `true` when a request is partly read (a body not read to
 its end, an incomplete head, a request that could not be parsed), when
-input is left after the last request, and on a WebSocket closed without
+input is left after the last request, when the server closes a connection
+that the client kept open (a response with `Connection: close`, the last
+request of `max_requests_per_connection`, an error response), and on a
+WebSocket closed without
 the client's close frame (a protocol error, an idle timeout, a drain). It
-is `false` when every request was read whole, after the end of input, and
+is `false` when every request was read whole and the last one closed the
+connection itself (`Connection: close`, or HTTP/1.0 without `keep-alive`),
+after the end of input, and
 after a completed WebSocket close handshake: nothing may follow the
 client's close frame (RFC 6455 §5.5.1). Go's `net/http` also waits after
 its FIN only when the request body was not read to its end.
 
 Every runtime lingers only when `lingers` is `true`; a request read whole
-and answered with `Connection: close` closes the socket at once. No
+that the client sent with `Connection: close` closes the socket at once. No
 runtime lingers after the end of input, or when a WebSocket closes at
 `close_timeout`.
 

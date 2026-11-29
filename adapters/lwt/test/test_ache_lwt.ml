@@ -196,6 +196,7 @@ let pending_response : Request_descriptor.t option ref = ref None
 let pending_body_failed = ref false
 let slow_reqd : Request_descriptor.t option ref = ref None
 let body_cut = ref false
+let big_close_size = 8 * 1024 * 1024
 
 let request_handler (_ : Unix.sockaddr) reqd =
   incr requests_seen;
@@ -210,6 +211,18 @@ let request_handler (_ : Unix.sockaddr) reqd =
          ~headers:(Headers.of_list [ "content-length", "11" ])
          `OK)
       "hello world"
+  | `GET, "/big-close" ->
+    Body.Reader.close body;
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create
+         ~headers:
+           (Headers.of_list
+              [ "content-length", string_of_int big_close_size
+              ; "connection", "close"
+              ])
+         `OK)
+      (String.make big_close_size 'x')
   | `POST, "/echo" ->
     let headers =
       Headers.of_list
@@ -2838,6 +2851,42 @@ let test_linger_ends_at_idle_timeout () =
     check_server_sockets_closed ();
     Lwt_unix.close socket)
 
+(* The server closes a connection the client kept open, while a request the
+   client pipelined is unread: the server lingers, so the client gets the whole
+   response and the end of input, not a reset (decision 0023). The small receive
+   buffer keeps the response in flight when the server closes. *)
+let test_server_close_lingers () =
+  with_server (fun connect ->
+    (* The receive buffer is set before connecting: set after, it stalls the
+       transfer. *)
+    connect () >>= fun probe ->
+    let addr = Lwt_unix.getpeername probe in
+    Lwt_unix.close probe >>= fun () ->
+    let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
+    Lwt_unix.setsockopt_int socket SO_RCVBUF 4096;
+    Lwt_unix.connect socket addr >>= fun () ->
+    write_all socket "GET /big-close HTTP/1.1\r\nhost: localhost\r\n\r\n"
+    >>= fun () ->
+    Lwt_unix.sleep 0.2 >>= fun () ->
+    write_all socket "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n"
+    >>= fun () ->
+    Lwt_unix.sleep 0.1 >>= fun () ->
+    let buf = Bytes.create 65536 in
+    let rec loop n =
+      Lwt.catch
+        (fun () ->
+           Lwt_unix.read socket buf 0 65536 >>= function
+           | 0 -> Lwt.return (n, "end of input")
+           | k -> loop (n + k))
+        (function
+          | Unix.Unix_error (e, _, _) -> Lwt.return (n, Unix.error_message e)
+          | exn -> Lwt.reraise exn)
+    in
+    loop 0 >>= fun (received, ending) ->
+    Alcotest.(check string) "ending" "end of input" ending;
+    Alcotest.(check bool) "whole body" true (received > big_close_size);
+    Lwt_unix.close socket)
+
 (* A [Connection: close] request read whole leaves nothing the client may still
    send: the server does not linger (decision 0023). The connection ends though
    the client keeps its socket open, long before [idle_timeout]. *)
@@ -3484,6 +3533,9 @@ let () =
         ; ( "a Connection: close request read whole closes at once"
           , `Quick
           , test_no_linger_after_whole_request )
+        ; ( "a server close with a pipelined request unread lingers"
+          , `Quick
+          , test_server_close_lingers )
         ; ( "a body that makes progress is not timed out"
           , `Quick
           , test_body_progress_not_timed_out )
