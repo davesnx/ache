@@ -47,7 +47,8 @@
    (>= 5.3))
   (ache
    (= :version))
-  cstruct
+  (cstruct
+   (>= 6.0.1))
   (eio
    (and
     (>= 1.2)
@@ -71,6 +72,8 @@
   (ache-eio
    (= :version))
   domain-name
+  (cstruct
+   (>= 6.0.1))
   eio
   ipaddr
   (tls
@@ -96,7 +99,8 @@
    (>= 5.3))
   (ache
    (= :version))
-  lwt
+  (lwt
+   (>= 5.7.0))
   (alcotest :with-test)))
 
 (package
@@ -133,7 +137,8 @@
    (= :version))
   domain-name
   ipaddr
-  lwt
+  (lwt
+   (>= 5.7.0))
   (tls
    (>= 2.1.5))
   (tls-lwt
