@@ -374,8 +374,10 @@ module Server : sig
     -> ?close_timeout:float option
     -> ?date:bool
     -> ?backlog:int
+    -> ?tcp_nodelay:bool
     -> ?stop:unit Lwt.t
     -> ?grace:float
+    -> ?on_listen:(Unix.sockaddr -> unit)
     -> on_error:(exn -> unit)
     -> request_handler:(Unix.sockaddr -> Ache.Request_descriptor.t -> unit)
     -> error_handler:(Unix.sockaddr -> Ache.Server_connection.error_handler)
@@ -385,7 +387,16 @@ module Server : sig
       with [SO_REUSEADDR] and serves HTTP/1.1 on each accepted socket with the
       handler from {!create_connection_handler}, which takes [config], the
       five timeouts (on by default), [date], [stop], [grace],
-      [request_handler] and [error_handler]. [backlog] defaults to 128.
+      [request_handler] and [error_handler]. [on_listen] (by default
+      [ignore]) is called once with the address of the listening socket, as
+      soon as it listens: with port 0 it gives the port that the system
+      picked, and connections made from then on are accepted.
+
+      When [tcp_nodelay] is [true], [run] sets [TCP_NODELAY] on each
+      accepted socket before it is served, so that small writes are sent at
+      once and are not held back by Nagle's algorithm.
+
+      [backlog] defaults to 128, [tcp_nodelay] to [false].
 
       When the handler of a connection fails, [on_error] is called with the
       exception and the socket is closed. When [accept] fails because the

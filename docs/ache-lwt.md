@@ -427,6 +427,12 @@ let serve listen_address =
     listen_address
 ```
 
+`~on_listen` gets the address of the listening socket once it listens,
+so with port 0 it gives the port that the system picked. With
+`~tcp_nodelay:true`, `run` sets `TCP_NODELAY` on each accepted socket, so
+that small writes are not held back by Nagle's algorithm. It is off by
+default.
+
 To write the loop by hand, for example around
 `Lwt_io.establish_server_with_client_socket`, give the same `stop` to each
 connection, count the open connections, call `Lwt_io.shutdown_server` at
