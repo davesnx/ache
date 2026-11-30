@@ -63,17 +63,36 @@
     if (elements.length > 0) openCommit(elements[0].index);
   }
 
-  // The commit whose label is under the pointer. Rotated labels run down and
-  // to the left of their tick, so a point lower on a label belongs to a tick
-  // further right.
+  // The commit whose label under the x axis is under the pointer, hit-tested
+  // against the labels as drawn (rotated or not); -1 if none.
   function axisIndex(chart, event) {
     const x = chart.scales.x;
     const { offsetX, offsetY } = event;
     if (offsetY < x.top || offsetY > x.bottom) return -1;
-    const rotation = (x.labelRotation * Math.PI) / 180;
-    const along = rotation > 0 ? (offsetY - x.top) / Math.tan(rotation) : 0;
-    const index = Math.round(x.getValueForPixel(offsetX + along));
-    return Math.min(Math.max(index, 0), commits.length - 1);
+    const items = x.getLabelItems();
+    const ctx = chart.ctx;
+    for (let i = 0; i < items.length; i++) {
+      const { label, font, textOffset, options } = items[i];
+      const [tx, ty] = options.translation;
+      const r = options.rotation;
+      const dx = offsetX - tx;
+      const dy = offsetY - ty;
+      const u = dx * Math.cos(r) + dy * Math.sin(r);
+      const v = -dx * Math.sin(r) + dy * Math.cos(r) - textOffset;
+      ctx.save();
+      ctx.font = font.string;
+      const width = ctx.measureText(String(label)).width;
+      ctx.restore();
+      const left =
+        options.textAlign === 'right' ? -width : options.textAlign === 'center' ? -width / 2 : 0;
+      const top =
+        options.textBaseline === 'top' ? 0 : options.textBaseline === 'bottom' ? -font.lineHeight : -font.lineHeight / 2;
+      const slack = 2;
+      if (u >= left - slack && u <= left + width + slack && v >= top - slack && v <= top + font.lineHeight + slack) {
+        return x.ticks[i].value;
+      }
+    }
+    return -1;
   }
 
   function axisClick(chart) {
@@ -102,7 +121,7 @@
       data: { labels, datasets },
       options: {
         animation: false,
-        spanGaps: true,
+        spanGaps: false,
         interaction: { mode: 'index', intersect: false },
         onClick,
         plugins: {
