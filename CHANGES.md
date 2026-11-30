@@ -175,6 +175,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 
 ### Changed
 
+- The client does not reuse a connection after a request body that ended
+  before its `Content-Length`. It shuts down its send side after the
+  response, as the server does after a short response body.
 - `Server_connection.lingers` tells a runtime whether the client may still
   be sending when the connection closes: a request partly read (an unread
   or dropped body, a parse error), input left after the last request, or a
