@@ -41,8 +41,8 @@ module Clock : sig
 
   val monotonic : t
   (** [CLOCK_MONOTONIC] and [Miou_unix.sleep]: it does not step when the
-      wall clock is set. It is the default of [create_connection_handler],
-      and the clock of [Server.run] and of the clients. *)
+      wall clock is set. It is the default of [create_connection_handler]
+      and of [Server.run], and the clock of the clients. *)
 end
 
 module type Server = Ache_miou_intf.Server
@@ -76,6 +76,7 @@ module Server : sig
 
   val run :
      ?config:Ache.Config.t
+    -> ?clock:Clock.t
     -> ?idle_timeout:float option
     -> ?head_timeout:float option
     -> ?body_timeout:float option
@@ -109,9 +110,9 @@ module Server : sig
 
       Call it inside [Miou_unix.run]. Each accepted socket is served in its
       own task, in the domain that accepted it, by the handler from
-      {!create_connection_handler}, which takes [config], the five timeouts
-      (on by default), [date], [stop], [grace], [request_handler] and
-      [error_handler].
+      {!create_connection_handler}, which takes [config], [clock], the five
+      timeouts (on by default), [date], [stop], [grace], [request_handler]
+      and [error_handler].
       [request_handler] and [error_handler] run in several domains at the
       same time. When the handler of a connection raises (see
       {!create_connection_handler}), [on_error] is called with the exception

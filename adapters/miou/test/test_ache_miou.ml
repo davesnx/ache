@@ -3339,6 +3339,46 @@ let test_server_run_tcp_nodelay ?tcp_nodelay expected () =
                   (nodelay_response expected)
                   (read_all socket)))))
 
+let test_server_run_clock () =
+  server_errors := [];
+  Miou_unix.run ~domains:0 (fun () ->
+    let clock, advance = manual_clock () in
+    let listening = Miou.Computation.create () in
+    let server =
+      Miou.async (fun () ->
+        Ache_miou.Server.run
+          ~clock
+          ~head_timeout:(Some 30.)
+          ~date:false
+          ~domains:1
+          ~on_listen:(resolve listening)
+          ~on_error:raise
+          ~request_handler
+          ~error_handler
+          (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))
+    in
+    Fun.protect
+      ~finally:(fun () -> Miou.cancel server)
+      (fun () ->
+         with_timeout 10.0 (fun () ->
+           let socket = connect (await listening) in
+           Fun.protect
+             ~finally:(fun () -> Miou_unix.close socket)
+             (fun () ->
+                send socket "GET /hello HTTP/1.1\r\nHo";
+                settle ();
+                Alcotest.(check bool) "open before" false (readable socket);
+                advance 30.;
+                settle ();
+                Alcotest.(check bool)
+                  "answered at the head timeout of the clock"
+                  true
+                  (readable socket);
+                Alcotest.(check string)
+                  "status line"
+                  "HTTP/1.1 408 Request Timeout"
+                  (status_line (read_all socket))))))
+
 let accept_error_server_env = "ACHE_MIOU_TEST_ACCEPT_ERROR_SERVER"
 
 let accept_error_server () =
@@ -4345,6 +4385,7 @@ let () =
         ; ( "Server.run ~tcp_nodelay:true"
           , `Quick
           , test_server_run_tcp_nodelay ~tcp_nodelay:true true )
+        ; "Server.run ~clock drives the timeouts", `Quick, test_server_run_clock
         ; ( "Server.run keeps serving after EMFILE on accept"
           , `Quick
           , test_server_run_accept_error )

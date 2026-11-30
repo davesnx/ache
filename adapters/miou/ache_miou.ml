@@ -1567,6 +1567,7 @@ module Server = struct
 
   let run
         ?config
+        ?(clock = Clock.monotonic)
         ?idle_timeout
         ?head_timeout
         ?body_timeout
@@ -1610,7 +1611,7 @@ module Server = struct
     let handler =
       create_connection_handler
         ?config
-        ~clock:Clock.monotonic
+        ~clock
         ?idle_timeout
         ?head_timeout
         ?body_timeout

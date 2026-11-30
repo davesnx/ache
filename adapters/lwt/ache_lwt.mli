@@ -346,7 +346,8 @@ end
     sends a body, input left after the last request, a close that the
     client did not ask for, a WebSocket closed without the client's close
     frame), it reads and drops input
-    until the end of input, or until [idle_timeout] (2 s when [None]) after
+    until the end of input, or until [idle_timeout]
+    ({!Server.linger_without_idle_timeout} when [None]) after
     [shutdown_send], so that the close does not reset the connection under
     unread input and the client can read the response. Then it calls
     [shutdown_receive] and closes the socket. After the end of input, and

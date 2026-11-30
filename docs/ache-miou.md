@@ -528,7 +528,8 @@ Timeouts read `CLOCK_MONOTONIC` (`Ache_miou.Clock.monotonic`) and sleep
 with `Miou_unix.sleep`. A forward step of the wall clock does not end
 connections early, but `Miou_unix.sleep` counts in wall-clock time, so a
 backward step can delay a timeout until that sleep ends.
-`create_connection_handler ~clock` replaces both, for tests. When the
+`~clock` on `create_connection_handler` or `Server.run` replaces both,
+for tests. When the
 server stops reading while the client may still be sending (`Server_connection.lingers`:
 a request partly read, input left after the last one, or a close that the
 client did not ask for), it reads and
