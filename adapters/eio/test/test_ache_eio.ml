@@ -2264,46 +2264,30 @@ let get_close = "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
 let test_server_run_domains () =
   Eio_main.run (fun env ->
     let net = Eio.Stdenv.net env in
-    let port =
-      Eio.Switch.run (fun sw ->
-        match
-          Eio.Net.listening_addr
-            (Eio.Net.listen
-               ~sw
-               ~backlog:1
-               net
-               (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))
-        with
-        | `Tcp (_, port) -> port
-        | `Unix _ -> assert false)
-    in
-    let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+    let listening, on_listen = Eio.Promise.create () in
     Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 10.0 (fun () ->
       Eio.Fiber.first
         (fun () ->
            Ache_eio.Server.run
              ~date:false
              ~domains:2
+             ~on_listen:(Eio.Promise.resolve on_listen)
              ~on_error:raise
              ~net
              ~domain_mgr:(Eio.Stdenv.domain_mgr env)
              ~request_handler:domain_handler
              ~error_handler
-             addr)
+             (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))
         (fun () ->
            let seen = Hashtbl.create 2 in
-           let rec get () =
-             match
-               Eio.Switch.run (fun sw ->
-                 let socket = Eio.Net.connect ~sw net addr in
-                 Eio.Flow.copy_string get_close socket;
-                 read_all socket)
-             with
-             | response -> response
-             | exception Eio.Io (Eio.Net.E (Connection_failure (Refused _)), _)
-               ->
-               Eio.Time.sleep (Eio.Stdenv.clock env) 0.01;
-               get ()
+           let addr =
+             (Eio.Promise.await listening :> Eio.Net.Sockaddr.stream)
+           in
+           let get () =
+             Eio.Switch.run (fun sw ->
+               let socket = Eio.Net.connect ~sw net addr in
+               Eio.Flow.copy_string get_close socket;
+               read_all socket)
            in
            let batch () =
              Eio.Fiber.List.iter
@@ -2347,26 +2331,16 @@ let nodelay_response nodelay =
 let test_server_run_tcp_nodelay ?tcp_nodelay expected () =
   Eio_main.run (fun env ->
     let net = Eio.Stdenv.net env in
-    let port =
-      Eio.Switch.run (fun sw ->
-        match
-          Eio.Net.listening_addr
-            (Eio.Net.listen
-               ~sw
-               ~backlog:1
-               net
-               (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))
-        with
-        | `Tcp (_, port) -> port
-        | `Unix _ -> assert false)
-    in
-    let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+    let listening, on_listen = Eio.Promise.create () in
     let request_handler client reqd =
       let client_port =
         match client with `Tcp (_, port) -> port | `Unix _ -> assert false
       in
       let body =
-        string_of_bool (accepted_socket_nodelay ~server_port:port ~client_port)
+        let server_port =
+          match Eio.Promise.await listening with `Tcp (_, port) -> port
+        in
+        string_of_bool (accepted_socket_nodelay ~server_port ~client_port)
       in
       Request_descriptor.respond_with_string
         reqd
@@ -2384,25 +2358,22 @@ let test_server_run_tcp_nodelay ?tcp_nodelay expected () =
              ~date:false
              ~domains:1
              ?tcp_nodelay
+             ~on_listen:(Eio.Promise.resolve on_listen)
              ~on_error:raise
              ~net
              ~domain_mgr:(Eio.Stdenv.domain_mgr env)
              ~request_handler
              ~error_handler
-             addr)
+             (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))
         (fun () ->
-           let rec get () =
-             match
-               Eio.Switch.run (fun sw ->
-                 let socket = Eio.Net.connect ~sw net addr in
-                 Eio.Flow.copy_string get_close socket;
-                 read_all socket)
-             with
-             | response -> response
-             | exception Eio.Io (Eio.Net.E (Connection_failure (Refused _)), _)
-               ->
-               Eio.Time.sleep (Eio.Stdenv.clock env) 0.01;
-               get ()
+           let addr =
+             (Eio.Promise.await listening :> Eio.Net.Sockaddr.stream)
+           in
+           let get () =
+             Eio.Switch.run (fun sw ->
+               let socket = Eio.Net.connect ~sw net addr in
+               Eio.Flow.copy_string get_close socket;
+               read_all socket)
            in
            Alcotest.(check string)
              "response"
@@ -2517,20 +2488,6 @@ let test_server_run_survives_accept_errors () =
   Eio_main.run (fun env ->
     let net = Eio.Stdenv.net env in
     let clock = Eio.Stdenv.clock env in
-    let port =
-      Eio.Switch.run (fun sw ->
-        match
-          Eio.Net.listening_addr
-            (Eio.Net.listen
-               ~sw
-               ~backlog:1
-               net
-               (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))
-        with
-        | `Tcp (_, port) -> port
-        | `Unix _ -> assert false)
-    in
-    let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
     Eio.Time.with_timeout_exn clock 30.0 (fun () ->
       Eio.Switch.run (fun sw ->
         let out_r, out_w = Eio_unix.pipe sw in
@@ -2541,20 +2498,17 @@ let test_server_run_survives_accept_errors () =
             ~stdout:out_w
             [ "/bin/sh"
             ; "-c"
-            ; Printf.sprintf
-                "ulimit -n 48 && exec ./accept_error_server.exe %d"
-                port
+            ; "ulimit -n 48 && exec ./accept_error_server.exe"
             ]
         in
         Eio.Flow.close out_w;
         let output = Eio.Buf_read.of_flow out_r ~max_size:1_000_000 in
-        let rec connect () =
-          match Eio.Net.connect ~sw net addr with
-          | socket -> socket
-          | exception Eio.Io (Eio.Net.E (Connection_failure (Refused _)), _) ->
-            Eio.Time.sleep clock 0.01;
-            connect ()
+        let addr =
+          `Tcp
+            ( Eio.Net.Ipaddr.V4.loopback
+            , Scanf.sscanf (Eio.Buf_read.line output) "listening %d" Fun.id )
         in
+        let connect () = Eio.Net.connect ~sw net addr in
         let get = "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n"
         and ok =
           "HTTP/1.1 200 OK\r\n\
@@ -2607,20 +2561,7 @@ let test_server_run_error_handler_exception () =
   Eio_main.run (fun env ->
     let net = Eio.Stdenv.net env in
     let clock = Eio.Stdenv.clock env in
-    let port =
-      Eio.Switch.run (fun sw ->
-        match
-          Eio.Net.listening_addr
-            (Eio.Net.listen
-               ~sw
-               ~backlog:1
-               net
-               (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))
-        with
-        | `Tcp (_, port) -> port
-        | `Unix _ -> assert false)
-    in
-    let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+    let listening, on_listen = Eio.Promise.create () in
     let errors = Eio.Stream.create max_int in
     let request_handler _ _ = failwith "request handler failed" in
     let error_handler _ ?request:_ error start_response =
@@ -2634,21 +2575,18 @@ let test_server_run_error_handler_exception () =
            Ache_eio.Server.run
              ~date:false
              ~domains:1
+             ~on_listen:(Eio.Promise.resolve on_listen)
              ~on_error:(Eio.Stream.add errors)
              ~net
              ~domain_mgr:(Eio.Stdenv.domain_mgr env)
              ~request_handler
              ~error_handler
-             addr)
+             (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))
         (fun () ->
-           let rec connect sw =
-             match Eio.Net.connect ~sw net addr with
-             | socket -> socket
-             | exception Eio.Io (Eio.Net.E (Connection_failure (Refused _)), _)
-               ->
-               Eio.Time.sleep clock 0.01;
-               connect sw
+           let addr =
+             (Eio.Promise.await listening :> Eio.Net.Sockaddr.stream)
            in
+           let connect sw = Eio.Net.connect ~sw net addr in
            Eio.Switch.run (fun sw ->
              let socket = connect sw in
              Eio.Flow.copy_string "GET / HTTP/1.1\r\nhost: x\r\n" socket;
@@ -3720,20 +3658,7 @@ let test_server_run_stop () =
   Eio_main.run (fun env ->
     let net = Eio.Stdenv.net env
     and clock = Eio.Stdenv.clock env in
-    let port =
-      Eio.Switch.run (fun sw ->
-        match
-          Eio.Net.listening_addr
-            (Eio.Net.listen
-               ~sw
-               ~backlog:1
-               net
-               (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))
-        with
-        | `Tcp (_, port) -> port
-        | `Unix _ -> assert false)
-    in
-    let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+    let listening, on_listen = Eio.Promise.create () in
     let stop, resolve_stop = Eio.Promise.create () in
     let returned = ref false in
     Eio.Time.with_timeout_exn clock 10.0 (fun () ->
@@ -3745,24 +3670,20 @@ let test_server_run_stop () =
              ~stop
              ~grace:1.0
              ~domains:1
+             ~on_listen:(Eio.Promise.resolve on_listen)
              ~on_error:raise
              ~net
              ~domain_mgr:(Eio.Stdenv.domain_mgr env)
              ~request_handler
              ~error_handler
-             addr;
+             (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0));
            returned := true)
         (fun () ->
+           let addr =
+             (Eio.Promise.await listening :> Eio.Net.Sockaddr.stream)
+           in
            Eio.Switch.run (fun sw ->
-             let rec connect () =
-               match Eio.Net.connect ~sw net addr with
-               | socket -> socket
-               | exception Eio.Io (Eio.Net.E (Connection_failure (Refused _)), _)
-                 ->
-                 Eio.Time.sleep clock 0.01;
-                 connect ()
-             in
-             let socket = connect () in
+             let socket = Eio.Net.connect ~sw net addr in
              Eio.Flow.copy_string get_later socket;
              let reqd = await_some clock later_reqd in
              Eio.Promise.resolve resolve_stop ();

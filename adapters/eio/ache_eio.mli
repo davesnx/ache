@@ -180,6 +180,7 @@ module Server : sig
     -> ?domains:int
     -> ?backlog:int
     -> ?tcp_nodelay:bool
+    -> ?on_listen:([ `Tcp of Eio.Net.Ipaddr.v4v6 * int ] -> unit)
     -> on_error:(exn -> unit)
     -> net:_ Eio.Net.t
     -> domain_mgr:_ Eio.Domain_manager.t
@@ -197,8 +198,11 @@ module Server : sig
       connections between these sockets. On macOS and FreeBSD,
       [SO_REUSEPORT] does not spread TCP connections: one socket gets them,
       so [run] works but only one domain accepts. Domains share no socket and
-      no state of ache. [addr] must name a fixed port: with port 0, each
-      domain listens on a different port.
+      no state of ache. The calling domain listens first; the other domains
+      then listen on the port it got, so with port 0 every domain listens on
+      the one port that the system picked. [on_listen] (by default [ignore])
+      is called once with that address, as soon as the first socket listens:
+      connections made from then on are accepted.
 
       Each loop accepts connections with [Eio.Net.accept_fork] and [on_error],
       and serves them with the handler from {!create_connection_handler},

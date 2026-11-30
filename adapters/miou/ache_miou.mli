@@ -72,6 +72,7 @@ module Server : sig
     -> ?tcp_nodelay:bool
     -> ?stop:unit Miou.Computation.t
     -> ?grace:float
+    -> ?on_listen:(Unix.sockaddr -> unit)
     -> on_error:(exn -> unit)
     -> request_handler:(Unix.sockaddr -> Ache.Request_descriptor.t -> unit)
     -> error_handler:(Unix.sockaddr -> Ache.Server_connection.error_handler)
@@ -85,8 +86,11 @@ module Server : sig
       connections between these sockets. On macOS and FreeBSD,
       [SO_REUSEPORT] does not spread TCP connections: one socket gets them,
       so [run] works but only one domain accepts. Domains share no socket and
-      no state of ache. [addr] must name a fixed port: with port 0, each
-      domain listens on a different port.
+      no state of ache. The calling domain listens first; the other domains
+      then listen on the port it got, so with port 0 every domain listens on
+      the one port that the system picked. [on_listen] (by default [ignore])
+      is called once with that address, as soon as the first socket listens:
+      connections made from then on are accepted.
 
       Call it inside [Miou_unix.run]. Each accepted socket is served in its
       own task, in the domain that accepted it, by the handler from

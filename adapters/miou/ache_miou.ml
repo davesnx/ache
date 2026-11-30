@@ -1551,6 +1551,7 @@ module Server = struct
         ?(tcp_nodelay = false)
         ?stop
         ?grace
+        ?(on_listen = ignore)
         ~on_error
         ~request_handler
         ~error_handler
@@ -1607,7 +1608,7 @@ module Server = struct
       | None -> fun listening -> Some (Miou_unix.accept listening)
       | Some stop -> accept_until stop
     in
-    let serve () =
+    let listen addr =
       let listening = socket () in
       let closed = ref false in
       let close () =
@@ -1616,13 +1617,22 @@ module Server = struct
           closed := true;
           Miou_unix.close listening)
       in
+      match
+        Miou_unix.bind_and_listen
+          ~backlog
+          ~reuseaddr:true
+          ~reuseport:true
+          listening
+          addr
+      with
+      | () -> listening, close
+      | exception exn ->
+        close ();
+        raise exn
+    in
+    let serve listen =
+      let listening, close = listen () in
       Fun.protect ~finally:close @@ fun () ->
-      Miou_unix.bind_and_listen
-        ~backlog
-        ~reuseaddr:true
-        ~reuseport:true
-        listening
-        addr;
       let orphans = Miou.orphans ()
       and live = ref 0
       and ended = Signal.create () in
@@ -1671,20 +1681,25 @@ module Server = struct
       Signal.wait_until ended (fun () -> !live = 0);
       await_orphans orphans
     in
-    let serve () =
-      match serve () with
+    let serve listen =
+      match serve listen with
       | () -> ()
       | exception (Miou.Cancelled as exn) -> raise exn
       | exception exn ->
         let bt = Printexc.get_raw_backtrace () in
         ignore (Miou.Computation.try_cancel failed (exn, bt) : bool)
     in
+    let ((first, close_first) as first_socket) = listen addr in
+    Fun.protect ~finally:close_first @@ fun () ->
+    let addr = Unix.getsockname (Miou_unix.to_file_descr first) in
+    on_listen addr;
     let loops () =
       let (_ : (unit, exn) result list) =
         Miou.await_all
-          (Miou.async serve
+          (Miou.async (fun () -> serve (fun () -> first_socket))
           :: List.map
-               (fun pin -> Miou.call ~pin serve)
+               (fun pin ->
+                  Miou.call ~pin (fun () -> serve (fun () -> listen addr)))
                (List.filteri (fun i _ -> i < domains - 1) others))
       in
       ()

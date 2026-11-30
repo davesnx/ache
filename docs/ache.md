@@ -818,20 +818,10 @@ blocking, as with every runtime.
 
 ## Testing
 
-`dune test` runs these suites (counts from `dune test --force` on
-2026-11-15):
-
-| Suite | Tests |
-|---|---|
-| `lib/test`: core unit tests | 280 |
-| `lib/test/rfc`: RFC 9110 | 159 |
-| `lib/test/rfc`: RFC 9112 | 178 |
-| `adapters/eio/test`: Eio on loopback sockets | 33 |
-| `adapters/eio/tls/test`: `ache-eio-tls` on loopback sockets | 34 |
-| `adapters/lwt/test`: Lwt on loopback sockets | 25 |
-| `adapters/lwt/tls/test`: `ache-lwt-tls` on loopback sockets | 24 |
-| `adapters/miou/test`: Miou on loopback sockets | 28 |
-| `adapters/miou/tls/test`: `ache-miou-tls` on loopback sockets | 33 |
+`dune test` runs the core unit tests (`lib/test`), the RFC 9110 and RFC 9112
+suites (`lib/test/rfc`), and one suite on loopback sockets for each runtime
+and each TLS package (`adapters/<runtime>/test`,
+`adapters/<runtime>/tls/test`).
 
 The RFC suites start from each sentence of RFC 9110 and RFC 9112 §2–§11 that
 has a requirement keyword (MUST, SHOULD, MAY and others), plus definitions
