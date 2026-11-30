@@ -648,7 +648,15 @@ struct
           lingering := false;
           entry.read <- Float.infinity);
         if not timeout.timed
-        then Ok (read_input ())
+        then (
+          reading := true;
+          match read_input () with
+          | n ->
+            reading := false;
+            Ok n
+          | exception exn ->
+            reading := false;
+            raise exn)
         else
           let start = Unix.gettimeofday () in
           let deadline = timeout.deadline start `Read in
@@ -837,9 +845,9 @@ struct
                await_stop stop;
                (match drain () with
                | () ->
-                 (* An idle connection is closed now: end the read that
-                    waits. *)
-                 if Runtime.is_closed t then shutdown_once SHUTDOWN_RECEIVE
+                 if Runtime.is_closed t
+                 then shutdown_once SHUTDOWN_RECEIVE
+                 else Option.iter (fun interrupt -> !interrupt ()) interrupt
                | exception (Miou.Cancelled as exn) -> raise exn
                | exception exn -> fail exn);
                Option.iter

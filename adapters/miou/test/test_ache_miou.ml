@@ -3474,6 +3474,28 @@ let test_stop_websocket () =
     wait_connection_done ();
     Miou_unix.close socket)
 
+let test_stop_websocket_silent_client () =
+  let stop = Miou.Computation.create () in
+  with_server ~stop (fun addr ->
+    let socket = ws_connect addr "/ws-echo" in
+    let from = Unix.gettimeofday () in
+    resolve stop ();
+    Alcotest.(check (pair int string))
+      "close frame 1001"
+      (0x88, "\x03\xe9")
+      (read_ws_frame socket);
+    Alcotest.(check bool)
+      "the connection ends without the client"
+      true
+      (first_of
+         [ (fun () ->
+             wait_connection_done ();
+             true)
+         ; sleep_then 5.0 false
+         ]);
+    check_elapsed "after the linger limit" ~from ~min:1.5 ~max:4.0;
+    Miou_unix.close socket)
+
 let test_stop_grace_cancels_session () =
   let stop = Miou.Computation.create () in
   ws_release := Some (Miou.Computation.create ());
@@ -4073,6 +4095,9 @@ let () =
           , `Quick
           , test_stop_before_connection )
         ; "a WebSocket gets close 1001", `Quick, test_stop_websocket
+        ; ( "a drained WebSocket ends without the client's answer"
+          , `Quick
+          , test_stop_websocket_silent_client )
         ; ( "a WebSocket session is cancelled after grace"
           , `Quick
           , test_stop_grace_cancels_session )
