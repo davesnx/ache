@@ -19,6 +19,8 @@ has two layers.
   (`Httpcats.Server.clear ~parallel:false` inside
   `Miou_unix.run ~domains:0`).
 
+[RESULTS.md](RESULTS.md) has the results of a full run on CI.
+
 ## What is the same for every server
 
 - The request handler: one functor (`vs/vs.ml`) applied to a small adapter
