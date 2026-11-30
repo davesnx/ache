@@ -98,7 +98,21 @@ let test_serialize_rejects_invalid_head () =
          (Printf.sprintf "target %S" target)
          ~expect:(Printf.sprintf "ache: invalid request target %S" target)
          (Request.create `GET target))
-    [ "/a b"; "/a\r\nInjected: 1"; "/a\n"; "/a\r"; "/a\000" ];
+    [ "/a b"
+    ; "/a\r\nInjected: 1"
+    ; "/a\n"
+    ; "/a\r"
+    ; "/a\000"
+    ; "/a\tb"
+    ; "/a\x0bb"
+    ; "/a\x0cb"
+    ; "/a\x7f"
+    ; "/a\x01"
+    ; "/a\"b"
+    ; "/a|b"
+    ; "/a#b"
+    ; "/\xc3\xa9"
+    ];
   List.iter
     (fun meth ->
        check_rejected
@@ -120,6 +134,36 @@ let test_serialize_rejects_invalid_head () =
        ~headers:(Headers.of_list [ "Host", "a"; "X-A", "a\r\nInjected: 1" ])
        `GET
        "/");
+  List.iter
+    (fun value ->
+       check_rejected
+         (Printf.sprintf "field value %S" value)
+         ~expect:{|ache: invalid value for field "X-A"|}
+         (Request.create ~headers:(Headers.of_list [ "X-A", value ]) `GET "/"))
+    [ "a\x0bb"; "a\x0cb"; "a\x7fb"; "a\x01b" ];
+  List.iter
+    (fun value ->
+       Alcotest.(check string)
+         (Printf.sprintf "field value %S is written" value)
+         (Printf.sprintf "GET / HTTP/1.1\r\nX-A: %s\r\n\r\n" value)
+         (request_to_string
+            (Request.create
+               ~headers:(Headers.of_list [ "X-A", value ])
+               `GET
+               "/")))
+    [ "a\tb"; "caf\xc3\xa9" ];
+  List.iter
+    (fun target ->
+       Alcotest.(check string)
+         (Printf.sprintf "target %S is written" target)
+         (Printf.sprintf "GET %s HTTP/1.1\r\n\r\n" target)
+         (request_to_string (Request.create `GET target)))
+    [ "/"
+    ; "*"
+    ; "example.com:443"
+    ; "http://example.com/a?b=c&d=%20"
+    ; "/a/[::1]/~x;y=1,2!$'()+@"
+    ];
   Alcotest.(check string)
     "valid head is written"
     "PURGE /a?b=c%20d HTTP/1.1\r\nHost: a\r\nX-A: 1\t2\r\n\r\n"
