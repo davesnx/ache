@@ -111,13 +111,8 @@ let wakeup_writer t = Writer.wakeup t.writer
 let error_status = Request_descriptor.error_status
 
 let default_error_handler ?request:_ error handle =
-  let message =
-    match error with
-    | `Exn exn -> Printexc.to_string exn
-    | error -> Status.to_string (error_status error)
-  in
   let body = handle Headers.empty in
-  Body.Writer.write_string body message;
+  Body.Writer.write_string body (Status.to_string (error_status error));
   Body.Writer.close body
 
 let shutdown_reader t =

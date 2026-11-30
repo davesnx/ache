@@ -67,12 +67,10 @@ module Server = struct
   let error_handler ?request:_ error start_response =
     let response_body = start_response Headers.empty in
     (match error with
-    | `Exn exn ->
-      Body.Writer.write_string response_body (Printexc.to_string exn);
-      Body.Writer.write_string response_body "\n"
-    | error ->
-      Body.Writer.write_string
-        response_body
-        (Status.to_string (Server_connection.error_status error)));
+    | `Exn exn -> prerr_endline (Printexc.to_string exn)
+    | _ -> ());
+    Body.Writer.write_string
+      response_body
+      (Status.to_string (Server_connection.error_status error));
     Body.Writer.close response_body
 end

@@ -23,11 +23,11 @@ let request_handler _client_address reqd =
 let error_handler _client_address ?request:_ error start_response =
   let body = start_response Headers.empty in
   (match error with
-  | `Exn exn -> Body.Writer.write_string body (Printexc.to_string exn)
-  | error ->
-    Body.Writer.write_string
-      body
-      (Status.to_string (Server_connection.error_status error)));
+  | `Exn exn -> prerr_endline (Printexc.to_string exn)
+  | _ -> ());
+  Body.Writer.write_string
+    body
+    (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
 let () =
@@ -145,11 +145,11 @@ let request_handler _client_address reqd =
 let error_handler _client_address ?request:_ error start_response =
   let body = start_response Headers.empty in
   (match error with
-  | `Exn exn -> Body.Writer.write_string body (Printexc.to_string exn)
-  | error ->
-    Body.Writer.write_string
-      body
-      (Status.to_string (Server_connection.error_status error)));
+  | `Exn exn -> prerr_endline (Printexc.to_string exn)
+  | _ -> ());
+  Body.Writer.write_string
+    body
+    (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
 let () =
@@ -627,11 +627,11 @@ let request_handler _client_address reqd =
 let error_handler _client_address ?request:_ error start_response =
   let body = start_response Headers.empty in
   (match error with
-  | `Exn exn -> Body.Writer.write_string body (Printexc.to_string exn)
-  | error ->
-    Body.Writer.write_string
-      body
-      (Status.to_string (Server_connection.error_status error)));
+  | `Exn exn -> prerr_endline (Printexc.to_string exn)
+  | _ -> ());
+  Body.Writer.write_string
+    body
+    (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
 let () =
