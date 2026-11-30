@@ -6,14 +6,18 @@ Client.shutdown with a write blocked	miou
 Closed from a session is ignored	eio
 Keep-Alive hint	miou
 None turns every timeout off	lwt
+Server.run cancelled after on_listen closes its socket	miou
 Server.run gives an error_handler exception to on_error	eio,miou
 Server.run keeps serving after EMFILE on accept	miou
 Server.run keeps serving after accept errors	eio
 Server.run stops accepting, drains and returns	eio
 Server.run stops accepting, drains, and returns	miou
+Server.run stops and drains	lwt
+Server.run stops while clients connect	lwt
 Server.run with 2 domains serves, from both on Linux	eio,miou
 Server.run ~tcp_nodelay:true	eio,miou
 Server.run: TCP_NODELAY off by default	eio,miou
+Server.run: grace must be positive	lwt
 WebSocket cancelled receive	miou
 WebSocket cancelled receive loses no message	lwt
 WebSocket cancelled receive then close	miou
@@ -53,6 +57,7 @@ WebSocket upgrades of two waiting handlers	miou
 a WebSocket gets close 1001	miou
 a WebSocket idle after blocked output closes with 1001	lwt
 a WebSocket keeps idle_timeout and the 101 has no hint	lwt
+a WebSocket read blocked by output gets idle_timeout again	eio,miou
 a WebSocket reads input that came while output blocked it	lwt
 a WebSocket session is cancelled after grace	miou
 a body sent at 2048 bytes per wait is not timed out	miou
@@ -69,6 +74,7 @@ a client that stops reading is closed at write_timeout	lwt
 a closed connection gives its buffers to the pool	eio,miou
 a connection after stop is not served	miou
 a connection handled after stop is closed unread	lwt
+a drained WebSocket ends without the client's answer	miou
 a failing All shutdown ends the connection	eio
 a failing Receive shutdown ends the connection	eio
 a failing Send shutdown ends the connection	eio
