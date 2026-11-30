@@ -231,7 +231,13 @@ jobs:
           ref: gh-pages
           fetch-depth: 0
 
-      - name: Sort bench/data.js by commit time, one point per commit
+      # The chart pages (benchmarks/vs/pages) of this commit.
+      - uses: actions/checkout@v4
+        with:
+          path: src
+          sparse-checkout: benchmarks/vs/pages
+
+      - name: Sort bench/data.js by commit time, one point per commit; copy the pages
         env:
           GIT_AUTHOR_NAME: github-actions[bot]
           GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
@@ -266,8 +272,11 @@ jobs:
             git fetch origin gh-pages
             git reset --hard origin/gh-pages
             order
-            git diff --quiet && exit 0
-            git commit -am 'Order the benchmark history by commit time'
+            cp src/benchmarks/vs/pages/*.html src/benchmarks/vs/pages/*.js \
+              src/benchmarks/vs/pages/*.css bench/
+            git add bench
+            git diff --cached --quiet && exit 0
+            git commit -m 'Order the benchmark history by commit time; chart pages'
             git push origin HEAD:gh-pages && exit 0
             sleep 5
           done
