@@ -641,6 +641,36 @@ let test_plain_text_handshake_error () =
     Lwt_unix.close fd);
   check_handshake_errors 1
 
+let test_closed_before_handshake () =
+  handshake_errors := [];
+  run (fun () ->
+    let fd, client = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+    Lwt_unix.close client >>= fun () ->
+    Lwt.catch
+      (fun () ->
+         Ache_lwt_tls.Server.create_connection_handler_with_fd
+           ~on_handshake_error:(fun _ exn ->
+             handshake_errors := exn :: !handshake_errors)
+           ~date:false
+           ~tls:server_config
+           ~request_handler
+           ~error_handler
+           fd
+           (Unix.ADDR_UNIX ""))
+      (fun exn ->
+         Alcotest.failf "the handler failed with %s" (Printexc.to_string exn))
+    >|= fun () ->
+    Alcotest.(check bool)
+      "server file descriptor closed"
+      true
+      (Lwt_unix.state fd = Lwt_unix.Closed));
+  match !handshake_errors with
+  | [ End_of_file ] -> ()
+  | errors ->
+    Alcotest.failf
+      "handshake errors: [%s]"
+      (String.concat "; " (List.map Printexc.to_string errors))
+
 let test_handshake_timeout_reported () =
   with_server ~idle_timeout:0.2 (fun connect ->
     connect () >>= fun fd ->
@@ -1142,6 +1172,10 @@ let () =
             "plain-text client reported to on_handshake_error"
             `Quick
             test_plain_text_handshake_error
+        ; Alcotest.test_case
+            "client closed before the handshake reported to on_handshake_error"
+            `Quick
+            test_closed_before_handshake
         ; Alcotest.test_case
             "handshake timeout reported to on_handshake_error"
             `Quick
