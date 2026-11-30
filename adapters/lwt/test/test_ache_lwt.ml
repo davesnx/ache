@@ -1925,6 +1925,50 @@ let test_respond_while_body_read_pending () =
 let test_respond_while_body_read_pending_untimed () =
   respond_while_body_read_pending ~expect_close:false ()
 
+let test_body_timeout_after_streamed_response () =
+  pending_response := None;
+  pending_body_failed := false;
+  with_server ~body_timeout:0.3 (fun connect ->
+    connect () >>= fun socket ->
+    write_all
+      socket
+      ("POST /respond-later HTTP/1.1\r\n\
+        host: localhost\r\n\
+        content-length: 100\r\n\
+        \r\n"
+      ^ String.make 10 'x')
+    >>= fun () ->
+    let rec pending () =
+      match !pending_response with
+      | Some reqd -> Lwt.return reqd
+      | None -> Lwt_unix.sleep 0.001 >>= pending
+    in
+    pending () >>= fun reqd ->
+    let response_body =
+      Request_descriptor.respond_with_streaming
+        reqd
+        (Response.create
+           ~headers:(Headers.of_list [ "content-length", "4" ])
+           `OK)
+    in
+    Body.Writer.write_string response_body "la";
+    Body.Writer.flush response_body ignore;
+    let head = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nla" in
+    read_exactly socket (String.length head) >>= fun first ->
+    Alcotest.(check string) "first part" head first;
+    Body.Writer.write_string response_body "te";
+    Body.Writer.close response_body;
+    read_exactly socket 2 >>= fun rest ->
+    Alcotest.(check string) "rest" "te" rest;
+    let since = Unix.gettimeofday () in
+    read_all socket >>= fun rest ->
+    check_elapsed "closed" ~since ~at_least:0.25;
+    let elapsed = Unix.gettimeofday () -. since in
+    if elapsed > 1.0 then Alcotest.failf "closed after %.3f s" elapsed;
+    Alcotest.(check string) "then closed" "" rest;
+    Lwt_unix.close socket);
+  Alcotest.(check bool) "request body failed" true !pending_body_failed
+
 let test_no_timeout_configured () =
   with_server (fun connect ->
     connect () >>= fun socket ->
@@ -3487,6 +3531,9 @@ let () =
         ; ( "response while a body read waits, no body_timeout: stays open"
           , `Quick
           , test_respond_while_body_read_pending_untimed )
+        ; ( "a streamed response while a body read waits: body_timeout"
+          , `Quick
+          , test_body_timeout_after_streamed_response )
         ; "a timeout must be positive", `Quick, test_timeout_must_be_positive
         ; ( "when the timeout arguments are checked"
           , `Quick

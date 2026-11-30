@@ -377,6 +377,10 @@ struct
        trickle of bytes cannot keep a connection alive. *)
     let progress_bytes = 2048
 
+    (* While no timeout applies to a read that waits, the timer looks again this
+       often, so that one that applies again later starts counting. *)
+    let phase_recheck = 1.0
+
     (* The time limits on reads, without allocation to set one. [deadline now
        `Read] is the deadline of the read that starts at [now], [Float.infinity]
        for none; it is not called when not [timed]. [ended n] runs when a timed
@@ -547,7 +551,11 @@ struct
             | false ->
               (* The phase changed while the read waited: the read goes on, with
                  the deadline of the phase now. *)
-              set_read (timeout.deadline now `Read)
+              let deadline = timeout.deadline now `Read in
+              set_read
+                (if deadline = Float.infinity
+                 then now +. phase_recheck
+                 else deadline)
             | exception (Miou.Cancelled as exn) -> raise exn
             | exception exn ->
               (* The read loop raises it when its read ends. *)

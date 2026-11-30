@@ -142,6 +142,24 @@ let ws_send_loop ws =
       | None -> "send raised Closed, receive None"
       | Some _ -> "a message after the reset")
 
+let ws_backlog_size = 0x1000000
+let ws_backlog_written = ref false
+
+let ws_backlog ws =
+  let module W = Ache_eio.Websocket in
+  let rec loop () =
+    match W.receive ws with
+    | Some (Text "block") ->
+      Eio_unix.sleep 0.05;
+      ws_backlog_written := false;
+      W.send_text ws (String.make ws_backlog_size 'x');
+      ws_backlog_written := true;
+      loop ()
+    | Some _ -> loop ()
+    | None -> ()
+  in
+  loop ()
+
 let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
   incr requests_seen;
   let request = Request_descriptor.request reqd in
@@ -222,8 +240,13 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
      with
     | Ok () -> ()
     | Error _ -> Alcotest.fail "handshake rejected")
-  | `GET, (("/ws-echo" | "/ws-send-loop") as target) ->
-    let session = if target = "/ws-echo" then ws_echo else ws_send_loop in
+  | `GET, (("/ws-echo" | "/ws-send-loop" | "/ws-backlog") as target) ->
+    let session =
+      match target with
+      | "/ws-echo" -> ws_echo
+      | "/ws-backlog" -> ws_backlog
+      | _ -> ws_send_loop
+    in
     (match Ache_eio.Websocket.upgrade reqd session with
     | Ok () -> ()
     | Error _ -> Alcotest.fail "handshake rejected")
@@ -1407,6 +1430,59 @@ let test_body_read_stops_bounded () =
 
 let test_respond_while_body_read_pending_mock_clock () =
   respond_while_body_read_pending ~clock:(Eio_mock.Clock.make ()) ()
+
+let test_body_timeout_after_streamed_response () =
+  let clock = Eio_mock.Clock.make () in
+  pending_response := None;
+  pending_body_failed := false;
+  Stdlib.Buffer.clear pending_body_bytes;
+  with_server ~clock ~body_timeout:0.3 (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
+    Eio.Flow.copy_string
+      ("POST /respond-later HTTP/1.1\r\n\
+        host: localhost\r\n\
+        content-length: 100\r\n\
+        \r\n"
+      ^ String.make 10 'x')
+      socket;
+    let rec pending () =
+      match !pending_response with
+      | Some reqd -> reqd
+      | None ->
+        !real_sleep 0.001;
+        pending ()
+    in
+    let response_body =
+      Request_descriptor.respond_with_streaming
+        (pending ())
+        (Response.create
+           ~headers:(Headers.of_list [ "content-length", "4" ])
+           `OK)
+    in
+    Body.Writer.write_string response_body "la";
+    Body.Writer.flush response_body ignore;
+    let head = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nla" in
+    Alcotest.(check string)
+      "first part"
+      head
+      (Eio.Buf_read.take (String.length head) reader);
+    Body.Writer.write_string response_body "te";
+    Body.Writer.close response_body;
+    Alcotest.(check string) "rest" "te" (Eio.Buf_read.take 2 reader);
+    advance clock;
+    Alcotest.(check (float 0.))
+      "closed at the body timeout"
+      0.3
+      (Eio.Time.now clock);
+    Alcotest.(check bool) "closed" true (Eio.Buf_read.at_end_of_input reader);
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done);
+  Alcotest.(check string)
+    "body bytes read"
+    (String.make 10 'x')
+    (Stdlib.Buffer.contents pending_body_bytes);
+  Alcotest.(check bool) "request body failed" true !pending_body_failed
 
 module Gated_flow = struct
   type t = { inner : Eio.Flow.two_way_ty Eio.Resource.t }
@@ -3876,6 +3952,41 @@ let test_websocket_idle_timeout () =
     [ "receive None"; "session ended" ]
     (List.rev !log)
 
+let test_websocket_idle_after_backlog () =
+  with_server ~idle_timeout:0.5 (fun ~sw ~net addr ->
+    let socket, reader = ws_connect ~sw ~net addr "/ws-backlog" in
+    Eio.Flow.copy_string (ws_frame 0x1 "block") socket;
+    !real_sleep 1.0;
+    Alcotest.(check bool)
+      "the output is still unwritten past the idle deadline"
+      false
+      !ws_backlog_written;
+    let head = Bytes.make 10 '\x00' in
+    Bytes.set head 0 '\x81';
+    Bytes.set head 1 '\x7f';
+    Bytes.set_int64_be head 2 (Int64.of_int ws_backlog_size);
+    Alcotest.(check string)
+      "text frame header"
+      (Bytes.to_string head)
+      (Eio.Buf_read.take 10 reader);
+    Eio.Buf_read.skip ws_backlog_size reader;
+    let from = Unix.gettimeofday () in
+    Alcotest.check
+      frame
+      "close 1001"
+      (0x88, "\x03\xe9")
+      (Eio.Time.with_timeout_exn !real_clock 2.0 (fun () ->
+         read_ws_frame reader));
+    let elapsed = Unix.gettimeofday () -. from in
+    if elapsed < 0.35 || elapsed > 2.0
+    then Alcotest.failf "idle close after the output: %.3f s" elapsed;
+    Alcotest.(check string)
+      "then end of input"
+      ""
+      (Eio.Buf_read.take_all reader);
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done)
+
 (* Serves [n] GET requests one after the other on a socket pair, and returns the
    head of each response. *)
 let keep_alive_heads ?config ~idle_timeout n =
@@ -4265,6 +4376,9 @@ let () =
         ; ( "an idle WebSocket closes with 1001"
           , `Quick
           , test_websocket_idle_timeout )
+        ; ( "a WebSocket read blocked by output gets idle_timeout again"
+          , `Quick
+          , test_websocket_idle_after_backlog )
         ] )
     ; ( "keep-alive"
       , [ "the server sends the hint", `Quick, test_keep_alive_hint
@@ -4404,6 +4518,9 @@ let () =
         ; ( "response while a body read waits: body_timeout, mock clock"
           , `Quick
           , test_respond_while_body_read_pending_mock_clock )
+        ; ( "a streamed response while a body read waits: body_timeout"
+          , `Quick
+          , test_body_timeout_after_streamed_response )
         ; ( "response while a body read waits, body on_error raises"
           , `Quick
           , test_body_on_error_raises )

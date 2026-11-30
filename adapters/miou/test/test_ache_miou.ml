@@ -158,10 +158,28 @@ let ws_hold ws =
   Option.iter (fun held -> resolve held ws) !ws_held;
   Option.iter await !ws_release
 
+let ws_backlog_size = 0x1000000
+let ws_backlog_written = ref false
+
+let ws_backlog ws =
+  let rec loop () =
+    match Ws.receive ws with
+    | Some (Text "block") ->
+      Miou_unix.sleep 0.05;
+      ws_backlog_written := false;
+      Ws.send_text ws (String.make ws_backlog_size 'x');
+      ws_backlog_written := true;
+      loop ()
+    | Some _ -> loop ()
+    | None -> ()
+  in
+  loop ()
+
 exception Session_failed
 
 let ws_session = function
   | "/ws-echo" -> Some ws_echo
+  | "/ws-backlog" -> Some ws_backlog
   | "/ws-send-loop" -> Some ws_send_loop
   | "/ws-hold" -> Some ws_hold
   | "/ws-raise" -> Some (fun (_ : Ws.t) -> raise Session_failed)
@@ -2595,6 +2613,46 @@ let test_respond_while_body_read_pending () =
 let test_respond_while_body_read_pending_idle_timeout () =
   respond_while_body_read_pending ~idle_timeout:0.3 ~min:0.15 ~max:1.0 ()
 
+let test_body_timeout_after_streamed_response () =
+  pending_response := None;
+  pending_body_failed := false;
+  with_server ~body_timeout:0.3 (fun addr ->
+    let socket = connect addr in
+    send
+      socket
+      ("POST /respond-later HTTP/1.1\r\n\
+        host: localhost\r\n\
+        content-length: 100\r\n\
+        \r\n"
+      ^ String.make 10 'x');
+    let rec pending () =
+      match !pending_response with
+      | Some reqd -> reqd
+      | None ->
+        Miou_unix.sleep 0.001;
+        pending ()
+    in
+    let response_body =
+      Request_descriptor.respond_with_streaming
+        (pending ())
+        (Response.create
+           ~headers:(Headers.of_list [ "content-length", "4" ])
+           `OK)
+    in
+    Body.Writer.write_string response_body "la";
+    Body.Writer.flush response_body ignore;
+    let head = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nla" in
+    Alcotest.(check string) "first part" head (take socket (String.length head));
+    Body.Writer.write_string response_body "te";
+    Body.Writer.close response_body;
+    Alcotest.(check string) "rest" "te" (take socket 2);
+    let from = Unix.gettimeofday () in
+    Alcotest.(check bool) "closed" true (at_end_of_input socket);
+    check_elapsed "closed" ~from ~min:0.15 ~max:1.0;
+    wait_connection_done ();
+    Miou_unix.close socket);
+  Alcotest.(check bool) "request body failed" true !pending_body_failed
+
 let respond_when_pending () =
   let rec respond () =
     match !pending_response with
@@ -3687,6 +3745,39 @@ let test_websocket_idle_timeout () =
     wait_connection_done ();
     Miou_unix.close socket)
 
+let test_websocket_idle_after_backlog () =
+  with_server ~idle_timeout:0.5 (fun addr ->
+    let socket = ws_connect addr "/ws-backlog" in
+    send socket (ws_frame 0x1 "block");
+    Miou_unix.sleep 1.0;
+    Alcotest.(check bool)
+      "the output is still unwritten past the idle deadline"
+      false
+      !ws_backlog_written;
+    let head = Bytes.make 10 '\x00' in
+    Bytes.set head 0 '\x81';
+    Bytes.set head 1 '\x7f';
+    Bytes.set_int64_be head 2 (Int64.of_int ws_backlog_size);
+    Alcotest.(check string)
+      "text frame header"
+      (Bytes.to_string head)
+      (take socket 10);
+    Miou_unix.really_read socket (Bytes.create ws_backlog_size);
+    let from = Unix.gettimeofday () in
+    Alcotest.(check (pair int string))
+      "close 1001"
+      (0x88, "\x03\xe9")
+      (first_of
+         [ (fun () -> read_ws_frame socket)
+         ; (fun () ->
+             Miou_unix.sleep 2.0;
+             Alcotest.fail "no close frame 2 s after the output")
+         ]);
+    check_elapsed "idle close after the output" ~from ~min:0.35 ~max:2.0;
+    Alcotest.(check string) "then end of input" "" (read_all socket);
+    wait_connection_done ();
+    Miou_unix.close socket)
+
 let test_idle_timeout_none () =
   with_server
     ~head_timeout:0.1
@@ -4158,6 +4249,9 @@ let () =
         ; ( "response while a body read waits: body_timeout, idle_timeout"
           , `Quick
           , test_respond_while_body_read_pending_idle_timeout )
+        ; ( "a streamed response while a body read waits: body_timeout"
+          , `Quick
+          , test_body_timeout_after_streamed_response )
         ; ( "response while a body read waits, body on_error raises"
           , `Quick
           , test_body_on_error_raises )
@@ -4183,6 +4277,9 @@ let () =
         ; ( "an idle WebSocket gets close 1001 after idle_timeout"
           , `Quick
           , test_websocket_idle_timeout )
+        ; ( "a WebSocket read blocked by output gets idle_timeout again"
+          , `Quick
+          , test_websocket_idle_after_backlog )
         ; ( "~idle_timeout:None turns the idle timeout off"
           , `Quick
           , test_idle_timeout_none )
