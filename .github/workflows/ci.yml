@@ -7,8 +7,6 @@ on:
     tags:
       - '*'
   pull_request:
-    branches:
-      - main
   workflow_dispatch:
 
 env:
@@ -16,7 +14,7 @@ env:
   OCAMLRUNPARAM: b
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -43,17 +41,17 @@ jobs:
           - 5.5.2
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup OCaml and dependencies
-        uses: ml-in-barcelona/gh-ci-action@v1.2.0
+        uses: ml-in-barcelona/gh-ci-action@2fe3c2cc9a4be30de32a4f137656792682924faa # v1.2.0
         with:
           ocaml-compiler: ${{ matrix.ocaml-compiler }}
           with-doc: true
           with-dev-setup: true
 
       - name: Load dune cache
-        uses: ml-in-barcelona/gh-ci-action/dune-cache/load@v1.2.0
+        uses: ml-in-barcelona/gh-ci-action/dune-cache/load@2fe3c2cc9a4be30de32a4f137656792682924faa # v1.2.0
 
       - name: Build
         run: make build-ci
@@ -63,6 +61,8 @@ jobs:
 
       - name: Run tests
         timeout-minutes: 10
+        env:
+          DUNE_PROFILE: dev
         run: make test
 
       # A hung test prints nothing: dune shows a suite's output only when it
@@ -82,7 +82,7 @@ jobs:
           done
 
       - name: Save dune cache
-        uses: ml-in-barcelona/gh-ci-action/dune-cache/save@v1.2.0
+        uses: ml-in-barcelona/gh-ci-action/dune-cache/save@2fe3c2cc9a4be30de32a4f137656792682924faa # v1.2.0
 
   docs:
     name: Build documentation
@@ -90,10 +90,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup OCaml and dependencies
-        uses: ml-in-barcelona/gh-ci-action@v1.2.0
+        uses: ml-in-barcelona/gh-ci-action@2fe3c2cc9a4be30de32a4f137656792682924faa # v1.2.0
         with:
           ocaml-compiler: 5.3.0
           with-doc: true
@@ -107,12 +107,14 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup OCaml and dependencies
-        uses: ml-in-barcelona/gh-ci-action@v1.2.0
+        uses: ml-in-barcelona/gh-ci-action@2fe3c2cc9a4be30de32a4f137656792682924faa # v1.2.0
         with:
           ocaml-compiler: 5.3.0
           with-doc: true
@@ -120,7 +122,7 @@ jobs:
           extra-packages: dune-release
 
       - name: Release
-        uses: davesnx/dune-release-action@v0.6.0
+        uses: davesnx/dune-release-action@c2552a802004f7e3e35d426d8759ce57f921ff31 # v0.6.0
         with:
           packages: 'ache,ache-eio,ache-eio-tls,ache-lwt,ache-lwt-tls,ache-miou,ache-miou-tls'
           changelog: './CHANGES.md'

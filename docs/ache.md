@@ -875,8 +875,13 @@ message is delivered when it is valid UTF-8. `dune test` runs a fixed seed in
 about 2 seconds. For a longer run:
 
 ```sh
+dune build lib/test/oracle/oracle.data lib/test/fuzz/fuzz.exe
 ACHE_FUZZ_SEED=7 ACHE_FUZZ_SCALE=10 dune exec lib/test/fuzz/fuzz.exe
 ```
+
+The `Fuzz` workflow runs this each night with a new seed and
+`ACHE_FUZZ_SCALE=50`, and prints the seed in the run summary. To repeat a
+failure, run the command above with that seed.
 
 `lib/test/fuzz/known_bugs.ml` lists the bugs it found that are not fixed
 (none now), and runs the minimal input of each fixed one.
