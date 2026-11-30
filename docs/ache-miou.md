@@ -138,7 +138,9 @@ state. On Linux, the kernel spreads connections between these sockets. On
 macOS and FreeBSD, `SO_REUSEPORT` does not spread TCP connections: one
 socket gets them, so `run` works but only one domain accepts. Each
 connection runs in a task of the domain that accepted it. The handlers run
-in several domains at the same time. The address must have a fixed port.
+in several domains at the same time. The calling domain listens first and
+the others use its port, so port 0 works: `~on_listen` gets the address
+with the port that the system picked, once the first socket listens.
 With `~tcp_nodelay:true`, `run` sets `TCP_NODELAY` on each accepted
 socket, so that small writes are not held back by Nagle's algorithm. It is
 off by default.

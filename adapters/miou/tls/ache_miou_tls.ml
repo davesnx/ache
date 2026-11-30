@@ -144,12 +144,17 @@ let coalesce iovecs =
    give them to the TLS engine. Response bytes other than CR and LF, a
    close_notify or the end of TCP mean that the connection must not be reused
    (undici GHSA-35p6-xmwp-9g52). Decrypted bytes stay for the next read; a
-   session ticket or a key update is not input. *)
+   session ticket or a key update is not input. Reading stops at the first
+   response byte. *)
 let input_waiting t =
+  let rec response_byte i =
+    i < String.length t.plain
+    && match t.plain.[i] with '\r' | '\n' -> response_byte (i + 1) | _ -> true
+  in
   let fd = Miou_unix.to_file_descr t.fd in
   let buf = Bytes.create 0x4000 in
   let rec poll () =
-    if not (ended t)
+    if not (ended t || response_byte t.plain_off)
     then
       match Unix.select [ fd ] [] [] 0. with
       | [], _, _ -> ()
@@ -159,10 +164,6 @@ let input_waiting t =
         | n ->
           feed t (Bytes.sub_string buf 0 n);
           poll ())
-  in
-  let rec response_byte i =
-    i < String.length t.plain
-    && match t.plain.[i] with '\r' | '\n' -> response_byte (i + 1) | _ -> true
   in
   match poll () with
   | () -> ended t || response_byte t.plain_off
