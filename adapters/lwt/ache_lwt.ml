@@ -1562,6 +1562,7 @@ module Server = struct
         ?close_timeout
         ?date
         ?(backlog = 128)
+        ?(reuse_port = false)
         ?(tcp_nodelay = false)
         ?stop
         ?grace
@@ -1681,6 +1682,7 @@ module Server = struct
     Lwt.finalize
       (fun () ->
          Lwt_unix.setsockopt listening SO_REUSEADDR true;
+         if reuse_port then Lwt_unix.setsockopt listening SO_REUSEPORT true;
          Lwt_unix.bind listening addr >>= fun () ->
          Lwt_unix.listen listening backlog;
          on_listen (Lwt_unix.getsockname listening);

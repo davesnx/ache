@@ -3010,6 +3010,42 @@ let test_server_run_on_listen () =
     Lwt.wakeup stop_now ();
     server)
 
+let test_server_run_reuse_port () =
+  let stop, stop_now = Lwt.wait () in
+  let first, listen_first = Lwt.wait () in
+  let second, listen_second = Lwt.wait () in
+  let start on_listen addr =
+    Ache_lwt.Server.run
+      ~date:false
+      ~idle_timeout:None
+      ~reuse_port:true
+      ~stop
+      ~on_listen
+      ~on_error:raise
+      ~request_handler
+      ~error_handler
+      addr
+  in
+  run (fun () ->
+    let server_a =
+      start
+        (Lwt.wakeup listen_first)
+        (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+    in
+    first >>= fun addr ->
+    let server_b = start (Lwt.wakeup listen_second) addr in
+    Lwt.choose
+      [ second; (server_b >>= fun () -> Alcotest.fail "the second run ended") ]
+    >>= fun addr_b ->
+    Alcotest.(check int) "same port" (inet_port addr) (inet_port addr_b);
+    connect_to addr >>= fun socket ->
+    write_all socket get_hello >>= fun () ->
+    read_exactly socket (String.length hello_response) >>= fun response ->
+    Alcotest.(check string) "response" hello_response response;
+    Lwt_unix.close socket >>= fun () ->
+    Lwt.wakeup stop_now ();
+    server_a >>= fun () -> server_b)
+
 let accepted_socket_nodelay ~server_port ~client_port =
   (* Unix.file_descr is int on Unix: otherlibs/unix/unix.ml. *)
   let fd_of_int : int -> Unix.file_descr = Obj.magic in
@@ -3889,6 +3925,9 @@ let () =
         ; ( "Server.run on_listen gives the port that port 0 got"
           , `Quick
           , test_server_run_on_listen )
+        ; ( "Server.run ~reuse_port:true: two runs serve one port"
+          , `Quick
+          , test_server_run_reuse_port )
         ; ( "Server.run: TCP_NODELAY off by default"
           , `Quick
           , test_server_run_tcp_nodelay false )

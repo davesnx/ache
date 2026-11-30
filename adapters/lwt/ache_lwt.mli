@@ -375,6 +375,7 @@ module Server : sig
     -> ?close_timeout:float option
     -> ?date:bool
     -> ?backlog:int
+    -> ?reuse_port:bool
     -> ?tcp_nodelay:bool
     -> ?stop:unit Lwt.t
     -> ?grace:float
@@ -397,7 +398,14 @@ module Server : sig
       accepted socket before it is served, so that small writes are sent at
       once and are not held back by Nagle's algorithm.
 
-      [backlog] defaults to 128, [tcp_nodelay] to [false].
+      When [reuse_port] is [true], [run] sets [SO_REUSEPORT] on the
+      listening socket, so that several processes can listen on the same
+      port, each with its own [run]. On Linux, the kernel spreads new
+      connections between these sockets. On macOS and FreeBSD, one socket
+      gets them. Where the system has no [SO_REUSEPORT], the promise fails
+      with [Unix.Unix_error (ENOPROTOOPT, _, _)].
+
+      [backlog] defaults to 128, [reuse_port] and [tcp_nodelay] to [false].
 
       When the handler of a connection fails, [on_error] is called with the
       exception and the socket is closed. When [accept] fails because the
@@ -415,9 +423,10 @@ module Server : sig
       [stop] and [grace]. The promise resolves when every connection has
       ended. Without [stop], it does not resolve.
 
-      The promise fails, after the listening socket is closed, when [bind]
-      fails, when [accept] fails with another error, or when [on_error]
-      raises; connections still open are then not waited for.
+      The promise fails, after the listening socket is closed, when
+      [setsockopt] or [bind] fails, when [accept] fails with another error,
+      or when [on_error] raises; connections still open are then not waited
+      for.
 
       @raise Invalid_argument if a timeout or [grace] is not positive. *)
 end

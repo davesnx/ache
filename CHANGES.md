@@ -136,7 +136,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   and `grace`; the promise resolves when every connection has ended.
   `?tcp_nodelay` and `?on_listen` work as on `ache-eio` and `ache-miou`.
   `Ache_lwt.Server.linger_without_idle_timeout` (2 s), as on `ache-eio` and
-  `ache-miou`.
+  `ache-miou`. `?reuse_port:true` sets `SO_REUSEPORT`, so that several
+  processes, forked with `Lwt_unix.fork`, serve one port.
 - `Ache_lwt.Timeout`: timeouts that share one Lwt timer for each length, so
   that cancelled timers do not pile up with the `select` and `poll` engines.
 - `Ache.Websocket`: a WebSocket server (RFC 6455) for text and binary
