@@ -55,29 +55,6 @@ let error_status : error -> Status.t = function
 module Reader = Parse.Reader
 module Writer = Serialize.Writer
 
-(* XXX(seliopou): The current design assumes that a new [Request_descriptor.t] will be
- * allocated for each new request/response on a connection. This is wasteful,
- * as it creates garbage on persistent connections. A better approach would be
- * to allocate a single [Request_descriptor.t] per connection and reuse it across
- * request/responses. This would allow a single [Encoder.t] to be allocated for
- * the body and reused. The [response_state] type could then be inlined into
- * the [Request_descriptor.t] record, with dummy values occuping the fields for [response].
- * Something like this:
- *
- * {[
- *   type 'handle t =
- *     { mutable request        : Request.t
- *     ; mutable request_body   : Response.Body.Reader.t
- *     ; mutable response       : Response.t (* Starts off as a dummy value,
- *                                            * using [(==)] to identify it when
- *                                            * necessary *)
- *     ; mutable response_body  : Response.Body.Writer.t
- *     ; mutable persistent     : bool
- *     ; mutable response_state : [ `Waiting | `Started | `Streaming ]
- *     }
- *  ]}
- *
- *)
 type t =
   { request : Request.t
   ; request_body : Body.Reader.t
@@ -488,15 +465,6 @@ let report_error t error =
       ())
 
 let report_exn t exn = report_error t (`Exn exn)
-
-let try_with t f : (unit, exn) result =
-  try
-    f ();
-    Ok ()
-  with
-  | exn ->
-    report_exn t exn;
-    Error exn
 
 (* Private API, not exposed to the user through ache.mli *)
 

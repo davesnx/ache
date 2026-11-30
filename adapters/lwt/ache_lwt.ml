@@ -792,8 +792,6 @@ struct
            restart it, and it is not stopped: a connection closes only once.
            Made, and set, when the close frame is queued. *)
         mutable close_timer : Timeout.t option
-      ; (* The close timer expired: the connection closes without a linger. *)
-        mutable close_expired : bool
       }
 
     (* The phase of the read in progress, from
@@ -864,7 +862,7 @@ struct
       match t.websocket with
       | Some websocket -> websocket
       | None ->
-        let websocket = { close_timer = None; close_expired = false } in
+        let websocket = { close_timer = None } in
         t.websocket <- Some websocket;
         websocket
 
@@ -939,9 +937,6 @@ struct
       let timeout = Ache.Server_connection.read_timeout c.connection in
       match timeout with
       | Some (now, action) when same_phase (now :> phase) phase ->
-        (match phase with
-        | `Close -> (websocket t).close_expired <- true
-        | `Idle | `Head | `Body | `None -> ());
         (match action () with
         | () -> IO_loop.interrupt t.reader IO_loop.Interrupted
         | exception exn -> IO_loop.interrupt t.reader exn)
@@ -1141,17 +1136,12 @@ struct
 
     (* Lingering close: after the send side is shut, input is read and dropped
        for at most [idle_timeout] (or [linger_without_idle_timeout]) more, when
-       the client may still be sending ({!Ache.Server_connection.lingers}). Not
-       after the close timeout of a WebSocket: that client already had its
-       time. *)
+       the client may still be sending ({!Ache.Server_connection.lingers}). *)
     let linger c () =
       let t = c.timers in
-      match t.websocket with
-      | Some { close_expired = true; _ } -> None
-      | (Some { close_expired = false; _ } | None)
-        when not (Ache.Server_connection.lingers c.connection) ->
-        None
-      | Some { close_expired = false; _ } | None ->
+      if not (Ache.Server_connection.lingers c.connection)
+      then None
+      else
         Some
           (fun on_expire ->
             let timer =

@@ -126,22 +126,8 @@ let quoted_pair_char =
     | '\t' | ' ' | '\x21' .. '\x7e' | '\x80' .. '\xff' -> true
     | _ -> false)
 
-(* RFC 3986 §2: unreserved, reserved but '#', and '%' (decision 0007). *)
-let target_char =
-  table (function
-    | 'a' .. 'z'
-    | 'A' .. 'Z'
-    | '0' .. '9'
-    | '-' | '.' | '_' | '~' | ':' | '/' | '?' | '[' | ']' | '@' | '!' | '$'
-    | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' | '%' ->
-      true
-    | _ -> false)
-
-let field_char =
-  table (function
-    | '\t' | ' ' .. '\x7e' | '\x80' .. '\xff' -> true
-    | _ -> false)
-
+let target_char = table Char_class.is_target_char
+let field_char = table Char_class.is_field_char
 let space = table (function ' ' | '\t' -> true | _ -> false)
 let digit = table (function '0' .. '9' -> true | _ -> false)
 

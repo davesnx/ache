@@ -225,8 +225,18 @@ module Writer = struct
       fixed.remaining <- Int64.sub fixed.remaining len
     | Identity | Chunked _ | Discard -> ()
 
-  let length ?(off = 0) ?len total =
-    match len with Some len -> len | None -> total - off
+  let length op ?(off = 0) ?len total =
+    let len = match len with Some len -> len | None -> total - off in
+    if off < 0 || len < 0 || total - off < len
+    then
+      invalid_arg
+        (Printf.sprintf
+           "ache.Body.Writer.%s: range { off = %d; len = %d } outside %d bytes"
+           op
+           off
+           len
+           total);
+    len
 
   let write_char t c =
     if not (Encoder.is_closed t.encoder)
@@ -237,19 +247,19 @@ module Writer = struct
   let write_string t ?off ?len s =
     if not (Encoder.is_closed t.encoder)
     then (
-      reserve t (length ?off ?len (String.length s));
+      reserve t (length "write_string" ?off ?len (String.length s));
       Encoder.write_string ?off ?len t.encoder s)
 
   let write_bigstring t ?off ?len b =
     if not (Encoder.is_closed t.encoder)
     then (
-      reserve t (length ?off ?len (Bigstring.length b));
+      reserve t (length "write_bigstring" ?off ?len (Bigstring.length b));
       Encoder.write_bigstring ?off ?len t.encoder b)
 
   let schedule_bigstring t ?off ?len (b : Bigstring.t) =
     if not (Encoder.is_closed t.encoder)
     then (
-      reserve t (length ?off ?len (Bigstring.length b));
+      reserve t (length "schedule_bigstring" ?off ?len (Bigstring.length b));
       Encoder.schedule_bigstring ?off ?len t.encoder b)
 
   let ready_to_write t = Serialize.Writer.wakeup t.writer
@@ -275,7 +285,8 @@ module Writer = struct
   let close_and_drain t =
     Encoder.close t.encoder;
     (* Resolve all pending flushes *)
-    ignore (Encoder.drain t.encoder : int)
+    ignore (Encoder.drain t.encoder : int);
+    t.buffered_bytes <- 0
 
   let close_encoder t =
     Serialize.Writer.unyield t.writer;
@@ -367,8 +378,10 @@ module Writer = struct
           Serialize.Writer.flush t.writer (function
             | `Closed -> close_and_drain t
             | `Written ->
-              Encoder.shift encoder lengthv;
-              t.buffered_bytes <- t.buffered_bytes - lengthv));
+              if t.buffered_bytes > 0
+              then (
+                Encoder.shift encoder lengthv;
+                t.buffered_bytes <- t.buffered_bytes - lengthv)));
         (* A closed encoder takes no more bytes: the final chunk can follow its
            last ones in the same write. *)
         if Encoder.is_closed encoder then write_final_chunk t

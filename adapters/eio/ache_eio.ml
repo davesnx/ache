@@ -881,7 +881,6 @@ module Server = struct
     fun socket client_addr ->
       let head_deadline = ref None
       and close_deadline = ref None
-      and close_expired = ref false
       and body_spent = ref 0.
       and body_progress = ref 0
       and failure = ref None in
@@ -939,8 +938,6 @@ module Server = struct
         match Ache.Server_connection.read_timeout connection with
         | Some (phase, action)
           when (phase :> [ `None | `Idle | `Head | `Body | `Close ]) = !armed ->
-          (* Our close frame is written: close at once, without the linger. *)
-          if phase = `Close then close_expired := true;
           action ();
           true
         | Some _ | None -> false
@@ -1077,9 +1074,7 @@ module Server = struct
                    ; ended
                    ; expire
                    }
-                 ~linger:(fun () ->
-                   (not !close_expired)
-                   && Ache.Server_connection.lingers connection)
+                 ~linger:(fun () -> Ache.Server_connection.lingers connection)
                  ?write_timeout
                  ~interrupt
                  connection
@@ -1131,6 +1126,7 @@ module Server = struct
         ?(domains = Domain.recommended_domain_count ())
         ?(backlog = 128)
         ?(tcp_nodelay = false)
+        ?(on_listen = ignore)
         ~on_error
         ~net
         ~domain_mgr
@@ -1167,17 +1163,16 @@ module Server = struct
           handler flow addr)
       else handler
     in
-    let serve () =
-      Switch.run @@ fun sw ->
-      let socket =
-        Eio.Net.listen
-          ~sw
-          ~reuse_addr:true
-          ~reuse_port:true
-          ~backlog
-          net
-          (addr :> Eio.Net.Sockaddr.stream)
-      in
+    let listen ~sw addr =
+      Eio.Net.listen
+        ~sw
+        ~reuse_addr:true
+        ~reuse_port:true
+        ~backlog
+        net
+        (addr :> Eio.Net.Sockaddr.stream)
+    in
+    let serve ~sw socket =
       let rec accept () =
         (match Eio.Net.accept_fork ~sw socket ~on_error handler with
         | () -> ()
@@ -1192,10 +1187,19 @@ module Server = struct
         Fiber.first accept (fun () -> Promise.await stop);
         Eio.Resource.close socket
     in
+    Switch.run @@ fun sw ->
+    let socket = listen ~sw addr in
+    let addr =
+      match Eio.Net.listening_addr socket with
+      | `Tcp (ip, port) -> `Tcp (ip, port)
+      | `Unix _ -> assert false
+    in
+    on_listen addr;
     Fiber.all
-      (serve
+      ((fun () -> serve ~sw socket)
       :: List.init (domains - 1) (fun _ () ->
-        Eio.Domain_manager.run domain_mgr serve))
+        Eio.Domain_manager.run domain_mgr (fun () ->
+          Switch.run @@ fun sw -> serve ~sw (listen ~sw addr))))
 end
 
 module Client = struct

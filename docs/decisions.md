@@ -1,0 +1,323 @@
+# Decisions
+
+Design decisions of ache, in the order they were made. Code and tests cite
+them by number. An entry that amends an earlier one says so. References to
+plans, tasks and worktrees name working notes that are not in this
+repository.
+
+## 0001 — WebSocket close reports the client's reason (2026-11-25)
+
+`on_close` reports the client's close code and reason, not only the code, so
+an application can log or show why the client left (as the browser
+CloseEvent does). The argument becomes `{ code : int; reason : string }
+option`: `None` when no valid close frame came, code 1005 with reason `""`
+for a close frame without a payload. A record, not a tuple, so fields are
+named.
+
+## 0002 — WebSocket pongs reach the handler through `on_pong` (2026-11-25)
+
+Pongs are reported by a new `on_pong : string -> unit` field in
+`Ache.Websocket.handler`, next to `on_message` and `on_close`, so a server
+can time out a peer that stops answering `ping`. Not a separate setter:
+every callback is given at `upgrade`, and nothing can arrive before then.
+
+## 0003 — Reject non-minimal WebSocket payload lengths (2026-11-25)
+
+A frame whose 16-bit length is below 126 or whose 64-bit length is below
+65536 closes with 1002. RFC 6455 §5.2 requires senders to use the minimal
+encoding but does not require receivers to reject; ache rejects anyway,
+like its strict HTTP parsing, because no conforming client sends one.
+
+## 0004 — WebSocket binary messages (2026-11-25)
+
+ache supports binary messages: `on_message` and the runtime `receive`
+carry `Text of string | Binary of string`, and `send_binary` sends one. The
+text-only choice (plans/ache-websocket_PLAN.md, made for yuka) saved little
+code and failed every binary client, for example Yjs; this goes into the
+same API break as the close reason (0001). Only text is checked as UTF-8.
+A plain variant, not polymorphic: extensions such as permessage-deflate
+change payload encoding (RSV bits), not message kinds.
+
+## 0005 — WebSocket `upgrade` takes the session function on every runtime (2026-11-25)
+
+`upgrade reqd (fun ws -> ...)` on Lwt, Eio and Miou: the adapter runs the
+session next to the connection loops. ache-eio and ache-miou call the
+request handler inside the read loop, so a session that blocks there would
+deadlock, and `Server.run` gives the caller no switch or task to start one.
+Eio finds the connection through a fiber-local key, Miou through an effect
+handler around the request handler (a domain-local value mixed connections
+when two handlers waited before `upgrade`). The connection waits for the
+session and cancels it only on server shutdown; `Closed` from a session is
+ignored, another exception closes with 1011.
+
+## 0006 — Server timeouts are on by default (2026-11-25)
+
+The runtimes turn on `?head_timeout` (30 s) and `?idle_timeout` (60 s) by
+default, and the new in-progress timeouts (body-read progress and write
+progress, 60 s each; plans/operations_PLAN.md). Passing `None` turns one
+off. Node, Cowboy, hyper and Go all ship timeouts on; with them off, a slow
+client holds a connection and its handler forever. The core stays I/O-free:
+it only reports which timeout applies, the runtime keeps the clock.
+
+## 0007 — Reject request targets that RFC 9112 and RFC 3986 do not allow (2026-11-25)
+
+The server answers 400 to a target with `#`, a raw byte above 0x7F, other
+bytes outside RFC 3986 (`"`, `<`, `>`, `{`, `}`, `|`, `^`, `` ` ``, `\`),
+userinfo in an absolute-form target (`http://u:p@host/`), an absolute-form
+target with an empty host, and a `Host` with an empty host (`:80`).
+Before, `target_char` accepted every byte above space but DEL and the
+target stayed opaque. Cowboy and llhttp reject these; RFC 9110 §4.2.1 says
+a recipient MUST reject an empty host and §4.2.4 that userinfo SHOULD be
+treated as an error. Strict, as the rest of ache's request parsing.
+
+## 0008 — Client pipelining is limited and never carries a non-idempotent request (2026-11-25)
+
+`Config.max_pipelined_requests` (default 1: a request is written only
+after the previous response is complete) limits how many requests wait
+for a response on one connection. A request with a non-idempotent method is
+never written while another response is pending, whatever the limit.
+Before, a POST went out behind a pending GET, and if the connection
+dropped ache told the application it could retry the POST. The default
+follows undici: servers that close after promising keep-alive make
+pipelining unsafe by default. Benchmarks that pipeline set the limit.
+
+## 0009 — Keep-Alive timeout hints (2026-11-25)
+
+With `?idle_timeout` set, the server sends `Keep-Alive: timeout=<s>` on
+persistent responses (plus `max=` when `max_requests_per_connection` is
+set) and keeps its own timer 1 s longer, so a client that trusts the hint
+never writes into a closing socket (Node `keepAliveTimeoutBuffer`). The
+client reads the hint and treats the connection as not reusable 2 s before
+it expires (undici). Not on HTTP/1.0 responses that close.
+
+## 0010 — Bounded drain of an unread request body (2026-11-25)
+
+After the response is complete the server drains at most
+`Config.max_discard_body` (256 KiB, Go's value) of an unread body. A
+`Content-Length` remainder above it, or a chunked body that passes it while
+being discarded, makes the response `connection: close` (or closes after
+it). Before, a 413 to a 10 GB upload read the 10 GB.
+
+## 0011 — Total budget for chunked-encoding overhead (2026-11-25)
+
+A chunked body fails with a parse error when its non-data bytes (chunk
+lines and extensions) exceed the data by more than 16 KiB, with Go's
+formula (`internal/chunked.go`: add line bytes + 2 per chunk, subtract
+16 + 2 × data, clamp at 0). The per-line `max_header_size` bound alone let
+a client send 16 KiB of extension per body byte (CVE-2023-39326 class).
+
+## 0012 — The server's 400 error carries its reason (2026-11-25)
+
+`Server_connection.error` (and `Request_descriptor.error`) has
+`` `Bad_request of string `` instead of `` `Bad_request ``: the string says
+why the request was rejected (a bare LF, an obs-fold, a bad
+Content-Length, a target that does not fit the method), for logs. Not an
+accessor on the connection: the error handler is not given the connection,
+so it could not call one. The default error handler does not put the
+reason in the response, so nothing the client sent is echoed back. The
+reason only names bytes escaped with `%C` or `%S`. h11 carries a message
+on every protocol error in the same way.
+
+## 0013 — Automatic 100 Continue is opt-in (2026-11-25)
+
+`Config.auto_continue` defaults to `false`. With it on, the first
+`schedule_read` on the body of an HTTP/1.1 request with
+`Expect: 100-continue` sends `100 Continue` if no response has started and
+no 100 was sent; it is sent even when body bytes already arrived (RFC 9110
+§10.1.1 allows either; Go does the same). Off by default so that existing
+servers keep deciding with `respond_with_informational` and a handler that
+rejects without reading never sends 100.
+
+## 0014 — HTTP/1.1 trailers: received framing fields are dropped (2026-11-25)
+
+Received trailer fields that Go's `badTrailer` list names (framing,
+routing, authentication, content processing: `content-length`,
+`transfer-encoding`, `host`, `trailer`, `te`, `connection`, `keep-alive`,
+`authorization`, `content-type`, ...) are dropped, not an error: the body
+is already whole, and dropping means such a field can never override the
+head. Sending one with `Body.Writer.close ~trailers` raises
+`Invalid_argument`, as does a trailer on a body with `Content-Length`. A
+`Trailer` declaration is ignored. The server sends trailers only when the
+request had `TE: trailers` and drops them otherwise; the client always
+sends them on a chunked request. The writer is `close ?trailers` (task 25),
+not `close_with_trailers` (http2_PLAN.md decision 7).
+
+## 0015 — An idle or drained WebSocket closes with 1001 (2026-11-25)
+
+When a WebSocket connection receives nothing for the runtime's idle timeout
+(`Websocket.read_timeout`), or the server drains it at a graceful stop
+(`Server_connection.drain`), ache sends a close frame with code 1001 (going
+away), not 1011 (internal error). RFC 6455 §7.4.1 gives 1001 for "a server
+going down", and an idle timeout is the server leaving the connection on
+purpose, not a failure: a client that sees 1011 may report a server error or
+back off as after a crash. 1011 stays the code for a session that raises.
+The connection closes when the frame is written; it does not wait for the
+client's close frame.
+
+## 0016 — A CONNECT request has no body; its framing fields are ignored (2026-11-25)
+
+The server reads no body after a `CONNECT` request head, even with
+`Content-Length` or `Transfer-Encoding`: the bytes after the head belong to
+the tunnel (after a 2xx) or are dropped with the connection (decision 0007
+closes after a CONNECT that is not tunnelled). RFC 9110 §9.3.6 says a
+CONNECT request has no content; llhttp ends the message at the head
+(`request/method.md:99`). Not a 400: some clients send `Content-Length: 0`
+on CONNECT, and ignoring the fields is what llhttp does. Documented in
+docs/ache.md "Protocol behavior".
+
+## 0017 — Several empty lines before a request are skipped (2026-11-25)
+
+The server skips any number of empty lines (CRLF) before a request line, as
+llhttp does, counted against `max_header_size` with the head. Before, ache
+skipped one and answered 400 to a second; legacy clients add a CRLF after
+a POST body, which then meets the next request's leading CRLF. RFC 9112
+§2.2 asks to ignore at least one.
+
+## 0018 — `Server_connection.error_status` maps an error to its status (2026-11-25)
+
+`error_status : error -> Status.t` gives the status ache sends for each
+server error (`` `Bad_request _ `` → 400, `` `Exn _ `` → 500, ...), so an
+error handler that only needs the status writes
+`Status.to_code (error_status e)` instead of listing the cases. Added
+because `` `Bad_request of string `` (0012) broke handlers that matched
+`#Status.standard`.
+
+## 0019 — The server's WebSocket close waits for the client's close frame (2026-11-25)
+
+`Ache.Websocket.close` keeps reading after its close frame: it drops data
+messages, and ends the connection at the client's close
+frame (given to `on_close`) or the end of input (RFC 6455 §7.1.1). Before,
+it stopped parsing at once, so `client_close` never saw the client's answer
+and a paused reader could miss it. Protocol errors (1002, 1007, 1009) still
+stop reading at once. No timeout: a caller wraps `close` in its own.
+Raised by the CodeRabbit review of PR #2.
+Amended 2026-11-25 (t-pr2-review 6a6f42b): a ping that arrives after our
+close frame still gets a pong. RFC 6455 §5.5.2 exempts only an endpoint
+that has received a Close; §5.5.1 forbids only data frames after ours.
+The "No timeout" sentence is superseded by 0021.
+
+## 0020 — A WebSocket session that returns closes the connection with 1000 (2026-11-25)
+
+On Lwt, Eio and Miou, when the session returns (or raises `Closed`), the
+adapter calls `close` with 1000; it does nothing when the connection has
+already ended. Before, the connection stayed open with nobody reading: at 8
+queued messages reading paused, and the end of input was never seen. The
+session is the lifetime of the connection; code that keeps a `t` past its
+session must keep the session running.
+
+## 0021 — A WebSocket close waits at most `close_timeout`, 10 s by default (2026-11-25)
+
+After the server's close frame (0019), `Websocket.read_timeout` reports a
+`Close` phase, and every runtime takes `?close_timeout` (default
+`Some 10.`, `None` waits forever). It is a deadline from the moment the
+close frame is queued, not an idle timer: messages that the client
+keeps sending are dropped and do not restart it, so a peer cannot hold the
+connection by talking. At the deadline the connection closes without the
+answer (`on_close None`) and the socket closes without lingering. A
+close after a protocol error, an idle timeout or a drain stops reading at
+once and does not use it. The idle timeout (60 s, per read) was not reused
+for that reason, and because a close handshake is one round trip: Python
+`websockets` waits 10 s, Node `ws` 30 s, coder/websocket 5 s.
+
+## 0022 — The encoder keeps a grown write buffer up to 64 KiB (2026-11-26)
+
+A full write buffer is replaced by one of min(64 KiB, max(2 x size, size + len)) bytes and kept, so same-shaped responses reuse it; a write over 64 KiB and the current buffer gets a buffer of its own. Before, each large response allocated a new bigarray, which paced the major GC (devkit 12 KiB keep-alive: 20.7 major cycles per 1k requests -> 0.6). The cap is a constant, not a Config field: it bounds memory per connection (up to 64 KiB, before: the largest write, unbounded) and matches max_pending_output's default. Task 54.
+
+Amended 2026-11-27: WebSocket frame and message buffers follow the same
+rule (kept up to 64 KiB plus the 14-byte frame header; larger ones are
+dropped after use). Before, a message buffer stayed at its largest size, up
+to `max_message_size`. Task 67.
+
+## 0023 — The server lingers only when the client may still be sending (2026-11-26)
+
+A server connection that closes shuts down its send side and then reads to
+end of input (the linger, RFC 9112 §9.6) only when input may still arrive:
+the request body was not read to its end, the connection closes on a
+request it could not parse or an error response sent before the request
+ended, or bytes are already buffered after the last request. A request
+that was read whole and answered with `Connection: close` closes at once.
+Same rule on every runtime, whatever the timeouts (ache-miou skipped the
+linger when untimed, ache-eio and ache-lwt always lingered). The core
+answers it (`Server_connection.lingers`), so the runtimes do not
+re-derive it. Reason: the linger exists to keep a reset from destroying
+the response when the client is still writing; when the request ended,
+nothing is in flight. It cost about 60k instructions and most of the
+promoted words of a closed eio connection (runtime-cost F3, F8). Go's
+net/http lingers on the same condition (`closeWriteAndWait` only when the
+request body was not consumed); nginx's `lingering_close on` is the same
+heuristic. Risk accepted: a client that pipelines after a
+`Connection: close` request it sent itself may see a reset.
+
+## 0024 — After a completed WebSocket close handshake the socket closes at once (2026-11-26)
+
+When both close frames have been exchanged, nothing may follow on the
+connection (RFC 6455 §5.5.1), so the server closes the TCP connection
+without lingering, on every runtime. Before, all three runtimes sent FIN
+at once but kept reading until the client's FIN or the idle timeout
+(task 48), which holds a socket for up to 60 s against a client that never
+closes. A close after a protocol error, an idle timeout or a drain still
+lingers under 0023 (the client may still be sending). This is the
+WebSocket answer of `Server_connection.lingers` (0023). Amends 0019.
+
+## 0025 — Body bytes passed to `on_read` are valid only until it returns (2026-11-27)
+
+`Body.Reader.schedule_read`'s `on_read` gets bytes that the library may
+reuse once `on_read` returns; an application that keeps them must copy
+them (`Bigstring.substring` or `Bigstring.blit`). This is httpun's and httpaf's rule.
+Before, ache promised that it never reused them, so each 4 KiB read of a
+request body allocated a new bigarray, whose external memory paced the
+major GC: reusing the buffer saves 41% of an eio POST with a 64 KiB body
+and 23-29% on miou (runtime-cost-2 G2). ache has no release yet, and the
+known users (devkit's Httpev, yuka) copy inside `on_read`, so no published
+contract breaks; CHANGES.md marks it as a breaking change for anyone who
+kept the bigstring. Client response bodies follow the same rule.
+
+## 0026 — Each domain keeps a bounded pool of connection buffers (2026-11-27)
+
+ache-eio and ache-miou servers take a connection's read and write buffers
+from a per-domain pool (`Ache_private.Buffer_pool`) and give them back when
+the connection ends: at most 4 sizes of up to 64 KiB, 64 buffers and 256 KiB
+per size, so a domain holds at most about 320 KiB after a burst. The limits
+are constants, like 0022. Per-connection bigarrays paced major collections,
+which are stop-the-world with several domains: at 8 domains a closed
+connection cost 32% less on eio and 48% less on miou (runtime-cost-2 task
+65). The pool stays in `Ache_private` (ache-lwt can use it there); the
+buffers are not cleared, because the core reads only bytes it wrote.
+
+## 0027 — ache-lwt is 64-bit only (2026-11-28)
+
+`Ache_lwt.Timeout` keeps deadlines as `int` microseconds since the epoch
+(about 1.8e15), which needs a 63-bit `int`; `ache-lwt.opam` says
+`available: arch != "x86_32" & arch != "arm32"`. Reason: float deadlines
+allocate and call `caml_modify` on every `set` (lwt-connection-cost task
+36), and a 31-bit count from process start wraps after 18 minutes in
+microseconds or 12 days in milliseconds. OCaml 5 has no 32-bit native
+backend, so 32-bit means bytecode only, which ache does not test.
+
+## 0028 — The server also lingers when it closes a connection the client kept open (2026-11-28)
+
+Amends 0023. `Server_connection.lingers` is also true when the request
+whose response ends the connection was persistent from the client's side
+(no `Connection: close`, not HTTP/1.0 without keep-alive): the handler's
+response says `connection: close`, `max_requests` is reached, or a 500
+follows a handler exception. The client may have pipelined a request that
+is still unread in the kernel, and `close()` with unread input sends a
+reset that destroys the unreceived part of the response (PR #7 review: an
+8 MiB response arrived cut to 0.5-0.9 MiB). A client that sent
+`Connection: close` itself, and an idle-timeout close between requests,
+still close at once, so the measured close path is unchanged (eio close
+51.6k vs 51.2k user instructions per request). Same rule on every runtime.
+
+## 0029 — ache-miou's main task never runs application code (2026-11-28)
+
+The connection's main task writes a plain response itself (runtime-cost-2
+task 72), but before any step of the write loop that may call the
+application (a flush callback, a request body callback, a pipelined
+request's handler, the error handler, an upgraded protocol;
+`Ache_private.Server_connection.write_calls_back`) it hands the loop to the
+write task. Reason: blocking in those callbacks is supported on miou, and
+the main task runs the connection's timeout actions and sessions and may
+lead the domain's timers; a leader blocked in a flush callback delayed
+another connection's 0.5 s head timeout to 5.4 s (PR #8 review). The plain
+path keeps task 72's saving (miou close +0.05%, keep-alive +0.4%). The
+predicate must follow any new callback path in the core write path.
