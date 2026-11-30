@@ -978,6 +978,93 @@ let test_stray_records_on_idle_connection () =
     Ache_test_tls_stray.second_requests_sent
     (List.map (fun second -> second <> "") (Domain.join server))
 
+let flood_size = 4 * 1024 * 1024
+
+(* Small socket buffers keep the kernel from taking the flood for the client. *)
+let start_flood_server () =
+  let listening = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.setsockopt_int listening Unix.SO_SNDBUF 0x10000;
+  Unix.bind listening (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+  Unix.listen listening 1;
+  let port =
+    match Unix.getsockname listening with
+    | Unix.ADDR_INET (_, port) -> port
+    | Unix.ADDR_UNIX _ -> assert false
+  in
+  ( port
+  , Domain.spawn (fun () ->
+      let socket, _ = Unix.accept listening in
+      Unix.close listening;
+      Fun.protect
+        ~finally:(fun () -> Unix.close socket)
+        (fun () ->
+           let state, _ =
+             Ache_test_tls_stray.read_head
+               socket
+               (Tls.Engine.server server_config)
+           in
+           let state =
+             Ache_test_tls_stray.send
+               socket
+               state
+               "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+           in
+           let records =
+             match
+               Tls.Engine.send_application_data
+                 state
+                 (List.init (flood_size / 0x4000) (fun _ ->
+                    String.make 0x4000 'x'))
+             with
+             | Some (_, records) -> records
+             | None -> failwith "the session is not ready"
+           in
+           Unix.sleepf 0.05;
+           Unix.setsockopt_float socket Unix.SO_SNDTIMEO 2.0;
+           let rec write off =
+             if off = String.length records
+             then off
+             else
+               match
+                 Unix.write_substring
+                   socket
+                   records
+                   off
+                   (min 0x10000 (String.length records - off))
+               with
+               | n -> write (off + n)
+               | exception Unix.Unix_error _ -> off
+           in
+           write 0, String.length records)) )
+
+let test_idle_flood () =
+  let port, server = start_flood_server () in
+  Lwt_main.run
+    (Lwt_unix.with_timeout 10.0 (fun () ->
+       let fd = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+       Lwt_unix.setsockopt_int fd Unix.SO_RCVBUF 0x10000;
+       Lwt_unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_loopback, port))
+       >>= fun () ->
+       Ache_lwt_tls.Client.create_connection_with_fd
+         ~tls:client_config
+         ~peer:(`Host localhost)
+         fd
+       >>= fun client ->
+       stray_outcome client >>= fun first ->
+       Alcotest.(check string) "first" "200 ok" first;
+       Unix.sleepf 0.2;
+       stray_outcome client >>= fun second ->
+       Alcotest.(check string) "second" "Connection_closed" second;
+       Ache_lwt_tls.Client.shutdown client));
+  let written, total = Domain.join server in
+  Alcotest.(check bool)
+    (Printf.sprintf
+       "%d of %d bytes written, 1 MiB or more unread"
+       written
+       total)
+    true
+    (written <= total - (1024 * 1024))
+
 let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   Alcotest.run
@@ -988,6 +1075,11 @@ let () =
             "client: TLS records on an idle connection"
             `Quick
             test_stray_records_on_idle_connection
+        ; Alcotest.test_case
+            "client: an idle connection flooded with data is dropped at the \
+             first byte"
+            `Quick
+            test_idle_flood
         ; Alcotest.test_case
             "a streamed response: one TLS record for each 16 KiB"
             `Quick

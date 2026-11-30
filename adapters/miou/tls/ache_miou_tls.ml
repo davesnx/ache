@@ -144,12 +144,17 @@ let coalesce iovecs =
    give them to the TLS engine. Response bytes other than CR and LF, a
    close_notify or the end of TCP mean that the connection must not be reused
    (undici GHSA-35p6-xmwp-9g52). Decrypted bytes stay for the next read; a
-   session ticket or a key update is not input. *)
+   session ticket or a key update is not input. Reading stops at the first
+   response byte. *)
 let input_waiting t =
+  let rec response_byte i =
+    i < String.length t.plain
+    && match t.plain.[i] with '\r' | '\n' -> response_byte (i + 1) | _ -> true
+  in
   let fd = Miou_unix.to_file_descr t.fd in
   let buf = Bytes.create 0x4000 in
   let rec poll () =
-    if not (ended t)
+    if not (ended t || response_byte t.plain_off)
     then
       match Unix.select [ fd ] [] [] 0. with
       | [], _, _ -> ()
@@ -159,10 +164,6 @@ let input_waiting t =
         | n ->
           feed t (Bytes.sub_string buf 0 n);
           poll ())
-  in
-  let rec response_byte i =
-    i < String.length t.plain
-    && match t.plain.[i] with '\r' | '\n' -> response_byte (i + 1) | _ -> true
   in
   match poll () with
   | () -> ended t || response_byte t.plain_off
@@ -255,17 +256,11 @@ include
       let input_waiting = input_waiting
     end)
 
-let handshake_limit idle_timeout head_timeout =
-  match idle_timeout, head_timeout with
-  | None, None -> None
-  | Some seconds, None | None, Some seconds -> Some seconds
-  | Some idle, Some head -> Some (Float.min idle head)
-
 let longest_sleep = 0.5
 
 let sleep_until at =
   let rec loop () =
-    let left = at -. Unix.gettimeofday () in
+    let left = at -. Ache.Ache_private.Clock.monotonic () in
     if left > 0.
     then (
       Miou_unix.sleep (Float.min longest_sleep left);
@@ -276,16 +271,11 @@ let sleep_until at =
 module Server = struct
   include Server
 
-  (* The defaults of [Ache_miou.Server.create_connection_handler], which the
-     handshake limit needs. *)
-  let default_idle_timeout = Some 60.
-  let default_head_timeout = Some 30.
-
   let create_connection_handler_with_fd
         ?(on_handshake_error = fun (_ : Unix.sockaddr) (_ : exn) -> ())
         ?config
-        ?(idle_timeout = default_idle_timeout)
-        ?(head_timeout = default_head_timeout)
+        ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
+        ?(head_timeout = Ache.Ache_private.Server_timeouts.default_head)
         ?body_timeout
         ?write_timeout
         ?close_timeout
@@ -299,6 +289,7 @@ module Server = struct
     let handler =
       create_connection_handler
         ?config
+        ~clock:Ache_miou.Clock.monotonic
         ~idle_timeout
         ~head_timeout
         ?body_timeout
@@ -324,10 +315,14 @@ module Server = struct
           ]
       in
       let timer =
-        match handshake_limit idle_timeout head_timeout with
+        match
+          Ache.Ache_private.Server_timeouts.handshake_limit
+            idle_timeout
+            head_timeout
+        with
         | None -> []
         | Some seconds ->
-          let at = Unix.gettimeofday () +. seconds in
+          let at = Ache.Ache_private.Clock.monotonic () +. seconds in
           [ Miou.async (fun () ->
               sleep_until at;
               `Timeout)

@@ -107,9 +107,9 @@ let client_of_fd config ~(peer : peer) fd =
    give them to the TLS engine. Response bytes other than CR and LF, a
    close_notify or the end of TCP mean that the connection must not be reused
    (undici GHSA-35p6-xmwp-9g52). Decrypted bytes stay for the next read; a
-   session ticket or a key update is not input. A blocking descriptor may be
-   read by a Lwt thread at the same time: only the bytes that reads returned are
-   looked at then. *)
+   session ticket or a key update is not input. Reading stops at the first
+   response byte. A blocking descriptor may be read by a Lwt thread at the same
+   time: only the bytes that reads returned are looked at then. *)
 let input_waiting t =
   let waiting () = ended t || Tls_session.has_response_byte t.session in
   let fd = Lwt_unix.unix_file_descr t.fd in
@@ -137,12 +137,6 @@ let input_waiting t =
   | exception (Unix.Unix_error _ | Tls_lwt.Tls_alert _ | Tls_lwt.Tls_failure _)
     ->
     true
-
-let handshake_limit idle_timeout head_timeout =
-  match idle_timeout, head_timeout with
-  | None, None -> None
-  | Some seconds, None | None, Some seconds -> Some seconds
-  | Some idle, Some head -> Some (Float.min idle head)
 
 let epoch t = Tls.Engine.epoch (Tls_session.state t.session)
 
@@ -235,8 +229,8 @@ module Server = struct
   let create_connection_handler_with_fd
         ?(on_handshake_error = fun (_ : Unix.sockaddr) (_ : exn) -> ())
         ?config
-        ?(idle_timeout = Some 60.)
-        ?(head_timeout = Some 30.)
+        ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
+        ?(head_timeout = Ache.Ache_private.Server_timeouts.default_head)
         ?body_timeout
         ?write_timeout
         ?close_timeout
@@ -271,7 +265,11 @@ module Server = struct
     | _ ->
       let handshake = server_of_fd tls fd in
       let handshake =
-        match handshake_limit idle_timeout head_timeout with
+        match
+          Ache.Ache_private.Server_timeouts.handshake_limit
+            idle_timeout
+            head_timeout
+        with
         | None -> handshake
         | Some seconds ->
           let timer = Ache_lwt.Timeout.create seconds in

@@ -28,11 +28,11 @@ let request_handler _client_address reqd =
 let error_handler _client_address ?request:_ error start_response =
   let body = start_response Headers.empty in
   (match error with
-  | `Exn exn -> Body.Writer.write_string body (Printexc.to_string exn)
-  | error ->
-    Body.Writer.write_string
-      body
-      (Status.to_string (Server_connection.error_status error)));
+  | `Exn exn -> prerr_endline (Printexc.to_string exn)
+  | _ -> ());
+  Body.Writer.write_string
+    body
+    (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
 let rec clean_up orphans =
@@ -138,7 +138,9 @@ state. On Linux, the kernel spreads connections between these sockets. On
 macOS and FreeBSD, `SO_REUSEPORT` does not spread TCP connections: one
 socket gets them, so `run` works but only one domain accepts. Each
 connection runs in a task of the domain that accepted it. The handlers run
-in several domains at the same time. The address must have a fixed port.
+in several domains at the same time. The calling domain listens first and
+the others use its port, so port 0 works: `~on_listen` gets the address
+with the port that the system picked, once the first socket listens.
 With `~tcp_nodelay:true`, `run` sets `TCP_NODELAY` on each accepted
 socket, so that small writes are not held back by Nagle's algorithm. It is
 off by default.
@@ -167,11 +169,11 @@ let request_handler _client_address reqd =
 let error_handler _client_address ?request:_ error start_response =
   let body = start_response Headers.empty in
   (match error with
-  | `Exn exn -> Body.Writer.write_string body (Printexc.to_string exn)
-  | error ->
-    Body.Writer.write_string
-      body
-      (Status.to_string (Server_connection.error_status error)));
+  | `Exn exn -> prerr_endline (Printexc.to_string exn)
+  | _ -> ());
+  Body.Writer.write_string
+    body
+    (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
 let () =
@@ -522,8 +524,12 @@ longer than it announces. The client honours the hint: `n - 2` seconds
 (at most 598) after a response with `Keep-Alive: timeout=n`, an idle
 client connection closes, and `Client.request` on it after that time gets
 `` `Connection_closed `` before anything is written.
-Timeouts use `Miou_unix.sleep` and need no clock. When the server stops
-reading while the client may still be sending (`Server_connection.lingers`:
+Timeouts read `CLOCK_MONOTONIC` (`Ache_miou.Clock.monotonic`) and sleep
+with `Miou_unix.sleep`. A forward step of the wall clock does not end
+connections early, but `Miou_unix.sleep` counts in wall-clock time, so a
+backward step can delay a timeout until that sleep ends.
+`create_connection_handler ~clock` replaces both, for tests. When the
+server stops reading while the client may still be sending (`Server_connection.lingers`:
 a request partly read, input left after the last one, or a close that the
 client did not ask for), it reads and
 drops input until the peer stops sending. It waits at most
@@ -571,11 +577,11 @@ let request_handler _client_address reqd =
 let error_handler _client_address ?request:_ error start_response =
   let body = start_response Headers.empty in
   (match error with
-  | `Exn exn -> Body.Writer.write_string body (Printexc.to_string exn)
-  | error ->
-    Body.Writer.write_string
-      body
-      (Status.to_string (Server_connection.error_status error)));
+  | `Exn exn -> prerr_endline (Printexc.to_string exn)
+  | _ -> ());
+  Body.Writer.write_string
+    body
+    (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
 let get_ok = function

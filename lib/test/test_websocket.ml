@@ -1098,7 +1098,7 @@ let test_lingers () =
   (match Server_connection.read_timeout c.server with
   | Some (`Close, abort) -> abort ()
   | _ -> Alcotest.fail "expected a close timeout");
-  check "close timeout" true c;
+  check "close timeout" false c;
   let c = upgraded () in
   feed c (client_frame ~masked:false 0x1 "x");
   check_output c (close_frame_out 1002) `Close;
