@@ -1,0 +1,4 @@
+(test
+ (name test_tls_session)
+ (package ache-lwt-tls)
+ (libraries ache ache_test_certs alcotest domain-name tls))

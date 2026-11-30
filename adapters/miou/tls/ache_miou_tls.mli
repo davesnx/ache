@@ -88,7 +88,8 @@ module Server : sig
   include Ache_miou.Server with type socket = socket
 
   val create_connection_handler_with_fd :
-     ?config:Ache.Config.t
+     ?on_handshake_error:(Unix.sockaddr -> exn -> unit)
+    -> ?config:Ache.Config.t
     -> ?idle_timeout:float option
     -> ?head_timeout:float option
     -> ?body_timeout:float option
@@ -114,10 +115,13 @@ module Server : sig
       has no time limit. [write_timeout] applies to the TLS records: a peer
       that stops reading is closed after it, without [close_notify].
 
-      When the handshake fails or takes too long, the handler returns; the
-      error is not reported. To see it, call {!server_of_fd} and then
-      [create_connection_handler]. In every case the caller closes [fd] after
-      the handler returns.
+      When the handshake fails or takes too long,
+      [on_handshake_error addr exn] is called and the handler returns. A
+      handshake that takes too long gives [Failure "TLS handshake timeout"].
+      A handshake stopped by [stop] is not reported. The default
+      [on_handshake_error] does nothing. An exception from it goes out of
+      the handler. In every case the caller closes [fd] after the handler
+      returns.
 
       @raise Invalid_argument
         in the cases of {!create_connection_handler}, before the handshake. *)

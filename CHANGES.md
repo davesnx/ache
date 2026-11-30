@@ -164,6 +164,10 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   domain, `run` stops accepting, each connection drains in its own domain,
   `grace` seconds later the ones still open are cancelled with their
   WebSocket sessions, and `run` returns when every connection has ended.
+- `ache-lwt-tls`, `ache-miou-tls`: `?on_handshake_error` on
+  `Server.create_connection_handler_with_fd` gets the client address and the
+  exception of a failed or timed-out TLS handshake, as `on_error` does on
+  `ache-eio-tls`. The default does nothing.
 - `Server_connection.create ?keep_alive_timeout` adds `Keep-Alive:
   timeout=n` (and `max=m` with `Config.max_requests_per_connection`) to
   persistent responses, and `Client_connection.reuse_timeout` reads the

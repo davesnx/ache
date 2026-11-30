@@ -443,7 +443,9 @@ To make the test certificates, and for the TLS notes, see
 
 The same as the [Eio TLS example](ache-eio.md#tls), with Lwt.
 `create_connection_handler_with_fd` does the handshake and
-closes the socket when it fails.
+closes the socket when it fails. It then calls `?on_handshake_error` with the
+client address and the exception (`Lwt_unix.Timeout` when the handshake takes
+too long), unless `stop` closed the handshake.
 
 <!-- example: examples/lwt/lwt_tls_hello_server.ml -->
 ```ocaml

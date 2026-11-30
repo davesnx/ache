@@ -6,6 +6,7 @@ let server_config = Ache_test_certs.server_config certs
 let client_config = Ache_test_certs.client_config certs
 let localhost = Domain_name.(host_exn (of_string_exn "localhost"))
 let server_errors : Server_connection.error list ref = ref []
+let handshake_errors : exn list ref = ref []
 let partial_body_cut = ref false
 let slow_reqd : Request_descriptor.t option ref = ref None
 let stream_closed : unit Lwt.u option ref = ref None
@@ -129,10 +130,13 @@ let with_server
       f
   =
   server_errors := [];
+  handshake_errors := [];
   partial_body_cut := false;
   run (fun () ->
     with_listener
       (Ache_lwt_tls.Server.create_connection_handler_with_fd
+         ~on_handshake_error:(fun _ exn ->
+           handshake_errors := exn :: !handshake_errors)
          ~date:false
          ~idle_timeout
          ~head_timeout
@@ -622,6 +626,33 @@ let test_plain_text_client_waits () =
   let elapsed = Unix.gettimeofday () -. since in
   if elapsed > 2.0 then Alcotest.failf "closed after %.3f s" elapsed
 
+let check_handshake_errors expected =
+  Alcotest.(check int)
+    "handshake errors reported"
+    expected
+    (List.length !handshake_errors)
+
+let test_plain_text_handshake_error () =
+  with_server (fun connect ->
+    send_plain_request connect >>= fun fd ->
+    Lwt_unix.shutdown fd Unix.SHUTDOWN_SEND;
+    Lwt_unix.read fd (Bytes.create 4096) 0 4096 >>= fun n ->
+    Alcotest.(check int) "server closed" 0 n;
+    Lwt_unix.close fd);
+  check_handshake_errors 1
+
+let test_handshake_timeout_reported () =
+  with_server ~idle_timeout:0.2 (fun connect ->
+    connect () >>= fun fd ->
+    Lwt_unix.read fd (Bytes.create 16) 0 16 >>= fun (_ : int) ->
+    Lwt_unix.close fd);
+  match !handshake_errors with
+  | [ Lwt_unix.Timeout ] -> ()
+  | errors ->
+    Alcotest.failf
+      "handshake errors: [%s]"
+      (String.concat "; " (List.map Printexc.to_string errors))
+
 let test_handshake_timeout () =
   let since = Unix.gettimeofday () in
   with_server ~idle_timeout:0.2 (fun connect ->
@@ -856,7 +887,8 @@ let test_stop_drains () =
       "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\ndone"
       output;
     Alcotest.(check bool) "close_notify" true (ending = `Close_notify);
-    Lwt_unix.close stalled >>= fun () -> raw_close raw)
+    Lwt_unix.close stalled >>= fun () -> raw_close raw);
+  check_handshake_errors 0
 
 let test_write_timeout () =
   let closed, notify_closed = Lwt.wait () in
@@ -1106,6 +1138,14 @@ let () =
             "handshake bounded by idle_timeout"
             `Quick
             test_handshake_timeout
+        ; Alcotest.test_case
+            "plain-text client reported to on_handshake_error"
+            `Quick
+            test_plain_text_handshake_error
+        ; Alcotest.test_case
+            "handshake timeout reported to on_handshake_error"
+            `Quick
+            test_handshake_timeout_reported
         ; Alcotest.test_case
             "handshake bounded by head_timeout"
             `Quick
