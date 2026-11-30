@@ -30,6 +30,21 @@ module type IO = Ache_miou_intf.IO
     - [shutdown socket command] is called at most once for each direction.
       It must not raise. *)
 
+(** The time source of the server timeouts. *)
+module Clock : sig
+  type t = Ache_miou_intf.Clock.t =
+    { now : unit -> float  (** seconds from any fixed start *)
+    ; sleep : float -> unit
+      (** [sleep seconds] returns when [now] has moved by at least
+              [seconds]. The calling task may be cancelled while it waits. *)
+    }
+
+  val monotonic : t
+  (** [CLOCK_MONOTONIC] and [Miou_unix.sleep]: it does not step when the
+      wall clock is set. It is the default of [create_connection_handler],
+      and the clock of [Server.run] and of the clients. *)
+end
+
 module type Server = Ache_miou_intf.Server
 module type Client = Ache_miou_intf.Client
 

@@ -1319,6 +1319,16 @@ module Ache_private : sig
     val handshake_limit : float option -> float option -> float option
   end
 
+  module Clock : sig
+    external monotonic :
+       unit
+      -> (float[@unboxed])
+      = "ache_clock_monotonic_byte" "ache_clock_monotonic"
+    [@@noalloc]
+    (** [monotonic ()] is the time in seconds of [CLOCK_MONOTONIC]: it
+        counts from an unspecified start and never steps back. *)
+  end
+
   module Http_date : sig
     val imf_fixdate : int -> string
     (** [imf_fixdate seconds] is the IMF-fixdate (RFC 9110 §5.6.7) of

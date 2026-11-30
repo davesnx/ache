@@ -43,7 +43,10 @@ module Time = struct
     }
 
   let system =
-    { now = Unix.gettimeofday; sleep = Eio_unix.sleep; system = true }
+    { now = (fun () -> Ache.Ache_private.Clock.monotonic ())
+    ; sleep = Eio_unix.sleep
+    ; system = true
+    }
 
   let of_clock clock =
     { now = (fun () -> Eio.Time.now clock)
@@ -52,7 +55,8 @@ module Time = struct
     }
 
   (* [t.now ()], without allocating for the system clock. *)
-  let[@inline] current t = if t.system then Unix.gettimeofday () else t.now ()
+  let[@inline] current t =
+    if t.system then Ache.Ache_private.Clock.monotonic () else t.now ()
 end
 
 module IO_loop = struct
@@ -1289,7 +1293,7 @@ module Client = struct
         else Ache.Client_connection.reuse_timeout connection
       with
       | Some seconds when Float.equal !reuse_deadline Float.infinity ->
-        reuse_deadline := Unix.gettimeofday () +. seconds;
+        reuse_deadline := Time.current Time.system +. seconds;
         if !reuse_deadline < !watchdog_target then Eio.Condition.broadcast rearm
       | Some _ -> ()
       | None -> reuse_deadline := Float.infinity
@@ -1322,14 +1326,14 @@ module Client = struct
         (if Float.equal deadline Float.infinity
          then Eio.Condition.await_no_mutex rearm
          else
-           let seconds = deadline -. Unix.gettimeofday () in
+           let seconds = deadline -. Time.current Time.system in
            if seconds > 0.
            then
              Fiber.first
                (fun () -> Eio_unix.sleep seconds)
                (fun () -> Eio.Condition.await_no_mutex rearm));
         watchdog_target := Float.infinity;
-        if !reuse_deadline <= Unix.gettimeofday ()
+        if !reuse_deadline <= Time.current Time.system
         then close_now t
         else watch ()
       in
@@ -1365,7 +1369,7 @@ module Client = struct
     =
     (* Past the [Keep-Alive] deadline, the request gets [`Connection_closed] and
        nothing is written. *)
-    if !(t.reuse_deadline) <= Unix.gettimeofday () then close_now t;
+    if !(t.reuse_deadline) <= Time.current Time.system then close_now t;
     (* Response bytes that wait on an idle connection would be taken as the
        response to this request (undici GHSA-35p6-xmwp-9g52): close the
        connection instead. io_uring completes a read before its fiber runs:
