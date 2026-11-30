@@ -485,11 +485,13 @@ let () =
   Lwt_main.run
     (Ache_lwt.Server.run
        ~reuse_port:true
-       ~on_listen:(fun _ ->
-         Printf.printf
-           "Listening on 127.0.0.1:%d in process %d\n%!"
-           port
-           (Unix.getpid ()))
+       ~on_listen:(function
+         | Unix.ADDR_INET (_, port) ->
+           Printf.printf
+             "Listening on 127.0.0.1:%d in process %d\n%!"
+             port
+             (Unix.getpid ())
+         | ADDR_UNIX _ -> ())
        ~on_error:(fun exn ->
          prerr_endline ("connection error: " ^ Printexc.to_string exn))
        ~request_handler

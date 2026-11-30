@@ -392,7 +392,9 @@ module Server : sig
       [request_handler] and [error_handler]. [on_listen] (by default
       [ignore]) is called once with the address of the listening socket, as
       soon as it listens: with port 0 it gives the port that the system
-      picked, and connections made from then on are accepted.
+      picked, and connections made from then on are accepted unless [stop]
+      has resolved. It is called even when [stop] resolved before [run]
+      started.
 
       When [tcp_nodelay] is [true], [run] sets [TCP_NODELAY] on each
       accepted socket before it is served, so that small writes are sent at
@@ -425,8 +427,8 @@ module Server : sig
 
       The promise fails, after the listening socket is closed, when
       [setsockopt] or [bind] fails, when [accept] fails with another error,
-      or when [on_error] raises; connections still open are then not waited
-      for.
+      or when [on_listen] or [on_error] raises; connections still open are
+      then not waited for.
 
       @raise Invalid_argument if a timeout or [grace] is not positive. *)
 end
