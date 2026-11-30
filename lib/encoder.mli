@@ -126,6 +126,10 @@ val pending_bytes : t -> int
 (** [pending_bytes t] is the size of the next write, in bytes, that [t] will
     surface to the caller as a [`Writev]. *)
 
+val has_pending_flushes : t -> bool
+(** [has_pending_flushes t] is [true] while a callback given to
+    {!flush_with_reason} waits for its output to be written. *)
+
 (** {2 Control Operations} *)
 
 val yield : t -> unit

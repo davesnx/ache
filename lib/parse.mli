@@ -42,6 +42,14 @@ module Reader : sig
   val may_switch_protocols : Request.t -> bool
   (** [CONNECT], or an [Upgrade] field with the [upgrade] connection option. *)
 
+  val seen_may_switch_protocols : int -> Request.t -> bool
+  (** [seen_may_switch_protocols (seen t) request] is
+      [may_switch_protocols request] for the last request head [t] read. *)
+
+  val seen : request -> int
+  (** The {!Message.Seen} bits of the fields of the last request head read,
+      set before its handler runs. *)
+
   val request :
      max_header_size:int
     -> (Request.t -> Body.Reader.t -> unit)
@@ -97,6 +105,10 @@ module Reader : sig
       response does not switch. *)
 
   val next : (_, 'error) t -> [> `Read | `Start | `Close | `Error of 'error ]
+
+  val has_failed : (_, _) t -> bool
+  (** [has_failed t] is [true] when {!next} is [`Error _]. *)
+
   val on_wakeup : (_, _) t -> (unit -> unit) -> unit
   val wakeup : (_, _) t -> unit
 end
