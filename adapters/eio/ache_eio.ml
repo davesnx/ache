@@ -56,9 +56,7 @@ module Time = struct
 end
 
 module IO_loop = struct
-  (* A progress clock restarts after this many bytes, not after each read or
-     write, so that a peer that trickles bytes cannot keep it alive. *)
-  let progress_bytes = 2048
+  let progress_bytes = Ache.Ache_private.Server_timeouts.progress_bytes
 
   (* The most that one timed write hands to a flow without a socket, so that a
      flow that writes all it is given (tls-eio) shows progress. A socket's
@@ -838,29 +836,26 @@ module Websocket = struct
 end
 
 module Server = struct
-  let linger_without_idle_timeout = 2.0
+  let linger_without_idle_timeout =
+    Ache.Ache_private.Server_timeouts.linger_without_idle_timeout
 
   (* [grace] passed after [stop]: the connection's switch stops. *)
   exception Grace_over
 
   let current_date = Ache.Ache_private.Http_date.now
 
-  let check_timeout name = function
-    | Some seconds when not (seconds > 0.) ->
-      invalid_arg
-        (Printf.sprintf
-           "Ache_eio.Server.create_connection_handler: %s must be positive"
-           name)
-    | _ -> ()
+  let check_timeout =
+    Ache.Ache_private.Server_timeouts.check
+      ~caller:"Ache_eio.Server.create_connection_handler"
 
   let create_connection_handler
         ?(config = Ache.Config.default)
         ?clock
-        ?(idle_timeout = Some 60.)
-        ?(head_timeout = Some 30.)
-        ?(close_timeout = Some 10.)
-        ?(body_timeout = Some 60.)
-        ?(write_timeout = Some 60.)
+        ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
+        ?(head_timeout = Ache.Ache_private.Server_timeouts.default_head)
+        ?(close_timeout = Ache.Ache_private.Server_timeouts.default_close)
+        ?(body_timeout = Ache.Ache_private.Server_timeouts.default_body)
+        ?(write_timeout = Ache.Ache_private.Server_timeouts.default_write)
         ?(date = true)
         ?stop
         ?grace
@@ -877,9 +872,7 @@ module Server = struct
       match clock with Some clock -> Time.of_clock clock | None -> Time.system
     in
     let keep_alive_timeout =
-      match idle_timeout with
-      | Some seconds when seconds >= 1. -> Some (int_of_float seconds)
-      | Some _ | None -> None
+      Ache.Ache_private.Server_timeouts.keep_alive idle_timeout
     in
     fun socket client_addr ->
       let head_deadline = ref None

@@ -372,10 +372,7 @@ struct
       !result
 
     let shutdown = Io.shutdown
-
-    (* The body and write clocks restart after this many bytes, so that a
-       trickle of bytes cannot keep a connection alive. *)
-    let progress_bytes = 2048
+    let progress_bytes = Ache.Ache_private.Server_timeouts.progress_bytes
 
     (* While no timeout applies to a read that waits, the timer looks again this
        often, so that one that applies again later starts counting. *)
@@ -1003,29 +1000,22 @@ struct
   module Server = struct
     type socket = Io.socket
 
-    let linger_without_idle_timeout = 2.0
-    let default_idle_timeout = Some 60.
-    let default_head_timeout = Some 30.
-    let default_body_timeout = Some 60.
-    let default_write_timeout = Some 60.
-    let default_close_timeout = Some 10.
+    let linger_without_idle_timeout =
+      Ache.Ache_private.Server_timeouts.linger_without_idle_timeout
+
     let current_date = Ache.Ache_private.Http_date.now
 
-    let check_timeout name = function
-      | Some seconds when not (seconds > 0.) ->
-        invalid_arg
-          (Printf.sprintf
-             "Ache_miou.Server.create_connection_handler: %s must be positive"
-             name)
-      | _ -> ()
+    let check_timeout =
+      Ache.Ache_private.Server_timeouts.check
+        ~caller:"Ache_miou.Server.create_connection_handler"
 
     let create_connection_handler
           ?(config = Ache.Config.default)
-          ?(idle_timeout = default_idle_timeout)
-          ?(head_timeout = default_head_timeout)
-          ?(body_timeout = default_body_timeout)
-          ?(write_timeout = default_write_timeout)
-          ?(close_timeout = default_close_timeout)
+          ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
+          ?(head_timeout = Ache.Ache_private.Server_timeouts.default_head)
+          ?(body_timeout = Ache.Ache_private.Server_timeouts.default_body)
+          ?(write_timeout = Ache.Ache_private.Server_timeouts.default_write)
+          ?(close_timeout = Ache.Ache_private.Server_timeouts.default_close)
           ?(date = true)
           ?stop
           ?grace
@@ -1043,9 +1033,7 @@ struct
          s longer, so that a client that trusts the hint does not write into a
          connection that is closing. *)
       let keep_alive_timeout =
-        match idle_timeout with
-        | Some seconds when seconds >= 1. -> Some (int_of_float seconds)
-        | Some _ | None -> None
+        Ache.Ache_private.Server_timeouts.keep_alive idle_timeout
       in
       let timed =
         Option.is_some idle_timeout

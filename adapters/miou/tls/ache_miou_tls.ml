@@ -255,12 +255,6 @@ include
       let input_waiting = input_waiting
     end)
 
-let handshake_limit idle_timeout head_timeout =
-  match idle_timeout, head_timeout with
-  | None, None -> None
-  | Some seconds, None | None, Some seconds -> Some seconds
-  | Some idle, Some head -> Some (Float.min idle head)
-
 let longest_sleep = 0.5
 
 let sleep_until at =
@@ -276,15 +270,10 @@ let sleep_until at =
 module Server = struct
   include Server
 
-  (* The defaults of [Ache_miou.Server.create_connection_handler], which the
-     handshake limit needs. *)
-  let default_idle_timeout = Some 60.
-  let default_head_timeout = Some 30.
-
   let create_connection_handler_with_fd
         ?config
-        ?(idle_timeout = default_idle_timeout)
-        ?(head_timeout = default_head_timeout)
+        ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
+        ?(head_timeout = Ache.Ache_private.Server_timeouts.default_head)
         ?body_timeout
         ?write_timeout
         ?close_timeout
@@ -323,7 +312,11 @@ module Server = struct
           ]
       in
       let timer =
-        match handshake_limit idle_timeout head_timeout with
+        match
+          Ache.Ache_private.Server_timeouts.handshake_limit
+            idle_timeout
+            head_timeout
+        with
         | None -> []
         | Some seconds ->
           let at = Unix.gettimeofday () +. seconds in

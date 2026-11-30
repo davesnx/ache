@@ -161,12 +161,6 @@ let input_waiting t =
     ->
     true
 
-let handshake_limit idle_timeout head_timeout =
-  match idle_timeout, head_timeout with
-  | None, None -> None
-  | Some seconds, None | None, Some seconds -> Some seconds
-  | Some idle, Some head -> Some (Float.min idle head)
-
 let epoch t = Tls.Engine.epoch t.state
 
 (* ocaml-tls makes one record for each string it is given, so the iovecs are
@@ -305,8 +299,8 @@ module Server = struct
 
   let create_connection_handler_with_fd
         ?config
-        ?(idle_timeout = Some 60.)
-        ?(head_timeout = Some 30.)
+        ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
+        ?(head_timeout = Ache.Ache_private.Server_timeouts.default_head)
         ?body_timeout
         ?write_timeout
         ?close_timeout
@@ -341,7 +335,11 @@ module Server = struct
     | _ ->
       let handshake = server_of_fd tls fd in
       let handshake =
-        match handshake_limit idle_timeout head_timeout with
+        match
+          Ache.Ache_private.Server_timeouts.handshake_limit
+            idle_timeout
+            head_timeout
+        with
         | None -> handshake
         | Some seconds ->
           let timer = Ache_lwt.Timeout.create seconds in

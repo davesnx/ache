@@ -744,24 +744,18 @@ struct
     type socket = Io.socket
     type addr = Io.addr
 
-    let check_timeout name = function
-      | Some seconds when not (seconds > 0.) ->
-        invalid_arg
-          (Printf.sprintf
-             "Ache_lwt.Server.create_connection_handler: %s must be positive"
-             name)
-      | _ -> ()
+    let check_timeout =
+      Ache.Ache_private.Server_timeouts.check
+        ~caller:"Ache_lwt.Server.create_connection_handler"
 
-    (* The body and write clocks restart after this many bytes, so that a peer
-       that sends or reads a byte at a time cannot keep them alive. *)
-    let progress_bytes = 2048
+    let progress_bytes = Ache.Ache_private.Server_timeouts.progress_bytes
 
     (* The body clock counts in ticks of a tenth of [body_timeout], so that all
        connections share one [Timeout] queue for each [body_timeout]. *)
     let body_ticks = 10
 
-    (* The linger limit when [idle_timeout] is [None]. *)
-    let linger_without_idle_timeout = 2.0
+    let linger_without_idle_timeout =
+      Ache.Ache_private.Server_timeouts.linger_without_idle_timeout
 
     (* WebSocket state of a connection, made when a WebSocket needs it. *)
     type websocket =
@@ -1206,11 +1200,11 @@ struct
 
     let create_connection_handler
           ?(config = Ache.Config.default)
-          ?(idle_timeout = Some 60.)
-          ?(head_timeout = Some 30.)
-          ?(body_timeout = Some 60.)
-          ?(write_timeout = Some 60.)
-          ?(close_timeout = Some 10.)
+          ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
+          ?(head_timeout = Ache.Ache_private.Server_timeouts.default_head)
+          ?(body_timeout = Ache.Ache_private.Server_timeouts.default_body)
+          ?(write_timeout = Ache.Ache_private.Server_timeouts.default_write)
+          ?(close_timeout = Ache.Ache_private.Server_timeouts.default_close)
           ?(date = true)
           ?stop
           ?grace
@@ -1230,9 +1224,7 @@ struct
         IO_loop.close_once Io.close socket ()
       | _ ->
         let keep_alive_timeout =
-          match idle_timeout with
-          | Some seconds when seconds >= 1. -> Some (int_of_float seconds)
-          | Some _ | None -> None
+          Ache.Ache_private.Server_timeouts.keep_alive idle_timeout
         in
         let ended, notify_ended = Lwt.wait () in
         let timers =
