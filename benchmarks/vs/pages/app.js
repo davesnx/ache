@@ -56,25 +56,36 @@
     return (message || '').split('\n')[0];
   }
 
-  // Clicks on a point, or on a commit label under the x axis.
-  function onClick(event, elements, chart) {
-    if (elements.length > 0) {
-      openCommit(elements[0].index);
-      return;
-    }
-    const x = chart.scales.x;
-    const { offsetX, offsetY } = event.native;
-    if (offsetY >= x.top && offsetY <= x.bottom && offsetX >= x.left && offsetX <= x.right) {
-      const index = Math.round(x.getValueForPixel(offsetX));
-      if (index >= 0 && index < commits.length) openCommit(index);
-    }
+  // A click in the plot opens the commit of the nearest point. Chart.js calls
+  // onClick only inside the plot, so the commit labels under the x axis have
+  // their own listener (axisClick).
+  function onClick(event, elements) {
+    if (elements.length > 0) openCommit(elements[0].index);
   }
 
-  function onHover(event, elements, chart) {
+  // The commit whose label is under the pointer. Rotated labels run down and
+  // to the left of their tick, so a point lower on a label belongs to a tick
+  // further right.
+  function axisIndex(chart, event) {
     const x = chart.scales.x;
-    const { offsetY } = event.native;
-    const overAxis = offsetY >= x.top && offsetY <= x.bottom;
-    chart.canvas.style.cursor = elements.length > 0 || overAxis ? 'pointer' : 'default';
+    const { offsetX, offsetY } = event;
+    if (offsetY < x.top || offsetY > x.bottom) return -1;
+    const rotation = (x.labelRotation * Math.PI) / 180;
+    const along = rotation > 0 ? (offsetY - x.top) / Math.tan(rotation) : 0;
+    const index = Math.round(x.getValueForPixel(offsetX + along));
+    return Math.min(Math.max(index, 0), commits.length - 1);
+  }
+
+  function axisClick(chart) {
+    chart.canvas.addEventListener('click', (event) => {
+      const index = axisIndex(chart, event);
+      if (index >= 0) openCommit(index);
+    });
+    chart.canvas.addEventListener('mousemove', (event) => {
+      const overAxis = axisIndex(chart, event) >= 0;
+      const overPoint = chart.getActiveElements().length > 0;
+      chart.canvas.style.cursor = overAxis || overPoint ? 'pointer' : 'default';
+    });
   }
 
   function chart(container, title, datasets, unit) {
@@ -86,7 +97,7 @@
     const canvas = document.createElement('canvas');
     box.appendChild(canvas);
     container.appendChild(box);
-    new Chart(canvas, {
+    const instance = new Chart(canvas, {
       type: 'line',
       data: { labels, datasets },
       options: {
@@ -94,7 +105,6 @@
         spanGaps: true,
         interaction: { mode: 'index', intersect: false },
         onClick,
-        onHover,
         plugins: {
           legend: { display: datasets.length > 1 },
           tooltip: {
@@ -114,6 +124,7 @@
         },
       },
     });
+    axisClick(instance);
   }
 
   function dataset(adapterName, kase, metric) {
