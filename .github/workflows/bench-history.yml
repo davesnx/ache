@@ -1,0 +1,252 @@
+name: Benchmark history
+
+# Per-request cost of the ache servers (benchmarks/vs/history.sh), counted
+# under Valgrind. Pushes to main append the numbers to the charts on the
+# gh-pages branch (https://davesnx.github.io/ache/bench/); pull requests only
+# show them in the job summary. A manual run on main with `commits` measures
+# those older commits with this commit's benchmarks/vs (backfill.sh) and adds
+# them to the charts in commit order.
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      commits:
+        description: Commits to measure and publish, separated by spaces (empty = this commit)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+# Every commit of main gets a point, so main runs are never cancelled or
+# replaced by a newer pending run: their group is the commit, and a manual run
+# has its own. Pull requests cancel their previous run.
+concurrency:
+  group: >-
+    bench-history-${{
+      github.event_name == 'pull_request' && github.ref
+      || github.event_name == 'workflow_dispatch' && github.run_id
+      || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash -xeuo pipefail {0}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      commits: ${{ steps.commits.outputs.commits }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Full hashes, oldest first, so the charts get the points in order.
+      - name: List the commits
+        id: commits
+        env:
+          INPUT: ${{ inputs.commits }}
+        run: |
+          if [ -z "${INPUT:-}" ]; then
+            commits=$GITHUB_SHA
+          else
+            read -ra given <<<"$INPUT"
+            commits=$(for c in "${given[@]}"; do
+                        git log -1 --format='%ct %H' "$c^{commit}"
+                      done | sort -n | cut -d' ' -f2)
+          fi
+          echo "commits=$(jq -Rsc 'split("\n") | map(select(. != ""))' <<<"$commits")" >> "$GITHUB_OUTPUT"
+
+  measure:
+    name: Measure ${{ matrix.commit }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        commit: ${{ fromJSON(needs.plan.outputs.commits) }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the CPU count
+        run: test "$(nproc)" -ge 4
+
+      # The same inputs as ci.yml, so the opam switch comes from its cache.
+      - name: Setup OCaml and dependencies
+        uses: ml-in-barcelona/gh-ci-action@v1.2.0
+        with:
+          ocaml-compiler: 5.5.2
+          with-doc: true
+          with-dev-setup: true
+
+      - name: Load dune cache
+        uses: ml-in-barcelona/gh-ci-action/dune-cache/load@v1.2.0
+
+      - name: Install wrk and valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wrk valgrind
+          valgrind --version
+
+      - name: Build
+        env:
+          COMMIT: ${{ matrix.commit }}
+        run: |
+          if [ "$COMMIT" = "$GITHUB_SHA" ]; then
+            opam exec -- dune build --root . --profile=release \
+              benchmarks/vs/server_ache_lwt.exe benchmarks/vs/server_ache_eio.exe \
+              benchmarks/vs/server_ache_miou.exe benchmarks/vs/ws_load.exe
+            echo "TREE=$PWD" >> "$GITHUB_ENV"
+          else
+            opam exec -- benchmarks/vs/backfill.sh "$COMMIT" "$RUNNER_TEMP/tree"
+            echo "TREE=$RUNNER_TEMP/tree" >> "$GITHUB_ENV"
+          fi
+
+      # An older commit may lack a case (no WebSocket before PR #2): its
+      # other cases are still published.
+      - name: Measure
+        timeout-minutes: 25
+        env:
+          SERVER_CPU: 1
+          WRK_CPUS: 2,3
+          NO_BUILD: 1
+          COMMIT: ${{ matrix.commit }}
+        run: |
+          status=0
+          (cd "$TREE" && benchmarks/vs/history.sh --markdown "$GITHUB_WORKSPACE/history.md") \
+            > history.json || status=$?
+          if [ "$COMMIT" = "$GITHUB_SHA" ]; then
+            exit "$status"
+          fi
+          jq -e 'length > 0' history.json
+
+      - name: Write the job summary
+        if: always()
+        env:
+          COMMIT: ${{ matrix.commit }}
+        run: |
+          {
+            echo '## Cost per request (callgrind)'
+            echo
+            echo "Commit $COMMIT, $(valgrind --version)."
+            echo
+            cat history.md || echo 'no results'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-history-${{ matrix.commit }}
+          path: |
+            history.json
+            history.md
+          if-no-files-found: warn
+
+  publish:
+    name: Publish ${{ matrix.commit }}
+    needs: [plan, measure]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      # One at a time, in the plan's order (oldest first).
+      max-parallel: 1
+      matrix:
+        commit: ${{ fromJSON(needs.plan.outputs.commits) }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        id: results
+        continue-on-error: true
+        with:
+          name: bench-history-${{ matrix.commit }}
+
+      # github-action-benchmark fetches gh-pages and fails when it does not
+      # exist yet. A concurrent run may create it first.
+      - name: Create the gh-pages branch
+        if: steps.results.outcome == 'success'
+        env:
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          if ! git ls-remote --exit-code --heads origin gh-pages; then
+            tree=$(git hash-object -w -t tree /dev/null)
+            commit=$(git commit-tree "$tree" -m 'Start the benchmark history')
+            git push origin "$commit:refs/heads/gh-pages" \
+              || git ls-remote --exit-code --heads origin gh-pages
+          fi
+
+      - name: Append to the history
+        if: steps.results.outcome == 'success'
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: ache cost per request
+          tool: customSmallerIsBetter
+          output-file-path: history.json
+          ref: ${{ matrix.commit }}
+          gh-pages-branch: gh-pages
+          benchmark-data-dir-path: bench
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: true
+          comment-on-alert: false
+          fail-on-alert: false
+          summary-always: false
+
+  # A backfill appends after points already published: put the history back
+  # in commit order.
+  order:
+    name: Order the history
+    needs: publish
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.commits != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+
+      - name: Sort bench/data.js by commit time
+        env:
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          node - <<'JS'
+          const fs = require('fs');
+          const path = 'bench/data.js';
+          const prefix = 'window.BENCHMARK_DATA = ';
+          const data = JSON.parse(fs.readFileSync(path, 'utf8').slice(prefix.length));
+          for (const name of Object.keys(data.entries)) {
+            data.entries[name].sort((a, b) =>
+              Date.parse(a.commit.timestamp) - Date.parse(b.commit.timestamp));
+          }
+          fs.writeFileSync(path, prefix + JSON.stringify(data, null, 2));
+          JS
+          if ! git diff --quiet; then
+            git commit -am 'Order the benchmark history by commit time'
+            git push origin HEAD:gh-pages
+          fi

@@ -206,6 +206,86 @@ shows the quick check and the report up to its detail tables.
 - The core table: ns per message (median and min), the ratio (ache ns over
   library ns) and minor words per message.
 
+## Cost per request
+
+`vs/cost.sh` measures one ache server in CPU instructions and GC words per
+request, which vary much less than req/s on a shared host.
+
+```sh
+SERVER_CPU=386 WRK_CPUS=404,407,431,496 \
+  opam exec -- benchmarks/vs/cost.sh lwt --timeouts off /fixed/5 keep-alive
+```
+
+- `SERVER` is `lwt`, `eio` or `miou`; `--timeouts off` turns every server
+  timeout off (`None`), `on` (the default) keeps the defaults.
+- `PATH` is a route above; `CONN` is `keep-alive` or `close` (each request
+  sends `Connection: close`).
+- It builds the server with `--profile=release`, pins it to `SERVER_CPU`,
+  warms up with wrk for 2 s, then runs `wrk -t4 -c64` for `DURATION` (10 s)
+  pinned to `WRK_CPUS`. Over `DURATION - 2` seconds of that run it reads
+  `perf stat -e instructions:u,instructions:k -p` and two `SIGUSR1`
+  snapshots: on `SIGUSR1` every server prints its request count and GC
+  counters to stderr (`vs.ml`).
+- It prints one line: `req_s`, `user_instr` and `kernel_instr` per request,
+  `minor_words` and `promoted_words` per request, and the requests and
+  collections in the window.
+- `PORT` (18300), `NO_BUILD=1` and `DUNE` are optional.
+  `benchmarks/vs/cost.sh idle 384-511 5` prints the 5 idlest CPUs of a
+  range, sampled over 5 s.
+- `COUNTER=callgrind` counts instructions with Valgrind instead of perf (see
+  below); `kernel_instr` is then 0.
+
+## History
+
+`vs/history.sh` runs `cost.sh` with `COUNTER=callgrind` on lwt, eio and
+miou, with the default timeouts, for five cases: `GET /fixed/5` keep-alive,
+`GET /fixed/5` with `Connection: close`, `GET /fixed/5` with a browser head
+(`--profile browser`), `POST /sink` with a 64 KiB body, and a 64 KiB
+WebSocket echo (`--ws 65536`). It prints instructions, minor words and
+promoted words per request as JSON for
+[github-action-benchmark](https://github.com/benchmark-action/github-action-benchmark)
+(`customSmallerIsBetter`); `--markdown FILE` also writes a table.
+
+```sh
+SERVER_CPU=386 WRK_CPUS=404,407 \
+  opam exec -- benchmarks/vs/history.sh --markdown /tmp/history.md > /tmp/history.json
+```
+
+- GitHub-hosted runners have no hardware performance counters, so the
+  server runs under `valgrind --tool=callgrind`. Callgrind dumps its counts
+  when the server enters its `SIGUSR1` handler, so the instructions cover
+  the same window as the GC snapshots.
+- Callgrind counts the user-space instructions of the program, like perf's
+  `instructions:u`, and no kernel instructions. The server runs about 50
+  times slower, so each event loop turn can find more ready work, and the
+  numbers can differ from those of `cost.sh` with perf (eio `/fixed/5`
+  keep-alive: 15,760 against 15,680). Compare history points with each
+  other.
+- After a 2 s warm-up, each case loads the server for 20 s and measures
+  18 s of it.
+  Three local runs of each case agree within 1% on instructions and minor
+  words. Promoted words depend on what is live at each minor collection,
+  so they vary more: up to 3%, and 5% for the lwt WebSocket echo. All 15
+  cases take about 7 min.
+- Eio keeps its default io_uring backend: Valgrind supports io_uring
+  (checked with 3.24 locally; the CI runner has 3.22).
+- `.github/workflows/bench-history.yml` runs it on every push to `main` and
+  appends the results to the `gh-pages` branch, under `bench/`. The charts
+  are at <https://davesnx.github.io/ache/bench/>, one per case and metric.
+  Pull requests show the table in the job summary and publish nothing.
+  GitHub Pages deploys from the `gh-pages` branch.
+- Older commits: a manual run of the workflow on `main` with `commits`
+  (hashes separated by spaces) measures each of them and adds it to the
+  charts, then sorts the history by commit time. `vs/backfill.sh COMMIT DIR`
+  builds this tree's bench servers against COMMIT: it drops the WebSocket
+  echo when the commit has no WebSocket API (before PR #2; those cases are
+  missing from its point) and the `?X_timeout:off` arguments its servers do
+  not take (unused with the default timeouts). It builds back to 5e47041.
+
+```sh
+gh workflow run bench-history.yml --ref main -f commits='5e47041 b15b57e'
+```
+
 ## Limits
 
 - Only p50 and p90 latency are reported. wrk 4.1 adds synthetic samples
