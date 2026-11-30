@@ -193,6 +193,11 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `Connection: close` 220.1k to 70.4k. ache-eio forks its watchdog fiber
   with the first deadline and runs the write loop in the connection's
   fiber, and the ache-miou server reads without a reader task.
+- `Body.Writer.write_string`, `write_bigstring` and `schedule_bigstring`
+  raise `Invalid_argument` when `off` and `len` name a range outside the
+  source, and write nothing. They read outside it: a `len` past the end sent
+  other memory in the body, and an `off` past the end could crash the
+  process.
 - A streaming response whose body ends before the writer runs goes out in
   one write with its final chunk. A connection that shut down right after
   the body was closed could send it without the terminating `0\r\n\r\n`.

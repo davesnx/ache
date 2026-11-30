@@ -390,6 +390,67 @@ let test_length_mismatch () =
   Alcotest.(check bool) "Invalid_argument" true (Option.is_some !raised);
   Alcotest.(check string) "nothing written" "" (Testing.output t)
 
+let test_write_range_checked () =
+  let bad =
+    [ Some 0, Some 4
+    ; Some 4, None
+    ; Some (-1), Some 1
+    ; Some 0, Some (-1)
+    ; Some 2, Some 2
+    ]
+  in
+  let bs s = Ache.Bigstring.of_string s ~off:0 ~len:(String.length s) in
+  let writes =
+    [ ( "write_string"
+      , fun w ?off ?len s -> Body.Writer.write_string w ?off ?len s )
+    ; ( "write_bigstring"
+      , fun w ?off ?len s -> Body.Writer.write_bigstring w ?off ?len (bs s) )
+    ; ( "schedule_bigstring"
+      , fun w ?off ?len s -> Body.Writer.schedule_bigstring w ?off ?len (bs s)
+      )
+    ]
+  in
+  let run
+        (name, (write : Body.Writer.t -> ?off:int -> ?len:int -> string -> unit))
+        headers
+        expected
+    =
+    let accepted = ref 0 in
+    let handler reqd =
+      let w =
+        Request_descriptor.respond_with_streaming reqd (response ~headers `OK)
+      in
+      List.iter
+        (fun (off, len) ->
+           match write w ?off ?len "abc" with
+           | () -> incr accepted
+           | exception Invalid_argument _ -> ())
+        bad;
+      write w ~off:1 ~len:2 "abc";
+      Body.Writer.close w
+    in
+    let t = serve handler (req "GET") in
+    Alcotest.(check int) (name ^ ": out-of-range writes accepted") 0 !accepted;
+    Alcotest.(check string) name expected (Testing.output t)
+  in
+  List.iter
+    (fun write ->
+       run
+         write
+         []
+         "HTTP/1.1 200 OK\r\n\
+          transfer-encoding: chunked\r\n\
+          \r\n\
+          2\r\n\
+          bc\r\n\
+          0\r\n\
+          \r\n";
+       run
+         write
+         [ "content-length", "2" ]
+         "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nbc")
+    writes
+
 let test_head_error_response () =
   let error_handler ?request:_ _ respond =
     let body = respond Headers.empty in
@@ -427,6 +488,7 @@ let test_pipelined_head_get () =
 let tests =
   [ "server framing table", `Quick, test_table
   ; "Content-Length differs from the string", `Quick, test_length_mismatch
+  ; "write range outside the source", `Quick, test_write_range_checked
   ; "error response to HEAD has no body", `Quick, test_head_error_response
   ; "pipelined HEAD then GET", `Quick, test_pipelined_head_get
   ]
