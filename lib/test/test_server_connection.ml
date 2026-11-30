@@ -697,6 +697,41 @@ let test_connection_error () =
     (Response.create ~headers:Headers.connection_close `Internal_server_error);
   write_string t "got an error"
 
+let test_connection_error_after_partial_write () =
+  let body = ref None in
+  let conn =
+    Server_connection.create ~error_handler (fun reqd ->
+      body :=
+        Some
+          (Request_descriptor.respond_with_streaming reqd (Response.create `OK)))
+  in
+  let request = "GET / HTTP/1.1\r\nHost: a\r\n\r\n" in
+  let len = String.length request in
+  ignore
+    (Server_connection.read
+       conn
+       (Bigstring.of_string request ~off:0 ~len)
+       ~off:0
+       ~len
+     : int);
+  Body.Writer.write_string (Option.get !body) "hello world";
+  let next_write () =
+    match Server_connection.next_write_operation conn with
+    | `Write iovecs -> Write_operation.iovecs_to_string iovecs
+    | `Yield | `Close _ -> Alcotest.fail "expected a write"
+  in
+  let first = next_write () in
+  Server_connection.report_write_result conn (`Ok (String.length first - 5));
+  Server_connection.report_exn conn (Failure "connection failure");
+  let rest = next_write () in
+  Alcotest.(check string) "the unwritten bytes" "rld\r\n" rest;
+  Server_connection.report_write_result conn (`Ok (String.length rest));
+  Alcotest.check
+    write_operation
+    "connection closes"
+    (`Close 0)
+    (Server_connection.next_write_operation conn)
+
 let test_synchronous_error () =
   let t = create ~error_handler synchronous_raise in
   writer_yielded t;
@@ -5327,6 +5362,9 @@ let tests =
     , `Quick
     , test_empty_chunked_streaming_response )
   ; "connection error", `Quick, test_connection_error
+  ; ( "connection error after a partial write"
+    , `Quick
+    , test_connection_error_after_partial_write )
   ; "synchronous error, synchronous handling", `Quick, test_synchronous_error
   ; ( "synchronous error, asynchronous handling"
     , `Quick

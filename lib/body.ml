@@ -285,7 +285,8 @@ module Writer = struct
   let close_and_drain t =
     Encoder.close t.encoder;
     (* Resolve all pending flushes *)
-    ignore (Encoder.drain t.encoder : int)
+    ignore (Encoder.drain t.encoder : int);
+    t.buffered_bytes <- 0
 
   let close_encoder t =
     Serialize.Writer.unyield t.writer;
@@ -377,8 +378,10 @@ module Writer = struct
           Serialize.Writer.flush t.writer (function
             | `Closed -> close_and_drain t
             | `Written ->
-              Encoder.shift encoder lengthv;
-              t.buffered_bytes <- t.buffered_bytes - lengthv));
+              if t.buffered_bytes > 0
+              then (
+                Encoder.shift encoder lengthv;
+                t.buffered_bytes <- t.buffered_bytes - lengthv)));
         (* A closed encoder takes no more bytes: the final chunk can follow its
            last ones in the same write. *)
         if Encoder.is_closed encoder then write_final_chunk t
