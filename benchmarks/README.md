@@ -277,8 +277,8 @@ SERVER_CPU=386 WRK_CPUS=404,407 \
 - Older commits: a manual run of the workflow on `main` with `commits`
   (hashes separated by spaces) measures each of them and adds it to the
   charts, then sorts the history by commit time. A commit measured again
-  keeps only its newest point, so a commit whose run missed a case can be
-  run again. `vs/backfill.sh COMMIT DIR`
+  keeps one point, merged case by case with the newest value winning, so a
+  commit whose run missed a case can be run again. `vs/backfill.sh COMMIT DIR`
   builds this tree's bench servers against COMMIT: it drops the WebSocket
   echo when the commit has no WebSocket API (before PR #2; those cases are
   missing from its point) and the `?X_timeout:off` arguments its servers do
