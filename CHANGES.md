@@ -39,6 +39,11 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   codes have constructors.
 - The `respond_with_*` functions and `Client_connection.request` raise
   `Invalid_argument` for a head they cannot send correctly.
+- Writing a head raises `Invalid_argument` for a control byte or DEL in a
+  field value, reason phrase or date (HTAB and bytes from 0x80 stay legal),
+  and for a request target byte outside RFC 3986: control bytes, space,
+  DEL, `"`, `<`, `>`, `{`, `}`, `|`, `^`, `` ` ``, `\`, `#` and bytes above
+  0x7F. Percent-encode them. ache's own parser rejects these bytes too.
 - The client pipelines only up to `Config.max_pipelined_requests`, default
   1: a request is written after the previous response is complete. A
   non-idempotent request, or one that may switch protocols, is never
