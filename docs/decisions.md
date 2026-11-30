@@ -246,6 +246,9 @@ frees them then; they do not go to the buffer pool. Cost: 1,000 idle
 connections that each echoed 64 KiB, 50 at a time, held 22-23 MB more RSS
 on ache-lwt and ache-eio (about 22 KiB each) and 4 MB more on ache-miou;
 the bound is 64 KiB per buffer, the same as the connection's write buffer.
+In the worst case an idle connection holds 128 KiB more than before (a
+request and a response body buffer of 64 KiB each, next to the 64 KiB write
+buffer): about 1.3 GB for 10,000 idle connections.
 Giving the buffers to the pool at close would not lower the memory of idle
 connections, and shrinking them after idle requests would add state for a
 cost that the write buffer already has.
