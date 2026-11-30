@@ -101,8 +101,8 @@ module Server : sig
       While the request handler runs and the connection waits for nothing
       from the peer, no timeout applies: a slow handler is not timed out.
 
-      Timeouts use [clock] when it is given, and the system clock of the
-      Eio backend otherwise.
+      Timeouts use [clock] when it is given, and [CLOCK_MONOTONIC] otherwise,
+      which does not step when the wall clock is set.
 
       [date] defaults to [true]: each response that is not 1xx and has no
       [Date] field gets [Date] with the current time (RFC 9110 §6.6.1), as

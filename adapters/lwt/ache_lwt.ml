@@ -376,6 +376,18 @@ module IO_loop = struct
     write_loop ()
 end
 
+module Clock = struct
+  type t =
+    { now : unit -> float
+    ; sleep : float -> unit Lwt.t
+    }
+
+  let monotonic =
+    { now = (fun () -> Ache.Ache_private.Clock.monotonic ())
+    ; sleep = Lwt_unix.sleep
+    }
+end
+
 module Timeout = struct
   (* Deadlines are in microseconds, so that a [set] neither allocates nor calls
      [caml_modify]. They need a 63-bit [int]: ache-lwt is 64-bit only (decision
@@ -395,7 +407,8 @@ module Timeout = struct
     }
 
   and queue =
-    { seconds : float
+    { clock : Clock.t
+    ; seconds : float
     ; span : int
     ; root : t
     ; mutable sleeping : bool
@@ -414,7 +427,15 @@ module Timeout = struct
         land max_int
     end)
 
-  let queues : queue Queues.t = Queues.create 2
+  let queues : (Clock.t * queue Queues.t) list ref = ref []
+
+  let queues_of clock =
+    match List.assq_opt clock !queues with
+    | Some table -> table
+    | None ->
+      let table = Queues.create 2 in
+      queues := (clock, table) :: !queues;
+      table
 
   (* The queue of the last [create]: a server creates timeouts of a few lengths
      over and over. *)
@@ -424,16 +445,20 @@ module Timeout = struct
   (* [expired] of a timeout that expired before anyone asked for it. *)
   let resolved = Some (Lwt.return_unit, snd (Lwt.wait ()))
 
-  let find_queue seconds =
+  let find_queue clock seconds =
     match !last_queue with
-    | Some queue when Float.equal queue.seconds seconds -> queue
+    | Some queue when queue.clock == clock && Float.equal queue.seconds seconds
+      ->
+      queue
     | Some _ | None ->
+      let queues = queues_of clock in
       let queue =
         match Queues.find_opt queues seconds with
         | Some queue -> queue
         | None ->
           let rec queue =
-            { seconds
+            { clock
+            ; seconds
             ; span = int_of_float (Float.ceil (seconds *. 1e6))
             ; root
             ; sleeping = false
@@ -454,10 +479,10 @@ module Timeout = struct
       last_queue := Some queue;
       queue
 
-  let create_with seconds on_expire =
+  let create_with ?(clock = Clock.monotonic) seconds on_expire =
     if not (seconds > 0.)
     then invalid_arg "Ache_lwt.Timeout.create: seconds must be positive";
-    let queue = find_queue seconds in
+    let queue = find_queue clock seconds in
     let rec t =
       { queue
       ; at = 0
@@ -470,7 +495,7 @@ module Timeout = struct
     in
     t
 
-  let create seconds = create_with seconds no_callback
+  let create ?clock seconds = create_with ?clock seconds no_callback
 
   (* The deadline of [t] is set and has not passed. *)
   let pending t = t.next != t
@@ -481,7 +506,10 @@ module Timeout = struct
     t.prev <- t;
     t.next <- t
 
-  let now () = int_of_float (Unix.gettimeofday () *. 1e6)
+  let[@inline] now queue =
+    if queue.clock == Clock.monotonic
+    then int_of_float (Ache.Ache_private.Clock.monotonic () *. 1e6)
+    else int_of_float (queue.clock.now () *. 1e6)
 
   (* Queues [t] in deadline order, from the back: [t] is usually last. *)
   let enqueue queue t =
@@ -496,7 +524,7 @@ module Timeout = struct
     p.next <- t
 
   let rec run queue () =
-    let now = now () in
+    let now = now queue in
     let rec expire () =
       let t = queue.root.next in
       if t != queue.root && t.at <> t.queued_at
@@ -521,7 +549,7 @@ module Timeout = struct
     then queue.sleeping <- false
     else
       Lwt.on_success
-        (Lwt_unix.sleep (float (front.at - now) /. 1e6))
+        (queue.clock.sleep (float (front.at - now) /. 1e6))
         (run queue)
 
   let set t =
@@ -529,12 +557,12 @@ module Timeout = struct
     (match t.expired with
     | Some (p, _) when not (Lwt.is_sleeping p) -> t.expired <- None
     | Some _ | None -> ());
-    t.at <- now () + queue.span;
+    t.at <- now queue + queue.span;
     if t.next == t then enqueue queue t;
     if not queue.sleeping
     then (
       queue.sleeping <- true;
-      Lwt.on_success (Lwt_unix.sleep queue.seconds) (run queue))
+      Lwt.on_success (queue.clock.sleep queue.seconds) (run queue))
 
   let expired t =
     match t.expired with
@@ -1334,10 +1362,11 @@ struct
         match Ache.Client_connection.reuse_timeout connection with
         | None -> ()
         | Some seconds when not (seconds > 0.) ->
-          reuse.deadline <- Some (Unix.gettimeofday ());
+          reuse.deadline <- Some (Ache.Ache_private.Clock.monotonic ());
           Lwt.async (fun () -> shutdown_runtime runtime close)
         | Some seconds ->
-          reuse.deadline <- Some (Unix.gettimeofday () +. seconds);
+          reuse.deadline <-
+            Some (Ache.Ache_private.Clock.monotonic () +. seconds);
           (* [seconds] is a whole number of at most 598: at most 598 queues. *)
           let timer = Timeout.create seconds in
           reuse.timer <- Some timer;
@@ -1416,7 +1445,7 @@ struct
       (* Past the [Keep-Alive] deadline, the request gets [`Connection_closed]
          and nothing is written. *)
       (match t.reuse.deadline with
-      | Some deadline when Unix.gettimeofday () >= deadline ->
+      | Some deadline when Ache.Ache_private.Clock.monotonic () >= deadline ->
         Upgradable.shutdown t.runtime;
         Lwt.async t.close
       | Some _ | None -> ());

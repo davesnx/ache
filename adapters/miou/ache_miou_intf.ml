@@ -11,11 +11,19 @@ module type IO = sig
   val shutdown : socket -> Unix.shutdown_command -> unit
 end
 
+module Clock = struct
+  type t =
+    { now : unit -> float
+    ; sleep : float -> unit
+    }
+end
+
 module type Server = sig
   type socket
 
   val create_connection_handler :
      ?config:Ache.Config.t
+    -> ?clock:Clock.t
     -> ?idle_timeout:float option
     -> ?head_timeout:float option
     -> ?body_timeout:float option
@@ -34,8 +42,9 @@ module type Server = sig
       own task for each socket that [Miou_unix.accept] returns. The caller
       owns [socket] and closes it after the handler returns.
 
-      Timeouts are in seconds. Each one is on by default; [None] turns it
-      off:
+      Timeouts are in seconds, read from [clock] (default
+      {!Ache_miou.Clock.monotonic}). Each one is on by default; [None] turns
+      it off:
       - [idle_timeout] (default [Some 60.]): when no request is in progress
         and no byte arrives for [idle_timeout], the connection closes without
         a response. On a connection upgraded with
@@ -141,7 +150,7 @@ module type Server = sig
 
       @raise Invalid_argument
         if a timeout or [grace] is not positive. It is raised when
-        [~error_handler] is applied if all nine optional arguments are given
+        [~error_handler] is applied if all ten optional arguments are given
         too, and otherwise when the handler is applied to a socket. *)
 
   val linger_without_idle_timeout : float

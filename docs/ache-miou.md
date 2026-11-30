@@ -524,8 +524,12 @@ longer than it announces. The client honours the hint: `n - 2` seconds
 (at most 598) after a response with `Keep-Alive: timeout=n`, an idle
 client connection closes, and `Client.request` on it after that time gets
 `` `Connection_closed `` before anything is written.
-Timeouts use `Miou_unix.sleep` and need no clock. When the server stops
-reading while the client may still be sending (`Server_connection.lingers`:
+Timeouts read `CLOCK_MONOTONIC` (`Ache_miou.Clock.monotonic`) and sleep
+with `Miou_unix.sleep`. A forward step of the wall clock does not end
+connections early, but `Miou_unix.sleep` counts in wall-clock time, so a
+backward step can delay a timeout until that sleep ends.
+`create_connection_handler ~clock` replaces both, for tests. When the
+server stops reading while the client may still be sending (`Server_connection.lingers`:
 a request partly read, input left after the last one, or a close that the
 client did not ask for), it reads and
 drops input until the peer stops sending. It waits at most

@@ -233,7 +233,7 @@ such a response. One fiber closes it then, and a `request` after that time
 gets `` `Connection_closed `` without writing anything. See
 [Keep-Alive](ache.md#keep-alive).
 
-Timeouts use the system clock. `?clock` replaces it, for example with a mock
+Timeouts read `CLOCK_MONOTONIC`. `?clock` replaces it, for example with a mock
 clock in tests. With TLS, the handshake must end within the smaller of
 `idle_timeout` and `head_timeout`.
 

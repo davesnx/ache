@@ -187,6 +187,14 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 
 ### Changed
 
+- Server and client timeouts use a monotonic clock (`CLOCK_MONOTONIC`), not
+  the wall clock, on every runtime, so a step of the wall clock no longer
+  ends connections early. On ache-miou, and on ache-lwt without the libev
+  engine, the runtime's sleep still counts in wall-clock time, so a backward
+  step can still delay a timeout until that sleep ends. `Ache_lwt.Timeout.create` and
+  `Ache_miou.Server.create_connection_handler` take `?clock`
+  (`Ache_lwt.Clock`, `Ache_miou.Clock`) for tests. The `Date` header keeps
+  the wall clock.
 - The client does not reuse a connection after a request body that ended
   before its `Content-Length`. It shuts down its send side after the
   response, as the server does after a short response body.

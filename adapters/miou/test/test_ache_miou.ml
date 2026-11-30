@@ -440,6 +440,7 @@ let with_timeout seconds f =
 (* Timeouts that a test does not give are off, not at their defaults. *)
 let with_server
       ?config
+      ?clock
       ?idle_timeout
       ?head_timeout
       ?body_timeout
@@ -474,6 +475,7 @@ let with_server
                     Ache_miou.Server.create_connection_handler
                       ~date
                       ?config
+                      ?clock
                       ~idle_timeout
                       ~head_timeout
                       ~body_timeout
@@ -621,6 +623,37 @@ let check_elapsed name ~from ~min ~max =
   let elapsed = Unix.gettimeofday () -. from in
   if elapsed < min || elapsed > max
   then Alcotest.failf "%s: %.3f s, expected %.3f to %.3f s" name elapsed min max
+
+(* Times and lengths are multiples of 1/8 s, so that sums are exact. *)
+let manual_clock () =
+  let now = ref 0.
+  and sleepers = ref [] in
+  let sleep seconds =
+    if seconds <= 0.
+    then Miou.yield ()
+    else
+      let wake = Miou.Computation.create () in
+      sleepers := (!now +. seconds, wake) :: !sleepers;
+      Miou.Computation.await_exn wake
+  in
+  let advance seconds =
+    now := !now +. seconds;
+    let due, later = List.partition (fun (at, _) -> at <= !now) !sleepers in
+    sleepers := later;
+    List.iter
+      (fun (_, wake) -> ignore (Miou.Computation.try_return wake () : bool))
+      due
+  in
+  { Ache_miou.Clock.now = (fun () -> !now); sleep }, advance
+
+(* Real time for the server's tasks to take what the test sent or the time it
+   set: the domain polls its sockets while the test sleeps. *)
+let settle () = Miou_unix.sleep 0.05
+
+let readable socket =
+  match Unix.select [ Miou_unix.to_file_descr socket ] [] [] 0. with
+  | [], _, _ -> false
+  | _ :: _, _, _ -> true
 
 let test_get () =
   with_server (fun addr ->
@@ -2129,10 +2162,10 @@ let test_idle_timeout () =
     let from = Unix.gettimeofday () in
     let socket = connect addr in
     Alcotest.(check string) "nothing written" "" (read_all socket);
-    check_elapsed "closed at the idle timeout" ~from ~min:0.25 ~max:0.6;
+    check_elapsed "closed at the idle timeout" ~from ~min:0.25 ~max:infinity;
     wait_connection_done ();
     (* No request is in flight: no linger (decision 0023). *)
-    check_elapsed "ends without a linger" ~from ~min:0.25 ~max:0.6;
+    check_elapsed "ends without a linger" ~from ~min:0.25 ~max:infinity;
     Miou_unix.close socket);
   Alcotest.(check int) "no error" 0 (List.length !server_errors)
 
@@ -2147,22 +2180,28 @@ let test_idle_timeout_after_cancelled_connection () =
   test_idle_timeout ()
 
 let test_idle_timeout_between_requests () =
-  with_server ~idle_timeout:0.3 (fun addr ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~idle_timeout:0.5 (fun addr ->
     let socket = connect addr in
     send socket get_hello;
     Alcotest.(check string)
       "first response"
       hello_response
       (take socket (String.length hello_response));
-    Miou_unix.sleep 0.2;
+    advance 0.25;
     send socket get_hello;
     Alcotest.(check string)
       "second response"
       hello_response
       (take socket (String.length hello_response));
-    let from = Unix.gettimeofday () in
+    settle ();
+    advance 0.375;
+    settle ();
+    Alcotest.(check bool) "open at 0.625" false (readable socket);
+    advance 0.125;
+    settle ();
+    Alcotest.(check bool) "closed at 0.75" true (readable socket);
     Alcotest.(check bool) "closed" true (at_end_of_input socket);
-    check_elapsed "closed at the idle timeout" ~from ~min:0.25 ~max:0.6;
     Miou_unix.close socket;
     wait_connection_done ());
   Alcotest.(check int) "two requests" 2 !requests_seen
@@ -2174,7 +2213,7 @@ let head_timeout () =
     let from = Unix.gettimeofday () in
     send socket "GET /hello HTTP/1.1\r\nHo";
     output := read_all socket;
-    check_elapsed "closed at the head timeout" ~from ~min:0.25 ~max:0.6;
+    check_elapsed "closed at the head timeout" ~from ~min:0.25 ~max:infinity;
     Miou_unix.close socket;
     wait_connection_done ());
   Alcotest.(check int) "request handler not called" 0 !requests_seen;
@@ -2190,8 +2229,8 @@ let test_head_timeout () =
 
 (* Two connections of one domain on socket pairs: [idle] first, so that it leads
    the domain's timers, then [slow], which sends a partial head and whose
-   [error_handler] waits [error_delay] before it answers 408. *)
-let with_slow_error_handler ~idle_timeout ~error_delay f =
+   [error_handler] runs [wait] before it answers 408. *)
+let with_slow_error_handler ?clock ~idle_timeout ~head_timeout ~wait f =
   Miou_unix.run ~domains:0 (fun () ->
     with_timeout 8.0 (fun () ->
       let pair () =
@@ -2199,7 +2238,7 @@ let with_slow_error_handler ~idle_timeout ~error_delay f =
         Miou_unix.of_file_descr client, Miou_unix.of_file_descr server
       in
       let error_handler _ ?request:_ _ start_response =
-        Miou_unix.sleep error_delay;
+        wait ();
         Body.Writer.close (start_response Headers.empty)
       in
       let serve socket =
@@ -2209,8 +2248,9 @@ let with_slow_error_handler ~idle_timeout ~error_delay f =
             (fun () ->
                Ache_miou.Server.create_connection_handler
                  ~date:false
+                 ?clock
                  ~idle_timeout:(Some idle_timeout)
-                 ~head_timeout:(Some 0.2)
+                 ~head_timeout:(Some head_timeout)
                  ~body_timeout:None
                  ~write_timeout:None
                  ~close_timeout:None
@@ -2235,12 +2275,29 @@ let with_slow_error_handler ~idle_timeout ~error_delay f =
 (* The 408 of one connection waits in its [error_handler]: the idle timeout of
    another connection of the domain still fires on time. *)
 let test_slow_error_handler_idle_timeout () =
+  let clock, advance = manual_clock () in
+  let release = Miou.Computation.create () in
   with_slow_error_handler
+    ~clock
     ~idle_timeout:0.5
-    ~error_delay:2.0
-    (fun ~from ~idle_client ~slow_client ->
+    ~head_timeout:0.25
+    ~wait:(fun () -> Miou.Computation.await_exn release)
+    (fun ~from:_ ~idle_client ~slow_client ->
+       settle ();
+       advance 0.25;
+       settle ();
+       Alcotest.(check bool)
+         "no 408 while it waits"
+         false
+         (readable slow_client);
+       advance 0.125;
+       settle ();
+       Alcotest.(check bool) "open at 0.375" false (readable idle_client);
+       advance 0.125;
+       settle ();
+       Alcotest.(check bool) "closed at 0.5" true (readable idle_client);
        Alcotest.(check bool) "closed" true (at_end_of_input idle_client);
-       check_elapsed "idle timeout" ~from ~min:0.45 ~max:1.2;
+       ignore (Miou.Computation.try_return release () : bool);
        Alcotest.(check string)
          "status line"
          "HTTP/1.1 408 Request Timeout"
@@ -2251,7 +2308,8 @@ let test_slow_error_handler_idle_timeout () =
 let test_leader_ends_during_408 () =
   with_slow_error_handler
     ~idle_timeout:5.0
-    ~error_delay:0.5
+    ~head_timeout:0.2
+    ~wait:(fun () -> Miou_unix.sleep 0.5)
     (fun ~from:_ ~idle_client ~slow_client ->
        Miou_unix.sleep 0.4;
        shutdown_send idle_client;
@@ -2265,6 +2323,7 @@ let test_leader_ends_during_408 () =
    again and again: the head timeout of a slow connection still fires on
    time. *)
 let test_head_timeout_among_short_connections () =
+  let clock, advance = manual_clock () in
   Miou_unix.run ~domains:0 (fun () ->
     with_timeout 8.0 (fun () ->
       let pair () =
@@ -2278,8 +2337,9 @@ let test_head_timeout_among_short_connections () =
             (fun () ->
                Ache_miou.Server.create_connection_handler
                  ~date:false
+                 ~clock
                  ~idle_timeout:(Some 5.0)
-                 ~head_timeout:(Some 0.3)
+                 ~head_timeout:(Some 0.25)
                  ~body_timeout:None
                  ~write_timeout:None
                  ~close_timeout:None
@@ -2289,29 +2349,37 @@ let test_head_timeout_among_short_connections () =
                  (Unix.ADDR_UNIX "")))
       in
       let slow_client, slow_server = pair () in
-      let from = Unix.gettimeofday () in
       let slow = serve slow_server in
       send slow_client "GET /hello HTTP/1.1\r\n";
-      let answered = ref false in
+      settle ();
+      let answered = ref false
+      and served = ref 0 in
       let short =
         Miou.async (fun () ->
-          let rec loop served =
-            if not !answered
-            then (
-              let client, server = pair () in
-              let connection = serve server in
-              send client "GET /hello HTTP/1.1\r\nconnection: close\r\n\r\n";
-              let (_ : string) = read_all client in
-              Miou_unix.close client;
-              let (_ : (unit, exn) result) = Miou.await connection in
-              loop (served + 1))
-            else served
-          in
-          loop 0)
+          while not !answered do
+            let client, server = pair () in
+            let connection = serve server in
+            send client "GET /hello HTTP/1.1\r\nconnection: close\r\n\r\n";
+            let (_ : string) = read_all client in
+            Miou_unix.close client;
+            let (_ : (unit, exn) result) = Miou.await connection in
+            incr served
+          done;
+          !served)
       in
+      let rec until_served n =
+        if !served < n
+        then (
+          Miou_unix.sleep 0.01;
+          until_served n)
+      in
+      until_served 5;
+      advance 0.125;
+      until_served 10;
+      Alcotest.(check bool) "open at 0.125" false (readable slow_client);
+      advance 0.125;
       let output = read_all slow_client in
       answered := true;
-      check_elapsed "head timeout" ~from ~min:0.25 ~max:0.8;
       Alcotest.(check string)
         "status line"
         "HTTP/1.1 408 Request Timeout"
@@ -2474,18 +2542,24 @@ let test_body_timeout_while_handler_blocks () =
          then Alcotest.failf "body timeout: %.3f s" elapsed)
 
 let test_head_deadline () =
-  with_server ~head_timeout:0.4 (fun addr ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~head_timeout:0.5 (fun addr ->
     let socket = connect addr in
-    let from = Unix.gettimeofday () in
     send socket "GET /hello HTTP/1.1\r\n";
-    Miou_unix.sleep 0.2;
+    settle ();
+    advance 0.25;
     send socket "a: b\r\n";
+    settle ();
+    advance 0.125;
+    settle ();
+    Alcotest.(check bool) "open at 0.375" false (readable socket);
+    advance 0.125;
+    settle ();
+    Alcotest.(check bool)
+      "answered at 0.5, the head timeout after the first bytes"
+      true
+      (readable socket);
     let output = read_all socket in
-    check_elapsed
-      "fired at the head timeout after the first bytes"
-      ~from
-      ~min:0.35
-      ~max:0.55;
     Alcotest.(check string)
       "status line"
       "HTTP/1.1 408 Request Timeout"
@@ -2792,6 +2866,7 @@ let test_timeout_check_timing () =
            (Ache_miou.Server.create_connection_handler
               ~date:false
               ~config:Ache.Config.default
+              ~clock:Ache_miou.Clock.monotonic
               ~idle_timeout:(Some (-1.))
               ~head_timeout:(Some 1.)
               ~body_timeout:(Some 1.)

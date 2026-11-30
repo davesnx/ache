@@ -34,6 +34,7 @@ module Ache_private = struct
 
   module Http_date = Http_date
   module Server_timeouts = Server_timeouts
+  module Clock = Clock
 
   module Response_descriptor = struct
     type t = Response_descriptor.t

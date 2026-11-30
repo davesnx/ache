@@ -337,6 +337,10 @@ stops the connection's reads. If the phase changed and the core still
 wants input, the read takes the new phase's deadline. A drain ends an idle
 read's wait the same way. While the request handler runs and the
 connection waits for nothing from the client, no timeout applies.
+Timeouts read `CLOCK_MONOTONIC` (`Ache_lwt.Clock.monotonic`), so a forward
+step of the wall clock does not end connections early. Lwt's select and poll
+engines sleep in wall-clock time, so with them a backward step can delay a
+timeout until that sleep ends; the libev engine does not.
 
 The body and write timeouts measure progress, not single reads or writes:
 their clock restarts only after 2048 bytes, so a client that sends or reads

@@ -260,7 +260,7 @@ let longest_sleep = 0.5
 
 let sleep_until at =
   let rec loop () =
-    let left = at -. Unix.gettimeofday () in
+    let left = at -. Ache.Ache_private.Clock.monotonic () in
     if left > 0.
     then (
       Miou_unix.sleep (Float.min longest_sleep left);
@@ -288,6 +288,7 @@ module Server = struct
     let handler =
       create_connection_handler
         ?config
+        ~clock:Ache_miou.Clock.monotonic
         ~idle_timeout
         ~head_timeout
         ?body_timeout
@@ -320,7 +321,7 @@ module Server = struct
         with
         | None -> []
         | Some seconds ->
-          let at = Unix.gettimeofday () +. seconds in
+          let at = Ache.Ache_private.Clock.monotonic () +. seconds in
           [ Miou.async (fun () ->
               sleep_until at;
               None)

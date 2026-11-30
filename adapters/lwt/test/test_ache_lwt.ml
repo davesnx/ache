@@ -2338,139 +2338,142 @@ let test_report_exn_raises () =
     until_closed ());
   Alcotest.(check int) "close called once" 1 !closes
 
-let expired_after timer =
-  let since = Unix.gettimeofday () in
-  Ache_lwt.Timeout.expired timer >|= fun () -> Unix.gettimeofday () -. since
+(* Times and lengths are multiples of 1/8 s, so that seconds and microseconds
+   convert exactly. *)
+let manual_clock () =
+  let now = ref 0.
+  and sleepers = ref [] in
+  let sleep seconds =
+    let p, u = Lwt.wait () in
+    sleepers := (!now +. seconds, u) :: !sleepers;
+    p
+  in
+  let advance seconds =
+    now := !now +. seconds;
+    let due, later = List.partition (fun (at, _) -> at <= !now) !sleepers in
+    sleepers := later;
+    List.iter (fun (_, u) -> Lwt.wakeup u ()) due
+  in
+  { Ache_lwt.Clock.now = (fun () -> !now); sleep }, advance
 
-let check_between name ~min ~max elapsed =
-  if elapsed < min || elapsed > max
-  then Alcotest.failf "%s: %.3f s, expected %.3f to %.3f s" name elapsed min max
+let check_expired name expected promise =
+  Alcotest.(check bool) name expected (not (Lwt.is_sleeping promise))
 
 let test_timeout_expires () =
-  run (fun () ->
-    let timer = Ache_lwt.Timeout.create 0.1 in
-    Ache_lwt.Timeout.set timer;
-    expired_after timer >|= check_between "expired" ~min:0.1 ~max:0.5)
+  let clock, advance = manual_clock () in
+  let timer = Ache_lwt.Timeout.create ~clock 0.25 in
+  Ache_lwt.Timeout.set timer;
+  let expired = Ache_lwt.Timeout.expired timer in
+  advance 0.125;
+  check_expired "at 0.125" false expired;
+  advance 0.125;
+  check_expired "at 0.25" true expired
 
 let test_timeout_set_moves_deadline () =
-  run (fun () ->
-    let timer = Ache_lwt.Timeout.create 0.2 in
-    Ache_lwt.Timeout.set timer;
-    let expired = expired_after timer in
-    Lwt_unix.sleep 0.1 >>= fun () ->
-    Ache_lwt.Timeout.set timer;
-    expired >>= fun elapsed ->
-    check_between "moved deadline" ~min:0.3 ~max:0.7 elapsed;
-    Ache_lwt.Timeout.set timer;
-    expired_after timer >|= check_between "set again" ~min:0.2 ~max:0.6)
+  let clock, advance = manual_clock () in
+  let timer = Ache_lwt.Timeout.create ~clock 0.5 in
+  Ache_lwt.Timeout.set timer;
+  let expired = Ache_lwt.Timeout.expired timer in
+  advance 0.25;
+  Ache_lwt.Timeout.set timer;
+  advance 0.375;
+  check_expired "at 0.625" false expired;
+  advance 0.125;
+  check_expired "at 0.75" true expired;
+  Ache_lwt.Timeout.set timer;
+  let expired = Ache_lwt.Timeout.expired timer in
+  advance 0.375;
+  check_expired "set again, at 1.125" false expired;
+  advance 0.125;
+  check_expired "set again, at 1.25" true expired
 
 let test_timeout_stop () =
-  run (fun () ->
-    let timer = Ache_lwt.Timeout.create 0.05 in
-    Ache_lwt.Timeout.set timer;
-    let expired = Ache_lwt.Timeout.expired timer in
-    Ache_lwt.Timeout.stop timer;
-    Ache_lwt.Timeout.stop timer;
-    Lwt_unix.sleep 0.2 >>= fun () ->
-    Alcotest.(check bool) "pending after stop" true (Lwt.is_sleeping expired);
-    let since = Unix.gettimeofday () in
-    Ache_lwt.Timeout.set timer;
-    expired >|= fun () ->
-    check_between
-      "set after stop"
-      ~min:0.05
-      ~max:0.4
-      (Unix.gettimeofday () -. since))
+  let clock, advance = manual_clock () in
+  let timer = Ache_lwt.Timeout.create ~clock 0.25 in
+  Ache_lwt.Timeout.set timer;
+  let expired = Ache_lwt.Timeout.expired timer in
+  Ache_lwt.Timeout.stop timer;
+  Ache_lwt.Timeout.stop timer;
+  advance 1.;
+  check_expired "pending after stop" false expired;
+  Ache_lwt.Timeout.set timer;
+  advance 0.125;
+  check_expired "set after stop, at 1.125" false expired;
+  advance 0.125;
+  check_expired "set after stop, at 1.25" true expired
 
 let test_timeout_lengths () =
-  run (fun () ->
-    let short = Ache_lwt.Timeout.create 0.05
-    and long = Ache_lwt.Timeout.create 0.25 in
-    Ache_lwt.Timeout.set long;
-    Ache_lwt.Timeout.set short;
-    let long_expired = expired_after long in
-    expired_after short >>= fun elapsed ->
-    check_between "short" ~min:0.05 ~max:0.2 elapsed;
-    Alcotest.(check bool) "long pending" true (Lwt.is_sleeping long_expired);
-    long_expired >|= check_between "long" ~min:0.25 ~max:0.6)
+  let clock, advance = manual_clock () in
+  let short = Ache_lwt.Timeout.create ~clock 0.125
+  and long = Ache_lwt.Timeout.create ~clock 0.5 in
+  Ache_lwt.Timeout.set long;
+  Ache_lwt.Timeout.set short;
+  let short_expired = Ache_lwt.Timeout.expired short
+  and long_expired = Ache_lwt.Timeout.expired long in
+  advance 0.125;
+  check_expired "short at 0.125" true short_expired;
+  check_expired "long at 0.125" false long_expired;
+  advance 0.25;
+  check_expired "long at 0.375" false long_expired;
+  advance 0.125;
+  check_expired "long at 0.5" true long_expired
 
 let test_timeout_cancelled_expired () =
-  run (fun () ->
-    let timer = Ache_lwt.Timeout.create 0.1 in
-    Ache_lwt.Timeout.set timer;
-    let since = Unix.gettimeofday () in
-    Lwt.pick [ Ache_lwt.Timeout.expired timer; Lwt.return_unit ] >>= fun () ->
-    Lwt.cancel (Ache_lwt.Timeout.expired timer);
-    Ache_lwt.Timeout.expired timer >|= fun () ->
-    check_between
-      "after cancel"
-      ~min:0.1
-      ~max:0.5
-      (Unix.gettimeofday () -. since))
+  let clock, advance = manual_clock () in
+  let timer = Ache_lwt.Timeout.create ~clock 0.25 in
+  Ache_lwt.Timeout.set timer;
+  Lwt.cancel (Ache_lwt.Timeout.expired timer);
+  let expired = Ache_lwt.Timeout.expired timer in
+  advance 0.125;
+  check_expired "after cancel, at 0.125" false expired;
+  advance 0.125;
+  check_expired "after cancel, at 0.25" true expired
 
 (* A [set] of a queued timeout moves it behind the timeouts set after it was
-   queued: they expire first. The three [set]s run without returning to the
-   event loop, so that no timer can run between them, however late the sleeps
-   end. *)
+   queued: they expire first. *)
 let test_timeout_set_reorders () =
-  run (fun () ->
-    let first = Ache_lwt.Timeout.create 0.2
-    and second = Ache_lwt.Timeout.create 0.2 in
-    let order = ref [] in
-    let record name timer =
-      let since = Unix.gettimeofday () in
-      Lwt.on_success (Ache_lwt.Timeout.expired timer) (fun () ->
-        order := (name, Unix.gettimeofday () -. since) :: !order)
-    in
-    Ache_lwt.Timeout.set first;
-    (* [first]'s first deadline is earlier than [second]'s. *)
-    let start = Unix.gettimeofday () in
-    while Unix.gettimeofday () -. start < 0.002 do
-      ()
-    done;
-    Ache_lwt.Timeout.set second;
-    record "second" second;
-    Ache_lwt.Timeout.set first;
-    record "first" first;
-    let rec both () =
-      if List.length !order = 2
-      then Lwt.return_unit
-      else Lwt_unix.sleep 0.01 >>= both
-    in
-    both () >|= fun () ->
-    Alcotest.(check (list string))
-      "expiry order"
-      [ "second"; "first" ]
-      (List.rev_map fst !order);
-    List.iter
-      (fun (name, elapsed) -> check_between name ~min:0.2 ~max:3.0 elapsed)
-      !order)
+  let clock, advance = manual_clock () in
+  let first = Ache_lwt.Timeout.create ~clock 0.5
+  and second = Ache_lwt.Timeout.create ~clock 0.5 in
+  let order = ref [] in
+  let record name timer =
+    Lwt.on_success (Ache_lwt.Timeout.expired timer) (fun () ->
+      order := (name, clock.now ()) :: !order)
+  in
+  Ache_lwt.Timeout.set first;
+  advance 0.125;
+  Ache_lwt.Timeout.set second;
+  record "second" second;
+  advance 0.125;
+  Ache_lwt.Timeout.set first;
+  record "first" first;
+  let expiries = Alcotest.(list (pair string (float 0.))) in
+  advance 0.25;
+  Alcotest.check expiries "at 0.5" [] (List.rev !order);
+  advance 0.125;
+  Alcotest.check expiries "at 0.625" [ "second", 0.625 ] (List.rev !order);
+  advance 0.125;
+  Alcotest.check
+    expiries
+    "at 0.75"
+    [ "second", 0.625; "first", 0.75 ]
+    (List.rev !order)
 
-(* A timeout set over and over expires its length after the last [set]. The
-   timeout is 0.8 s and is set again every 0.05 s, so that a sleep that ends up
-   to 0.7 s late does not let it expire. *)
+(* A timeout set over and over expires its length after the last [set]. *)
 let test_timeout_set_repeatedly () =
-  run (fun () ->
-    let timer = Ache_lwt.Timeout.create 0.8 in
-    Ache_lwt.Timeout.set timer;
-    let expired = Ache_lwt.Timeout.expired timer in
-    let rec keep n =
-      if n = 0
-      then Lwt.return_unit
-      else
-        Lwt_unix.sleep 0.05 >>= fun () ->
-        Alcotest.(check bool) "pending while set" true (Lwt.is_sleeping expired);
-        Ache_lwt.Timeout.set timer;
-        keep (n - 1)
-    in
-    keep 4 >>= fun () ->
-    let since = Unix.gettimeofday () in
-    expired >|= fun () ->
-    check_between
-      "after the last set"
-      ~min:0.8
-      ~max:3.0
-      (Unix.gettimeofday () -. since))
+  let clock, advance = manual_clock () in
+  let timer = Ache_lwt.Timeout.create ~clock 1. in
+  Ache_lwt.Timeout.set timer;
+  let expired = Ache_lwt.Timeout.expired timer in
+  for _ = 1 to 4 do
+    advance 0.25;
+    check_expired "pending while set" false expired;
+    Ache_lwt.Timeout.set timer
+  done;
+  advance 0.875;
+  check_expired "at 1.875" false expired;
+  advance 0.125;
+  check_expired "at 2" true expired
 
 let test_flood_does_not_block_event_loop () =
   let flood_seconds = 2.0 in
