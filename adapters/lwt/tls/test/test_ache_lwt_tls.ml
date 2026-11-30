@@ -643,33 +643,45 @@ let test_plain_text_handshake_error () =
 
 let test_closed_before_handshake () =
   handshake_errors := [];
-  run (fun () ->
-    let fd, client = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
-    Lwt_unix.close client >>= fun () ->
-    Lwt.catch
-      (fun () ->
-         Ache_lwt_tls.Server.create_connection_handler_with_fd
-           ~on_handshake_error:(fun _ exn ->
-             handshake_errors := exn :: !handshake_errors)
-           ~date:false
-           ~tls:server_config
-           ~request_handler
-           ~error_handler
-           fd
-           (Unix.ADDR_UNIX ""))
-      (fun exn ->
-         Alcotest.failf "the handler failed with %s" (Printexc.to_string exn))
-    >|= fun () ->
-    Alcotest.(check bool)
-      "server file descriptor closed"
-      true
-      (Lwt_unix.state fd = Lwt_unix.Closed));
+  let async_errors = ref [] in
+  let hook = !Lwt.async_exception_hook in
+  let async_method = Lwt_unix.default_async_method () in
+  (Lwt.async_exception_hook := fun exn -> async_errors := exn :: !async_errors);
+  (* With [Async_none] the close of the socket ends at once, so the handshake
+     fails before the handler returns. *)
+  Lwt_unix.set_default_async_method Lwt_unix.Async_none;
+  Fun.protect
+    ~finally:(fun () ->
+      Lwt.async_exception_hook := hook;
+      Lwt_unix.set_default_async_method async_method)
+    (fun () ->
+       run (fun () ->
+         let fd, client = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+         Lwt_unix.close client >>= fun () ->
+         let finished, finish = Lwt.wait () in
+         Lwt.async (fun () ->
+           Ache_lwt_tls.Server.create_connection_handler_with_fd
+             ~on_handshake_error:(fun _ exn ->
+               handshake_errors := exn :: !handshake_errors)
+             ~date:false
+             ~tls:server_config
+             ~request_handler
+             ~error_handler
+             fd
+             (Unix.ADDR_UNIX "")
+           >|= Lwt.wakeup_later finish);
+         Lwt.pick [ finished; Lwt_unix.sleep 1. ] >|= fun () ->
+         Alcotest.(check bool)
+           "server file descriptor closed"
+           true
+           (Lwt_unix.state fd = Lwt_unix.Closed)));
+  let names errors = String.concat "; " (List.map Printexc.to_string errors) in
+  (match !async_errors with
+  | [] -> ()
+  | errors -> Alcotest.failf "async exceptions: [%s]" (names errors));
   match !handshake_errors with
   | [ End_of_file ] -> ()
-  | errors ->
-    Alcotest.failf
-      "handshake errors: [%s]"
-      (String.concat "; " (List.map Printexc.to_string errors))
+  | errors -> Alcotest.failf "handshake errors: [%s]" (names errors)
 
 let test_handshake_timeout_reported () =
   with_server ~idle_timeout:0.2 (fun connect ->
