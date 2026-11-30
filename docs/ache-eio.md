@@ -23,11 +23,11 @@ let request_handler _client_address reqd =
 let error_handler _client_address ?request:_ error start_response =
   let body = start_response Headers.empty in
   (match error with
-  | `Exn exn -> Body.Writer.write_string body (Printexc.to_string exn)
-  | error ->
-    Body.Writer.write_string
-      body
-      (Status.to_string (Server_connection.error_status error)));
+  | `Exn exn -> prerr_endline (Printexc.to_string exn)
+  | _ -> ());
+  Body.Writer.write_string
+    body
+    (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
 let () =
@@ -124,8 +124,10 @@ its own socket with `SO_REUSEPORT`, so the domains share no socket and no
 state. On Linux, the kernel spreads connections between these sockets. On
 macOS and FreeBSD, `SO_REUSEPORT` does not spread TCP connections: one
 socket gets them, so `run` works but only one domain accepts. The handlers
-run in several domains at the same time. The address must have a fixed
-port.
+run in several domains at the same time. The calling domain listens
+first and the others use its port, so port 0 works: `~on_listen` gets the
+address with the port that the system picked, once the first socket
+listens.
 With `~tcp_nodelay:true`, `run` sets `TCP_NODELAY` on each accepted
 socket, so that small writes are not held back by Nagle's algorithm. It is
 off by default.
@@ -145,11 +147,11 @@ let request_handler _client_address reqd =
 let error_handler _client_address ?request:_ error start_response =
   let body = start_response Headers.empty in
   (match error with
-  | `Exn exn -> Body.Writer.write_string body (Printexc.to_string exn)
-  | error ->
-    Body.Writer.write_string
-      body
-      (Status.to_string (Server_connection.error_status error)));
+  | `Exn exn -> prerr_endline (Printexc.to_string exn)
+  | _ -> ());
+  Body.Writer.write_string
+    body
+    (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
 let () =
@@ -231,7 +233,7 @@ such a response. One fiber closes it then, and a `request` after that time
 gets `` `Connection_closed `` without writing anything. See
 [Keep-Alive](ache.md#keep-alive).
 
-Timeouts use the system clock. `?clock` replaces it, for example with a mock
+Timeouts read `CLOCK_MONOTONIC`. `?clock` replaces it, for example with a mock
 clock in tests. With TLS, the handshake must end within the smaller of
 `idle_timeout` and `head_timeout`.
 
@@ -627,11 +629,11 @@ let request_handler _client_address reqd =
 let error_handler _client_address ?request:_ error start_response =
   let body = start_response Headers.empty in
   (match error with
-  | `Exn exn -> Body.Writer.write_string body (Printexc.to_string exn)
-  | error ->
-    Body.Writer.write_string
-      body
-      (Status.to_string (Server_connection.error_status error)));
+  | `Exn exn -> prerr_endline (Printexc.to_string exn)
+  | _ -> ());
+  Body.Writer.write_string
+    body
+    (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
 let () =

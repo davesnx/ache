@@ -71,26 +71,25 @@ let rec is_token_from s i =
 
 let is_token s = s <> "" && is_token_from s 0
 
-let rec has_cr_lf_nul s i =
-  i < String.length s
-  &&
-  let c = String.unsafe_get s i in
-  (c <= '\r' && (c = '\r' || c = '\n' || c = '\000')) || has_cr_lf_nul s (i + 1)
+let table f =
+  String.init 256 (fun i -> if f (Char.chr i) then '\001' else '\000')
 
-let rec has_cr_lf_nul_space s i =
+let rec has_non table s i =
   i < String.length s
-  &&
-  let c = String.unsafe_get s i in
-  (c <= ' ' && (c = ' ' || c = '\r' || c = '\n' || c = '\000'))
-  || has_cr_lf_nul_space s (i + 1)
+  && (String.unsafe_get table (Char.code (String.unsafe_get s i)) = '\000'
+     || has_non table s (i + 1))
 
+let field_chars = table Char_class.is_field_char
+let has_non_field_char s i = has_non field_chars s i
+let target_chars = table Char_class.is_target_char
+let has_non_target_char s i = has_non target_chars s i
 let invalid_argf fmt = Printf.ksprintf invalid_arg fmt
 
 let rec check_fields = function
   | [] -> ()
   | (name, value) :: rest ->
     if not (is_token name) then invalid_argf "ache: invalid field name %S" name;
-    if has_cr_lf_nul value 0
+    if has_non_field_char value 0
     then invalid_argf "ache: invalid value for field %S" name;
     check_fields rest
 
@@ -112,7 +111,7 @@ let write_headers t headers =
 let check_request_head { Request.meth; target; headers; _ } =
   let meth = Method.to_string meth in
   if not (is_token meth) then invalid_argf "ache: invalid method %S" meth;
-  if has_cr_lf_nul_space target 0
+  if has_non_target_char target 0
   then invalid_argf "ache: invalid request target %S" target;
   check_headers headers
 
@@ -147,7 +146,7 @@ let write_request t ({ Request.meth; target; version; headers } as request) =
   write_headers t headers
 
 let check_response { Response.reason; headers; _ } =
-  if has_cr_lf_nul reason 0
+  if has_non_field_char reason 0
   then invalid_argf "ache: invalid reason phrase %S" reason;
   check_headers headers
 
@@ -163,7 +162,7 @@ let write_response t ({ Response.version; status; reason; headers } as response)
   write_headers t headers
 
 let check_date date =
-  if has_cr_lf_nul date 0 then invalid_argf "ache: invalid date %S" date
+  if has_non_field_char date 0 then invalid_argf "ache: invalid date %S" date
 
 let write_response_with
       t

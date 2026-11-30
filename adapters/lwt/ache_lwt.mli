@@ -75,6 +75,21 @@ module type Client = Ache_lwt_intf.Client
     [request] before [s] clears the deadline. Without the hint nothing
     changes. *)
 
+(** The time source of {!Timeout}. *)
+module Clock : sig
+  type t =
+    { now : unit -> float  (** seconds from any fixed start *)
+    ; sleep : float -> unit Lwt.t
+      (** [sleep seconds] resolves when [now] has moved by at least
+              [seconds] *)
+    }
+
+  val monotonic : t
+  (** [CLOCK_MONOTONIC] and [Lwt_unix.sleep]: it does not step when the
+      wall clock is set. The servers and clients of [ache-lwt] and
+      [ache-lwt-tls] use it. *)
+end
+
 (** Timeouts that share one Lwt timer for each length.
 
     With Lwt's [select] and [poll] engines, a cancelled [Lwt_unix.sleep] stays
@@ -92,10 +107,11 @@ module type Client = Ache_lwt_intf.Client
 module Timeout : sig
   type t
 
-  val create : float -> t
+  val create : ?clock:Clock.t -> float -> t
   (** [create seconds] is a timeout of [seconds] that is not set. Timeouts with
-      equal [seconds] share one queue, which stays allocated for the life of
-      the program.
+      equal [clock] and [seconds] share one queue, which stays allocated for
+      the life of the program. [clock] (default {!Clock.monotonic}) gives the
+      time of [set] and the sleep of the queue.
 
       @raise Invalid_argument if [seconds] is not positive. *)
 

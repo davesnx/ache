@@ -34,6 +34,7 @@ let () =
         @ Client_read.tests
         @ Roundtrip.tests
         @ Write_path.tests
+        @ Calls_back.tests
         @ Small.tests
         @ Ws.tests)
     in

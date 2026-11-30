@@ -3,4 +3,4 @@
  (public_name ache)
  (foreign_stubs
   (language c)
-  (names ache_bigstring_stubs)))
+  (names ache_bigstring_stubs ache_clock_stubs)))

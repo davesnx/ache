@@ -702,6 +702,36 @@ let test_fixed_body_persistent_connection () =
   Alcotest.(check bool) "Writer woken up" true !writer_woken_up;
   writer_yielded t
 
+let test_short_fixed_body_closes_connection () =
+  let request' =
+    Request.create
+      ~headers:(Headers.of_list [ "Content-Length", "10" ])
+      `GET
+      "/"
+  in
+  let response_handler _response response_body =
+    Body.Reader.close response_body
+  in
+  let t = create () in
+  let body =
+    request
+      t
+      request'
+      ~flush_headers_immediately:true
+      ~response_handler
+      ~error_handler:no_error_handler
+  in
+  write_request t request';
+  writer_yielded t;
+  Body.Writer.write_string body "hi";
+  Body.Writer.close body;
+  write_string t "hi";
+  reader_ready t;
+  read_response
+    t
+    (Response.create ~headers:(Headers.of_list [ "content-length", "0" ]) `OK);
+  writer_closed t
+
 let test_empty_fixed_body_persistent_connection () =
   let request' =
     Request.create ~headers:(Headers.of_list [ "Content-Length", "0" ]) `GET "/"
@@ -2522,6 +2552,9 @@ let tests =
   ; ( "Fixed body doesn't shut down the writer if connection is persistent"
     , `Quick
     , test_fixed_body_persistent_connection )
+  ; ( "a short fixed request body closes the connection"
+    , `Quick
+    , test_short_fixed_body_closes_connection )
   ; "Client support for upgrading a connection", `Quick, test_client_upgrade
   ; ( "test yield when read isn't scheduled"
     , `Quick
