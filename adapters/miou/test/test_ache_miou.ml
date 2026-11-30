@@ -797,6 +797,30 @@ let test_pipelined () =
        /b"
       output)
 
+let test_many_requests_bounded_stack () =
+  let requests = 20_000 in
+  let response = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n/a" in
+  let old = Gc.get () in
+  Fun.protect
+    ~finally:(fun () -> Gc.set old)
+    (fun () ->
+       Gc.set { old with stack_limit = 16_384 };
+       with_server (fun addr ->
+         let socket = connect addr in
+         let received = ref 0 in
+         (try
+            for _ = 1 to requests do
+              send socket "GET /a HTTP/1.1\r\nhost: localhost\r\n\r\n";
+              if take socket (String.length response) = response
+              then incr received
+            done
+          with
+         | End_of_file -> ());
+         Miou_unix.close socket;
+         wait_connection_done ();
+         Alcotest.(check int) "responses" requests !received;
+         Alcotest.(check int) "server errors" 0 (List.length !server_errors)))
+
 let test_upgrade () =
   with_server (fun addr ->
     let socket = connect addr in
@@ -1781,6 +1805,87 @@ let test_late_error_response () =
       (status_line (read_all socket));
     Miou_unix.close socket;
     wait_connection_done ())
+
+module Failing_io = struct
+  type socket = Miou_unix.file_descr
+
+  let fail_read = ref false
+  let fail_write = ref false
+  let shutdowns : Unix.shutdown_command list ref = ref []
+
+  let read socket buffer ~off ~len =
+    if !fail_read then failwith "read failed";
+    match Miou_unix.read_bigstring socket buffer ~off ~len with
+    | 0 -> raise End_of_file
+    | n -> n
+    | exception Unix.Unix_error ((ECONNRESET | ENOTCONN), _, _) ->
+      raise End_of_file
+
+  let writev socket iovecs =
+    if !fail_write then failwith "write failed";
+    match
+      List.iter
+        (fun { IOVec.buffer; off; len } ->
+           Miou_unix.write_bigstring socket buffer ~off ~len)
+        iovecs
+    with
+    | () -> `Ok (IOVec.lengthv iovecs)
+    | exception Unix.Unix_error ((EPIPE | ECONNRESET | ENOTCONN), _, _) ->
+      `Closed
+
+  let shutdown socket command =
+    shutdowns := command :: !shutdowns;
+    try Unix.shutdown (Miou_unix.to_file_descr socket) command with
+    | Unix.Unix_error _ -> ()
+end
+
+module Failing_runtime = Ache_miou.Make (Failing_io)
+
+let with_failing_io ~read ~write =
+  Failing_io.fail_read := read;
+  Failing_io.fail_write := write;
+  Failing_io.shutdowns := [];
+  server_errors := [];
+  Miou_unix.run ~domains:0 (fun () ->
+    let server, client = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+    let server = Miou_unix.of_file_descr server
+    and client = Miou_unix.of_file_descr client in
+    Fun.protect
+      ~finally:(fun () ->
+        Miou_unix.close server;
+        Miou_unix.close client)
+      (fun () ->
+         with_timeout 5.0 (fun () ->
+           let handler =
+             Miou.async (fun () ->
+               Failing_runtime.Server.create_connection_handler
+                 ~date:false
+                 ~idle_timeout:None
+                 ~head_timeout:None
+                 ~body_timeout:None
+                 ~write_timeout:None
+                 ~request_handler
+                 ~error_handler
+                 server
+                 (Unix.ADDR_UNIX "socketpair"))
+           in
+           send client get_hello;
+           ignore (read_all client : string);
+           match Miou.await handler with Ok () -> () | Error exn -> raise exn)));
+  Alcotest.(check (list string))
+    "each direction shut down once"
+    [ "receive"; "send" ]
+    (List.sort
+       compare
+       (List.concat_map
+          (function
+            | Unix.SHUTDOWN_RECEIVE -> [ "receive" ]
+            | SHUTDOWN_SEND -> [ "send" ]
+            | SHUTDOWN_ALL -> [ "receive"; "send" ])
+          !Failing_io.shutdowns))
+
+let test_read_failure () = with_failing_io ~read:true ~write:false
+let test_write_failure () = with_failing_io ~read:false ~write:true
 
 let test_cancel_is_not_an_error () =
   server_errors := [];
@@ -4109,6 +4214,9 @@ let () =
           , test_auto_continue_upload )
         ; "POST echo larger than the read buffer", `Quick, test_post_echo
         ; "two pipelined requests", `Quick, test_pipelined
+        ; ( "many keep-alive requests on one connection keep the stack bounded"
+          , `Quick
+          , test_many_requests_bounded_stack )
         ; "101 upgrade to an echo protocol", `Quick, test_upgrade
         ; ( "a closed connection gives its buffers to the pool"
           , `Quick
@@ -4120,6 +4228,8 @@ let () =
              protocol"
           , `Quick
           , test_upgrade_incomplete_token_reaches_new_protocol )
+        ; "read failure ends the connection", `Quick, test_read_failure
+        ; "write failure ends the connection", `Quick, test_write_failure
         ; "peer closes mid-body", `Quick, test_eof_mid_body
         ; ( "a request followed by a half-close gets its response"
           , `Quick

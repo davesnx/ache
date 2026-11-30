@@ -1,0 +1,193 @@
+8 unread messages pause reading, receive resumes it	eio
+CONNECT tunnel through respond_with_upgrade and Client.upgrade	eio
+Client.shutdown cancels no read before its Send shutdown	eio
+Client.shutdown with a read pending	miou
+Client.shutdown with a write blocked	miou
+Closed from a session is ignored	eio
+Keep-Alive hint	miou
+None turns every timeout off	lwt
+Server.run cancelled after on_listen closes its socket	miou
+Server.run gives an error_handler exception to on_error	eio,miou
+Server.run keeps serving after EMFILE on accept	miou
+Server.run keeps serving after accept errors	eio
+Server.run stops accepting, drains and returns	eio
+Server.run stops accepting, drains, and returns	miou
+Server.run stops and drains	lwt
+Server.run stops while clients connect	lwt
+Server.run with 2 domains serves, from both on Linux	eio,miou
+Server.run ~tcp_nodelay:true	eio,miou
+Server.run: TCP_NODELAY off by default	eio,miou
+Server.run: grace must be positive	lwt
+WebSocket cancelled receive	miou
+WebSocket cancelled receive loses no message	lwt
+WebSocket cancelled receive then close	miou
+WebSocket cancelled receive, then close	lwt
+WebSocket cancelled receives bounded	miou
+WebSocket cancelled receives do not pile up	lwt
+WebSocket close handshake from the client: FIN at once	lwt,miou
+WebSocket close handshake from the server: FIN at once	lwt,miou
+WebSocket close timeout after a pong to a client that then stays silent	lwt
+WebSocket close timeout closes the server socket of a client that keeps sending	lwt
+WebSocket close timeout for a client that does not answer	lwt
+WebSocket close timeout for a silent client and an idle timeout	lwt
+WebSocket close timeout for a silent client and no idle timeout	lwt
+WebSocket close timeout with the callback API	lwt
+WebSocket close timeout: no linger after it	miou
+WebSocket close timeout: pong after close, then a silent client	miou
+WebSocket close timeout: silent client, idle timeout 30 s	miou
+WebSocket close timeout: silent client, no idle timeout	miou
+WebSocket close timeout: the client never answers	miou
+WebSocket echo	miou
+WebSocket echo and close	lwt
+WebSocket gets close 1001	lwt
+WebSocket ping	miou
+WebSocket ping timeout	miou
+WebSocket ping timeout and Closed	lwt
+WebSocket ping, pong and close reason	lwt
+WebSocket receive backpressure	miou
+WebSocket receive queue pauses reading	lwt
+WebSocket send loop to a reset peer ends	miou
+WebSocket server close	lwt,miou
+WebSocket session cancelled with the connection	miou
+WebSocket session exception	miou
+WebSocket session exception closes 1011	lwt
+WebSocket session that returns closes 1000	lwt,miou
+WebSocket upgrade outside a server	miou
+WebSocket upgrades of two waiting handlers	miou
+a WebSocket gets close 1001	miou
+a WebSocket idle after blocked output closes with 1001	lwt
+a WebSocket keeps idle_timeout and the 101 has no hint	lwt
+a WebSocket read blocked by output gets idle_timeout again	eio,miou
+a WebSocket reads input that came while output blocked it	lwt
+a WebSocket session is cancelled after grace	miou
+a body sent at 2048 bytes per wait is not timed out	miou
+a body that makes progress is not timed out	lwt
+a body that trickles 1 byte at a time gets 408	miou
+a body that trickles in times out	eio
+a body timeout fires while the request's handler blocks	miou
+a body trickle times out though each gap is shorter	lwt
+a body with 2048 bytes per wait is not timed out	eio
+a client that sends after a 408 reads it, then the end of input	lwt
+a client that stops reading 1 MiB writes is closed after write_timeout	eio
+a client that stops reading is closed after write_timeout	eio,miou
+a client that stops reading is closed at write_timeout	lwt
+a closed connection gives its buffers to the pool	eio,miou
+a connection after stop is not served	miou
+a connection handled after stop is closed unread	lwt
+a drained WebSocket ends without the client's answer	miou
+a failing All shutdown ends the connection	eio
+a failing Receive shutdown ends the connection	eio
+a failing Send shutdown ends the connection	eio
+a flooding client does not block the event loop	lwt
+a half-close does not cut a large response (head_timeout)	miou
+a half-close does not cut a large response (idle_timeout)	miou
+a half-closed Connection: close request answered later	eio
+a half-closed HTTP/1.0 request answered later	eio
+a half-closed request gets all of a 16 MiB streamed response	eio,lwt
+a handler applied after stop reads no request	eio
+a head timeout fires while short connections keep ending	miou
+a head timeout fires while the leader blocks in a flush callback	miou
+a head timeout fires while the leader blocks in a pipelined handler	miou
+a pending stop does not grow with connections or requests	lwt
+a request after the idle timeout is not handled	miou
+a request after the idle timeout is not read, no read cancelled	eio
+a request followed by a half-close gets its response	miou
+a request past the deadline closes first, before the timer	eio
+a request past the deadline fails before its timer runs	lwt
+a request read whole closes at once with idle_timeout	miou
+a request still running after grace is cancelled	eio,miou
+a request still running at the grace is cancelled	lwt
+a send loop to a reset peer ends	eio
+a session exception closes with 1011 and goes to the handler	eio
+a session that returns closes with 1000	eio
+a slow error_handler does not delay another idle timeout	miou
+a timeout must be positive	lwt
+after a head timeout, input is dropped until the linger ends	eio
+an idle WebSocket closes with 1001	eio,lwt
+an idle WebSocket gets close 1001 after idle_timeout	miou
+an idle connection closes at once	eio,miou
+an idle connection closes at once, no clock	eio
+an idle connection closes at once: idle_timeout	miou
+body bytes that arrive at the body timeout are not delivered	eio
+body read stops end with their read	eio
+bytes sent before a delayed 101 reach the new protocol	eio,miou
+cancelled receive loses no message	eio
+cancelled receive, then close	eio
+cancelled receives keep memory bounded	eio
+cancelling expired does not change it	lwt
+cancelling the connection cancels the session	eio
+cancelling the connection fiber is not an error	eio
+cancelling the connection task is not an error	miou
+client shutdown closes the socket once	lwt
+client: not reused after the Keep-Alive deadline	miou
+close handshake from the client: FIN at once	eio
+close handshake from the server: FIN at once	eio
+close timeout	eio
+close timeout, callback API	eio
+close timeout, no linger	eio
+close timeout, pong after close then silent client	eio
+close timeout, silent client	eio
+close timeout, silent client, idle timeout	eio
+close timeout, starts at once for a read that waits	eio
+closed connections do not pile up timers	lwt,miou
+create rejects a length that is not positive	lwt
+echo through Ache_eio.Websocket	eio
+expires after its deadline	lwt
+failing shutdown_receive and close end the connection	lwt
+flush calls back with `Closed after writing to a closed peer (EPIPE)	lwt
+grace must be positive	lwt
+idle connections close at once	lwt
+idle timeout fires after a connection was cancelled	miou
+incomplete head is rejected	eio,lwt
+input after a head timeout is not handled	miou
+input after a head timeout is read once, no read cancelled	eio
+input during linger does not extend it	eio
+input during lingering does not extend it	miou
+keep-alive connections closed while idle do not pile up timers	lwt,miou
+keep-alive requests do not pile up idle timers	lwt,miou
+lingering ends when the peer closes	miou
+lingering is bounded by idle_timeout	miou
+max= counts down, no hint on the closing response	lwt
+normal close with trailing bytes	miou
+normal close with trailing bytes shuts each direction once	eio
+ping returns on the pong, close with a reason	eio
+ping timeout, Closed after close	eio
+requests with body and write clocks do not pile up timers	lwt
+requests with split heads do not pile up head timers	lwt,miou
+response while a body read waits, body on_error raises	eio,miou
+response while a body read waits, body on_error raises: idle_timeout	miou
+response while a body read waits, body on_error raises: mock clock	eio
+response while a body read waits, no body_timeout: stays open	lwt
+response while a body read waits: body_timeout	lwt,miou
+response while a body read waits: body_timeout, idle_timeout	miou
+response while a body read waits: body_timeout, mock clock	eio
+response while a body read waits: body_timeout, system clock	eio
+run_server takes the partially applied handler	eio
+server close	eio
+server close outlives the idle deadline of the read	eio
+set moves the deadline	lwt
+set orders a timeout behind later ones	lwt
+set over and over expires after the last	lwt
+stop keeps it from expiring	lwt
+the body clock restarts for each request	miou
+the client closes a connection past its reuse deadline	lwt
+the client closes the connection at the reuse deadline	eio
+the head timer ends with the connection	lwt
+the linger ends at idle_timeout though the client sends	lwt
+the linger ends at the client's end of input	lwt
+the server sends the hint	eio
+the server sends timeout= with an idle timeout of 1 s or more	lwt
+the session starts after upgrade, the handler waits for it	eio
+the timer leader ending does not drop another 408	miou
+timeout=2 makes a connection not reusable at once	lwt
+timeouts are on by default	eio
+two lengths expire in order	lwt
+unread body after a closing response: response, then the end	miou
+unread body after the response, no body_timeout: it is read	eio
+unread body after the response, no body_timeout: stays open	lwt
+upgrade outside a connection raises Invalid_argument	eio
+without a clock lingering is bounded by the system clock	eio
+without a hint the client keeps the connection	eio,lwt
+without idle_timeout lingering is bounded	eio,miou
+without timeouts lingering is bounded	miou
+~idle_timeout:None turns the idle timeout off	miou

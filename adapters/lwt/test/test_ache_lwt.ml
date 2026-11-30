@@ -199,6 +199,7 @@ let pending_body_failed = ref false
 let slow_reqd : Request_descriptor.t option ref = ref None
 let body_cut = ref false
 let big_close_size = 8 * 1024 * 1024
+let big_size = 16 * 1024 * 1024
 
 let request_handler (_ : Unix.sockaddr) reqd =
   incr requests_seen;
@@ -225,6 +226,27 @@ let request_handler (_ : Unix.sockaddr) reqd =
               ])
          `OK)
       (String.make big_close_size 'x')
+  | `GET, "/big" ->
+    Body.Reader.close body;
+    let response_body =
+      Request_descriptor.respond_with_streaming
+        reqd
+        (Response.create
+           ~headers:
+             (Headers.of_list [ "content-length", string_of_int big_size ])
+           `OK)
+    in
+    let chunk = String.make (1024 * 1024) 'x' in
+    let rec loop n =
+      if n = 0
+      then Body.Writer.close response_body
+      else (
+        Body.Writer.write_string response_body chunk;
+        Body.Writer.flush response_body (function
+          | `Written -> loop (n - 1)
+          | `Closed -> ()))
+    in
+    loop (big_size / String.length chunk)
   | `POST, "/echo" ->
     let headers =
       Headers.of_list
@@ -695,6 +717,34 @@ let read_exactly socket n =
   in
   go 0
 
+let test_many_requests_bounded_stack () =
+  let requests = 20_000 in
+  let response = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n/a" in
+  let received = ref 0 in
+  let old = Gc.get () in
+  Fun.protect
+    ~finally:(fun () -> Gc.set old)
+    (fun () ->
+       Gc.set { old with stack_limit = 16_384 };
+       with_server (fun connect ->
+         connect () >>= fun socket ->
+         let rec loop i =
+           if i = requests
+           then Lwt.return_unit
+           else
+             write_all socket "GET /a HTTP/1.1\r\nhost: localhost\r\n\r\n"
+             >>= fun () ->
+             read_exactly socket (String.length response) >>= fun output ->
+             if output = response
+             then (
+               incr received;
+               loop (i + 1))
+             else Lwt.return_unit
+         in
+         loop 0 >>= fun () -> Lwt_unix.close socket));
+  Alcotest.(check int) "responses" requests !received;
+  Alcotest.(check int) "server errors" 0 (List.length !server_errors)
+
 let test_connect_tunnel_bytes_after_head () =
   with_server (fun connect ->
     connect () >>= fun socket ->
@@ -883,6 +933,34 @@ let test_eof_mid_body () =
     Alcotest.failf
       "expected one Bad_request, got %d errors"
       (List.length !server_errors)
+
+let test_half_close_large_response () =
+  with_server ~idle_timeout:5. (fun connect ->
+    connect () >>= fun socket ->
+    write_all
+      socket
+      "GET /big HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+    >>= fun () ->
+    Lwt_unix.shutdown socket Unix.SHUTDOWN_SEND;
+    Lwt_unix.sleep 0.2 >>= fun () ->
+    let buf = Bytes.create 65536 in
+    let rec drain n =
+      Lwt_unix.read socket buf 0 (Bytes.length buf) >>= function
+      | 0 -> Lwt.return n
+      | k -> drain (n + k)
+    in
+    drain 0 >>= fun received ->
+    let head =
+      Printf.sprintf
+        "HTTP/1.1 200 OK\r\ncontent-length: %d\r\nconnection: close\r\n\r\n"
+        big_size
+    in
+    Alcotest.(check int)
+      "bytes received"
+      (String.length head + big_size)
+      received;
+    Lwt_unix.close socket);
+  Alcotest.(check int) "no error" 0 (List.length !server_errors)
 
 let check_server_sockets_closed () =
   Alcotest.(check bool)
@@ -3538,6 +3616,9 @@ let () =
           , test_auto_continue_upload )
         ; "POST echo larger than the read buffer", `Quick, test_post_echo
         ; "two pipelined requests", `Quick, test_pipelined
+        ; ( "many keep-alive requests on one connection keep the stack bounded"
+          , `Quick
+          , test_many_requests_bounded_stack )
         ; ( "a flooding client does not block the event loop"
           , `Quick
           , test_flood_does_not_block_event_loop )
@@ -3610,6 +3691,9 @@ let () =
           , `Quick
           , test_client_shutdown_closes_once )
         ; "peer closes mid-body", `Quick, test_eof_mid_body
+        ; ( "a half-closed request gets all of a 16 MiB streamed response"
+          , `Quick
+          , test_half_close_large_response )
         ; ( "flush calls back with `Closed after the peer closes"
           , `Quick
           , test_flush_after_peer_closed )
