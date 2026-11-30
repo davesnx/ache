@@ -1748,7 +1748,7 @@ let test_idle_timeout () =
   check_server_sockets_closed ()
 
 let test_idle_timeout_between_requests () =
-  with_server ~idle_timeout:0.3 (fun connect ->
+  with_server ~idle_timeout:0.9 (fun connect ->
     connect () >>= fun socket ->
     write_all socket get_hello >>= fun () ->
     read_exactly socket (String.length hello_response) >>= fun first ->
@@ -1759,7 +1759,7 @@ let test_idle_timeout_between_requests () =
     Alcotest.(check string) "second response" hello_response second;
     let since = Unix.gettimeofday () in
     read_all socket >>= fun rest ->
-    check_elapsed "idle after a response" ~since ~at_least:0.25;
+    check_elapsed "idle after a response" ~since ~at_least:0.8;
     Alcotest.(check string) "then closed" "" rest;
     Lwt_unix.close socket);
   Alcotest.(check int) "two requests" 2 !requests_seen
