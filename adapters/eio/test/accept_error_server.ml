@@ -11,20 +11,20 @@ let error_handler _ ?request:_ _ start_response =
   Body.Writer.close (start_response Headers.empty)
 
 let () =
-  let port = int_of_string Sys.argv.(1) in
   Eio_main.run @@ fun env ->
   match
     Ache_eio.Server.run
       ~date:false
       ~domains:2
       ~backlog:256
+      ~on_listen:(fun (`Tcp (_, port)) -> Printf.printf "listening %d\n%!" port)
       ~on_error:(fun exn ->
         Printf.printf "on_error %s\n%!" (Printexc.to_string exn))
       ~net:(Eio.Stdenv.net env)
       ~domain_mgr:(Eio.Stdenv.domain_mgr env)
       ~request_handler
       ~error_handler
-      (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+      (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
   with
   | () -> print_endline "returned"
   | exception exn -> Printf.printf "raised %s\n%!" (Printexc.to_string exn)

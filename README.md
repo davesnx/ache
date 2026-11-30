@@ -18,3 +18,6 @@ kernel spreads connections between the domains on Linux, not on macOS.
 Status: experimental. The API can change before 1.0.
 
 Documentation: [docs/ache.md](docs/ache.md).
+
+To build and test: [CONTRIBUTING.md](CONTRIBUTING.md). Design decisions:
+[docs/decisions.md](docs/decisions.md).

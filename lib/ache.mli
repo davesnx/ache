@@ -146,18 +146,23 @@ module Body : sig
     val write_string : t -> ?off:int -> ?len:int -> string -> unit
     (** [write_string w ?off ?len str] copies [str] into an internal buffer. If
         possible, this write will be combined with previous and/or subsequent
-        writes before transmission. *)
+        writes before transmission.
+        While [w] is open, raises [Invalid_argument] when [off] and [len] do not
+        name a range inside [str]. *)
 
     val write_bigstring : t -> ?off:int -> ?len:int -> Bigstring.t -> unit
     (** [write_bigstring w ?off ?len bs] copies [bs] into an internal buffer. If
         possible, this write will be combined with previous and/or subsequent
-        writes before transmission. *)
+        writes before transmission.
+        While [w] is open, raises [Invalid_argument] when [off] and [len] do not
+        name a range inside [bs]. *)
 
     val schedule_bigstring : t -> ?off:int -> ?len:int -> Bigstring.t -> unit
     (** [schedule_bigstring w ?off ?len bs] schedules [bs] to be transmitted at
         the next opportunity without performing a copy. [bs] should not be
         modified until a subsequent call to {!flush} has successfully completed.
-    *)
+        While [w] is open, raises [Invalid_argument] when [off] and [len] do not
+        name a range inside [bs]. *)
 
     val flush : t -> ([ `Written | `Closed ] -> unit) -> unit
     (** [flush t f] makes all bytes in [t] available for writing to the awaiting
@@ -453,7 +458,6 @@ module Request_descriptor : sig
 
   val error_code : t -> error option
   val report_exn : t -> exn -> unit
-  val try_with : t -> (unit -> unit) -> (unit, exn) result
 end
 
 (** {2 Buffer Size Configuration} *)
@@ -692,10 +696,6 @@ module Server_connection : sig
       [`Close] and {!next_write_operation} will return [`Write _] until all
       buffered output has been flushed. *)
 
-  val error_code : t -> error option
-  (** [error_code t] returns the [error_code] that caused the connection to
-      close, if one exists. *)
-
   val drain : t -> unit
   (** [drain t] makes the request in progress the last one on [t], for a
       graceful stop of a server:
@@ -768,9 +768,11 @@ module Server_connection : sig
         [max_requests_per_connection], an error response): the client may
         have sent a request that is not read yet;
       - after an upgrade, the protocol says so: on a WebSocket, [false] once
-        the client's close frame was read (the close handshake is complete),
-        [true] after a close without it (a protocol error, an idle timeout or
-        a drain); [true] for other protocols.
+        the client's close frame was read (the close handshake is complete)
+        and after the close timeout (the client did not answer the server's
+        close frame in time), [true] after another close without it (a
+        protocol error, an idle timeout or a drain); [true] for other
+        protocols.
 
       It is [false] after the end of input, and when every request was read
       whole and the last one closed the connection itself ([Connection:
@@ -1304,6 +1306,19 @@ module Ache_private : sig
     val pooled : int -> int
     (** [pooled size] is the number of free buffers of [size] bytes in the
         pool of the current domain. *)
+  end
+
+  module Server_timeouts : sig
+    val default_idle : float option
+    val default_head : float option
+    val default_body : float option
+    val default_write : float option
+    val default_close : float option
+    val progress_bytes : int
+    val linger_without_idle_timeout : float
+    val check : caller:string -> string -> float option -> unit
+    val keep_alive : float option -> int option
+    val handshake_limit : float option -> float option -> float option
   end
 
   module Http_date : sig

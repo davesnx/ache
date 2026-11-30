@@ -372,10 +372,11 @@ struct
       !result
 
     let shutdown = Io.shutdown
+    let progress_bytes = Ache.Ache_private.Server_timeouts.progress_bytes
 
-    (* The body and write clocks restart after this many bytes, so that a
-       trickle of bytes cannot keep a connection alive. *)
-    let progress_bytes = 2048
+    (* While no timeout applies to a read that waits, the timer looks again this
+       often, so that one that applies again later starts counting. *)
+    let phase_recheck = 1.0
 
     (* The time limits on reads, without allocation to set one. [deadline now
        `Read] is the deadline of the read that starts at [now], [Float.infinity]
@@ -547,7 +548,11 @@ struct
             | false ->
               (* The phase changed while the read waited: the read goes on, with
                  the deadline of the phase now. *)
-              set_read (timeout.deadline now `Read)
+              let deadline = timeout.deadline now `Read in
+              set_read
+                (if deadline = Float.infinity
+                 then now +. phase_recheck
+                 else deadline)
             | exception (Miou.Cancelled as exn) -> raise exn
             | exception exn ->
               (* The read loop raises it when its read ends. *)
@@ -648,7 +653,15 @@ struct
           lingering := false;
           entry.read <- Float.infinity);
         if not timeout.timed
-        then Ok (read_input ())
+        then (
+          reading := true;
+          match read_input () with
+          | n ->
+            reading := false;
+            Ok n
+          | exception exn ->
+            reading := false;
+            raise exn)
         else
           let start = Unix.gettimeofday () in
           let deadline = timeout.deadline start `Read in
@@ -837,9 +850,9 @@ struct
                await_stop stop;
                (match drain () with
                | () ->
-                 (* An idle connection is closed now: end the read that
-                    waits. *)
-                 if Runtime.is_closed t then shutdown_once SHUTDOWN_RECEIVE
+                 if Runtime.is_closed t
+                 then shutdown_once SHUTDOWN_RECEIVE
+                 else Option.iter (fun interrupt -> !interrupt ()) interrupt
                | exception (Miou.Cancelled as exn) -> raise exn
                | exception exn -> fail exn);
                Option.iter
@@ -987,29 +1000,22 @@ struct
   module Server = struct
     type socket = Io.socket
 
-    let linger_without_idle_timeout = 2.0
-    let default_idle_timeout = Some 60.
-    let default_head_timeout = Some 30.
-    let default_body_timeout = Some 60.
-    let default_write_timeout = Some 60.
-    let default_close_timeout = Some 10.
+    let linger_without_idle_timeout =
+      Ache.Ache_private.Server_timeouts.linger_without_idle_timeout
+
     let current_date = Ache.Ache_private.Http_date.now
 
-    let check_timeout name = function
-      | Some seconds when not (seconds > 0.) ->
-        invalid_arg
-          (Printf.sprintf
-             "Ache_miou.Server.create_connection_handler: %s must be positive"
-             name)
-      | _ -> ()
+    let check_timeout =
+      Ache.Ache_private.Server_timeouts.check
+        ~caller:"Ache_miou.Server.create_connection_handler"
 
     let create_connection_handler
           ?(config = Ache.Config.default)
-          ?(idle_timeout = default_idle_timeout)
-          ?(head_timeout = default_head_timeout)
-          ?(body_timeout = default_body_timeout)
-          ?(write_timeout = default_write_timeout)
-          ?(close_timeout = default_close_timeout)
+          ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
+          ?(head_timeout = Ache.Ache_private.Server_timeouts.default_head)
+          ?(body_timeout = Ache.Ache_private.Server_timeouts.default_body)
+          ?(write_timeout = Ache.Ache_private.Server_timeouts.default_write)
+          ?(close_timeout = Ache.Ache_private.Server_timeouts.default_close)
           ?(date = true)
           ?stop
           ?grace
@@ -1027,9 +1033,7 @@ struct
          s longer, so that a client that trusts the hint does not write into a
          connection that is closing. *)
       let keep_alive_timeout =
-        match idle_timeout with
-        | Some seconds when seconds >= 1. -> Some (int_of_float seconds)
-        | Some _ | None -> None
+        Ache.Ache_private.Server_timeouts.keep_alive idle_timeout
       in
       let timed =
         Option.is_some idle_timeout
@@ -1040,7 +1044,6 @@ struct
       let serve socket client_addr =
         let head_deadline = ref None
         and close_deadline = ref None
-        and close_aborted = ref false
         and read_closed = Read_closed.create ()
         and body_spent = ref 0.
         and body_received = ref 0
@@ -1193,10 +1196,7 @@ struct
             | `Body ->
               body_spent := 0.;
               body_received := 0
-            | `Close ->
-              (* Our close frame is written: close without lingering. *)
-              close_aborted := true
-            | `Idle | `Head -> ());
+            | `Idle | `Head | `Close -> ());
             action ();
             true
           | Some _ | None -> false
@@ -1208,8 +1208,7 @@ struct
           ~read_closed
           ~interruptible:false
           ~timeout:{ IO_loop.timed; deadline; ended; expire }
-          ~linger:(fun () ->
-            (not !close_aborted) && Ache.Server_connection.lingers connection)
+          ~linger:(fun () -> Ache.Server_connection.lingers connection)
           ?write_timeout
           ~write_calls_back:Ache.Ache_private.Server_connection.write_calls_back
           ~interrupt
@@ -1552,6 +1551,7 @@ module Server = struct
         ?(tcp_nodelay = false)
         ?stop
         ?grace
+        ?(on_listen = ignore)
         ~on_error
         ~request_handler
         ~error_handler
@@ -1608,7 +1608,7 @@ module Server = struct
       | None -> fun listening -> Some (Miou_unix.accept listening)
       | Some stop -> accept_until stop
     in
-    let serve () =
+    let listen addr =
       let listening = socket () in
       let closed = ref false in
       let close () =
@@ -1617,13 +1617,22 @@ module Server = struct
           closed := true;
           Miou_unix.close listening)
       in
+      match
+        Miou_unix.bind_and_listen
+          ~backlog
+          ~reuseaddr:true
+          ~reuseport:true
+          listening
+          addr
+      with
+      | () -> listening, close
+      | exception exn ->
+        close ();
+        raise exn
+    in
+    let serve listen =
+      let listening, close = listen () in
       Fun.protect ~finally:close @@ fun () ->
-      Miou_unix.bind_and_listen
-        ~backlog
-        ~reuseaddr:true
-        ~reuseport:true
-        listening
-        addr;
       let orphans = Miou.orphans ()
       and live = ref 0
       and ended = Signal.create () in
@@ -1672,20 +1681,25 @@ module Server = struct
       Signal.wait_until ended (fun () -> !live = 0);
       await_orphans orphans
     in
-    let serve () =
-      match serve () with
+    let serve listen =
+      match serve listen with
       | () -> ()
       | exception (Miou.Cancelled as exn) -> raise exn
       | exception exn ->
         let bt = Printexc.get_raw_backtrace () in
         ignore (Miou.Computation.try_cancel failed (exn, bt) : bool)
     in
+    let ((first, close_first) as first_socket) = listen addr in
+    Fun.protect ~finally:close_first @@ fun () ->
+    let addr = Unix.getsockname (Miou_unix.to_file_descr first) in
+    on_listen addr;
     let loops () =
       let (_ : (unit, exn) result list) =
         Miou.await_all
-          (Miou.async serve
+          (Miou.async (fun () -> serve (fun () -> first_socket))
           :: List.map
-               (fun pin -> Miou.call ~pin serve)
+               (fun pin ->
+                  Miou.call ~pin (fun () -> serve (fun () -> listen addr)))
                (List.filteri (fun i _ -> i < domains - 1) others))
       in
       ()

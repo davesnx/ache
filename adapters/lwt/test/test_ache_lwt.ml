@@ -165,7 +165,8 @@ let ws_flood ws =
    the message takes minutes. *)
 let ws_blocked_size = 0x1000000
 
-(* [ws_blocked]'s message is written. *)
+(* [ws_blocked]'s message is being sent, and then written. *)
+let ws_blocked_sending = ref false
 let ws_blocked_written = ref false
 
 (* On "block", waits for its read to start again, then queues [ws_blocked_size]
@@ -177,6 +178,7 @@ let ws_blocked ws =
       | Some (Text "block") ->
         Lwt.bind (Lwt_unix.sleep 0.05) (fun () ->
           ws_blocked_written := false;
+          ws_blocked_sending := true;
           Lwt.bind
             (Ache_lwt.Websocket.send_text ws (String.make ws_blocked_size 'x'))
             (fun () ->
@@ -1923,6 +1925,50 @@ let test_respond_while_body_read_pending () =
 let test_respond_while_body_read_pending_untimed () =
   respond_while_body_read_pending ~expect_close:false ()
 
+let test_body_timeout_after_streamed_response () =
+  pending_response := None;
+  pending_body_failed := false;
+  with_server ~body_timeout:0.3 (fun connect ->
+    connect () >>= fun socket ->
+    write_all
+      socket
+      ("POST /respond-later HTTP/1.1\r\n\
+        host: localhost\r\n\
+        content-length: 100\r\n\
+        \r\n"
+      ^ String.make 10 'x')
+    >>= fun () ->
+    let rec pending () =
+      match !pending_response with
+      | Some reqd -> Lwt.return reqd
+      | None -> Lwt_unix.sleep 0.001 >>= pending
+    in
+    pending () >>= fun reqd ->
+    let response_body =
+      Request_descriptor.respond_with_streaming
+        reqd
+        (Response.create
+           ~headers:(Headers.of_list [ "content-length", "4" ])
+           `OK)
+    in
+    Body.Writer.write_string response_body "la";
+    Body.Writer.flush response_body ignore;
+    let head = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nla" in
+    read_exactly socket (String.length head) >>= fun first ->
+    Alcotest.(check string) "first part" head first;
+    Body.Writer.write_string response_body "te";
+    Body.Writer.close response_body;
+    read_exactly socket 2 >>= fun rest ->
+    Alcotest.(check string) "rest" "te" rest;
+    let since = Unix.gettimeofday () in
+    read_all socket >>= fun rest ->
+    check_elapsed "closed" ~since ~at_least:0.25;
+    let elapsed = Unix.gettimeofday () -. since in
+    if elapsed > 1.0 then Alcotest.failf "closed after %.3f s" elapsed;
+    Alcotest.(check string) "then closed" "" rest;
+    Lwt_unix.close socket);
+  Alcotest.(check bool) "request body failed" true !pending_body_failed
+
 let test_no_timeout_configured () =
   with_server (fun connect ->
     connect () >>= fun socket ->
@@ -3048,6 +3094,7 @@ let with_blocked_websocket f =
       addr
       socket
   in
+  ws_blocked_sending := false;
   ws_blocked_written := false;
   with_server ~connection_handler (fun connect ->
     connect () >>= fun socket ->
@@ -3055,6 +3102,16 @@ let with_blocked_websocket f =
     read_head socket >>= fun head ->
     Alcotest.(check string) "101" ws_101 head;
     write_all socket (ws_frame 0x1 "block") >>= fun () ->
+    (* The idle deadline is measured from the start of the send, not from the
+       request: a server that runs late would otherwise send after it. *)
+    let rec sending deadline =
+      if !ws_blocked_sending
+      then Lwt.return_unit
+      else if Unix.gettimeofday () > deadline
+      then Alcotest.fail "the session did not start sending within 5 s"
+      else Lwt_unix.sleep 0.01 >>= fun () -> sending deadline
+    in
+    sending (Unix.gettimeofday () +. 5.0) >>= fun () ->
     Lwt_unix.sleep (blocked_idle_timeout +. 0.4) >>= fun () ->
     Alcotest.(check bool)
       "the output is still unwritten past the idle deadline"
@@ -3474,6 +3531,9 @@ let () =
         ; ( "response while a body read waits, no body_timeout: stays open"
           , `Quick
           , test_respond_while_body_read_pending_untimed )
+        ; ( "a streamed response while a body read waits: body_timeout"
+          , `Quick
+          , test_body_timeout_after_streamed_response )
         ; "a timeout must be positive", `Quick, test_timeout_must_be_positive
         ; ( "when the timeout arguments are checked"
           , `Quick

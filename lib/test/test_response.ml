@@ -126,7 +126,14 @@ let test_serialize_rejects_invalid_head () =
          (Printf.sprintf "reason %S" reason)
          ~expect:(Printf.sprintf "ache: invalid reason phrase %S" reason)
          (Response.create ~reason `OK))
-    [ "OK\r\nInjected: 1"; "OK\n"; "OK\r"; "OK\000" ];
+    [ "OK\r\nInjected: 1"
+    ; "OK\n"
+    ; "OK\r"
+    ; "OK\000"
+    ; "OK\x0b"
+    ; "OK\x7f"
+    ; "OK\x01"
+    ];
   check_rejected
     "field name"
     ~expect:{|ache: invalid field name "Bad Name"|}
