@@ -96,7 +96,7 @@ let ws_echo ws =
   let rec loop () =
     match W.receive ws with
     | Some (Text "close-me") ->
-      W.close ws 1001;
+      W.close ws ~code:1001;
       Eio.Stream.add
         ws_reports
         (match W.receive ws, W.client_close ws with
@@ -109,7 +109,7 @@ let ws_echo ws =
       W.send_text ws "pong seen";
       loop ()
     | Some (Text "bye-reason") ->
-      W.close ~reason:"done here" ws 4000;
+      W.close ~reason:"done here" ws ~code:4000;
       Eio.Stream.add ws_reports "closed with a reason"
     | Some (Text message) ->
       W.send_text ws message;
@@ -3049,7 +3049,7 @@ let test_websocket_ping_timeout () =
     (match W.ping ws (String.make 126 'x') with
     | () -> say "126-byte ping sent"
     | exception Invalid_argument _ -> say "126-byte ping: Invalid_argument");
-    (match W.close ws 1005 with
+    (match W.close ws ~code:1005 with
     | () -> say "close 1005 sent"
     | exception Invalid_argument _ -> say "close 1005: Invalid_argument");
     (match Eio.Time.with_timeout clock 0.05 (fun () -> Ok (W.ping ws "")) with
@@ -3070,7 +3070,7 @@ let test_websocket_ping_timeout () =
     (match W.send_text ws "late" with
     | () -> say "sent"
     | exception W.Closed -> say "send after close: Closed");
-    W.close ws 1000;
+    W.close ws ~code:1000;
     say "close after close returns";
     say
       (match W.receive ws with None -> "receive None" | Some _ -> "a message")

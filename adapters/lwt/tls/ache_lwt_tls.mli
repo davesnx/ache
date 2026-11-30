@@ -3,12 +3,14 @@
 
     A server:
     {[
-      Lwt_io.establish_server_with_client_socket
-        listen_address
-        (Ache_lwt_tls.Server.create_connection_handler_with_fd
-           ~tls:server_config
-           ~request_handler
-           ~error_handler)
+      let handler =
+        Ache_lwt_tls.Server.create_connection_handler_with_fd
+          ~tls:server_config
+          ~request_handler
+          ~error_handler
+      in
+      Lwt_io.establish_server_with_client_socket listen_address (fun addr fd ->
+        handler fd addr)
     ]}
 
     A client, on a connected [fd]:
@@ -100,11 +102,11 @@ module Server : sig
     -> tls:Tls.Config.server
     -> request_handler:(Unix.sockaddr -> Ache.Request_descriptor.t -> unit)
     -> error_handler:(Unix.sockaddr -> Ache.Server_connection.error_handler)
-    -> Unix.sockaddr
     -> Lwt_unix.file_descr
+    -> Unix.sockaddr
     -> unit Lwt.t
   (** [create_connection_handler_with_fd ~tls ~request_handler ~error_handler]
-      can be passed to [Lwt_io.establish_server_with_client_socket]. It does the
+      takes the accepted file descriptor, then the client address. It does the
       TLS handshake on the accepted file descriptor and then serves HTTP/1.1 as
       {!Ache_lwt.Server.create_connection_handler} does, with the same
       timeouts and defaults, [date], [stop] and [grace]. The write timeout

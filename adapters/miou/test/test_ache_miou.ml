@@ -109,7 +109,7 @@ let ws_echo ws =
   let rec loop () =
     match Ws.receive ws with
     | Some (Text "close-me") ->
-      Ws.close ws 1001;
+      Ws.close ws ~code:1001;
       end_ws
         (Ok
            (match Ws.receive ws, Ws.client_close ws with
@@ -122,7 +122,7 @@ let ws_echo ws =
       Ws.send_text ws "pong seen";
       loop ()
     | Some (Text "bye-reason") ->
-      Ws.close ~reason:"done here" ws 4000;
+      Ws.close ~reason:"done here" ws ~code:4000;
       end_ws (Ok "closed with a reason")
     | Some (Text message) ->
       Ws.send_text ws message;
@@ -1462,7 +1462,7 @@ let test_websocket_ping_timeout () =
       "send_text after close raises Closed"
       true
       (raises_closed (fun () -> Ws.send_text ws "late"));
-    Ws.close ws 1000;
+    Ws.close ws ~code:1000;
     Alcotest.(check (option string)) "receive is None" None (receive_text ws);
     Alcotest.(check (pair int string))
       "close echoed"

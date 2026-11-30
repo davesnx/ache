@@ -831,7 +831,7 @@ module Websocket = struct
 
   let client_close t = t.client_close
 
-  let close ?reason t code =
+  let close ?reason t ~code =
     Ache.Websocket.close ?reason t.connection ~code;
     Eio.Condition.loop_no_mutex t.changed (fun () ->
       if t.ended then Some () else None)
