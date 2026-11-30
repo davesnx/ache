@@ -146,18 +146,23 @@ module Body : sig
     val write_string : t -> ?off:int -> ?len:int -> string -> unit
     (** [write_string w ?off ?len str] copies [str] into an internal buffer. If
         possible, this write will be combined with previous and/or subsequent
-        writes before transmission. *)
+        writes before transmission.
+        While [w] is open, raises [Invalid_argument] when [off] and [len] do not
+        name a range inside [str]. *)
 
     val write_bigstring : t -> ?off:int -> ?len:int -> Bigstring.t -> unit
     (** [write_bigstring w ?off ?len bs] copies [bs] into an internal buffer. If
         possible, this write will be combined with previous and/or subsequent
-        writes before transmission. *)
+        writes before transmission.
+        While [w] is open, raises [Invalid_argument] when [off] and [len] do not
+        name a range inside [bs]. *)
 
     val schedule_bigstring : t -> ?off:int -> ?len:int -> Bigstring.t -> unit
     (** [schedule_bigstring w ?off ?len bs] schedules [bs] to be transmitted at
         the next opportunity without performing a copy. [bs] should not be
         modified until a subsequent call to {!flush} has successfully completed.
-    *)
+        While [w] is open, raises [Invalid_argument] when [off] and [len] do not
+        name a range inside [bs]. *)
 
     val flush : t -> ([ `Written | `Closed ] -> unit) -> unit
     (** [flush t f] makes all bytes in [t] available for writing to the awaiting
