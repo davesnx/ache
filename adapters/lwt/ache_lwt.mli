@@ -87,7 +87,8 @@ module type Client = Ache_lwt_intf.Client
 
     The servers of [ache-lwt] and [ache-lwt-tls] use [Timeout] for
     [idle_timeout], [head_timeout], [close_timeout] and the TLS handshake.
-    Use it only from the thread that runs Lwt. *)
+    Use it only from the thread that runs Lwt. Deadlines are [int]
+    microseconds, so [ache-lwt] needs a 64-bit platform. *)
 module Timeout : sig
   type t
 
