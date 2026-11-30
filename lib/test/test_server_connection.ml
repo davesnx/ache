@@ -5265,11 +5265,7 @@ let test_lingers () =
   | _ -> Alcotest.fail "expected an idle timeout");
   check "idle timeout after a request" false t
 
-(* A connection gives its write buffer back once its writer is closed, and only
-   once. A handler that responds after that writes nothing into the buffer,
-   which the next connection took. Sizes no other test uses, so that the pool of
-   the domain holds only these buffers. *)
-let bigarrays_after_first t request =
+let custom_blocks_after_first t request =
   let rec drain () =
     match current_write_operation t with
     | `Write iovecs ->
@@ -5285,9 +5281,9 @@ let bigarrays_after_first t request =
     drain ()
   in
   exchange ();
-  let bigarrays = ref 0 in
+  let custom_blocks = ref 0 in
   let count (info : Gc.Memprof.allocation) =
-    if info.source = Custom then incr bigarrays;
+    if info.source = Custom then incr custom_blocks;
     None
   in
   let (_ : Gc.Memprof.t) =
@@ -5299,7 +5295,7 @@ let bigarrays_after_first t request =
     for _ = 1 to 3 do
       exchange ()
     done);
-  !bigarrays
+  !custom_blocks
 
 let test_request_body_buffer_kept () =
   let t =
@@ -5320,9 +5316,9 @@ let test_request_body_buffer_kept () =
     ^ String.make 1024 'x'
   in
   Alcotest.(check int)
-    "bigarrays allocated by later request bodies"
+    "custom blocks allocated by later request bodies"
     0
-    (bigarrays_after_first t request)
+    (custom_blocks_after_first t request)
 
 let test_grown_response_body_buffer_kept () =
   let body = String.make 0x4000 'x' in
@@ -5336,10 +5332,14 @@ let test_grown_response_body_buffer_kept () =
   in
   let request = "GET / HTTP/1.1\r\nHost: a\r\n\r\n" in
   Alcotest.(check int)
-    "bigarrays allocated by later responses"
+    "custom blocks allocated by later responses"
     0
-    (bigarrays_after_first t request)
+    (custom_blocks_after_first t request)
 
+(* A connection gives its write buffer back once its writer is closed, and only
+   once. A handler that responds after that writes nothing into the buffer,
+   which the next connection took. Sizes no other test uses, so that the pool of
+   the domain holds only these buffers. *)
 let test_release_write_buffer () =
   let size = 0x300 in
   let config = { Config.default with response_buffer_size = size } in

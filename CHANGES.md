@@ -268,10 +268,13 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   whatever its size.
 - A server connection keeps its response body buffer and its request body
   buffer from one request to the next, up to 64 KiB each, as it keeps its
-  write buffer. Each streamed response started again from
+  write buffer; a client connection keeps its response body buffer the same
+  way. Each streamed response started again from
   `Config.response_body_buffer_size` and grew, and each request body
   allocated a new buffer; on a 64 KiB echo this cost 33-51 % of the
-  server's instructions.
+  server's instructions. Bytes that an application keeps from `on_read`
+  after it returns, against its contract, can now be overwritten by the next
+  body on the same connection, even within one `read`.
 - The TLS runtimes join the buffers of a write into TLS records of up to
   16 KiB. ocaml-tls made one record for each buffer, so a chunked response
   of many small writes sent a record, with its overhead, for each one.

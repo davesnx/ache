@@ -232,7 +232,8 @@ Amended 2026-11-30: the server connection also keeps the response body
 buffer and the request body buffer. A streamed response starts with the
 buffer that the previous response body ended with, and a request body
 starts with the buffer of the previous request body once that body has
-delivered its end with no bytes left (decision 0025), up to 64 KiB. Before,
+delivered its end with no bytes left (decision 0025), up to 64 KiB. A client
+connection hands on its response body buffers by the same rule. Before,
 each streamed response started again from `response_body_buffer_size` and
 grew (4 KiB to 64 KiB is four new bigarrays), and each request body
 allocated its first buffer. These bigarrays lived as long as the request,
