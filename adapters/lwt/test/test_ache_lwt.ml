@@ -106,7 +106,7 @@ let ws_echo ws =
   let rec loop () =
     Lwt.bind (Ache_lwt.Websocket.receive ws) (function
       | Some (Text "close-me") ->
-        Lwt.bind (Ache_lwt.Websocket.close ws 1001) (fun () ->
+        Lwt.bind (Ache_lwt.Websocket.close ws ~code:1001) (fun () ->
           Lwt.map
             (fun next ->
                end_ws
@@ -122,7 +122,7 @@ let ws_echo ws =
           Lwt.bind (Ache_lwt.Websocket.send_text ws "pong seen") loop)
       | Some (Text "bye-reason") ->
         Lwt.bind
-          (Ache_lwt.Websocket.close ~reason:"done here" ws 4000)
+          (Ache_lwt.Websocket.close ~reason:"done here" ws ~code:4000)
           (fun () ->
              end_ws (Ok "closed with a reason");
              Lwt.return_unit)
@@ -410,7 +410,7 @@ let with_server
       ?stop
       ?grace
       ?(connection_handler =
-        fun ~request_handler ~error_handler addr socket ->
+        fun ~request_handler ~error_handler socket addr ->
           Ache_lwt.Server.create_connection_handler
             ?config
             ~date
@@ -423,8 +423,8 @@ let with_server
             ?grace
             ~request_handler
             ~error_handler
-            addr
-            socket)
+            socket
+            addr)
       f
   =
   server_errors := [];
@@ -442,7 +442,7 @@ let with_server
       Lwt_unix.accept listening >>= fun (socket, client_addr) ->
       server_sockets := socket :: !server_sockets;
       connections :=
-        connection_handler ~request_handler ~error_handler client_addr socket
+        connection_handler ~request_handler ~error_handler socket client_addr
         :: !connections;
       accept ()
     in
@@ -1989,8 +1989,8 @@ let test_timeout_must_be_positive () =
        ~idle_timeout:(Some 0.)
        ~request_handler
        ~error_handler
-       (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
        socket
+       (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
    with
   | (_ : unit Lwt.t) -> Alcotest.fail "expected Invalid_argument"
   | exception Invalid_argument _ -> ());
@@ -2016,8 +2016,8 @@ let test_timeout_check_timing () =
   Alcotest.(check bool)
     "bound, every option given: raises on a socket"
     true
-    (raises (fun () -> bound addr socket));
-  let take (h : Unix.sockaddr -> Lwt_unix.file_descr -> unit Lwt.t) = h in
+    (raises (fun () -> bound socket addr));
+  let take (h : Lwt_unix.file_descr -> Unix.sockaddr -> unit Lwt.t) = h in
   let inline =
     take
       (Ache_lwt.Server.create_connection_handler
@@ -2029,7 +2029,7 @@ let test_timeout_check_timing () =
   Alcotest.(check bool)
     "inline: raises on a socket"
     true
-    (raises (fun () -> inline addr socket));
+    (raises (fun () -> inline socket addr));
   Lwt_main.run (Lwt_unix.close socket)
 
 let contains s sub =
@@ -2172,8 +2172,8 @@ let check_connection_timers_bounded ?stop ~connections exchange =
                ?stop
                ~request_handler
                ~error_handler
-               client_addr
                socket
+               client_addr
              >|= fun () -> decr open_connections);
            accept ()
          in
@@ -2784,6 +2784,125 @@ let test_drain_websocket () =
     ended >>= fun (_ : (string, exn) result) -> Lwt_unix.close socket);
   check_server_sockets_closed ()
 
+let free_port () =
+  let socket = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Fun.protect
+    ~finally:(fun () -> Unix.close socket)
+    (fun () ->
+       Unix.bind socket Unix.(ADDR_INET (inet_addr_loopback, 0));
+       match Unix.getsockname socket with
+       | ADDR_INET (_, port) -> port
+       | ADDR_UNIX _ -> assert false)
+
+let connect_to addr =
+  let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Lwt_unix.connect socket addr >|= fun () -> socket
+
+let test_server_run_stop () =
+  slow_reqd := None;
+  requests_seen := 0;
+  let on_error_called = ref [] in
+  let stop, stop_now = Lwt.wait () in
+  let addr = Unix.ADDR_INET (Unix.inet_addr_loopback, free_port ()) in
+  run (fun () ->
+    let server =
+      Ache_lwt.Server.run
+        ~date:false
+        ~idle_timeout:None
+        ~stop
+        ~grace:2.0
+        ~on_error:(fun exn -> on_error_called := exn :: !on_error_called)
+        ~request_handler
+        ~error_handler
+        addr
+    in
+    connect_to addr >>= fun idle ->
+    write_all idle get_hello >>= fun () ->
+    read_exactly idle (String.length hello_response) >>= fun first ->
+    Alcotest.(check string) "idle: response" hello_response first;
+    connect_to addr >>= fun busy ->
+    write_all busy slow_request >>= until_slow >>= fun reqd ->
+    let since = Unix.gettimeofday () in
+    Lwt.wakeup_later stop_now ();
+    read_all idle >>= fun rest ->
+    Alcotest.(check string) "idle: end of input" "" rest;
+    check_within "idle connection closed" ~since ~min:0. ~max:0.3;
+    Alcotest.(check bool)
+      "run waits for the busy connection"
+      true
+      (Lwt.is_sleeping server);
+    respond_done reqd;
+    read_all busy >>= fun output ->
+    Alcotest.(check bool)
+      "busy: response with connection: close"
+      true
+      (contains output "\r\nconnection: close\r\n"
+      && String.ends_with ~suffix:"\r\n\r\ndone" output);
+    Lwt_unix.close idle >>= fun () ->
+    Lwt_unix.close busy >>= fun () ->
+    server >>= fun () ->
+    check_within "run resolved" ~since ~min:0. ~max:1.0;
+    Lwt.catch
+      (fun () ->
+         connect_to addr >>= fun socket ->
+         Lwt_unix.close socket >>= fun () ->
+         Alcotest.fail "a connection was accepted after stop")
+      (function
+        | Unix.Unix_error (Unix.ECONNREFUSED, _, _) -> Lwt.return_unit
+        | exn -> Lwt.fail exn));
+  Alcotest.(check int) "on_error not called" 0 (List.length !on_error_called);
+  Alcotest.(check int) "requests served" 2 !requests_seen
+
+let test_server_run_stop_while_connecting () =
+  let stop, stop_now = Lwt.wait () in
+  let addr = Unix.ADDR_INET (Unix.inet_addr_loopback, free_port ()) in
+  let finished = Atomic.make false in
+  let connector () =
+    Domain.spawn (fun () ->
+      while not (Atomic.get finished) do
+        let socket = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+        (try Unix.connect socket addr with Unix.Unix_error _ -> ());
+        Unix.close socket
+      done)
+  in
+  let returned =
+    run (fun () ->
+      let server =
+        Ache_lwt.Server.run
+          ~date:false
+          ~stop
+          ~grace:2.0
+          ~on_error:ignore
+          ~request_handler
+          ~error_handler
+          addr
+      in
+      let connectors = List.init 4 (fun _ -> connector ()) in
+      Lwt_unix.sleep 0.2 >>= fun () ->
+      Lwt.wakeup stop_now ();
+      Lwt.pick
+        [ (server >|= fun () -> true)
+        ; (Lwt_unix.sleep 3.0 >|= fun () -> false)
+        ]
+      >|= fun returned ->
+      Atomic.set finished true;
+      List.iter Domain.join connectors;
+      returned)
+  in
+  Alcotest.(check bool) "run returned" true returned
+
+let test_server_run_timeout_must_be_positive () =
+  match
+    Ache_lwt.Server.run
+      ~grace:0.
+      ~on_error:ignore
+      ~request_handler
+      ~error_handler
+      (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+  with
+  | (_ : unit Lwt.t) -> Alcotest.fail "expected Invalid_argument"
+  | exception Invalid_argument _ -> ()
+
 let test_grace_must_be_positive () =
   let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
   (match
@@ -2791,8 +2910,8 @@ let test_grace_must_be_positive () =
        ~grace:0.
        ~request_handler
        ~error_handler
-       (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
        socket
+       (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
    with
   | (_ : unit Lwt.t) -> Alcotest.fail "expected Invalid_argument"
   | exception Invalid_argument _ -> ());
@@ -3576,6 +3695,13 @@ let () =
           , test_handler_after_stop )
         ; "WebSocket gets close 1001", `Quick, test_drain_websocket
         ; "grace must be positive", `Quick, test_grace_must_be_positive
+        ; "Server.run stops and drains", `Quick, test_server_run_stop
+        ; ( "Server.run stops while clients connect"
+          , `Quick
+          , test_server_run_stop_while_connecting )
+        ; ( "Server.run: grace must be positive"
+          , `Quick
+          , test_server_run_timeout_must_be_positive )
         ; ( "a pending stop does not grow with connections or requests"
           , `Quick
           , test_pending_stop_bounded )

@@ -7,9 +7,8 @@ let request_handler (_ : Unix.sockaddr) = Ache_examples.Server.echo_post
 let main port =
   let listen_address = Unix.(ADDR_INET (inet_addr_loopback, port)) in
   Lwt.async (fun () ->
-    Lwt_io.establish_server_with_client_socket
-      listen_address
-      (Server.create_connection_handler ~request_handler ~error_handler)
+    Lwt_io.establish_server_with_client_socket listen_address (fun addr fd ->
+      Server.create_connection_handler ~request_handler ~error_handler fd addr)
     >|= fun _server ->
     Printf.printf "Listening on port %i and echoing POST requests.\n" port;
     Printf.printf "To send a POST request, try one of the following\n\n";

@@ -5,6 +5,12 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 
 ### Breaking
 
+- `ache-lwt` and `ache-lwt-tls`: the connection handler takes the socket,
+  then the client address, as on Eio and Miou. Pass it to
+  `Lwt_io.establish_server_with_client_socket` as
+  `(fun addr fd -> handler fd addr)`.
+- `Websocket.close` on `ache-eio`, `ache-lwt` and `ache-miou` takes the code
+  as `~code`, as `Ache.Websocket.close` does.
 - `Ache_lwt.IO` needs `shutdown_send`. The Lwt server now lingers before it
   closes, as ache-eio does: it shuts down its send side, reads and drops
   input until the client's end of input or `idle_timeout` (2 s without it),
@@ -124,6 +130,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `?tcp_nodelay:true` sets `TCP_NODELAY` on each accepted socket.
   `?on_listen` gets the bound address; with port 0, every domain listens
   on the port that the system picked.
+- `Ache_lwt.Server.run`: one accept loop on a `Unix.sockaddr`, with `stop`
+  and `grace`; the promise resolves when every connection has ended.
 - `Ache_lwt.Timeout`: timeouts that share one Lwt timer for each length, so
   that cancelled timers do not pile up with the `select` and `poll` engines.
 - `Ache.Websocket`: a WebSocket server (RFC 6455) for text and binary

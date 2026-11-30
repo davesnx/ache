@@ -1889,7 +1889,7 @@ module Websocket = struct
 
   let client_close t = t.client_close
 
-  let close ?reason t code =
+  let close ?reason t ~code =
     Ache.Websocket.close ?reason t.connection ~code;
     await_or_raise t.closed
 end

@@ -13,9 +13,12 @@ let () =
        Lwt_io.establish_server_with_client_socket
          ~server_fd
          Unix.(ADDR_INET (inet_addr_loopback, port))
-         (Ache_lwt.Server.create_connection_handler
-            ~request_handler:(fun _ -> Echo.request_handler)
-            ~error_handler:(fun _ -> Echo.error_handler))
+         (fun addr fd ->
+            Ache_lwt.Server.create_connection_handler
+              ~request_handler:(fun _ -> Echo.request_handler)
+              ~error_handler:(fun _ -> Echo.error_handler)
+              fd
+              addr)
      in
      (match Lwt_unix.getsockname server_fd with
      | ADDR_INET (_, port) -> Echo.print_listening "ache-lwt" port

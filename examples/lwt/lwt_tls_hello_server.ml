@@ -33,12 +33,13 @@ let () =
        | Error (`Msg message) -> failwith message
      in
      let* _server =
-       Lwt_io.establish_server_with_client_socket
-         listen_address
-         (Ache_lwt_tls.Server.create_connection_handler_with_fd
-            ~tls
-            ~request_handler
-            ~error_handler)
+       Lwt_io.establish_server_with_client_socket listen_address (fun addr fd ->
+         Ache_lwt_tls.Server.create_connection_handler_with_fd
+           ~tls
+           ~request_handler
+           ~error_handler
+           fd
+           addr)
      in
      Printf.printf "Listening on https://127.0.0.1:%d\n%!" port;
      fst (Lwt.wait ()))
