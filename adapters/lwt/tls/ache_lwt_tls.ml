@@ -310,8 +310,8 @@ module Server = struct
         ~tls
         ~request_handler
         ~error_handler
-        client_addr
         fd
+        client_addr
     =
     List.iter
       (Option.iter (fun seconds ->
@@ -379,8 +379,8 @@ module Server = struct
              ?grace
              ~request_handler
              ~error_handler
-             client_addr
-             socket)
+             socket
+             client_addr)
         (fun (_ : exn) -> close_fd fd)
 end
 

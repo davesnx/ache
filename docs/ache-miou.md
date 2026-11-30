@@ -267,7 +267,7 @@ open Ache
 let rec echo ws =
   match Ache_miou.Websocket.receive ws with
   | None -> ()
-  | Some (Text "bye") -> Ache_miou.Websocket.close ~reason:"bye" ws 1000
+  | Some (Text "bye") -> Ache_miou.Websocket.close ~reason:"bye" ws ~code:1000
   | Some (Text message) ->
     Ache_miou.Websocket.send_text ws message;
     echo ws

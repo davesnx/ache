@@ -409,8 +409,8 @@ module Websocket : sig
       an end of input, a reset, a protocol error, or the server's own close
       that the client did not answer. *)
 
-  val close : ?reason:string -> t -> int -> unit
-  (** [close ?reason t code] sends a close frame with [code] and [reason] (see
+  val close : ?reason:string -> t -> code:int -> unit
+  (** [close ?reason t ~code] sends a close frame with [code] and [reason] (see
       {!Ache.Websocket.close}) and returns when the connection has ended: the
       client answered with its close frame (then in {!client_close}), closed
       the connection, or the connection failed. Messages that arrive

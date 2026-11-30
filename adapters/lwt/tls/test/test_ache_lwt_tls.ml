@@ -99,7 +99,7 @@ let with_listener handler f =
   let accepted = ref [] in
   let rec accept () =
     Lwt_unix.accept listening >>= fun (fd, client_addr) ->
-    accepted := (fd, handler client_addr fd) :: !accepted;
+    accepted := (fd, handler fd client_addr) :: !accepted;
     accept ()
   in
   let acceptor = accept () in
@@ -435,7 +435,7 @@ let test_client_sends_close_notify () =
   run (fun () ->
     let server_saw = ref None in
     with_listener
-      (fun _ fd ->
+      (fun fd _ ->
          raw_server fd >>= fun raw ->
          raw_read_head raw >>= fun (_ : string) ->
          raw_write raw "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
@@ -479,7 +479,7 @@ let response_then_close
     run (fun () ->
       let result = ref (Error "no response") in
       with_listener
-        (fun _ fd ->
+        (fun fd _ ->
            raw_server fd >>= fun raw ->
            raw_read_head raw >>= fun (_ : string) ->
            raw_write raw response >>= fun () ->
@@ -537,7 +537,7 @@ let test_no_response_without_close_notify () =
   let errors = ref [] in
   run (fun () ->
     with_listener
-      (fun _ fd ->
+      (fun fd _ ->
          raw_server fd >>= fun raw ->
          raw_read_head raw >>= fun (_ : string) -> Lwt_unix.close raw.fd)
       (fun connect ->
@@ -572,7 +572,7 @@ let test_timeout_check_timing () =
       ~request_handler
       ~error_handler
   in
-  (match bound addr fd with
+  (match bound fd addr with
   | (_ : unit Lwt.t) -> Alcotest.fail "expected Invalid_argument"
   | exception Invalid_argument _ -> ());
   Lwt_main.run (Lwt_unix.close fd)
@@ -768,8 +768,8 @@ let check_handshake_timers_bounded ~connections exchange =
              ~tls:server_config
              ~request_handler
              ~error_handler
-             client_addr
              fd
+             client_addr
            >|= fun () -> decr open_connections);
          accept ()
        in

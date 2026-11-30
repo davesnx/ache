@@ -730,7 +730,7 @@ module Websocket = struct
 
   let client_close t = !(t.client_close)
 
-  let close ?reason t code =
+  let close ?reason t ~code =
     Ache.Websocket.close ?reason t.connection ~code;
     t.closed
 end
@@ -1238,8 +1238,8 @@ struct
           ?grace
           ~request_handler
           ~error_handler
-          client_addr
           socket
+          client_addr
       =
       check_timeout "idle_timeout" idle_timeout;
       check_timeout "head_timeout" head_timeout;
@@ -1533,7 +1533,7 @@ module Make (Io : IO) =
       let input_waiting _ = false
     end)
 
-include
+module Unix_runtime =
   Make_with_idle_check
     (Io)
     (struct
@@ -1545,3 +1545,135 @@ include
           | Lwt.Return true | Lwt.Fail _ | Lwt.Sleep -> false)
         && Idle_input.waiting (Lwt_unix.unix_file_descr socket)
     end)
+
+module Client = Unix_runtime.Client
+
+module Server = struct
+  include Unix_runtime.Server
+
+  let accept_pause = 0.1
+
+  let run
+        ?config
+        ?idle_timeout
+        ?head_timeout
+        ?body_timeout
+        ?write_timeout
+        ?close_timeout
+        ?date
+        ?(backlog = 128)
+        ?stop
+        ?grace
+        ~on_error
+        ~request_handler
+        ~error_handler
+        addr
+    =
+    let positive name = function
+      | Some seconds when not (seconds > 0.) ->
+        invalid_arg
+          (Printf.sprintf "Ache_lwt.Server.run: %s must be positive" name)
+      | _ -> ()
+    in
+    List.iter
+      (fun (name, timeout) -> Option.iter (positive name) timeout)
+      [ "idle_timeout", idle_timeout
+      ; "head_timeout", head_timeout
+      ; "body_timeout", body_timeout
+      ; "write_timeout", write_timeout
+      ; "close_timeout", close_timeout
+      ];
+    positive "grace" grace;
+    let handler =
+      create_connection_handler
+        ?config
+        ?idle_timeout
+        ?head_timeout
+        ?body_timeout
+        ?write_timeout
+        ?close_timeout
+        ?date
+        ?stop
+        ?grace
+        ~request_handler
+        ~error_handler
+    in
+    let stopped =
+      match stop with
+      | None -> fst (Lwt.wait ())
+      | Some stop -> Lwt.catch (fun () -> stop) (fun _ -> Lwt.return_unit)
+    in
+    let failed, fail = Lwt.wait () in
+    let live = ref 0
+    and ended = Lwt_condition.create () in
+    let serve client client_addr =
+      incr live;
+      Lwt.async (fun () ->
+        Lwt.finalize
+          (fun () ->
+             Lwt.catch
+               (fun () -> handler client client_addr)
+               (fun exn ->
+                  (try on_error exn with
+                  | exn ->
+                    if Lwt.is_sleeping failed then Lwt.wakeup_exn fail exn);
+                  Io.close client))
+          (fun () ->
+             decr live;
+             Lwt_condition.broadcast ended ();
+             Lwt.return_unit))
+    in
+    let listening =
+      Lwt_unix.socket (Unix.domain_of_sockaddr addr) SOCK_STREAM 0
+    in
+    let rec accept () =
+      let next = Lwt_unix.accept listening in
+      Lwt.choose
+        [ Lwt.catch (fun () -> Lwt.map ignore next) (fun _ -> Lwt.return_unit)
+        ; stopped
+        ; failed
+        ]
+      >>= fun () ->
+      if not (Lwt.is_sleeping stopped)
+      then (
+        Lwt.cancel next;
+        match Lwt.state next with
+        | Lwt.Return (client, _) -> Io.close client
+        | Lwt.Sleep | Lwt.Fail _ -> Lwt.return_unit)
+      else
+        match Lwt.state next with
+        | Lwt.Return (client, client_addr) ->
+          serve client client_addr;
+          accept ()
+        | Lwt.Sleep ->
+          Lwt.cancel next;
+          Lwt.return_unit
+        | Lwt.Fail
+            (Unix.Unix_error ((EMFILE | ENFILE | ENOBUFS | ENOMEM), _, _) as exn)
+          ->
+          on_error exn;
+          Lwt_unix.sleep accept_pause >>= accept
+        | Lwt.Fail
+            (Unix.Unix_error
+               ( ( ECONNABORTED | EPERM | ENETDOWN | ENETUNREACH | EHOSTDOWN
+                 | EHOSTUNREACH | ENOPROTOOPT )
+               , _
+               , _ ) as exn) ->
+          on_error exn;
+          accept ()
+        | Lwt.Fail exn -> Lwt.fail exn
+    in
+    let rec all_ended () =
+      if !live = 0
+      then Lwt.return_unit
+      else Lwt_condition.wait ended >>= all_ended
+    in
+    Lwt.finalize
+      (fun () ->
+         Lwt_unix.setsockopt listening SO_REUSEADDR true;
+         Lwt_unix.bind listening addr >>= fun () ->
+         Lwt_unix.listen listening backlog;
+         accept ())
+      (fun () -> Lwt_unix.close listening)
+    >>= fun () -> Lwt.choose [ all_ended (); failed ]
+end
