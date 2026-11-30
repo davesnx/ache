@@ -105,7 +105,9 @@ let write_request t =
     Writer.write_request t.writer t.request;
     t.state <- Awaiting_response)
 
-let persistent_connection t = t.persistent
+let persistent_connection t =
+  t.persistent && not (Body.Writer.is_incomplete t.request_body)
+
 let close_request_body t = Body.Writer.close t.request_body
 
 let fail_response_body t =
