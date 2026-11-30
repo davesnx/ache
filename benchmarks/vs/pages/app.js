@@ -1,11 +1,3 @@
-// Charts of the benchmark history (bench/data.js, written by
-// github-action-benchmark from benchmarks/vs/history.sh).
-//
-// A page sets window.BENCH_ADAPTER before loading this script: null draws one
-// chart per case and metric with a line for each adapter; "eio", "miou" or
-// "lwt" draws that adapter alone. A commit on the x axis, or a point, opens
-// the commit on GitHub.
-
 (function () {
   const ADAPTERS = ['eio', 'miou', 'lwt'];
   const COLORS = { eio: '#3273dc', miou: '#e5533d', lwt: '#2f9e44' };
@@ -15,7 +7,6 @@
   const data = window.BENCHMARK_DATA;
   const suite = Object.values(data.entries)[0] || [];
 
-  // "eio /fixed/5 keep-alive - instructions" -> eio, /fixed/5 keep-alive, instructions
   function parse(name) {
     const dash = name.lastIndexOf(' - ');
     const space = name.indexOf(' ');
@@ -56,15 +47,10 @@
     return (message || '').split('\n')[0];
   }
 
-  // A click in the plot opens the commit of the nearest point. Chart.js calls
-  // onClick only inside the plot, so the commit labels under the x axis have
-  // their own listener (axisClick).
   function onClick(event, elements) {
     if (elements.length > 0) openCommit(elements[0].index);
   }
 
-  // The commit whose label under the x axis is under the pointer, hit-tested
-  // against the labels as drawn (rotated or not); -1 if none.
   function axisIndex(chart, event) {
     const x = chart.scales.x;
     const { offsetX, offsetY } = event;
@@ -95,6 +81,7 @@
     return -1;
   }
 
+  // Chart.js calls onClick only inside the plot area.
   function axisClick(chart) {
     chart.canvas.addEventListener('click', (event) => {
       const index = axisIndex(chart, event);

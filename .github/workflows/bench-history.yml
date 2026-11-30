@@ -231,9 +231,9 @@ jobs:
           ref: gh-pages
           fetch-depth: 0
 
-      # The chart pages (benchmarks/vs/pages) of this commit.
       - uses: actions/checkout@v4
         with:
+          ref: main
           path: src
           sparse-checkout: benchmarks/vs/pages
 
