@@ -196,6 +196,7 @@ let pending_response : Request_descriptor.t option ref = ref None
 let pending_body_failed = ref false
 let slow_reqd : Request_descriptor.t option ref = ref None
 let body_cut = ref false
+let big_close_size = 8 * 1024 * 1024
 
 let request_handler (_ : Unix.sockaddr) reqd =
   incr requests_seen;
@@ -210,6 +211,18 @@ let request_handler (_ : Unix.sockaddr) reqd =
          ~headers:(Headers.of_list [ "content-length", "11" ])
          `OK)
       "hello world"
+  | `GET, "/big-close" ->
+    Body.Reader.close body;
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create
+         ~headers:
+           (Headers.of_list
+              [ "content-length", string_of_int big_close_size
+              ; "connection", "close"
+              ])
+         `OK)
+      (String.make big_close_size 'x')
   | `POST, "/echo" ->
     let headers =
       Headers.of_list
@@ -1237,6 +1250,76 @@ let test_websocket_close_timeout_callback_api () =
       (Ok "on_close None")
       result;
     Lwt_unix.close socket);
+  check_server_sockets_closed ()
+
+(* After a completed close handshake the server ends the TCP connection first
+   (RFC 6455 7.1.1, decision 0019): the client, which keeps its socket open
+   without sending FIN, sees the end of input within 100 ms. [~server_first]:
+   the server sends the first close frame; otherwise the client does. *)
+let test_websocket_close_handshake_fin ~server_first () =
+  let ended = wait_ws_end () in
+  let served = ref [] in
+  let connection_handler ~request_handler ~error_handler addr socket =
+    let p =
+      Ache_lwt.Server.create_connection_handler
+        ~idle_timeout:(Some 30.)
+        ~close_timeout:(Some 30.)
+        ~request_handler
+        ~error_handler
+        addr
+        socket
+    in
+    served := p :: !served;
+    p
+  in
+  with_server ~connection_handler (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket (ws_handshake "/ws-echo") >>= fun () ->
+    read_head socket >>= fun head ->
+    Alcotest.(check string) "101" ws_101 head;
+    (if server_first
+     then (
+       write_all socket (ws_frame 0x1 "close-me") >>= fun () ->
+       read_ws_frame socket >>= fun close ->
+       Alcotest.(check (pair int string)) "close 1001" (0x88, "\x03\xe9") close;
+       let from = Unix.gettimeofday () in
+       write_all socket (ws_frame 0x8 "\x03\xe8") >|= fun () -> from)
+     else
+       let from = Unix.gettimeofday () in
+       write_all socket (ws_frame 0x8 "\x03\xe8bye") >>= fun () ->
+       read_ws_frame socket >|= fun close ->
+       Alcotest.(check (pair int string))
+         "close echoed"
+         (0x88, "\x03\xe8")
+         close;
+       from)
+    >>= fun from ->
+    read_all socket >>= fun rest ->
+    Alcotest.(check string) "end of input" "" rest;
+    let elapsed = Unix.gettimeofday () -. from in
+    Alcotest.(check bool)
+      (Printf.sprintf "end of input within 100 ms (%.3f s)" elapsed)
+      true
+      (elapsed < 0.1);
+    (* Nothing may follow the client's close frame: the server does not linger
+       (decision 0024), and the connection ends without the client's FIN. *)
+    Lwt.pick
+      [ (Lwt.join !served >|= fun () -> true)
+      ; (Lwt_unix.sleep 0.5 >|= fun () -> false)
+      ]
+    >>= fun resolved ->
+    if not resolved
+    then Alcotest.fail "the connection lingers after the close handshake";
+    Lwt_unix.close socket >>= fun () ->
+    Lwt.join !served >>= fun () ->
+    ended >|= fun result ->
+    Alcotest.(check (result string reject))
+      "session"
+      (Ok
+         (if server_first
+          then "closed, client close 1000 \"\""
+          else "receive None, client close 1000 \"bye\""))
+      result);
   check_server_sockets_closed ()
 
 let test_websocket_ping () =
@@ -2768,6 +2851,82 @@ let test_linger_ends_at_idle_timeout () =
     check_server_sockets_closed ();
     Lwt_unix.close socket)
 
+(* The server closes a connection the client kept open, while a request the
+   client pipelined is unread: the server lingers, so the client gets the whole
+   response and the end of input, not a reset (decision 0023). The small receive
+   buffer keeps the response in flight when the server closes. *)
+let test_server_close_lingers () =
+  with_server (fun connect ->
+    (* The receive buffer is set before connecting: set after, it stalls the
+       transfer. *)
+    connect () >>= fun probe ->
+    let addr = Lwt_unix.getpeername probe in
+    Lwt_unix.close probe >>= fun () ->
+    let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
+    Lwt_unix.setsockopt_int socket SO_RCVBUF 4096;
+    Lwt_unix.connect socket addr >>= fun () ->
+    write_all socket "GET /big-close HTTP/1.1\r\nhost: localhost\r\n\r\n"
+    >>= fun () ->
+    Lwt_unix.sleep 0.2 >>= fun () ->
+    write_all socket "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n"
+    >>= fun () ->
+    Lwt_unix.sleep 0.1 >>= fun () ->
+    let buf = Bytes.create 65536 in
+    let rec loop n =
+      Lwt.catch
+        (fun () ->
+           Lwt_unix.read socket buf 0 65536 >>= function
+           | 0 -> Lwt.return (n, "end of input")
+           | k -> loop (n + k))
+        (function
+          | Unix.Unix_error (e, _, _) -> Lwt.return (n, Unix.error_message e)
+          | exn -> Lwt.reraise exn)
+    in
+    loop 0 >>= fun (received, ending) ->
+    Alcotest.(check string) "ending" "end of input" ending;
+    Alcotest.(check bool) "whole body" true (received > big_close_size);
+    Lwt_unix.close socket)
+
+(* A [Connection: close] request read whole leaves nothing the client may still
+   send: the server does not linger (decision 0023). The connection ends though
+   the client keeps its socket open, long before [idle_timeout]. *)
+let test_no_linger_after_whole_request () =
+  let served = ref [] in
+  let connection_handler ~request_handler ~error_handler addr socket =
+    let p =
+      Ache_lwt.Server.create_connection_handler
+        ~idle_timeout:(Some 30.)
+        ~request_handler
+        ~error_handler
+        addr
+        socket
+    in
+    served := p :: !served;
+    p
+  in
+  with_server ~connection_handler (fun connect ->
+    connect () >>= fun socket ->
+    write_all
+      socket
+      "GET /hello HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+    >>= fun () ->
+    read_all socket >>= fun output ->
+    Alcotest.(check bool)
+      "200, then the end of input"
+      true
+      (String.starts_with ~prefix:"HTTP/1.1 200 OK\r\n" output);
+    Lwt.pick
+      [ (Lwt.join !served >|= fun () -> true)
+      ; (Lwt_unix.sleep 1.0 >|= fun () -> false)
+      ]
+    >>= fun resolved ->
+    Alcotest.(check bool)
+      "the connection ends without the client's FIN"
+      true
+      resolved;
+    Lwt_unix.close socket);
+  check_server_sockets_closed ()
+
 (* A client that reads a closing response and then ends its output ends the
    linger at once, long before [idle_timeout]. *)
 let test_linger_ends_at_end_of_input () =
@@ -3230,6 +3389,12 @@ let () =
              keeps sending"
           , `Quick
           , test_websocket_close_timeout_server_closes )
+        ; ( "WebSocket close handshake from the client: FIN at once"
+          , `Quick
+          , test_websocket_close_handshake_fin ~server_first:false )
+        ; ( "WebSocket close handshake from the server: FIN at once"
+          , `Quick
+          , test_websocket_close_handshake_fin ~server_first:true )
         ; ( "WebSocket close timeout with the callback API"
           , `Quick
           , test_websocket_close_timeout_callback_api )
@@ -3365,6 +3530,12 @@ let () =
         ; ( "the linger ends at the client's end of input"
           , `Quick
           , test_linger_ends_at_end_of_input )
+        ; ( "a Connection: close request read whole closes at once"
+          , `Quick
+          , test_no_linger_after_whole_request )
+        ; ( "a server close with a pipelined request unread lingers"
+          , `Quick
+          , test_server_close_lingers )
         ; ( "a body that makes progress is not timed out"
           , `Quick
           , test_body_progress_not_timed_out )
