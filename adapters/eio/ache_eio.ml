@@ -1124,6 +1124,7 @@ module Server = struct
         ?stop
         ?grace
         ?(domains = Domain.recommended_domain_count ())
+        ?minor_heap_words
         ?(backlog = 128)
         ?(tcp_nodelay = false)
         ?(on_listen = ignore)
@@ -1136,6 +1137,8 @@ module Server = struct
     =
     if domains < 1
     then invalid_arg "Ache_eio.Server.run: domains must be at least 1";
+    if Option.exists (fun n -> n <= 0) minor_heap_words
+    then invalid_arg "Ache_eio.Server.run: minor_heap_words must be positive";
     let handler =
       create_connection_handler
         ?config
@@ -1173,6 +1176,9 @@ module Server = struct
         (addr :> Eio.Net.Sockaddr.stream)
     in
     let serve ~sw socket =
+      Option.iter
+        (fun n -> Gc.set { (Gc.get ()) with minor_heap_size = n })
+        minor_heap_words;
       let rec accept () =
         (match Eio.Net.accept_fork ~sw socket ~on_error handler with
         | () -> ()
