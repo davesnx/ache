@@ -4281,6 +4281,22 @@ let test_default_error_handler_hides_reason () =
          (Raw.take_output t))
     bad_request_inputs
 
+let test_default_error_handler_hides_exception () =
+  let t =
+    { Raw.conn = Server_connection.create (fun _ -> failwith "secret detail")
+    ; pending = ""
+    ; out = Buffer.create 256
+    }
+  in
+  (match Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n" with
+  | () -> Alcotest.fail "expected the request handler to raise"
+  | exception (Failure _ as exn) -> Server_connection.report_exn t.conn exn);
+  ignore (Raw.write_all t);
+  Alcotest.(check string)
+    "body"
+    "HTTP/1.1 500 Internal Server Error\r\nconnection: close\r\n\r\n500"
+    (Raw.take_output t)
+
 (* Decision 0018. *)
 let test_error_status () =
   List.iter
@@ -5596,6 +5612,9 @@ let tests =
   ; ( "default error handler does not send the reason"
     , `Quick
     , test_default_error_handler_hides_reason )
+  ; ( "default error handler does not send the exception"
+    , `Quick
+    , test_default_error_handler_hides_exception )
   ; "error_status: the status of each error", `Quick, test_error_status
   ; ( "report_exn while the error handler has not responded"
     , `Quick
