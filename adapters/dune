@@ -1,0 +1,18 @@
+(executable
+ (name scenario_parity)
+ (modules scenario_parity))
+
+(rule
+ (with-stdout-to
+  scenarios.gen
+  (run
+   ./scenario_parity.exe
+   %{dep:eio/test/test_ache_eio.ml}
+   %{dep:lwt/test/test_ache_lwt.ml}
+   %{dep:miou/test/test_ache_miou.ml})))
+
+(rule
+ (alias runtest)
+ (package ache)
+ (action
+  (diff scenarios.expected scenarios.gen)))
