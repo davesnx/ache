@@ -1306,6 +1306,19 @@ module Ache_private : sig
         pool of the current domain. *)
   end
 
+  module Server_timeouts : sig
+    val default_idle : float option
+    val default_head : float option
+    val default_body : float option
+    val default_write : float option
+    val default_close : float option
+    val progress_bytes : int
+    val linger_without_idle_timeout : float
+    val check : caller:string -> string -> float option -> unit
+    val keep_alive : float option -> int option
+    val handshake_limit : float option -> float option -> float option
+  end
+
   module Http_date : sig
     val imf_fixdate : int -> string
     (** [imf_fixdate seconds] is the IMF-fixdate (RFC 9110 §5.6.7) of
