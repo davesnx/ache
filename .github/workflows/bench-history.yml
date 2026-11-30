@@ -213,13 +213,14 @@ jobs:
           fail-on-alert: false
           summary-always: false
 
-  # A backfill appends after points already published: put the history back
-  # in commit order. A commit measured again (for a run that missed a case)
-  # keeps only its newest point.
+  # A backfill appends after points already published, and a rerun of a commit
+  # appends a second point: put the history back in commit order with one point
+  # per commit. Points of one commit are merged case by case, the newest value
+  # winning, so a rerun that misses a case keeps the case from an earlier run.
   order:
     name: Order the history
     needs: publish
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.commits != '' }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -228,6 +229,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: gh-pages
+          fetch-depth: 0
 
       - name: Sort bench/data.js by commit time, one point per commit
         env:
@@ -236,21 +238,37 @@ jobs:
           GIT_COMMITTER_NAME: github-actions[bot]
           GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
         run: |
-          node - <<'JS'
+          order() {
+            node - <<'JS'
           const fs = require('fs');
           const path = 'bench/data.js';
           const prefix = 'window.BENCHMARK_DATA = ';
           const data = JSON.parse(fs.readFileSync(path, 'utf8').slice(prefix.length));
           for (const name of Object.keys(data.entries)) {
-            const newest = new Map();
-            for (const entry of data.entries[name]) newest.set(entry.commit.id, entry);
-            data.entries[name] = [...newest.values()];
-            data.entries[name].sort((a, b) =>
+            const byCommit = new Map();
+            for (const entry of data.entries[name]) {
+              const earlier = byCommit.get(entry.commit.id);
+              if (earlier) {
+                const benches = new Map(earlier.benches.map((b) => [b.name, b]));
+                for (const b of entry.benches) benches.set(b.name, b);
+                entry.benches = [...benches.values()];
+              }
+              byCommit.set(entry.commit.id, entry);
+            }
+            data.entries[name] = [...byCommit.values()].sort((a, b) =>
               Date.parse(a.commit.timestamp) - Date.parse(b.commit.timestamp));
           }
           fs.writeFileSync(path, prefix + JSON.stringify(data, null, 2));
           JS
-          if ! git diff --quiet; then
+          }
+          # Another run may push to gh-pages meanwhile: start again from it.
+          for _ in 1 2 3 4 5; do
+            git fetch origin gh-pages
+            git reset --hard origin/gh-pages
+            order
+            git diff --quiet && exit 0
             git commit -am 'Order the benchmark history by commit time'
-            git push origin HEAD:gh-pages
-          fi
+            git push origin HEAD:gh-pages && exit 0
+            sleep 5
+          done
+          exit 1
