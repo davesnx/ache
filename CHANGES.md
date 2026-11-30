@@ -23,6 +23,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   input over them. Copy bytes to keep them. This is httpun's rule; earlier
   ache never reused them and allocated a buffer per read of a body.
 - `Reqd` is `Request_descriptor`.
+- `Server_connection.error_code` and `Request_descriptor.try_with` are
+  removed (no known user). `Request_descriptor.error_code` stays.
 - `Request_descriptor.respond_with_upgrade` and `Client.upgrade` take a
   `Runtime.impl`.
 - `Request_descriptor.respond_with_upgrade` on a `CONNECT` request sends a

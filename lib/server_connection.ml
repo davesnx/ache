@@ -140,11 +140,6 @@ let shutdown_writer t =
   Reader.pause t.reader;
   wakeup_writer t
 
-let error_code t =
-  if is_active t
-  then Request_descriptor.error_code (current_reqd_exn t)
-  else None
-
 let shutdown t =
   Fun.protect
     ~finally:(fun () -> shutdown_writer t)

@@ -453,7 +453,6 @@ module Request_descriptor : sig
 
   val error_code : t -> error option
   val report_exn : t -> exn -> unit
-  val try_with : t -> (unit -> unit) -> (unit, exn) result
 end
 
 (** {2 Buffer Size Configuration} *)
@@ -691,10 +690,6 @@ module Server_connection : sig
       shutdown. When this is the case {!next_read_operation} will return
       [`Close] and {!next_write_operation} will return [`Write _] until all
       buffered output has been flushed. *)
-
-  val error_code : t -> error option
-  (** [error_code t] returns the [error_code] that caused the connection to
-      close, if one exists. *)
 
   val drain : t -> unit
   (** [drain t] makes the request in progress the last one on [t], for a
