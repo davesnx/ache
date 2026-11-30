@@ -165,7 +165,8 @@ let ws_flood ws =
    the message takes minutes. *)
 let ws_blocked_size = 0x1000000
 
-(* [ws_blocked]'s message is written. *)
+(* [ws_blocked]'s message is being sent, and then written. *)
+let ws_blocked_sending = ref false
 let ws_blocked_written = ref false
 
 (* On "block", waits for its read to start again, then queues [ws_blocked_size]
@@ -177,6 +178,7 @@ let ws_blocked ws =
       | Some (Text "block") ->
         Lwt.bind (Lwt_unix.sleep 0.05) (fun () ->
           ws_blocked_written := false;
+          ws_blocked_sending := true;
           Lwt.bind
             (Ache_lwt.Websocket.send_text ws (String.make ws_blocked_size 'x'))
             (fun () ->
@@ -3048,6 +3050,7 @@ let with_blocked_websocket f =
       addr
       socket
   in
+  ws_blocked_sending := false;
   ws_blocked_written := false;
   with_server ~connection_handler (fun connect ->
     connect () >>= fun socket ->
@@ -3055,6 +3058,16 @@ let with_blocked_websocket f =
     read_head socket >>= fun head ->
     Alcotest.(check string) "101" ws_101 head;
     write_all socket (ws_frame 0x1 "block") >>= fun () ->
+    (* The idle deadline is measured from the start of the send, not from the
+       request: a server that runs late would otherwise send after it. *)
+    let rec sending deadline =
+      if !ws_blocked_sending
+      then Lwt.return_unit
+      else if Unix.gettimeofday () > deadline
+      then Alcotest.fail "the session did not start sending within 5 s"
+      else Lwt_unix.sleep 0.01 >>= fun () -> sending deadline
+    in
+    sending (Unix.gettimeofday () +. 5.0) >>= fun () ->
     Lwt_unix.sleep (blocked_idle_timeout +. 0.4) >>= fun () ->
     Alcotest.(check bool)
       "the output is still unwritten past the idle deadline"

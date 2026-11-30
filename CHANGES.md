@@ -220,8 +220,10 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   is at least twice as large, up to 64 KiB, and the connection keeps it, so
   a keep-alive connection answering with `respond_with_string` no longer
   allocates a buffer for each response larger than
-  `Config.response_buffer_size`. A write that does not fit and is larger
-  than 64 KiB and the buffer gets a buffer of its own, which is not kept.
+  `Config.response_buffer_size`, as long as the response fits the kept
+  buffer and the previous output was written. A write that does not fit and
+  is larger than 64 KiB gets a buffer of its own, which is not kept, so a
+  128 KiB `respond_with_string` body still allocates on every response.
   The buffer was replaced by one sized for that write alone and was kept
   whatever its size.
 - The TLS runtimes join the buffers of a write into TLS records of up to
