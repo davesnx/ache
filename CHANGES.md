@@ -196,6 +196,10 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `TE: trailers`. Framing, routing and authentication fields (Go's
   `badTrailer` list) are dropped when received and raise `Invalid_argument`
   when sent. Trailers were read and discarded.
+- `ache-eio`, `ache-miou`: `Server.run ?minor_heap_words` sets the minor
+  heap of each domain that `run` serves on. 4M words (32 MiB per domain on
+  64-bit) cuts the CPU per request with several domains. Without it, `run`
+  does not change the GC settings.
 
 ### Changed
 
