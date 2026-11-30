@@ -550,6 +550,8 @@ The same as the [Eio TLS example](ache-eio.md#tls), with Miou. As with
 `ache-miou`, the caller owns the socket and
 closes it after the server handler returns, or after `Client.shutdown`; this
 is also true when the handshake fails. `create_connection_handler_with_fd`
+calls `?on_handshake_error` with the client address and the exception
+(`Failure "TLS handshake timeout"` when the handshake takes too long), then
 returns when the handshake fails, and `create_connection_with_fd` raises
 `` Tls_miou_unix.Tls_failure (`Error (`AuthenticationFailure _)) `` when the
 certificate is rejected.

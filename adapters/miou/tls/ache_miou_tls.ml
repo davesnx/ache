@@ -282,6 +282,7 @@ module Server = struct
   let default_head_timeout = Some 30.
 
   let create_connection_handler_with_fd
+        ?(on_handshake_error = fun (_ : Unix.sockaddr) (_ : exn) -> ())
         ?config
         ?(idle_timeout = default_idle_timeout)
         ?(head_timeout = default_head_timeout)
@@ -319,7 +320,7 @@ module Server = struct
               | Error (exn, bt) when Miou.Computation.is_running stop ->
                 Printexc.raise_with_backtrace exn bt
               | Ok () | Error _ -> ());
-              None)
+              `Stopped)
           ]
       in
       let timer =
@@ -329,16 +330,19 @@ module Server = struct
           let at = Unix.gettimeofday () +. seconds in
           [ Miou.async (fun () ->
               sleep_until at;
-              None)
+              `Timeout)
           ]
       in
       match
         Miou.await_first
-          ((Miou.async (fun () -> Some (server_of_fd tls fd)) :: timer)
+          ((Miou.async (fun () -> `Socket (server_of_fd tls fd)) :: timer)
           @ stopped)
       with
-      | Ok (Some socket) -> handler socket client_addr
-      | Ok None | Error _ -> ()
+      | Ok (`Socket socket) -> handler socket client_addr
+      | Ok `Stopped -> ()
+      | Ok `Timeout ->
+        on_handshake_error client_addr (Failure "TLS handshake timeout")
+      | Error exn -> on_handshake_error client_addr exn
 end
 
 let close_delimited (request : Ache.Request.t) (response : Ache.Response.t) =

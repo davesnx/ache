@@ -7,26 +7,16 @@ exception Truncated
    [input_waiting]). *)
 type socket =
   { fd : Lwt_unix.file_descr
-  ; mutable state : Tls.Engine.state
+  ; session : Tls_session.t
   ; input : Bytes.t
-  ; mutable plain : string
-  ; mutable plain_off : int
-  ; mutable close_notify_received : bool
-  ; mutable tcp_eof : bool
-  ; mutable close_notify_sent : bool
   ; writing : Lwt_mutex.t
   ; mutable close_delimited : bool
   }
 
 let create fd state =
   { fd
-  ; state
+  ; session = Tls_session.create state
   ; input = Bytes.create 0x4000
-  ; plain = ""
-  ; plain_off = 0
-  ; close_notify_received = false
-  ; tcp_eof = false
-  ; close_notify_sent = false
   ; writing = Lwt_mutex.create ()
   ; close_delimited = false
   }
@@ -56,19 +46,9 @@ let send_ignoring_errors t data =
     Lwt.catch (fun () -> send t data) (fun _ -> Lwt.return_unit))
 
 let feed t raw =
-  match Tls.Engine.handle_tls t.state raw with
-  | Ok (state, eof, `Response response, `Data data) ->
-    t.state <- state;
-    if Option.is_some eof then t.close_notify_received <- true;
-    Option.iter
-      (fun data ->
-         t.plain <-
-           String.sub t.plain t.plain_off (String.length t.plain - t.plain_off)
-           ^ data;
-         t.plain_off <- 0)
-      data;
-    Option.iter (send_ignoring_errors t) response
-  | Error (failure, `Response response) ->
+  match Tls_session.feed t.session raw with
+  | Ok response -> Option.iter (send_ignoring_errors t) response
+  | Error (failure, response) ->
     send_ignoring_errors t response;
     raise
       (match failure with
@@ -83,10 +63,10 @@ let pull t =
         Lwt.return 0
       | exn -> Lwt.reraise exn)
   >|= function
-  | 0 -> t.tcp_eof <- true
+  | 0 -> Tls_session.set_tcp_eof t.session
   | n -> feed t (Bytes.sub_string t.input 0 n)
 
-let ended t = t.close_notify_received || t.tcp_eof
+let ended t = Tls_session.ended t.session
 
 let handshake fd state ~init =
   let t = create fd state in
@@ -94,7 +74,7 @@ let handshake fd state ~init =
     (fun () ->
        Option.iter (send_ignoring_errors t) init;
        let rec loop () =
-         if not (Tls.Engine.handshake_in_progress t.state)
+         if not (Tls.Engine.handshake_in_progress (Tls_session.state t.session))
          then Lwt.return t
          else if ended t
          then Lwt.fail End_of_file
@@ -131,17 +111,14 @@ let client_of_fd config ~(peer : peer) fd =
    read by a Lwt thread at the same time: only the bytes that reads returned are
    looked at then. *)
 let input_waiting t =
-  let rec response_byte i =
-    i < String.length t.plain
-    && match t.plain.[i] with '\r' | '\n' -> response_byte (i + 1) | _ -> true
-  in
+  let waiting () = ended t || Tls_session.has_response_byte t.session in
   let fd = Lwt_unix.unix_file_descr t.fd in
   let buf = Bytes.create 0x4000 in
   let rec poll () =
-    if not (ended t)
+    if not (waiting ())
     then
       match Unix.read fd buf 0 (Bytes.length buf) with
-      | 0 -> t.tcp_eof <- true
+      | 0 -> Tls_session.set_tcp_eof t.session
       | n ->
         feed t (Bytes.sub_string buf 0 n);
         poll ()
@@ -156,7 +133,7 @@ let input_waiting t =
     then poll ()
   with
   | () | (exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) ->
-    ended t || response_byte t.plain_off
+    waiting ()
   | exception (Unix.Unix_error _ | Tls_lwt.Tls_alert _ | Tls_lwt.Tls_failure _)
     ->
     true
@@ -167,84 +144,38 @@ let handshake_limit idle_timeout head_timeout =
   | Some seconds, None | None, Some seconds -> Some seconds
   | Some idle, Some head -> Some (Float.min idle head)
 
-let epoch t = Tls.Engine.epoch t.state
-
-(* ocaml-tls makes one record for each string it is given, so the iovecs are
-   joined into strings of up to 16 KiB, the largest record. *)
-let record_size = 0x4000
-
-let coalesce iovecs =
-  let rec fill chunk pos iovecs src_off =
-    let size = Bytes.length chunk in
-    match iovecs with
-    | [] -> [], 0
-    | _ when pos = size -> iovecs, src_off
-    | { Ache.IOVec.buffer; off; len } :: rest ->
-      let n = min (len - src_off) (size - pos) in
-      Ache.Bigstring.unsafe_blit_to_bytes
-        buffer
-        ~src_off:(off + src_off)
-        chunk
-        ~dst_off:pos
-        ~len:n;
-      if src_off + n = len
-      then fill chunk (pos + n) rest 0
-      else iovecs, src_off + n
-  in
-  let rec chunks acc remaining iovecs src_off =
-    if remaining = 0
-    then List.rev acc
-    else
-      let chunk = Bytes.create (min record_size remaining) in
-      let iovecs, src_off = fill chunk 0 iovecs src_off in
-      chunks
-        (Bytes.unsafe_to_string chunk :: acc)
-        (remaining - Bytes.length chunk)
-        iovecs
-        src_off
-  in
-  let length = Ache.IOVec.lengthv iovecs in
-  length, chunks [] length iovecs 0
+let epoch t = Tls.Engine.epoch (Tls_session.state t.session)
 
 module Io = struct
   type nonrec socket = socket
   type addr = Unix.sockaddr
 
   let rec read t buffer ~off ~len =
-    let available = String.length t.plain - t.plain_off in
-    if available > 0
-    then (
-      let n = min len available in
-      Ache.Bigstring.blit_from_string
-        t.plain
-        ~src_off:t.plain_off
+    match
+      Tls_session.read
+        t.session
         buffer
-        ~dst_off:off
-        ~len:n;
-      t.plain_off <- t.plain_off + n;
-      Lwt.return n)
-    else if t.close_notify_received
-    then Lwt.fail End_of_file
-    else if t.tcp_eof
-    then Lwt.fail (if t.close_delimited then Truncated else End_of_file)
-    else pull t >>= fun () -> read t buffer ~off ~len
+        ~off
+        ~len
+        ~close_delimited:t.close_delimited
+    with
+    | `Data n -> Lwt.return n
+    | `Eof -> Lwt.fail End_of_file
+    | `Truncated -> Lwt.fail Truncated
+    | `Need_input -> pull t >>= fun () -> read t buffer ~off ~len
 
   let writev t iovecs =
-    if t.close_notify_sent
-    then Lwt.return `Closed
-    else
-      let length, strings = coalesce iovecs in
-      match Tls.Engine.send_application_data t.state strings with
-      | None ->
-        Lwt.fail_invalid_arg "Ache_lwt_tls: the TLS session is not ready"
-      | Some (state, data) ->
-        t.state <- state;
-        Lwt.catch
-          (fun () -> send t data >|= fun () -> `Ok length)
-          (function
-            | Unix.Unix_error ((EBADF | EPIPE | ECONNRESET | ENOTCONN), _, _) ->
-              Lwt.return `Closed
-            | exn -> Lwt.reraise exn)
+    match Tls_session.send t.session iovecs with
+    | `Closed -> Lwt.return `Closed
+    | `Not_ready ->
+      Lwt.fail_invalid_arg "Ache_lwt_tls: the TLS session is not ready"
+    | `Records (length, data) ->
+      Lwt.catch
+        (fun () -> send t data >|= fun () -> `Ok length)
+        (function
+          | Unix.Unix_error ((EBADF | EPIPE | ECONNRESET | ENOTCONN), _, _) ->
+            Lwt.return `Closed
+          | exn -> Lwt.reraise exn)
 
   let shutdown_receive t =
     if Lwt_unix.state t.fd <> Lwt_unix.Closed
@@ -255,41 +186,39 @@ module Io = struct
   (* close_notify, then the end of the TCP output, after the writes in
      progress. *)
   let shutdown_send t =
-    if (not t.close_notify_sent) && Lwt_unix.state t.fd = Lwt_unix.Opened
-    then (
-      t.close_notify_sent <- true;
-      let state, data = Tls.Engine.send_close_notify t.state in
-      t.state <- state;
-      Lwt.async (fun () ->
-        Lwt.catch
-          (fun () ->
-             send t data >|= fun () ->
-             if Lwt_unix.state t.fd = Lwt_unix.Opened
-             then Lwt_unix.shutdown t.fd Unix.SHUTDOWN_SEND)
-          (fun (_ : exn) -> Lwt.return_unit)))
+    if Lwt_unix.state t.fd = Lwt_unix.Opened
+    then
+      Option.iter
+        (fun data ->
+           Lwt.async (fun () ->
+             Lwt.catch
+               (fun () ->
+                  send t data >|= fun () ->
+                  if Lwt_unix.state t.fd = Lwt_unix.Opened
+                  then Lwt_unix.shutdown t.fd Unix.SHUTDOWN_SEND)
+               (fun (_ : exn) -> Lwt.return_unit)))
+        (Tls_session.close_notify t.session)
 
   (* close_notify goes out only if it does not wait: not behind a write in
      progress, and in one write that does not block. *)
   let close t =
-    if
-      (not t.close_notify_sent)
-      && (not (Lwt_mutex.is_locked t.writing))
+    let writable =
+      (not (Lwt_mutex.is_locked t.writing))
       && Lwt_unix.state t.fd = Lwt_unix.Opened
-    then (
-      t.close_notify_sent <- true;
-      let state, data = Tls.Engine.send_close_notify t.state in
-      t.state <- state;
-      try
-        ignore
-          (Unix.single_write_substring
-             (Lwt_unix.unix_file_descr t.fd)
-             data
-             0
-             (String.length data)
-           : int)
-      with
-      | Unix.Unix_error _ -> ());
-    t.close_notify_sent <- true;
+    in
+    (match Tls_session.close_notify t.session with
+    | Some data when writable ->
+      (try
+         ignore
+           (Unix.single_write_substring
+              (Lwt_unix.unix_file_descr t.fd)
+              data
+              0
+              (String.length data)
+            : int)
+       with
+      | Unix.Unix_error _ -> ())
+    | Some _ | None -> ());
     close_fd t.fd
 end
 
@@ -304,6 +233,7 @@ module Server = struct
   include Server
 
   let create_connection_handler_with_fd
+        ?(on_handshake_error = fun (_ : Unix.sockaddr) (_ : exn) -> ())
         ?config
         ?(idle_timeout = Some 60.)
         ?(head_timeout = Some 30.)
@@ -383,19 +313,12 @@ module Server = struct
              ~error_handler
              client_addr
              socket)
-        (fun (_ : exn) -> close_fd fd)
+        (fun exn ->
+           close_fd fd >|= fun () ->
+           match stop with
+           | Some stop when not (Lwt.is_sleeping stop) -> ()
+           | _ -> on_handshake_error client_addr exn)
 end
-
-let close_delimited (request : Ache.Request.t) (response : Ache.Response.t) =
-  let request_method =
-    match request.meth with
-    | #Ache.Method.standard as meth -> meth
-    | `Other _ -> `GET
-  in
-  match response.status, request_method with
-  | `Switching_protocols, _ -> false
-  | status, `CONNECT when Ache.Status.is_successful status -> false
-  | _ -> Ache.Response.body_length ~request_method response = `Close_delimited
 
 module Client = struct
   type socket = Io.socket
@@ -424,7 +347,7 @@ module Client = struct
       request
       ~error_handler
       ~response_handler:(fun response body ->
-        if close_delimited request response
+        if Tls_session.close_delimited request response
         then t.socket.close_delimited <- true;
         response_handler response body)
 

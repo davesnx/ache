@@ -1,0 +1,175 @@
+let certs = Ache_test_certs.generate ()
+let localhost = Domain_name.(host_exn (of_string_exn "localhost"))
+
+let ok = function
+  | Ok reply -> reply
+  | Error ((_ : Tls.Engine.failure), (_ : string)) ->
+    Alcotest.fail "TLS failure"
+
+let rec deliver ~into ~back data =
+  match ok (Tls_session.feed into data) with
+  | Some reply -> deliver ~into:back ~back:into reply
+  | None -> ()
+
+let connected () =
+  let state, hello =
+    Tls.Engine.client
+      (Tls.Config.peer (Ache_test_certs.client_config certs) localhost)
+  in
+  let client = Tls_session.create state
+  and server =
+    Tls_session.create (Tls.Engine.server (Ache_test_certs.server_config certs))
+  in
+  deliver ~into:server ~back:client hello;
+  List.iter
+    (fun session ->
+       Alcotest.(check bool)
+         "handshake complete"
+         false
+         (Tls.Engine.handshake_in_progress (Tls_session.state session)))
+    [ client; server ];
+  client, server
+
+let iovec s =
+  { Ache.IOVec.buffer = Ache.Bigstring.of_string ~off:0 ~len:(String.length s) s
+  ; off = 0
+  ; len = String.length s
+  }
+
+let records = function
+  | `Records (length, data) -> length, data
+  | `Closed -> Alcotest.fail "`Closed"
+  | `Not_ready -> Alcotest.fail "`Not_ready"
+
+let transfer ~from ~into strings =
+  let length, data = records (Tls_session.send from (List.map iovec strings)) in
+  Alcotest.(check int)
+    "length sent"
+    (List.fold_left (fun n s -> n + String.length s) 0 strings)
+    length;
+  Alcotest.(check (option string))
+    "no reply"
+    None
+    (ok (Tls_session.feed into data))
+
+let read_all ?(close_delimited = false) session ~chunk =
+  let buffer = Ache.Bigstring.create chunk in
+  let output = Buffer.create 16 in
+  let rec loop reads =
+    match
+      Tls_session.read session buffer ~off:0 ~len:chunk ~close_delimited
+    with
+    | `Data n ->
+      Buffer.add_string output (Ache.Bigstring.substring buffer ~off:0 ~len:n);
+      loop (reads + 1)
+    | (`Eof | `Truncated | `Need_input) as outcome ->
+      Buffer.contents output, reads, outcome
+  in
+  loop 0
+
+let outcome =
+  Alcotest.testable
+    (fun fmt outcome ->
+       Format.pp_print_string
+         fmt
+         (match outcome with
+         | `Eof -> "`Eof"
+         | `Truncated -> "`Truncated"
+         | `Need_input -> "`Need_input"))
+    ( = )
+
+let test_short_reads () =
+  let client, server = connected () in
+  transfer ~from:server ~into:client [ "hello" ];
+  transfer ~from:server ~into:client [ "world" ];
+  let data, reads, ending = read_all client ~chunk:3 in
+  Alcotest.(check string) "bytes in order" "helloworld" data;
+  Alcotest.(check int) "reads of at most 3 bytes" 4 reads;
+  Alcotest.check outcome "then more input is needed" `Need_input ending
+
+let test_large_write () =
+  let client, server = connected () in
+  let parts =
+    [ String.make 20000 'a'; String.make 5 'b'; String.make 20000 'c' ]
+  in
+  transfer ~from:server ~into:client parts;
+  let data, _, _ = read_all client ~chunk:0x10000 in
+  Alcotest.(check string) "bytes" (String.concat "" parts) data
+
+let test_response_byte () =
+  let client, server = connected () in
+  Alcotest.(check bool) "nothing" false (Tls_session.has_response_byte client);
+  transfer ~from:server ~into:client [ "\r\n" ];
+  transfer ~from:server ~into:client [ "\n\r" ];
+  Alcotest.(check bool) "CR and LF" false (Tls_session.has_response_byte client);
+  transfer ~from:server ~into:client [ "H" ];
+  Alcotest.(check bool) "H" true (Tls_session.has_response_byte client);
+  let buffer = Ache.Bigstring.create 3 in
+  ignore
+    (Tls_session.read client buffer ~off:0 ~len:3 ~close_delimited:false
+     : [ `Data of int | `Eof | `Truncated | `Need_input ]);
+  Alcotest.(check bool)
+    "H after a partial read"
+    true
+    (Tls_session.has_response_byte client);
+  let _ = read_all client ~chunk:16 in
+  Alcotest.(check bool) "all read" false (Tls_session.has_response_byte client)
+
+let test_close_notify () =
+  let client, server = connected () in
+  transfer ~from:server ~into:client [ "body" ];
+  let data = Option.get (Tls_session.close_notify server) in
+  Alcotest.(check (option string))
+    "close_notify once"
+    None
+    (Tls_session.close_notify server);
+  Alcotest.(check bool)
+    "no write after close_notify"
+    true
+    (Tls_session.send server [ iovec "x" ] = `Closed);
+  ignore (ok (Tls_session.feed client data) : string option);
+  Alcotest.(check bool) "ended" true (Tls_session.ended client);
+  let body, _, ending = read_all ~close_delimited:true client ~chunk:16 in
+  Alcotest.(check string) "bytes before close_notify" "body" body;
+  Alcotest.check outcome "end of a close-delimited body" `Eof ending
+
+let test_tcp_eof () =
+  let check close_delimited expected =
+    let client, server = connected () in
+    transfer ~from:server ~into:client [ "body" ];
+    Tls_session.set_tcp_eof client;
+    Alcotest.(check bool) "ended" true (Tls_session.ended client);
+    let body, _, ending = read_all ~close_delimited client ~chunk:16 in
+    Alcotest.(check string) "bytes before the end" "body" body;
+    Alcotest.check outcome "ending" expected ending
+  in
+  check true `Truncated;
+  check false `Eof
+
+let test_not_tls () =
+  let server =
+    Tls_session.create (Tls.Engine.server (Ache_test_certs.server_config certs))
+  in
+  Alcotest.(check bool)
+    "send before the handshake"
+    true
+    (Tls_session.send server [ iovec "x" ] = `Not_ready);
+  match Tls_session.feed server "\xff\x03\x03\x00\x01\x00" with
+  | Ok _ -> Alcotest.fail "unknown record accepted"
+  | Error _ -> ()
+
+let () =
+  Alcotest.run
+    "tls_session"
+    [ ( "session"
+      , [ Alcotest.test_case
+            "short reads across records"
+            `Quick
+            test_short_reads
+        ; Alcotest.test_case "a write over 16 KiB" `Quick test_large_write
+        ; Alcotest.test_case "response bytes" `Quick test_response_byte
+        ; Alcotest.test_case "close_notify" `Quick test_close_notify
+        ; Alcotest.test_case "end of TCP" `Quick test_tcp_eof
+        ; Alcotest.test_case "unknown record type" `Quick test_not_tls
+        ] )
+    ]

@@ -5,6 +5,7 @@ let server_config = Ache_test_certs.server_config certs
 let client_config = Ache_test_certs.client_config certs
 let localhost = Domain_name.(host_exn (of_string_exn "localhost"))
 let server_errors : Server_connection.error list ref = ref []
+let handshake_errors : exn list ref = ref []
 let partial_body_cut = ref false
 
 module Echo = struct
@@ -280,9 +281,12 @@ let with_server
       f
   =
   server_errors := [];
+  handshake_errors := [];
   partial_body_cut := false;
   with_listener
     (Ache_miou_tls.Server.create_connection_handler_with_fd
+       ~on_handshake_error:(fun _ exn ->
+         handshake_errors := exn :: !handshake_errors)
        ~date:false
        ~idle_timeout
        ~head_timeout
@@ -782,6 +786,7 @@ let test_timeout_check_timing () =
       (raises (fun () ->
          ignore
            (Ache_miou_tls.Server.create_connection_handler_with_fd
+              ~on_handshake_error:(fun _ _ -> ())
               ~date:false
               ~config:Ache.Config.default
               ~idle_timeout:(Some 1.)
@@ -853,6 +858,30 @@ let stalled_handshake name ?idle_timeout ?head_timeout () =
         0
         (Miou_unix.read fd (Bytes.create 16));
       check_bounded name ~max:1.0 since))
+
+let check_handshake_errors expected =
+  Alcotest.(check int)
+    "handshake errors reported"
+    expected
+    (List.length !handshake_errors)
+
+let test_plain_text_handshake_error () =
+  with_server (fun connect ->
+    with_raw_client connect (fun fd ->
+      send_plain_request fd;
+      Unix.shutdown (Miou_unix.to_file_descr fd) SHUTDOWN_SEND;
+      drain fd));
+  check_no_handler_error ();
+  check_handshake_errors 1
+
+let test_handshake_timeout_reported () =
+  stalled_handshake "idle_timeout" ~idle_timeout:0.2 ();
+  match !handshake_errors with
+  | [ Failure _ ] -> ()
+  | errors ->
+    Alcotest.failf
+      "handshake errors: [%s]"
+      (String.concat "; " (List.map Printexc.to_string errors))
 
 let test_handshake_timeout () =
   stalled_handshake "idle_timeout" ~idle_timeout:0.2 ()
@@ -1324,7 +1353,8 @@ let test_stop_during_handshake () =
         0
         (Miou_unix.read fd (Bytes.create 16));
       check_bounded "handshake" ~max:0.5 since));
-  check_no_handler_error ()
+  check_no_handler_error ();
+  check_handshake_errors 0
 
 let test_write_timeout () =
   stream_closed := false;
@@ -1534,6 +1564,14 @@ let () =
             "handshake bounded by idle_timeout"
             `Quick
             test_handshake_timeout
+        ; Alcotest.test_case
+            "plain-text client reported to on_handshake_error"
+            `Quick
+            test_plain_text_handshake_error
+        ; Alcotest.test_case
+            "handshake timeout reported to on_handshake_error"
+            `Quick
+            test_handshake_timeout_reported
         ; Alcotest.test_case
             "handshake bounded by head_timeout"
             `Quick
