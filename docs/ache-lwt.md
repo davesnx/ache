@@ -26,11 +26,11 @@ let request_handler _client_address reqd =
 let error_handler _client_address ?request:_ error start_response =
   let body = start_response Headers.empty in
   (match error with
-  | `Exn exn -> Body.Writer.write_string body (Printexc.to_string exn)
-  | error ->
-    Body.Writer.write_string
-      body
-      (Status.to_string (Server_connection.error_status error)));
+  | `Exn exn -> prerr_endline (Printexc.to_string exn)
+  | _ -> ());
+  Body.Writer.write_string
+    body
+    (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
 let () =
@@ -40,11 +40,12 @@ let () =
   Lwt_main.run
     (let open Lwt.Syntax in
      let* _server =
-       Lwt_io.establish_server_with_client_socket
-         listen_address
-         (Ache_lwt.Server.create_connection_handler
-            ~request_handler
-            ~error_handler)
+       Lwt_io.establish_server_with_client_socket listen_address (fun addr fd ->
+         Ache_lwt.Server.create_connection_handler
+           ~request_handler
+           ~error_handler
+           fd
+           addr)
      in
      Printf.printf "Listening on 127.0.0.1:%d\n%!" port;
      fst (Lwt.wait ()))
@@ -121,7 +122,7 @@ let rec echo ws =
   let* message = Ache_lwt.Websocket.receive ws in
   match message with
   | None -> Lwt.return_unit
-  | Some (Text "bye") -> Ache_lwt.Websocket.close ~reason:"bye" ws 1000
+  | Some (Text "bye") -> Ache_lwt.Websocket.close ~reason:"bye" ws ~code:1000
   | Some (Text message) ->
     let* () = Ache_lwt.Websocket.send_text ws message in
     echo ws
@@ -216,8 +217,9 @@ resolves.
 ### One connection
 
 `Server.create_connection_handler` is the function that
-`Lwt_io.establish_server_with_client_socket` calls for each accepted socket.
-It creates the core connection and starts the two loops:
+`Lwt_io.establish_server_with_client_socket` calls for each accepted socket,
+through `(fun addr fd -> handler fd addr)`. It creates the core connection
+and starts the two loops:
 
 ```
  Lwt_io.establish_server_with_client_socket
@@ -337,6 +339,10 @@ stops the connection's reads. If the phase changed and the core still
 wants input, the read takes the new phase's deadline. A drain ends an idle
 read's wait the same way. While the request handler runs and the
 connection waits for nothing from the client, no timeout applies.
+Timeouts read `CLOCK_MONOTONIC` (`Ache_lwt.Clock.monotonic`), so a forward
+step of the wall clock does not end connections early. Lwt's select and poll
+engines sleep in wall-clock time, so with them a backward step can delay a
+timeout until that sleep ends; the libev engine does not.
 
 The body and write timeouts measure progress, not single reads or writes:
 their clock restarts only after 2048 bytes, so a client that sends or reads
@@ -401,45 +407,30 @@ connection calls `Ache.Server_connection.drain`:
 
 A connection handler applied after `stop` resolved closes the socket
 without reading a request. With `ache-lwt-tls`, a handshake in progress at
-`stop` is closed. The handler does not stop the accept loop; the server
-does that and waits for its connections:
+`stop` is closed. The handler does not stop the accept loop.
+`Ache_lwt.Server.run` does: it stops accepting at `stop`, closes the
+listening socket, and resolves when every connection has ended:
 
 ```ocaml
 let serve listen_address =
-  let open Lwt.Syntax in
   let stop, stop_now = Lwt.wait () in
   let (_ : Lwt_unix.signal_handler_id) =
     Lwt_unix.on_signal Sys.sigterm (fun _ ->
       if Lwt.is_sleeping stop then Lwt.wakeup_later stop_now ())
   in
-  let open_connections = ref 0
-  and closed = Lwt_condition.create () in
-  let* server =
-    Lwt_io.establish_server_with_client_socket listen_address (fun addr fd ->
-      incr open_connections;
-      Lwt.finalize
-        (fun () ->
-          Ache_lwt.Server.create_connection_handler
-            ~stop
-            ~grace:10.
-            ~request_handler
-            ~error_handler
-            addr
-            fd)
-        (fun () ->
-          decr open_connections;
-          Lwt_condition.broadcast closed ();
-          Lwt.return_unit))
-  in
-  let* () = stop in
-  let* () = Lwt_io.shutdown_server server in
-  let rec all_closed () =
-    if !open_connections = 0
-    then Lwt.return_unit
-    else Lwt.bind (Lwt_condition.wait closed) all_closed
-  in
-  all_closed ()
+  Ache_lwt.Server.run
+    ~stop
+    ~grace:10.
+    ~on_error:(fun exn -> prerr_endline (Printexc.to_string exn))
+    ~request_handler
+    ~error_handler
+    listen_address
 ```
+
+To write the loop by hand, for example around
+`Lwt_io.establish_server_with_client_socket`, give the same `stop` to each
+connection, count the open connections, call `Lwt_io.shutdown_server` at
+`stop`, and wait until the count is zero.
 
 The callback that each connection puts on `stop` is removed when the
 connection ends, so a `stop` that stays pending for the life of the server
@@ -452,7 +443,9 @@ To make the test certificates, and for the TLS notes, see
 
 The same as the [Eio TLS example](ache-eio.md#tls), with Lwt.
 `create_connection_handler_with_fd` does the handshake and
-closes the socket when it fails.
+closes the socket when it fails. It then calls `?on_handshake_error` with the
+client address and the exception (`Lwt_unix.Timeout` when the handshake takes
+too long), unless `stop` closed the handshake.
 
 <!-- example: examples/lwt/lwt_tls_hello_server.ml -->
 ```ocaml
@@ -469,11 +462,11 @@ let request_handler _client_address reqd =
 let error_handler _client_address ?request:_ error start_response =
   let body = start_response Headers.empty in
   (match error with
-  | `Exn exn -> Body.Writer.write_string body (Printexc.to_string exn)
-  | error ->
-    Body.Writer.write_string
-      body
-      (Status.to_string (Server_connection.error_status error)));
+  | `Exn exn -> prerr_endline (Printexc.to_string exn)
+  | _ -> ());
+  Body.Writer.write_string
+    body
+    (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
 let () =
@@ -491,12 +484,13 @@ let () =
        | Error (`Msg message) -> failwith message
      in
      let* _server =
-       Lwt_io.establish_server_with_client_socket
-         listen_address
-         (Ache_lwt_tls.Server.create_connection_handler_with_fd
-            ~tls
-            ~request_handler
-            ~error_handler)
+       Lwt_io.establish_server_with_client_socket listen_address (fun addr fd ->
+         Ache_lwt_tls.Server.create_connection_handler_with_fd
+           ~tls
+           ~request_handler
+           ~error_handler
+           fd
+           addr)
      in
      Printf.printf "Listening on https://127.0.0.1:%d\n%!" port;
      fst (Lwt.wait ()))

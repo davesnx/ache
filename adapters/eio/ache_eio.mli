@@ -101,8 +101,8 @@ module Server : sig
       While the request handler runs and the connection waits for nothing
       from the peer, no timeout applies: a slow handler is not timed out.
 
-      Timeouts use [clock] when it is given, and the system clock of the
-      Eio backend otherwise.
+      Timeouts use [clock] when it is given, and [CLOCK_MONOTONIC] otherwise,
+      which does not step when the wall clock is set.
 
       [date] defaults to [true]: each response that is not 1xx and has no
       [Date] field gets [Date] with the current time (RFC 9110 §6.6.1), as
@@ -180,6 +180,7 @@ module Server : sig
     -> ?domains:int
     -> ?backlog:int
     -> ?tcp_nodelay:bool
+    -> ?on_listen:([ `Tcp of Eio.Net.Ipaddr.v4v6 * int ] -> unit)
     -> on_error:(exn -> unit)
     -> net:_ Eio.Net.t
     -> domain_mgr:_ Eio.Domain_manager.t
@@ -197,8 +198,11 @@ module Server : sig
       connections between these sockets. On macOS and FreeBSD,
       [SO_REUSEPORT] does not spread TCP connections: one socket gets them,
       so [run] works but only one domain accepts. Domains share no socket and
-      no state of ache. [addr] must name a fixed port: with port 0, each
-      domain listens on a different port.
+      no state of ache. The calling domain listens first; the other domains
+      then listen on the port it got, so with port 0 every domain listens on
+      the one port that the system picked. [on_listen] (by default [ignore])
+      is called once with that address, as soon as the first socket listens:
+      connections made from then on are accepted.
 
       Each loop accepts connections with [Eio.Net.accept_fork] and [on_error],
       and serves them with the handler from {!create_connection_handler},
@@ -405,8 +409,8 @@ module Websocket : sig
       an end of input, a reset, a protocol error, or the server's own close
       that the client did not answer. *)
 
-  val close : ?reason:string -> t -> int -> unit
-  (** [close ?reason t code] sends a close frame with [code] and [reason] (see
+  val close : ?reason:string -> t -> code:int -> unit
+  (** [close ?reason t ~code] sends a close frame with [code] and [reason] (see
       {!Ache.Websocket.close}) and returns when the connection has ended: the
       client answered with its close frame (then in {!client_close}), closed
       the connection, or the connection failed. Messages that arrive

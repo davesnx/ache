@@ -5,6 +5,7 @@ let server_config = Ache_test_certs.server_config certs
 let client_config = Ache_test_certs.client_config certs
 let localhost = Domain_name.(host_exn (of_string_exn "localhost"))
 let server_errors : Server_connection.error list ref = ref []
+let handshake_errors : exn list ref = ref []
 let partial_body_cut = ref false
 
 module Echo = struct
@@ -280,9 +281,12 @@ let with_server
       f
   =
   server_errors := [];
+  handshake_errors := [];
   partial_body_cut := false;
   with_listener
     (Ache_miou_tls.Server.create_connection_handler_with_fd
+       ~on_handshake_error:(fun _ exn ->
+         handshake_errors := exn :: !handshake_errors)
        ~date:false
        ~idle_timeout
        ~head_timeout
@@ -782,6 +786,7 @@ let test_timeout_check_timing () =
       (raises (fun () ->
          ignore
            (Ache_miou_tls.Server.create_connection_handler_with_fd
+              ~on_handshake_error:(fun _ _ -> ())
               ~date:false
               ~config:Ache.Config.default
               ~idle_timeout:(Some 1.)
@@ -853,6 +858,30 @@ let stalled_handshake name ?idle_timeout ?head_timeout () =
         0
         (Miou_unix.read fd (Bytes.create 16));
       check_bounded name ~max:1.0 since))
+
+let check_handshake_errors expected =
+  Alcotest.(check int)
+    "handshake errors reported"
+    expected
+    (List.length !handshake_errors)
+
+let test_plain_text_handshake_error () =
+  with_server (fun connect ->
+    with_raw_client connect (fun fd ->
+      send_plain_request fd;
+      Unix.shutdown (Miou_unix.to_file_descr fd) SHUTDOWN_SEND;
+      drain fd));
+  check_no_handler_error ();
+  check_handshake_errors 1
+
+let test_handshake_timeout_reported () =
+  stalled_handshake "idle_timeout" ~idle_timeout:0.2 ();
+  match !handshake_errors with
+  | [ Failure _ ] -> ()
+  | errors ->
+    Alcotest.failf
+      "handshake errors: [%s]"
+      (String.concat "; " (List.map Printexc.to_string errors))
 
 let test_handshake_timeout () =
   stalled_handshake "idle_timeout" ~idle_timeout:0.2 ()
@@ -1324,7 +1353,8 @@ let test_stop_during_handshake () =
         0
         (Miou_unix.read fd (Bytes.create 16));
       check_bounded "handshake" ~max:0.5 since));
-  check_no_handler_error ()
+  check_no_handler_error ();
+  check_handshake_errors 0
 
 let test_write_timeout () =
   stream_closed := false;
@@ -1448,6 +1478,91 @@ let test_stray_records_on_idle_connection () =
     Ache_test_tls_stray.second_requests_sent
     (List.map (fun second -> second <> "") (Domain.join server))
 
+let flood_size = 4 * 1024 * 1024
+
+(* Small socket buffers keep the kernel from taking the flood for the client. *)
+let start_flood_server () =
+  let listening = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.setsockopt_int listening Unix.SO_SNDBUF 0x10000;
+  Unix.bind listening (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+  Unix.listen listening 1;
+  let port =
+    match Unix.getsockname listening with
+    | Unix.ADDR_INET (_, port) -> port
+    | Unix.ADDR_UNIX _ -> assert false
+  in
+  ( port
+  , Domain.spawn (fun () ->
+      let socket, _ = Unix.accept listening in
+      Unix.close listening;
+      Fun.protect
+        ~finally:(fun () -> Unix.close socket)
+        (fun () ->
+           let state, _ =
+             Ache_test_tls_stray.read_head
+               socket
+               (Tls.Engine.server server_config)
+           in
+           let state =
+             Ache_test_tls_stray.send
+               socket
+               state
+               "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+           in
+           let records =
+             match
+               Tls.Engine.send_application_data
+                 state
+                 (List.init (flood_size / 0x4000) (fun _ ->
+                    String.make 0x4000 'x'))
+             with
+             | Some (_, records) -> records
+             | None -> failwith "the session is not ready"
+           in
+           Unix.sleepf 0.05;
+           Unix.setsockopt_float socket Unix.SO_SNDTIMEO 2.0;
+           let rec write off =
+             if off = String.length records
+             then off
+             else
+               match
+                 Unix.write_substring
+                   socket
+                   records
+                   off
+                   (min 0x10000 (String.length records - off))
+               with
+               | n -> write (off + n)
+               | exception Unix.Unix_error _ -> off
+           in
+           write 0, String.length records)) )
+
+let test_idle_flood () =
+  let port, server = start_flood_server () in
+  Miou_unix.run ~domains:0 (fun () ->
+    let socket = Miou_unix.tcpv4 () in
+    Unix.setsockopt_int (Miou_unix.to_file_descr socket) Unix.SO_RCVBUF 0x10000;
+    Miou_unix.connect socket (Unix.ADDR_INET (Unix.inet_addr_loopback, port));
+    let client =
+      Ache_miou_tls.Client.create_connection_with_fd
+        ~tls:client_config
+        ~peer:(`Host localhost)
+        socket
+    in
+    Alcotest.(check string) "first" "200 ok" (stray_outcome client);
+    Unix.sleepf 0.2;
+    Alcotest.(check string) "second" "Connection_closed" (stray_outcome client);
+    Ache_miou_tls.Client.shutdown client;
+    Miou_unix.close socket);
+  let written, total = Domain.join server in
+  Alcotest.(check bool)
+    (Printf.sprintf
+       "%d of %d bytes written, 1 MiB or more unread"
+       written
+       total)
+    true
+    (written <= total - (1024 * 1024))
+
 let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   Alcotest.run
@@ -1458,6 +1573,11 @@ let () =
             "client: TLS records on an idle connection"
             `Quick
             test_stray_records_on_idle_connection
+        ; Alcotest.test_case
+            "client: an idle connection flooded with data is dropped at the \
+             first byte"
+            `Quick
+            test_idle_flood
         ; Alcotest.test_case "Keep-Alive hint" `Quick test_keep_alive_hint
         ; Alcotest.test_case
             "write timeout: a client that stops reading"
@@ -1534,6 +1654,14 @@ let () =
             "handshake bounded by idle_timeout"
             `Quick
             test_handshake_timeout
+        ; Alcotest.test_case
+            "plain-text client reported to on_handshake_error"
+            `Quick
+            test_plain_text_handshake_error
+        ; Alcotest.test_case
+            "handshake timeout reported to on_handshake_error"
+            `Quick
+            test_handshake_timeout_reported
         ; Alcotest.test_case
             "handshake bounded by head_timeout"
             `Quick

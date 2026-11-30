@@ -55,13 +55,21 @@
 #   DURATION    seconds of the measured wrk run (10); the window is 2 s less
 #   DUNE        dune command (dune); run under `opam exec --` or an opam env
 #   NO_BUILD=1  use the server already built in _build/default
+#   COUNTER     perf (the default) or callgrind: run the server under
+#               valgrind --tool=callgrind and count its instructions there
+#               instead of with perf, for hosts without hardware counters.
+#               Callgrind dumps its counts on entry to vs.ml's SIGUSR1
+#               handler, so the window is exactly the one of the two
+#               snapshots. user_instr is then the instructions of the
+#               program as callgrind counts them, and kernel_instr is 0.
+#               The server runs about 50 times slower.
 #   PERF_RECORD file: also record the window into this perf.data, with call
 #               branch stacks (perf record -e instructions:u -c 20000
 #               -j any_call,u); read it with
 #               perf script -F ip,sym,brstacksym -i file
 #
-# Needs wrk, perf (perf_event_paranoid <= 1 for instructions:k), taskset and
-# curl.
+# Needs wrk, perf (perf_event_paranoid <= 1 for instructions:k) or valgrind,
+# taskset and curl.
 
 set -u
 
@@ -177,6 +185,8 @@ options=
 : "${SERVER_CPU:?SERVER_CPU is required (one CPU; see cost.sh idle)}"
 : "${WRK_CPUS:?WRK_CPUS is required (a CPU list; see cost.sh idle)}"
 port=${PORT:-18300}
+counter=${COUNTER:-perf}
+case $counter in perf | callgrind) ;; *) usage ;; esac
 duration=${DURATION:-10}
 window=$((duration - 2))
 [ "$window" -ge 1 ] || {
@@ -231,12 +241,23 @@ trap 'exit 130' INT TERM
 # runs, which hides its cost.
 (
   ulimit -n "${NOFILE:-65536}" || exit 1
-  exec taskset -c "$SERVER_CPU" "$exe" --port "$port" --timeouts "$timeouts"
+  wrapper=()
+  if [ "$counter" = callgrind ]; then
+    # Each dump writes $tmp/callgrind.out.N with the counts since the last
+    # one. Callgrind can see the handler entered more than once per signal
+    # (OCaml 5 switches stacks around C calls); the later dumps then hold a
+    # few thousand instructions of the handler.
+    wrapper=(valgrind --tool=callgrind --cache-sim=no --branch-sim=no
+      --dump-before='camlVs.print_counters_*'
+      --callgrind-out-file="$tmp/callgrind.out")
+  fi
+  exec taskset -c "$SERVER_CPU" "${wrapper[@]}" "$exe" --port "$port" \
+    --timeouts "$timeouts"
 ) 2>"$tmp/server.err" &
 server_pid=$!
 
 ready=
-for _ in $(seq 100); do
+for _ in $(seq 600); do
   if curl -sk -o /dev/null --max-time 1 "$origin/fixed/0"; then
     ready=1
     break
@@ -353,8 +374,12 @@ if [ -n "${PERF_RECORD:-}" ]; then
     -p "$server_pid" -- sleep "$window" 2>"$tmp/record.err" &
   record_pid=$!
 fi
-perf stat -x, -o "$tmp/perf.out" -e instructions:u,instructions:k \
-  -p "$server_pid" -- sleep "$window"
+if [ "$counter" = callgrind ]; then
+  sleep "$window"
+else
+  perf stat -x, -o "$tmp/perf.out" -e instructions:u,instructions:k \
+    -p "$server_pid" -- sleep "$window"
+fi
 kill -USR1 "$server_pid"
 [ -n "$record_pid" ] && wait "$record_pid"
 wait "$wrk_pid"
@@ -362,8 +387,21 @@ wrk_pid=
 
 first=$(counters 1) || exit 1
 second=$(counters 2) || exit 1
-user=$(awk -F, '$3 ~ /^instructions:u/ { print $1 }' "$tmp/perf.out")
-kernel=$(awk -F, '$3 ~ /^instructions:k/ { print $1 }' "$tmp/perf.out")
+if [ "$counter" = callgrind ]; then
+  # callgrind.out.1 holds the start and the warm-up; the window is the
+  # largest of the later dumps, the others hold a few thousand instructions.
+  user=$(for f in "$tmp"/callgrind.out.*; do
+    [ "$f" = "$tmp/callgrind.out.1" ] || sed -n 's/^totals: *//p' "$f"
+  done | sort -n | tail -n 1)
+  [ -n "$user" ] || {
+    echo "cost.sh: no callgrind dump of the window" >&2
+    exit 1
+  }
+  kernel=0
+else
+  user=$(awk -F, '$3 ~ /^instructions:u/ { print $1 }' "$tmp/perf.out")
+  kernel=$(awk -F, '$3 ~ /^instructions:k/ { print $1 }' "$tmp/perf.out")
+fi
 req_s=$(awk '/^Requests\/sec:/ { printf "%.0f", $2 }' "$tmp/wrk.out")
 
 requests=$(delta requests)
@@ -388,5 +426,6 @@ awk -v server="$server" -v timeouts="$timeouts" -v path="$path" \
 
 # wrk errors and anything else the server wrote to stderr.
 grep -E 'Socket errors|Non-2xx' "$tmp/wrk.out" >&2
-grep -v '^vs-counters ' "$tmp/server.err" >&2
+# Valgrind's own lines start with ==PID==.
+grep -Ev '^(vs-counters |==[0-9]+==)' "$tmp/server.err" >&2
 exit 0

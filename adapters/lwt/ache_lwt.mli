@@ -75,6 +75,21 @@ module type Client = Ache_lwt_intf.Client
     [request] before [s] clears the deadline. Without the hint nothing
     changes. *)
 
+(** The time source of {!Timeout}. *)
+module Clock : sig
+  type t =
+    { now : unit -> float  (** seconds from any fixed start *)
+    ; sleep : float -> unit Lwt.t
+      (** [sleep seconds] resolves when [now] has moved by at least
+              [seconds] *)
+    }
+
+  val monotonic : t
+  (** [CLOCK_MONOTONIC] and [Lwt_unix.sleep]: it does not step when the
+      wall clock is set. The servers and clients of [ache-lwt] and
+      [ache-lwt-tls] use it. *)
+end
+
 (** Timeouts that share one Lwt timer for each length.
 
     With Lwt's [select] and [poll] engines, a cancelled [Lwt_unix.sleep] stays
@@ -92,10 +107,11 @@ module type Client = Ache_lwt_intf.Client
 module Timeout : sig
   type t
 
-  val create : float -> t
+  val create : ?clock:Clock.t -> float -> t
   (** [create seconds] is a timeout of [seconds] that is not set. Timeouts with
-      equal [seconds] share one queue, which stays allocated for the life of
-      the program.
+      equal [clock] and [seconds] share one queue, which stays allocated for
+      the life of the program. [clock] (default {!Clock.monotonic}) gives the
+      time of [set] and the sleep of the queue.
 
       @raise Invalid_argument if [seconds] is not positive. *)
 
@@ -200,8 +216,8 @@ module Websocket : sig
       an end of input, a reset, a protocol error, or the server's own close
       that the client did not answer. *)
 
-  val close : ?reason:string -> t -> int -> unit Lwt.t
-  (** [close ?reason t code] sends a close frame with [code] and [reason] (see
+  val close : ?reason:string -> t -> code:int -> unit Lwt.t
+  (** [close ?reason t ~code] sends a close frame with [code] and [reason] (see
       {!Ache.Websocket.close}). The promise resolves when the connection has
       ended: the client answered with its close frame (then in
       {!client_close}), closed the connection, or the connection failed.
@@ -245,8 +261,10 @@ module Make_with_idle_check
   module Client : Client with type socket = Io.socket
 end
 
-(** The function that results from [create_connection_handler] can be passed to
-    [Lwt_io.establish_server_with_client_socket].
+(** The function that results from [create_connection_handler] takes the
+    accepted socket, then the client address.
+    [Lwt_io.establish_server_with_client_socket] passes them in the other
+    order: wrap it as [(fun addr fd -> handler fd addr)].
 
     Timeouts of [create_connection_handler] are in seconds. Each is on by
     default; [~idle_timeout:None] (and so on) turns one off.
@@ -343,7 +361,53 @@ end
     the process. With [SIGPIPE] ignored, that write ends the connection and
     pending [Body.Writer.flush] callbacks get [`Closed]. ache does not install
     signal handlers. *)
-module Server :
-  Server with type socket = Lwt_unix.file_descr and type addr = Unix.sockaddr
+module Server : sig
+  include
+    Server with type socket = Lwt_unix.file_descr and type addr = Unix.sockaddr
+
+  val run :
+     ?config:Ache.Config.t
+    -> ?idle_timeout:float option
+    -> ?head_timeout:float option
+    -> ?body_timeout:float option
+    -> ?write_timeout:float option
+    -> ?close_timeout:float option
+    -> ?date:bool
+    -> ?backlog:int
+    -> ?stop:unit Lwt.t
+    -> ?grace:float
+    -> on_error:(exn -> unit)
+    -> request_handler:(Unix.sockaddr -> Ache.Request_descriptor.t -> unit)
+    -> error_handler:(Unix.sockaddr -> Ache.Server_connection.error_handler)
+    -> Unix.sockaddr
+    -> unit Lwt.t
+  (** [run ~on_error ~request_handler ~error_handler addr] listens on [addr]
+      with [SO_REUSEADDR] and serves HTTP/1.1 on each accepted socket with the
+      handler from {!create_connection_handler}, which takes [config], the
+      five timeouts (on by default), [date], [stop], [grace],
+      [request_handler] and [error_handler]. [backlog] defaults to 128.
+
+      When the handler of a connection fails, [on_error] is called with the
+      exception and the socket is closed. When [accept] fails because the
+      process or the system has no free file descriptors or memory
+      ([EMFILE], [ENFILE], [ENOBUFS], [ENOMEM]), [on_error] is called with
+      the [Unix.Unix_error] and the loop waits 0.1 s and accepts again. For
+      accept errors about one connection ([ECONNABORTED], [EPERM], and
+      network errors), [on_error] is called the same way and the loop
+      accepts again at once.
+
+      Graceful stop: when [stop] resolves (or fails), [run] stops accepting
+      and closes the listening socket. A connection that the kernel queued
+      but that was not accepted yet is reset when the socket closes. Each
+      connection is drained as {!create_connection_handler} describes for
+      [stop] and [grace]. The promise resolves when every connection has
+      ended. Without [stop], it does not resolve.
+
+      The promise fails, after the listening socket is closed, when [bind]
+      fails, when [accept] fails with another error, or when [on_error]
+      raises; connections still open are then not waited for.
+
+      @raise Invalid_argument if a timeout or [grace] is not positive. *)
+end
 
 module Client : Client with type socket = Lwt_unix.file_descr

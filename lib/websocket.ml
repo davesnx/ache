@@ -157,6 +157,7 @@ type t =
   ; mutable paused : bool
   ; mutable writing : writing
   ; mutable peer_close : close option
+  ; mutable close_timed_out : bool
   ; mutable closed_reported : bool
   ; mutable opcode : int
   ; mutable fin : bool
@@ -670,14 +671,19 @@ let read_timeout t =
     Some (`Idle, fun () -> fail t 1001)
   | (Header | Payload), Closing ->
     (* RFC 6455 §7.1.1: the client did not answer our close frame in time. *)
-    Some (`Close, fun () -> finish t)
+    Some
+      ( `Close
+      , fun () ->
+          t.close_timed_out <- true;
+          finish t )
   | (Header | Payload), (Open | Closed) | Stopped, _ -> None
 
 (* Decision 0024: once the peer's close frame is read, our close frame answered
    it or was sent before it, so nothing may follow (RFC 6455 §5.5.1). A close
    without it (a protocol error, an idle timeout, a drain) may leave the peer
-   still sending. *)
-let lingers t = Option.is_none t.peer_close
+   still sending. After the close timeout the socket closes at once (decision
+   0021). *)
+let lingers t = Option.is_none t.peer_close && not t.close_timed_out
 
 let yield_reader t k =
   if t.reading = Stopped then k () else t.reader_k <- Some k
@@ -811,6 +817,7 @@ let upgrade
       ; paused = false
       ; writing = Open
       ; peer_close = None
+      ; close_timed_out = false
       ; closed_reported = false
       ; opcode = 0
       ; fin = false

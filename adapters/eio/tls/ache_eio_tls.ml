@@ -319,8 +319,8 @@ module Server = struct
   let create_connection_handler
         ?config
         ?clock
-        ?(idle_timeout = Some 60.)
-        ?(head_timeout = Some 30.)
+        ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
+        ?(head_timeout = Ache.Ache_private.Server_timeouts.default_head)
         ?close_timeout
         ?body_timeout
         ?write_timeout
@@ -347,10 +347,9 @@ module Server = struct
         ~error_handler
     in
     let limit =
-      match idle_timeout, head_timeout with
-      | None, None -> None
-      | Some seconds, None | None, Some seconds -> Some seconds
-      | Some idle, Some head -> Some (Float.min idle head)
+      Ache.Ache_private.Server_timeouts.handshake_limit
+        idle_timeout
+        head_timeout
     in
     fun tcp client_addr ->
       let handshake () = Tls_eio.server_of_flow tls tcp in

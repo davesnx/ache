@@ -3,12 +3,14 @@
 
     A server:
     {[
-      Lwt_io.establish_server_with_client_socket
-        listen_address
-        (Ache_lwt_tls.Server.create_connection_handler_with_fd
-           ~tls:server_config
-           ~request_handler
-           ~error_handler)
+      let handler =
+        Ache_lwt_tls.Server.create_connection_handler_with_fd
+          ~tls:server_config
+          ~request_handler
+          ~error_handler
+      in
+      Lwt_io.establish_server_with_client_socket listen_address (fun addr fd ->
+        handler fd addr)
     ]}
 
     A client, on a connected [fd]:
@@ -88,7 +90,8 @@ module Server : sig
     Ache_lwt.Server with type socket = socket and type addr = Unix.sockaddr
 
   val create_connection_handler_with_fd :
-     ?config:Ache.Config.t
+     ?on_handshake_error:(Unix.sockaddr -> exn -> unit)
+    -> ?config:Ache.Config.t
     -> ?idle_timeout:float option
     -> ?head_timeout:float option
     -> ?body_timeout:float option
@@ -100,11 +103,11 @@ module Server : sig
     -> tls:Tls.Config.server
     -> request_handler:(Unix.sockaddr -> Ache.Request_descriptor.t -> unit)
     -> error_handler:(Unix.sockaddr -> Ache.Server_connection.error_handler)
-    -> Unix.sockaddr
     -> Lwt_unix.file_descr
+    -> Unix.sockaddr
     -> unit Lwt.t
   (** [create_connection_handler_with_fd ~tls ~request_handler ~error_handler]
-      can be passed to [Lwt_io.establish_server_with_client_socket]. It does the
+      takes the accepted file descriptor, then the client address. It does the
       TLS handshake on the accepted file descriptor and then serves HTTP/1.1 as
       {!Ache_lwt.Server.create_connection_handler} does, with the same
       timeouts and defaults, [date], [stop] and [grace]. The write timeout
@@ -113,9 +116,12 @@ module Server : sig
       within the smaller of [idle_timeout] and [head_timeout] (30 s by
       default); when both are [None], it has no time limit.
 
-      When the handshake fails, the promise resolves after the file descriptor
-      is closed; the error is not reported. To see it, call {!server_of_fd} and
-      then [create_connection_handler].
+      When the handshake fails or takes too long, the file descriptor is
+      closed, then [on_handshake_error client_addr exn] is called and the
+      promise resolves. A handshake that takes too long gives
+      [Lwt_unix.Timeout]. A handshake closed by [stop] is not reported. The
+      default [on_handshake_error] does nothing. An exception from it fails
+      the promise.
 
       @raise Invalid_argument
         when applied to a file descriptor, if a timeout or [grace] is not

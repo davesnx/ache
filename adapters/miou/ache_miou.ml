@@ -42,6 +42,18 @@ module Read_closed = struct
       Signal.wake t.ready)
 end
 
+module Clock = struct
+  include Ache_miou_intf.Clock
+
+  let monotonic =
+    { now = (fun () -> Ache.Ache_private.Clock.monotonic ())
+    ; sleep = Miou_unix.sleep
+    }
+
+  let[@inline] now t =
+    if t == monotonic then Ache.Ache_private.Clock.monotonic () else t.now ()
+end
+
 (* The timers of a domain: one heap of connection deadlines, and one task, the
    ticker, that sleeps until the earliest and marks the connections whose
    deadline passed as [due], and wakes their main task. So a domain has one
@@ -77,7 +89,8 @@ module Timers = struct
     }
 
   type t =
-    { mutable heap : entry array
+    { clock : Clock.t
+    ; mutable heap : entry array
     ; mutable size : int
     ; mutable leader : entry option
     ; mutable target : float (* the ticker sleeps until then *)
@@ -102,16 +115,25 @@ module Timers = struct
 
   let empty = entry (Signal.create ())
 
-  let domain =
-    Domain.DLS.new_key (fun () ->
-      { heap = [||]
-      ; size = 0
-      ; leader = None
-      ; target = Float.infinity
-      ; parked = Signal.create ()
-      })
+  let domain : (Clock.t * t) list ref Domain.DLS.key =
+    Domain.DLS.new_key (fun () -> ref [])
 
-  let get () = Domain.DLS.get domain
+  let get clock =
+    let timers = Domain.DLS.get domain in
+    match List.assq_opt clock !timers with
+    | Some t -> t
+    | None ->
+      let t =
+        { clock
+        ; heap = [||]
+        ; size = 0
+        ; leader = None
+        ; target = Float.infinity
+        ; parked = Signal.create ()
+        }
+      in
+      timers := (clock, t) :: !timers;
+      t
 
   let[@inline] place t i e =
     t.heap.(i) <- e;
@@ -206,7 +228,7 @@ module Timers = struct
 
   let tick t () =
     let rec loop () =
-      let now = Unix.gettimeofday () in
+      let now = Clock.now t.clock in
       expire t now;
       (if t.size = 0
        then (
@@ -215,7 +237,7 @@ module Timers = struct
        else
          let target = Float.min t.heap.(0).key (now +. longest_sleep) in
          t.target <- target;
-         Miou_unix.sleep (target -. now));
+         t.clock.sleep (target -. now));
       loop ()
     in
     match loop () with
@@ -245,16 +267,16 @@ module Timers = struct
       t.target <- Float.infinity;
       if t.size > 0
       then (
-        expire t (Unix.gettimeofday ());
+        expire t (Clock.now t.clock);
         if t.size > 0 then elect t t.heap.(t.size - 1)))
 end
 
-let sleep_until at =
+let sleep_until clock at =
   let rec loop () =
-    let left = at -. Unix.gettimeofday () in
+    let left = at -. Clock.now clock in
     if left > 0.
     then (
-      Miou_unix.sleep (Float.min Timers.longest_sleep left);
+      clock.Clock.sleep (Float.min Timers.longest_sleep left);
       loop ())
   in
   loop ()
@@ -372,10 +394,11 @@ struct
       !result
 
     let shutdown = Io.shutdown
+    let progress_bytes = Ache.Ache_private.Server_timeouts.progress_bytes
 
-    (* The body and write clocks restart after this many bytes, so that a
-       trickle of bytes cannot keep a connection alive. *)
-    let progress_bytes = 2048
+    (* While no timeout applies to a read that waits, the timer looks again this
+       often, so that one that applies again later starts counting. *)
+    let phase_recheck = 1.0
 
     (* The time limits on reads, without allocation to set one. [deadline now
        `Read] is the deadline of the read that starts at [now], [Float.infinity]
@@ -415,6 +438,7 @@ struct
       (module Ache.Runtime.ENGINE with type t = t)
       -> read_buffer:Buffer.t
       -> read_closed:Read_closed.t
+      -> clock:Clock.t
       -> interruptible:bool
       -> timeout:timeouts
       -> linger:(unit -> bool)
@@ -432,6 +456,7 @@ struct
      fun (module Runtime)
        ~read_buffer
        ~read_closed
+       ~clock
        ~interruptible
        ~timeout
        ~linger:lingers
@@ -497,7 +522,7 @@ struct
       in
       (* The read and write deadlines live in [entry], in the timers of the
          domain. Setting one later than its key costs nothing: no task wakes. *)
-      let timers = Timers.get () in
+      let timers = Timers.get clock in
       let entry = Timers.entry main in
       let set_read deadline =
         entry.read <- deadline;
@@ -518,7 +543,7 @@ struct
       let stop_reading () =
         lingering := true;
         if lingers ()
-        then set_read (timeout.deadline (Unix.gettimeofday ()) `Linger)
+        then set_read (timeout.deadline (Clock.now clock) `Linger)
         else shutdown_once SHUTDOWN_RECEIVE
       in
       (* The write clock runs while output waits to be written. It restarts when
@@ -547,7 +572,11 @@ struct
             | false ->
               (* The phase changed while the read waited: the read goes on, with
                  the deadline of the phase now. *)
-              set_read (timeout.deadline now `Read)
+              let deadline = timeout.deadline now `Read in
+              set_read
+                (if deadline = Float.infinity
+                 then now +. phase_recheck
+                 else deadline)
             | exception (Miou.Cancelled as exn) -> raise exn
             | exception exn ->
               (* The read loop raises it when its read ends. *)
@@ -634,7 +663,7 @@ struct
                  | `Read | `Yield ->
                    if timeout.timed
                    then (
-                     let now = Unix.gettimeofday () in
+                     let now = Clock.now clock in
                      timeout.ended 0;
                      entry.read <- Float.infinity;
                      set_read (timeout.deadline now `Read)))
@@ -648,9 +677,17 @@ struct
           lingering := false;
           entry.read <- Float.infinity);
         if not timeout.timed
-        then Ok (read_input ())
+        then (
+          reading := true;
+          match read_input () with
+          | n ->
+            reading := false;
+            Ok n
+          | exception exn ->
+            reading := false;
+            raise exn)
         else
-          let start = Unix.gettimeofday () in
+          let start = Clock.now clock in
           let deadline = timeout.deadline start `Read in
           if deadline <= start
           then (
@@ -688,7 +725,7 @@ struct
         if not !lingering
         then (
           lingering := true;
-          set_read (timeout.deadline (Unix.gettimeofday ()) `Linger));
+          set_read (timeout.deadline (Clock.now clock) `Linger));
         let rec drop_input () =
           match read_input () with
           | (_ : int) ->
@@ -726,7 +763,7 @@ struct
             Read_closed.close read_closed)
       in
       let restart_write_clock limit =
-        set_write (Unix.gettimeofday () +. limit);
+        set_write (Clock.now clock +. limit);
         written := 0
       in
       let rec write_loop () =
@@ -837,14 +874,14 @@ struct
                await_stop stop;
                (match drain () with
                | () ->
-                 (* An idle connection is closed now: end the read that
-                    waits. *)
-                 if Runtime.is_closed t then shutdown_once SHUTDOWN_RECEIVE
+                 if Runtime.is_closed t
+                 then shutdown_once SHUTDOWN_RECEIVE
+                 else Option.iter (fun interrupt -> !interrupt ()) interrupt
                | exception (Miou.Cancelled as exn) -> raise exn
                | exception exn -> fail exn);
                Option.iter
                  (fun grace ->
-                    sleep_until (Unix.gettimeofday () +. grace);
+                    sleep_until clock (Clock.now clock +. grace);
                     Option.iter
                       (fun sessions -> sessions.Sessions.aborted <- true)
                       sessions;
@@ -900,7 +937,7 @@ struct
         if entry.due && Option.is_none !action
         then (
           entry.due <- false;
-          let now = Unix.gettimeofday () in
+          let now = Clock.now clock in
           if entry.read <= now || entry.write <= now
           then
             action :=
@@ -987,29 +1024,23 @@ struct
   module Server = struct
     type socket = Io.socket
 
-    let linger_without_idle_timeout = 2.0
-    let default_idle_timeout = Some 60.
-    let default_head_timeout = Some 30.
-    let default_body_timeout = Some 60.
-    let default_write_timeout = Some 60.
-    let default_close_timeout = Some 10.
+    let linger_without_idle_timeout =
+      Ache.Ache_private.Server_timeouts.linger_without_idle_timeout
+
     let current_date = Ache.Ache_private.Http_date.now
 
-    let check_timeout name = function
-      | Some seconds when not (seconds > 0.) ->
-        invalid_arg
-          (Printf.sprintf
-             "Ache_miou.Server.create_connection_handler: %s must be positive"
-             name)
-      | _ -> ()
+    let check_timeout =
+      Ache.Ache_private.Server_timeouts.check
+        ~caller:"Ache_miou.Server.create_connection_handler"
 
     let create_connection_handler
           ?(config = Ache.Config.default)
-          ?(idle_timeout = default_idle_timeout)
-          ?(head_timeout = default_head_timeout)
-          ?(body_timeout = default_body_timeout)
-          ?(write_timeout = default_write_timeout)
-          ?(close_timeout = default_close_timeout)
+          ?(clock = Clock.monotonic)
+          ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
+          ?(head_timeout = Ache.Ache_private.Server_timeouts.default_head)
+          ?(body_timeout = Ache.Ache_private.Server_timeouts.default_body)
+          ?(write_timeout = Ache.Ache_private.Server_timeouts.default_write)
+          ?(close_timeout = Ache.Ache_private.Server_timeouts.default_close)
           ?(date = true)
           ?stop
           ?grace
@@ -1027,9 +1058,7 @@ struct
          s longer, so that a client that trusts the hint does not write into a
          connection that is closing. *)
       let keep_alive_timeout =
-        match idle_timeout with
-        | Some seconds when seconds >= 1. -> Some (int_of_float seconds)
-        | Some _ | None -> None
+        Ache.Ache_private.Server_timeouts.keep_alive idle_timeout
       in
       let timed =
         Option.is_some idle_timeout
@@ -1040,7 +1069,6 @@ struct
       let serve socket client_addr =
         let head_deadline = ref None
         and close_deadline = ref None
-        and close_aborted = ref false
         and read_closed = Read_closed.create ()
         and body_spent = ref 0.
         and body_received = ref 0
@@ -1106,7 +1134,7 @@ struct
             && is_websocket ()
           then
             match Ache.Server_connection.read_timeout connection with
-            | Some (`Close, _) -> start_close (Unix.gettimeofday ())
+            | Some (`Close, _) -> start_close (Clock.now clock)
             | Some ((`Idle | `Head | `Body), _) | None -> ()
         in
         let module Observed = struct
@@ -1176,7 +1204,7 @@ struct
         let ended n =
           match !armed with
           | `Body ->
-            body_spent := !body_spent +. (Unix.gettimeofday () -. !body_start);
+            body_spent := !body_spent +. (Clock.now clock -. !body_start);
             body_received := !body_received + n;
             if !body_received >= IO_loop.progress_bytes
             then (
@@ -1193,10 +1221,7 @@ struct
             | `Body ->
               body_spent := 0.;
               body_received := 0
-            | `Close ->
-              (* Our close frame is written: close without lingering. *)
-              close_aborted := true
-            | `Idle | `Head -> ());
+            | `Idle | `Head | `Close -> ());
             action ();
             true
           | Some _ | None -> false
@@ -1206,10 +1231,10 @@ struct
           (module Observed)
           ~read_buffer
           ~read_closed
+          ~clock
           ~interruptible:false
           ~timeout:{ IO_loop.timed; deadline; ended; expire }
-          ~linger:(fun () ->
-            (not !close_aborted) && Ache.Server_connection.lingers connection)
+          ~linger:(fun () -> Ache.Server_connection.lingers connection)
           ?write_timeout
           ~write_calls_back:Ache.Ache_private.Server_connection.write_calls_back
           ~interrupt
@@ -1320,6 +1345,7 @@ struct
             (module Upgradable)
             ~read_buffer:(Buffer.create config.read_buffer_size)
             ~read_closed
+            ~clock:Clock.monotonic
             ~interruptible:true
             ~timeout:{ IO_loop.timed = true; deadline; ended = ignore; expire }
             ~linger:(fun () -> true)
@@ -1349,7 +1375,7 @@ struct
       (* Past the [Keep-Alive] deadline, the request gets [`Connection_closed]
          and nothing is written. *)
       (match t.reuse.deadline with
-      | Some deadline when deadline <= Unix.gettimeofday () ->
+      | Some deadline when deadline <= Ache.Ache_private.Clock.monotonic () ->
         close_idle t.runtime t.read_closed
       | Some _ | None -> ());
       t.reuse.deadline <- None;
@@ -1552,6 +1578,7 @@ module Server = struct
         ?(tcp_nodelay = false)
         ?stop
         ?grace
+        ?(on_listen = ignore)
         ~on_error
         ~request_handler
         ~error_handler
@@ -1583,6 +1610,7 @@ module Server = struct
     let handler =
       create_connection_handler
         ?config
+        ~clock:Clock.monotonic
         ?idle_timeout
         ?head_timeout
         ?body_timeout
@@ -1608,7 +1636,7 @@ module Server = struct
       | None -> fun listening -> Some (Miou_unix.accept listening)
       | Some stop -> accept_until stop
     in
-    let serve () =
+    let listen addr =
       let listening = socket () in
       let closed = ref false in
       let close () =
@@ -1617,13 +1645,22 @@ module Server = struct
           closed := true;
           Miou_unix.close listening)
       in
+      match
+        Miou_unix.bind_and_listen
+          ~backlog
+          ~reuseaddr:true
+          ~reuseport:true
+          listening
+          addr
+      with
+      | () -> listening, close
+      | exception exn ->
+        close ();
+        raise exn
+    in
+    let serve listen =
+      let listening, close = listen () in
       Fun.protect ~finally:close @@ fun () ->
-      Miou_unix.bind_and_listen
-        ~backlog
-        ~reuseaddr:true
-        ~reuseport:true
-        listening
-        addr;
       let orphans = Miou.orphans ()
       and live = ref 0
       and ended = Signal.create () in
@@ -1672,20 +1709,25 @@ module Server = struct
       Signal.wait_until ended (fun () -> !live = 0);
       await_orphans orphans
     in
-    let serve () =
-      match serve () with
+    let serve listen =
+      match serve listen with
       | () -> ()
       | exception (Miou.Cancelled as exn) -> raise exn
       | exception exn ->
         let bt = Printexc.get_raw_backtrace () in
         ignore (Miou.Computation.try_cancel failed (exn, bt) : bool)
     in
+    let ((first, close_first) as first_socket) = listen addr in
+    Fun.protect ~finally:close_first @@ fun () ->
+    let addr = Unix.getsockname (Miou_unix.to_file_descr first) in
+    on_listen addr;
     let loops () =
       let (_ : (unit, exn) result list) =
         Miou.await_all
-          (Miou.async serve
+          (Miou.async (fun () -> serve (fun () -> first_socket))
           :: List.map
-               (fun pin -> Miou.call ~pin serve)
+               (fun pin ->
+                  Miou.call ~pin (fun () -> serve (fun () -> listen addr)))
                (List.filteri (fun i _ -> i < domains - 1) others))
       in
       ()
@@ -1847,7 +1889,7 @@ module Websocket = struct
 
   let client_close t = t.client_close
 
-  let close ?reason t code =
+  let close ?reason t ~code =
     Ache.Websocket.close ?reason t.connection ~code;
     await_or_raise t.closed
 end

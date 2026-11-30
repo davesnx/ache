@@ -30,6 +30,21 @@ module type IO = Ache_miou_intf.IO
     - [shutdown socket command] is called at most once for each direction.
       It must not raise. *)
 
+(** The time source of the server timeouts. *)
+module Clock : sig
+  type t = Ache_miou_intf.Clock.t =
+    { now : unit -> float  (** seconds from any fixed start *)
+    ; sleep : float -> unit
+      (** [sleep seconds] returns when [now] has moved by at least
+              [seconds]. The calling task may be cancelled while it waits. *)
+    }
+
+  val monotonic : t
+  (** [CLOCK_MONOTONIC] and [Miou_unix.sleep]: it does not step when the
+      wall clock is set. It is the default of [create_connection_handler],
+      and the clock of [Server.run] and of the clients. *)
+end
+
 module type Server = Ache_miou_intf.Server
 module type Client = Ache_miou_intf.Client
 
@@ -72,6 +87,7 @@ module Server : sig
     -> ?tcp_nodelay:bool
     -> ?stop:unit Miou.Computation.t
     -> ?grace:float
+    -> ?on_listen:(Unix.sockaddr -> unit)
     -> on_error:(exn -> unit)
     -> request_handler:(Unix.sockaddr -> Ache.Request_descriptor.t -> unit)
     -> error_handler:(Unix.sockaddr -> Ache.Server_connection.error_handler)
@@ -85,8 +101,11 @@ module Server : sig
       connections between these sockets. On macOS and FreeBSD,
       [SO_REUSEPORT] does not spread TCP connections: one socket gets them,
       so [run] works but only one domain accepts. Domains share no socket and
-      no state of ache. [addr] must name a fixed port: with port 0, each
-      domain listens on a different port.
+      no state of ache. The calling domain listens first; the other domains
+      then listen on the port it got, so with port 0 every domain listens on
+      the one port that the system picked. [on_listen] (by default [ignore])
+      is called once with that address, as soon as the first socket listens:
+      connections made from then on are accepted.
 
       Call it inside [Miou_unix.run]. Each accepted socket is served in its
       own task, in the domain that accepted it, by the handler from
@@ -276,8 +295,8 @@ module Websocket : sig
       an end of input, a reset, a protocol error, or the server's own close
       that the client did not answer. *)
 
-  val close : ?reason:string -> t -> int -> unit
-  (** [close ?reason t code] sends a close frame with [code] and [reason] (see
+  val close : ?reason:string -> t -> code:int -> unit
+  (** [close ?reason t ~code] sends a close frame with [code] and [reason] (see
       {!Ache.Websocket.close}). It returns when the connection has ended: the
       client answered with its close frame (then in {!client_close}), closed
       the connection, or the connection failed. Messages that arrive

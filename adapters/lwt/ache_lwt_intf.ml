@@ -54,8 +54,8 @@ module type Server = sig
     -> ?grace:float
     -> request_handler:(addr -> Ache.Request_descriptor.t -> unit)
     -> error_handler:(addr -> Ache.Server_connection.error_handler)
-    -> addr
     -> socket
+    -> addr
     -> unit Lwt.t
 end
 

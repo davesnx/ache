@@ -43,7 +43,10 @@ module Time = struct
     }
 
   let system =
-    { now = Unix.gettimeofday; sleep = Eio_unix.sleep; system = true }
+    { now = (fun () -> Ache.Ache_private.Clock.monotonic ())
+    ; sleep = Eio_unix.sleep
+    ; system = true
+    }
 
   let of_clock clock =
     { now = (fun () -> Eio.Time.now clock)
@@ -52,13 +55,12 @@ module Time = struct
     }
 
   (* [t.now ()], without allocating for the system clock. *)
-  let[@inline] current t = if t.system then Unix.gettimeofday () else t.now ()
+  let[@inline] current t =
+    if t.system then Ache.Ache_private.Clock.monotonic () else t.now ()
 end
 
 module IO_loop = struct
-  (* A progress clock restarts after this many bytes, not after each read or
-     write, so that a peer that trickles bytes cannot keep it alive. *)
-  let progress_bytes = 2048
+  let progress_bytes = Ache.Ache_private.Server_timeouts.progress_bytes
 
   (* The most that one timed write hands to a flow without a socket, so that a
      flow that writes all it is given (tls-eio) shows progress. A socket's
@@ -831,36 +833,33 @@ module Websocket = struct
 
   let client_close t = t.client_close
 
-  let close ?reason t code =
+  let close ?reason t ~code =
     Ache.Websocket.close ?reason t.connection ~code;
     Eio.Condition.loop_no_mutex t.changed (fun () ->
       if t.ended then Some () else None)
 end
 
 module Server = struct
-  let linger_without_idle_timeout = 2.0
+  let linger_without_idle_timeout =
+    Ache.Ache_private.Server_timeouts.linger_without_idle_timeout
 
   (* [grace] passed after [stop]: the connection's switch stops. *)
   exception Grace_over
 
   let current_date = Ache.Ache_private.Http_date.now
 
-  let check_timeout name = function
-    | Some seconds when not (seconds > 0.) ->
-      invalid_arg
-        (Printf.sprintf
-           "Ache_eio.Server.create_connection_handler: %s must be positive"
-           name)
-    | _ -> ()
+  let check_timeout =
+    Ache.Ache_private.Server_timeouts.check
+      ~caller:"Ache_eio.Server.create_connection_handler"
 
   let create_connection_handler
         ?(config = Ache.Config.default)
         ?clock
-        ?(idle_timeout = Some 60.)
-        ?(head_timeout = Some 30.)
-        ?(close_timeout = Some 10.)
-        ?(body_timeout = Some 60.)
-        ?(write_timeout = Some 60.)
+        ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
+        ?(head_timeout = Ache.Ache_private.Server_timeouts.default_head)
+        ?(close_timeout = Ache.Ache_private.Server_timeouts.default_close)
+        ?(body_timeout = Ache.Ache_private.Server_timeouts.default_body)
+        ?(write_timeout = Ache.Ache_private.Server_timeouts.default_write)
         ?(date = true)
         ?stop
         ?grace
@@ -877,14 +876,11 @@ module Server = struct
       match clock with Some clock -> Time.of_clock clock | None -> Time.system
     in
     let keep_alive_timeout =
-      match idle_timeout with
-      | Some seconds when seconds >= 1. -> Some (int_of_float seconds)
-      | Some _ | None -> None
+      Ache.Ache_private.Server_timeouts.keep_alive idle_timeout
     in
     fun socket client_addr ->
       let head_deadline = ref None
       and close_deadline = ref None
-      and close_expired = ref false
       and body_spent = ref 0.
       and body_progress = ref 0
       and failure = ref None in
@@ -942,8 +938,6 @@ module Server = struct
         match Ache.Server_connection.read_timeout connection with
         | Some (phase, action)
           when (phase :> [ `None | `Idle | `Head | `Body | `Close ]) = !armed ->
-          (* Our close frame is written: close at once, without the linger. *)
-          if phase = `Close then close_expired := true;
           action ();
           true
         | Some _ | None -> false
@@ -1080,9 +1074,7 @@ module Server = struct
                    ; ended
                    ; expire
                    }
-                 ~linger:(fun () ->
-                   (not !close_expired)
-                   && Ache.Server_connection.lingers connection)
+                 ~linger:(fun () -> Ache.Server_connection.lingers connection)
                  ?write_timeout
                  ~interrupt
                  connection
@@ -1134,6 +1126,7 @@ module Server = struct
         ?(domains = Domain.recommended_domain_count ())
         ?(backlog = 128)
         ?(tcp_nodelay = false)
+        ?(on_listen = ignore)
         ~on_error
         ~net
         ~domain_mgr
@@ -1170,17 +1163,16 @@ module Server = struct
           handler flow addr)
       else handler
     in
-    let serve () =
-      Switch.run @@ fun sw ->
-      let socket =
-        Eio.Net.listen
-          ~sw
-          ~reuse_addr:true
-          ~reuse_port:true
-          ~backlog
-          net
-          (addr :> Eio.Net.Sockaddr.stream)
-      in
+    let listen ~sw addr =
+      Eio.Net.listen
+        ~sw
+        ~reuse_addr:true
+        ~reuse_port:true
+        ~backlog
+        net
+        (addr :> Eio.Net.Sockaddr.stream)
+    in
+    let serve ~sw socket =
       let rec accept () =
         (match Eio.Net.accept_fork ~sw socket ~on_error handler with
         | () -> ()
@@ -1195,10 +1187,19 @@ module Server = struct
         Fiber.first accept (fun () -> Promise.await stop);
         Eio.Resource.close socket
     in
+    Switch.run @@ fun sw ->
+    let socket = listen ~sw addr in
+    let addr =
+      match Eio.Net.listening_addr socket with
+      | `Tcp (ip, port) -> `Tcp (ip, port)
+      | `Unix _ -> assert false
+    in
+    on_listen addr;
     Fiber.all
-      (serve
+      ((fun () -> serve ~sw socket)
       :: List.init (domains - 1) (fun _ () ->
-        Eio.Domain_manager.run domain_mgr serve))
+        Eio.Domain_manager.run domain_mgr (fun () ->
+          Switch.run @@ fun sw -> serve ~sw (listen ~sw addr))))
 end
 
 module Client = struct
@@ -1296,7 +1297,7 @@ module Client = struct
         else Ache.Client_connection.reuse_timeout connection
       with
       | Some seconds when Float.equal !reuse_deadline Float.infinity ->
-        reuse_deadline := Unix.gettimeofday () +. seconds;
+        reuse_deadline := Time.current Time.system +. seconds;
         if !reuse_deadline < !watchdog_target then Eio.Condition.broadcast rearm
       | Some _ -> ()
       | None -> reuse_deadline := Float.infinity
@@ -1329,14 +1330,14 @@ module Client = struct
         (if Float.equal deadline Float.infinity
          then Eio.Condition.await_no_mutex rearm
          else
-           let seconds = deadline -. Unix.gettimeofday () in
+           let seconds = deadline -. Time.current Time.system in
            if seconds > 0.
            then
              Fiber.first
                (fun () -> Eio_unix.sleep seconds)
                (fun () -> Eio.Condition.await_no_mutex rearm));
         watchdog_target := Float.infinity;
-        if !reuse_deadline <= Unix.gettimeofday ()
+        if !reuse_deadline <= Time.current Time.system
         then close_now t
         else watch ()
       in
@@ -1372,7 +1373,7 @@ module Client = struct
     =
     (* Past the [Keep-Alive] deadline, the request gets [`Connection_closed] and
        nothing is written. *)
-    if !(t.reuse_deadline) <= Unix.gettimeofday () then close_now t;
+    if !(t.reuse_deadline) <= Time.current Time.system then close_now t;
     (* Response bytes that wait on an idle connection would be taken as the
        response to this request (undici GHSA-35p6-xmwp-9g52): close the
        connection instead. io_uring completes a read before its fiber runs:

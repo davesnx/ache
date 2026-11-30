@@ -1,3 +1,5 @@
+(copy_files ../../tls-session/tls_session.ml)
+
 (library
  (name ache_lwt_tls)
  (public_name ache-lwt-tls)

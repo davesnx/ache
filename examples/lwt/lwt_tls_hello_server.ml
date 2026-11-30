@@ -11,11 +11,11 @@ let request_handler _client_address reqd =
 let error_handler _client_address ?request:_ error start_response =
   let body = start_response Headers.empty in
   (match error with
-  | `Exn exn -> Body.Writer.write_string body (Printexc.to_string exn)
-  | error ->
-    Body.Writer.write_string
-      body
-      (Status.to_string (Server_connection.error_status error)));
+  | `Exn exn -> prerr_endline (Printexc.to_string exn)
+  | _ -> ());
+  Body.Writer.write_string
+    body
+    (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
 let () =
@@ -33,12 +33,13 @@ let () =
        | Error (`Msg message) -> failwith message
      in
      let* _server =
-       Lwt_io.establish_server_with_client_socket
-         listen_address
-         (Ache_lwt_tls.Server.create_connection_handler_with_fd
-            ~tls
-            ~request_handler
-            ~error_handler)
+       Lwt_io.establish_server_with_client_socket listen_address (fun addr fd ->
+         Ache_lwt_tls.Server.create_connection_handler_with_fd
+           ~tls
+           ~request_handler
+           ~error_handler
+           fd
+           addr)
      in
      Printf.printf "Listening on https://127.0.0.1:%d\n%!" port;
      fst (Lwt.wait ()))

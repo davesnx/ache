@@ -20,6 +20,7 @@ depends: [
   "ache" {= version}
   "ache-eio" {= version}
   "domain-name"
+  "cstruct" {>= "6.0.1"}
   "eio"
   "ipaddr"
   "tls" {>= "2.1.5"}

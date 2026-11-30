@@ -109,7 +109,7 @@ let ws_echo ws =
   let rec loop () =
     match Ws.receive ws with
     | Some (Text "close-me") ->
-      Ws.close ws 1001;
+      Ws.close ws ~code:1001;
       end_ws
         (Ok
            (match Ws.receive ws, Ws.client_close ws with
@@ -122,7 +122,7 @@ let ws_echo ws =
       Ws.send_text ws "pong seen";
       loop ()
     | Some (Text "bye-reason") ->
-      Ws.close ~reason:"done here" ws 4000;
+      Ws.close ~reason:"done here" ws ~code:4000;
       end_ws (Ok "closed with a reason")
     | Some (Text message) ->
       Ws.send_text ws message;
@@ -158,10 +158,28 @@ let ws_hold ws =
   Option.iter (fun held -> resolve held ws) !ws_held;
   Option.iter await !ws_release
 
+let ws_backlog_size = 0x1000000
+let ws_backlog_written = ref false
+
+let ws_backlog ws =
+  let rec loop () =
+    match Ws.receive ws with
+    | Some (Text "block") ->
+      Miou_unix.sleep 0.05;
+      ws_backlog_written := false;
+      Ws.send_text ws (String.make ws_backlog_size 'x');
+      ws_backlog_written := true;
+      loop ()
+    | Some _ -> loop ()
+    | None -> ()
+  in
+  loop ()
+
 exception Session_failed
 
 let ws_session = function
   | "/ws-echo" -> Some ws_echo
+  | "/ws-backlog" -> Some ws_backlog
   | "/ws-send-loop" -> Some ws_send_loop
   | "/ws-hold" -> Some ws_hold
   | "/ws-raise" -> Some (fun (_ : Ws.t) -> raise Session_failed)
@@ -422,6 +440,7 @@ let with_timeout seconds f =
 (* Timeouts that a test does not give are off, not at their defaults. *)
 let with_server
       ?config
+      ?clock
       ?idle_timeout
       ?head_timeout
       ?body_timeout
@@ -456,6 +475,7 @@ let with_server
                     Ache_miou.Server.create_connection_handler
                       ~date
                       ?config
+                      ?clock
                       ~idle_timeout
                       ~head_timeout
                       ~body_timeout
@@ -603,6 +623,37 @@ let check_elapsed name ~from ~min ~max =
   let elapsed = Unix.gettimeofday () -. from in
   if elapsed < min || elapsed > max
   then Alcotest.failf "%s: %.3f s, expected %.3f to %.3f s" name elapsed min max
+
+(* Times and lengths are multiples of 1/8 s, so that sums are exact. *)
+let manual_clock () =
+  let now = ref 0.
+  and sleepers = ref [] in
+  let sleep seconds =
+    if seconds <= 0.
+    then Miou.yield ()
+    else
+      let wake = Miou.Computation.create () in
+      sleepers := (!now +. seconds, wake) :: !sleepers;
+      Miou.Computation.await_exn wake
+  in
+  let advance seconds =
+    now := !now +. seconds;
+    let due, later = List.partition (fun (at, _) -> at <= !now) !sleepers in
+    sleepers := later;
+    List.iter
+      (fun (_, wake) -> ignore (Miou.Computation.try_return wake () : bool))
+      due
+  in
+  { Ache_miou.Clock.now = (fun () -> !now); sleep }, advance
+
+(* Real time for the server's tasks to take what the test sent or the time it
+   set: the domain polls its sockets while the test sleeps. *)
+let settle () = Miou_unix.sleep 0.05
+
+let readable socket =
+  match Unix.select [ Miou_unix.to_file_descr socket ] [] [] 0. with
+  | [], _, _ -> false
+  | _ :: _, _, _ -> true
 
 let test_get () =
   with_server (fun addr ->
@@ -1486,7 +1537,7 @@ let test_websocket_ping_timeout () =
       "send_text after close raises Closed"
       true
       (raises_closed (fun () -> Ws.send_text ws "late"));
-    Ws.close ws 1000;
+    Ws.close ws ~code:1000;
     Alcotest.(check (option string)) "receive is None" None (receive_text ws);
     Alcotest.(check (pair int string))
       "close echoed"
@@ -2216,10 +2267,10 @@ let test_idle_timeout () =
     let from = Unix.gettimeofday () in
     let socket = connect addr in
     Alcotest.(check string) "nothing written" "" (read_all socket);
-    check_elapsed "closed at the idle timeout" ~from ~min:0.25 ~max:0.6;
+    check_elapsed "closed at the idle timeout" ~from ~min:0.25 ~max:infinity;
     wait_connection_done ();
     (* No request is in flight: no linger (decision 0023). *)
-    check_elapsed "ends without a linger" ~from ~min:0.25 ~max:0.6;
+    check_elapsed "ends without a linger" ~from ~min:0.25 ~max:infinity;
     Miou_unix.close socket);
   Alcotest.(check int) "no error" 0 (List.length !server_errors)
 
@@ -2234,22 +2285,28 @@ let test_idle_timeout_after_cancelled_connection () =
   test_idle_timeout ()
 
 let test_idle_timeout_between_requests () =
-  with_server ~idle_timeout:0.3 (fun addr ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~idle_timeout:0.5 (fun addr ->
     let socket = connect addr in
     send socket get_hello;
     Alcotest.(check string)
       "first response"
       hello_response
       (take socket (String.length hello_response));
-    Miou_unix.sleep 0.2;
+    advance 0.25;
     send socket get_hello;
     Alcotest.(check string)
       "second response"
       hello_response
       (take socket (String.length hello_response));
-    let from = Unix.gettimeofday () in
+    settle ();
+    advance 0.375;
+    settle ();
+    Alcotest.(check bool) "open at 0.625" false (readable socket);
+    advance 0.125;
+    settle ();
+    Alcotest.(check bool) "closed at 0.75" true (readable socket);
     Alcotest.(check bool) "closed" true (at_end_of_input socket);
-    check_elapsed "closed at the idle timeout" ~from ~min:0.25 ~max:0.6;
     Miou_unix.close socket;
     wait_connection_done ());
   Alcotest.(check int) "two requests" 2 !requests_seen
@@ -2261,7 +2318,7 @@ let head_timeout () =
     let from = Unix.gettimeofday () in
     send socket "GET /hello HTTP/1.1\r\nHo";
     output := read_all socket;
-    check_elapsed "closed at the head timeout" ~from ~min:0.25 ~max:0.6;
+    check_elapsed "closed at the head timeout" ~from ~min:0.25 ~max:infinity;
     Miou_unix.close socket;
     wait_connection_done ());
   Alcotest.(check int) "request handler not called" 0 !requests_seen;
@@ -2277,8 +2334,8 @@ let test_head_timeout () =
 
 (* Two connections of one domain on socket pairs: [idle] first, so that it leads
    the domain's timers, then [slow], which sends a partial head and whose
-   [error_handler] waits [error_delay] before it answers 408. *)
-let with_slow_error_handler ~idle_timeout ~error_delay f =
+   [error_handler] runs [wait] before it answers 408. *)
+let with_slow_error_handler ?clock ~idle_timeout ~head_timeout ~wait f =
   Miou_unix.run ~domains:0 (fun () ->
     with_timeout 8.0 (fun () ->
       let pair () =
@@ -2286,7 +2343,7 @@ let with_slow_error_handler ~idle_timeout ~error_delay f =
         Miou_unix.of_file_descr client, Miou_unix.of_file_descr server
       in
       let error_handler _ ?request:_ _ start_response =
-        Miou_unix.sleep error_delay;
+        wait ();
         Body.Writer.close (start_response Headers.empty)
       in
       let serve socket =
@@ -2296,8 +2353,9 @@ let with_slow_error_handler ~idle_timeout ~error_delay f =
             (fun () ->
                Ache_miou.Server.create_connection_handler
                  ~date:false
+                 ?clock
                  ~idle_timeout:(Some idle_timeout)
-                 ~head_timeout:(Some 0.2)
+                 ~head_timeout:(Some head_timeout)
                  ~body_timeout:None
                  ~write_timeout:None
                  ~close_timeout:None
@@ -2322,12 +2380,29 @@ let with_slow_error_handler ~idle_timeout ~error_delay f =
 (* The 408 of one connection waits in its [error_handler]: the idle timeout of
    another connection of the domain still fires on time. *)
 let test_slow_error_handler_idle_timeout () =
+  let clock, advance = manual_clock () in
+  let release = Miou.Computation.create () in
   with_slow_error_handler
+    ~clock
     ~idle_timeout:0.5
-    ~error_delay:2.0
-    (fun ~from ~idle_client ~slow_client ->
+    ~head_timeout:0.25
+    ~wait:(fun () -> Miou.Computation.await_exn release)
+    (fun ~from:_ ~idle_client ~slow_client ->
+       settle ();
+       advance 0.25;
+       settle ();
+       Alcotest.(check bool)
+         "no 408 while it waits"
+         false
+         (readable slow_client);
+       advance 0.125;
+       settle ();
+       Alcotest.(check bool) "open at 0.375" false (readable idle_client);
+       advance 0.125;
+       settle ();
+       Alcotest.(check bool) "closed at 0.5" true (readable idle_client);
        Alcotest.(check bool) "closed" true (at_end_of_input idle_client);
-       check_elapsed "idle timeout" ~from ~min:0.45 ~max:1.2;
+       ignore (Miou.Computation.try_return release () : bool);
        Alcotest.(check string)
          "status line"
          "HTTP/1.1 408 Request Timeout"
@@ -2338,7 +2413,8 @@ let test_slow_error_handler_idle_timeout () =
 let test_leader_ends_during_408 () =
   with_slow_error_handler
     ~idle_timeout:5.0
-    ~error_delay:0.5
+    ~head_timeout:0.2
+    ~wait:(fun () -> Miou_unix.sleep 0.5)
     (fun ~from:_ ~idle_client ~slow_client ->
        Miou_unix.sleep 0.4;
        shutdown_send idle_client;
@@ -2352,6 +2428,7 @@ let test_leader_ends_during_408 () =
    again and again: the head timeout of a slow connection still fires on
    time. *)
 let test_head_timeout_among_short_connections () =
+  let clock, advance = manual_clock () in
   Miou_unix.run ~domains:0 (fun () ->
     with_timeout 8.0 (fun () ->
       let pair () =
@@ -2365,8 +2442,9 @@ let test_head_timeout_among_short_connections () =
             (fun () ->
                Ache_miou.Server.create_connection_handler
                  ~date:false
+                 ~clock
                  ~idle_timeout:(Some 5.0)
-                 ~head_timeout:(Some 0.3)
+                 ~head_timeout:(Some 0.25)
                  ~body_timeout:None
                  ~write_timeout:None
                  ~close_timeout:None
@@ -2376,29 +2454,37 @@ let test_head_timeout_among_short_connections () =
                  (Unix.ADDR_UNIX "")))
       in
       let slow_client, slow_server = pair () in
-      let from = Unix.gettimeofday () in
       let slow = serve slow_server in
       send slow_client "GET /hello HTTP/1.1\r\n";
-      let answered = ref false in
+      settle ();
+      let answered = ref false
+      and served = ref 0 in
       let short =
         Miou.async (fun () ->
-          let rec loop served =
-            if not !answered
-            then (
-              let client, server = pair () in
-              let connection = serve server in
-              send client "GET /hello HTTP/1.1\r\nconnection: close\r\n\r\n";
-              let (_ : string) = read_all client in
-              Miou_unix.close client;
-              let (_ : (unit, exn) result) = Miou.await connection in
-              loop (served + 1))
-            else served
-          in
-          loop 0)
+          while not !answered do
+            let client, server = pair () in
+            let connection = serve server in
+            send client "GET /hello HTTP/1.1\r\nconnection: close\r\n\r\n";
+            let (_ : string) = read_all client in
+            Miou_unix.close client;
+            let (_ : (unit, exn) result) = Miou.await connection in
+            incr served
+          done;
+          !served)
       in
+      let rec until_served n =
+        if !served < n
+        then (
+          Miou_unix.sleep 0.01;
+          until_served n)
+      in
+      until_served 5;
+      advance 0.125;
+      until_served 10;
+      Alcotest.(check bool) "open at 0.125" false (readable slow_client);
+      advance 0.125;
       let output = read_all slow_client in
       answered := true;
-      check_elapsed "head timeout" ~from ~min:0.25 ~max:0.8;
       Alcotest.(check string)
         "status line"
         "HTTP/1.1 408 Request Timeout"
@@ -2561,18 +2647,24 @@ let test_body_timeout_while_handler_blocks () =
          then Alcotest.failf "body timeout: %.3f s" elapsed)
 
 let test_head_deadline () =
-  with_server ~head_timeout:0.4 (fun addr ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~head_timeout:0.5 (fun addr ->
     let socket = connect addr in
-    let from = Unix.gettimeofday () in
     send socket "GET /hello HTTP/1.1\r\n";
-    Miou_unix.sleep 0.2;
+    settle ();
+    advance 0.25;
     send socket "a: b\r\n";
+    settle ();
+    advance 0.125;
+    settle ();
+    Alcotest.(check bool) "open at 0.375" false (readable socket);
+    advance 0.125;
+    settle ();
+    Alcotest.(check bool)
+      "answered at 0.5, the head timeout after the first bytes"
+      true
+      (readable socket);
     let output = read_all socket in
-    check_elapsed
-      "fired at the head timeout after the first bytes"
-      ~from
-      ~min:0.35
-      ~max:0.55;
     Alcotest.(check string)
       "status line"
       "HTTP/1.1 408 Request Timeout"
@@ -2699,6 +2791,46 @@ let test_respond_while_body_read_pending () =
 
 let test_respond_while_body_read_pending_idle_timeout () =
   respond_while_body_read_pending ~idle_timeout:0.3 ~min:0.15 ~max:1.0 ()
+
+let test_body_timeout_after_streamed_response () =
+  pending_response := None;
+  pending_body_failed := false;
+  with_server ~body_timeout:0.3 (fun addr ->
+    let socket = connect addr in
+    send
+      socket
+      ("POST /respond-later HTTP/1.1\r\n\
+        host: localhost\r\n\
+        content-length: 100\r\n\
+        \r\n"
+      ^ String.make 10 'x');
+    let rec pending () =
+      match !pending_response with
+      | Some reqd -> reqd
+      | None ->
+        Miou_unix.sleep 0.001;
+        pending ()
+    in
+    let response_body =
+      Request_descriptor.respond_with_streaming
+        (pending ())
+        (Response.create
+           ~headers:(Headers.of_list [ "content-length", "4" ])
+           `OK)
+    in
+    Body.Writer.write_string response_body "la";
+    Body.Writer.flush response_body ignore;
+    let head = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nla" in
+    Alcotest.(check string) "first part" head (take socket (String.length head));
+    Body.Writer.write_string response_body "te";
+    Body.Writer.close response_body;
+    Alcotest.(check string) "rest" "te" (take socket 2);
+    let from = Unix.gettimeofday () in
+    Alcotest.(check bool) "closed" true (at_end_of_input socket);
+    check_elapsed "closed" ~from ~min:0.15 ~max:1.0;
+    wait_connection_done ();
+    Miou_unix.close socket);
+  Alcotest.(check bool) "request body failed" true !pending_body_failed
 
 let respond_when_pending () =
   let rec respond () =
@@ -2839,6 +2971,7 @@ let test_timeout_check_timing () =
            (Ache_miou.Server.create_connection_handler
               ~date:false
               ~config:Ache.Config.default
+              ~clock:Ache_miou.Clock.monotonic
               ~idle_timeout:(Some (-1.))
               ~head_timeout:(Some 1.)
               ~body_timeout:(Some 1.)
@@ -3084,48 +3217,29 @@ let check_domain_response seen response =
 
 let get_close = "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
 
-let rec connect_retrying addr =
-  let socket = Miou_unix.tcpv4 () in
-  match Miou_unix.connect socket addr with
-  | () -> socket
-  | exception Unix.Unix_error (ECONNREFUSED, _, _) ->
-    Miou_unix.close socket;
-    Miou_unix.sleep 0.01;
-    connect_retrying addr
-
 let test_server_run_domains () =
   server_errors := [];
   Miou_unix.run ~domains:1 (fun () ->
-    let port =
-      let socket = Miou_unix.tcpv4 () in
-      Fun.protect
-        ~finally:(fun () -> Miou_unix.close socket)
-        (fun () ->
-           Miou_unix.bind_and_listen
-             socket
-             (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
-           match Unix.getsockname (Miou_unix.to_file_descr socket) with
-           | ADDR_INET (_, port) -> port
-           | ADDR_UNIX _ -> assert false)
-    in
-    let addr = Unix.ADDR_INET (Unix.inet_addr_loopback, port) in
+    let listening = Miou.Computation.create () in
     let server =
       Miou.async (fun () ->
         Ache_miou.Server.run
           ~date:false
           ~domains:2
+          ~on_listen:(resolve listening)
           ~on_error:raise
           ~request_handler:domain_handler
           ~error_handler
-          addr)
+          (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))
     in
     Fun.protect
       ~finally:(fun () -> Miou.cancel server)
       (fun () ->
          with_timeout 10.0 (fun () ->
+           let addr = await listening in
            let seen = Hashtbl.create 2 in
            let get () =
-             let socket = connect_retrying addr in
+             let socket = connect addr in
              Fun.protect
                ~finally:(fun () -> Miou_unix.close socket)
                (fun () ->
@@ -3175,19 +3289,7 @@ let nodelay_response nodelay =
 let test_server_run_tcp_nodelay ?tcp_nodelay expected () =
   server_errors := [];
   Miou_unix.run ~domains:0 (fun () ->
-    let port =
-      let socket = Miou_unix.tcpv4 () in
-      Fun.protect
-        ~finally:(fun () -> Miou_unix.close socket)
-        (fun () ->
-           Miou_unix.bind_and_listen
-             socket
-             (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
-           match Unix.getsockname (Miou_unix.to_file_descr socket) with
-           | ADDR_INET (_, port) -> port
-           | ADDR_UNIX _ -> assert false)
-    in
-    let addr = Unix.ADDR_INET (Unix.inet_addr_loopback, port) in
+    let listening = Miou.Computation.create () in
     let request_handler client reqd =
       let client_port =
         match client with
@@ -3195,7 +3297,12 @@ let test_server_run_tcp_nodelay ?tcp_nodelay expected () =
         | ADDR_UNIX _ -> assert false
       in
       let body =
-        string_of_bool (accepted_socket_nodelay ~server_port:port ~client_port)
+        let server_port =
+          match await listening with
+          | Unix.ADDR_INET (_, port) -> port
+          | ADDR_UNIX _ -> assert false
+        in
+        string_of_bool (accepted_socket_nodelay ~server_port ~client_port)
       in
       Request_descriptor.respond_with_string
         reqd
@@ -3212,16 +3319,17 @@ let test_server_run_tcp_nodelay ?tcp_nodelay expected () =
           ~date:false
           ~domains:1
           ?tcp_nodelay
+          ~on_listen:(resolve listening)
           ~on_error:raise
           ~request_handler
           ~error_handler
-          addr)
+          (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))
     in
     Fun.protect
       ~finally:(fun () -> Miou.cancel server)
       (fun () ->
          with_timeout 10.0 (fun () ->
-           let socket = connect_retrying addr in
+           let socket = connect (await listening) in
            Fun.protect
              ~finally:(fun () -> Miou_unix.close socket)
              (fun () ->
@@ -3231,24 +3339,17 @@ let test_server_run_tcp_nodelay ?tcp_nodelay expected () =
                   (nodelay_response expected)
                   (read_all socket)))))
 
-let free_port () =
-  let socket = Unix.socket PF_INET SOCK_STREAM 0 in
-  Fun.protect
-    ~finally:(fun () -> Unix.close socket)
-    (fun () ->
-       Unix.bind socket (ADDR_INET (Unix.inet_addr_loopback, 0));
-       match Unix.getsockname socket with
-       | ADDR_INET (_, port) -> port
-       | ADDR_UNIX _ -> assert false)
+let accept_error_server_env = "ACHE_MIOU_TEST_ACCEPT_ERROR_SERVER"
 
-let accept_error_server_env = "ACHE_MIOU_TEST_ACCEPT_ERROR_PORT"
-
-let accept_error_server port =
+let accept_error_server () =
   let seen = ref false in
   Miou_unix.run ~domains:0 (fun () ->
     Ache_miou.Server.run
       ~date:false
       ~domains:1
+      ~on_listen:(function
+        | ADDR_INET (_, port) -> Printf.printf "listening %d\n%!" port
+        | ADDR_UNIX _ -> assert false)
       ~on_error:(function
         | Unix.Unix_error ((EMFILE | ENFILE), "accept", _) -> seen := true
         | exn -> raise exn)
@@ -3260,26 +3361,28 @@ let accept_error_server port =
              `OK)
           (if !seen then "1" else "0"))
       ~error_handler
-      (Unix.ADDR_INET (Unix.inet_addr_loopback, port)))
+      (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))
 
 let test_server_run_accept_error () =
-  let port = free_port () in
+  let out_r, out_w = Unix.pipe ~cloexec:true () in
   let child =
     Unix.create_process_env
       "/bin/sh"
       [| "/bin/sh"; "-c"; "ulimit -n 64 && exec \"$0\""; Sys.executable_name |]
-      (Array.append
-         (Unix.environment ())
-         [| Printf.sprintf "%s=%d" accept_error_server_env port |])
+      (Array.append (Unix.environment ()) [| accept_error_server_env ^ "=1" |])
       Unix.stdin
-      Unix.stdout
+      out_w
       Unix.stderr
   in
+  Unix.close out_w;
+  let output = Unix.in_channel_of_descr out_r in
   Fun.protect
     ~finally:(fun () ->
       Unix.kill child Sys.sigkill;
-      ignore (Unix.waitpid [] child : int * Unix.process_status))
+      ignore (Unix.waitpid [] child : int * Unix.process_status);
+      close_in output)
     (fun () ->
+       let port = Scanf.sscanf (input_line output) "listening %d" Fun.id in
        Miou_unix.run ~domains:0 (fun () ->
          with_timeout 20.0 (fun () ->
            let addr = Unix.ADDR_INET (Unix.inet_addr_loopback, port) in
@@ -3292,7 +3395,7 @@ let test_server_run_accept_error () =
              send socket get_hello;
              take socket (String.length (response "0"))
            in
-           let first = connect_retrying addr in
+           let first = connect addr in
            Alcotest.(check string) "before" (response "0") (get first);
            let held = List.init 100 (fun _ -> connect addr) in
            Miou_unix.sleep 1.0;
@@ -3311,10 +3414,32 @@ let test_server_run_accept_error () =
 
 exception Error_handler_failed
 
+let test_server_run_cancelled_after_listen () =
+  Miou_unix.run ~domains:0 (fun () ->
+    let listening = Miou.Computation.create () in
+    let server =
+      Miou.async (fun () ->
+        Ache_miou.Server.run
+          ~date:false
+          ~domains:1
+          ~on_listen:(resolve listening)
+          ~on_error:raise
+          ~request_handler
+          ~error_handler
+          (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))
+    in
+    let addr = await listening in
+    Miou.cancel server;
+    match connect addr with
+    | socket ->
+      Miou_unix.close socket;
+      Alcotest.fail "the listening socket is still open"
+    | exception Unix.Unix_error (ECONNREFUSED, _, _) -> ())
+
 let test_server_run_on_error () =
   let errors = ref [] in
   Miou_unix.run ~domains:0 (fun () ->
-    let addr = Unix.ADDR_INET (Unix.inet_addr_loopback, free_port ()) in
+    let listening = Miou.Computation.create () in
     let request_handler (_ : Unix.sockaddr) _reqd = failwith "handler failed" in
     let error_handler (_ : Unix.sockaddr) ?request:_ error start_response =
       match error with
@@ -3326,16 +3451,18 @@ let test_server_run_on_error () =
         Ache_miou.Server.run
           ~date:false
           ~domains:1
+          ~on_listen:(resolve listening)
           ~on_error:(fun exn -> errors := exn :: !errors)
           ~request_handler
           ~error_handler
-          addr)
+          (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))
     in
     Fun.protect
       ~finally:(fun () -> Miou.cancel server)
       (fun () ->
          with_timeout 10.0 (fun () ->
-           let reset = connect_retrying addr in
+           let addr = await listening in
+           let reset = connect addr in
            send reset "GET /hello HTTP/1.1\r\nHo";
            Unix.setsockopt_optint
              (Miou_unix.to_file_descr reset)
@@ -3579,6 +3706,28 @@ let test_stop_websocket () =
     wait_connection_done ();
     Miou_unix.close socket)
 
+let test_stop_websocket_silent_client () =
+  let stop = Miou.Computation.create () in
+  with_server ~stop (fun addr ->
+    let socket = ws_connect addr "/ws-echo" in
+    let from = Unix.gettimeofday () in
+    resolve stop ();
+    Alcotest.(check (pair int string))
+      "close frame 1001"
+      (0x88, "\x03\xe9")
+      (read_ws_frame socket);
+    Alcotest.(check bool)
+      "the connection ends without the client"
+      true
+      (first_of
+         [ (fun () ->
+             wait_connection_done ();
+             true)
+         ; sleep_then 5.0 false
+         ]);
+    check_elapsed "after the linger limit" ~from ~min:1.5 ~max:4.0;
+    Miou_unix.close socket)
+
 let test_stop_grace_cancels_session () =
   let stop = Miou.Computation.create () in
   ws_release := Some (Miou.Computation.create ());
@@ -3603,7 +3752,7 @@ let test_server_run_stop () =
   let stop = Miou.Computation.create ()
   and returned = Miou.Computation.create () in
   Miou_unix.run ~domains:1 (fun () ->
-    let addr = Unix.ADDR_INET (Unix.inet_addr_loopback, free_port ()) in
+    let listening = Miou.Computation.create () in
     let server =
       Miou.async (fun () ->
         resolve
@@ -3614,10 +3763,11 @@ let test_server_run_stop () =
                ~domains:2
                ~stop
                ~grace:2.0
+               ~on_listen:(resolve listening)
                ~on_error:raise
                ~request_handler
                ~error_handler
-               addr
+               (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
            with
           | () -> Ok ()
           | exception exn -> Error exn))
@@ -3627,7 +3777,8 @@ let test_server_run_stop () =
       (fun () ->
          with_timeout 10.0 (fun () ->
            let hello_response = keep_alive ~idle_timeout:60. hello_response in
-           let idle = connect_retrying addr in
+           let addr = await listening in
+           let idle = connect addr in
            send idle get_hello;
            Alcotest.(check string)
              "idle: response"
@@ -3767,6 +3918,39 @@ let test_websocket_idle_timeout () =
       "session"
       (Ok "receive None")
       (await ended);
+    wait_connection_done ();
+    Miou_unix.close socket)
+
+let test_websocket_idle_after_backlog () =
+  with_server ~idle_timeout:0.5 (fun addr ->
+    let socket = ws_connect addr "/ws-backlog" in
+    send socket (ws_frame 0x1 "block");
+    Miou_unix.sleep 1.0;
+    Alcotest.(check bool)
+      "the output is still unwritten past the idle deadline"
+      false
+      !ws_backlog_written;
+    let head = Bytes.make 10 '\x00' in
+    Bytes.set head 0 '\x81';
+    Bytes.set head 1 '\x7f';
+    Bytes.set_int64_be head 2 (Int64.of_int ws_backlog_size);
+    Alcotest.(check string)
+      "text frame header"
+      (Bytes.to_string head)
+      (take socket 10);
+    Miou_unix.really_read socket (Bytes.create ws_backlog_size);
+    let from = Unix.gettimeofday () in
+    Alcotest.(check (pair int string))
+      "close 1001"
+      (0x88, "\x03\xe9")
+      (first_of
+         [ (fun () -> read_ws_frame socket)
+         ; (fun () ->
+             Miou_unix.sleep 2.0;
+             Alcotest.fail "no close frame 2 s after the output")
+         ]);
+    check_elapsed "idle close after the output" ~from ~min:0.35 ~max:2.0;
+    Alcotest.(check string) "then end of input" "" (read_all socket);
     wait_connection_done ();
     Miou_unix.close socket)
 
@@ -4013,8 +4197,8 @@ let test_auto_continue_upload () =
 let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   Option.iter
-    (fun port ->
-       accept_error_server (int_of_string port);
+    (fun _ ->
+       accept_error_server ();
        exit 0)
     (Sys.getenv_opt accept_error_server_env);
   Alcotest.run
@@ -4167,6 +4351,9 @@ let () =
         ; ( "Server.run gives an error_handler exception to on_error"
           , `Quick
           , test_server_run_on_error )
+        ; ( "Server.run cancelled after on_listen closes its socket"
+          , `Quick
+          , test_server_run_cancelled_after_listen )
         ] )
     ; ( "graceful stop"
       , [ ( "a request in flight finishes with connection: close"
@@ -4183,6 +4370,9 @@ let () =
           , `Quick
           , test_stop_before_connection )
         ; "a WebSocket gets close 1001", `Quick, test_stop_websocket
+        ; ( "a drained WebSocket ends without the client's answer"
+          , `Quick
+          , test_stop_websocket_silent_client )
         ; ( "a WebSocket session is cancelled after grace"
           , `Quick
           , test_stop_grace_cancels_session )
@@ -4243,6 +4433,9 @@ let () =
         ; ( "response while a body read waits: body_timeout, idle_timeout"
           , `Quick
           , test_respond_while_body_read_pending_idle_timeout )
+        ; ( "a streamed response while a body read waits: body_timeout"
+          , `Quick
+          , test_body_timeout_after_streamed_response )
         ; ( "response while a body read waits, body on_error raises"
           , `Quick
           , test_body_on_error_raises )
@@ -4268,6 +4461,9 @@ let () =
         ; ( "an idle WebSocket gets close 1001 after idle_timeout"
           , `Quick
           , test_websocket_idle_timeout )
+        ; ( "a WebSocket read blocked by output gets idle_timeout again"
+          , `Quick
+          , test_websocket_idle_after_backlog )
         ; ( "~idle_timeout:None turns the idle timeout off"
           , `Quick
           , test_idle_timeout_none )

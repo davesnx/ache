@@ -18,6 +18,8 @@ let () =
     ; "client", Test_client.tests
     ; "server connection", Test_server_connection.tests
     ; "drain", Test_drain.tests
+    ; "server timeouts", Test_server_timeouts.tests
+    ; "clock", Test_clock.tests
     ; "request syntax", Test_request_syntax.tests
     ; "websocket", Test_websocket.tests
     ; "testing", Test_testing.tests

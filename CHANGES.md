@@ -5,6 +5,12 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 
 ### Breaking
 
+- `ache-lwt` and `ache-lwt-tls`: the connection handler takes the socket,
+  then the client address, as on Eio and Miou. Pass it to
+  `Lwt_io.establish_server_with_client_socket` as
+  `(fun addr fd -> handler fd addr)`.
+- `Websocket.close` on `ache-eio`, `ache-lwt` and `ache-miou` takes the code
+  as `~code`, as `Ache.Websocket.close` does.
 - `Ache_lwt.IO` needs `shutdown_send`. The Lwt server now lingers before it
   closes, as ache-eio does: it shuts down its send side, reads and drops
   input until the client's end of input or `idle_timeout` (2 s without it),
@@ -23,6 +29,11 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   input over them. Copy bytes to keep them. This is httpun's rule; earlier
   ache never reused them and allocated a buffer per read of a body.
 - `Reqd` is `Request_descriptor`.
+- The default server error handler sends `500` as the body of the response
+  to a request handler exception, not the exception text. To send or log the
+  text, give an `error_handler`.
+- `Server_connection.error_code` and `Request_descriptor.try_with` are
+  removed (no known user). `Request_descriptor.error_code` stays.
 - `Request_descriptor.respond_with_upgrade` and `Client.upgrade` take a
   `Runtime.impl`.
 - `Request_descriptor.respond_with_upgrade` on a `CONNECT` request sends a
@@ -37,6 +48,11 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   codes have constructors.
 - The `respond_with_*` functions and `Client_connection.request` raise
   `Invalid_argument` for a head they cannot send correctly.
+- Writing a head raises `Invalid_argument` for a control byte or DEL in a
+  field value, reason phrase or date (HTAB and bytes from 0x80 stay legal),
+  and for a request target byte outside RFC 3986: control bytes, space,
+  DEL, `"`, `<`, `>`, `{`, `}`, `|`, `^`, `` ` ``, `\`, `#` and bytes above
+  0x7F. Percent-encode them. ache's own parser rejects these bytes too.
 - The client pipelines only up to `Config.max_pipelined_requests`, default
   1: a request is written after the previous response is complete. A
   non-idempotent request, or one that may switch protocols, is never
@@ -112,6 +128,10 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   domain, each on its own `SO_REUSEPORT` socket, with no state shared
   between domains.
   `?tcp_nodelay:true` sets `TCP_NODELAY` on each accepted socket.
+  `?on_listen` gets the bound address; with port 0, every domain listens
+  on the port that the system picked.
+- `Ache_lwt.Server.run`: one accept loop on a `Unix.sockaddr`, with `stop`
+  and `grace`; the promise resolves when every connection has ended.
 - `Ache_lwt.Timeout`: timeouts that share one Lwt timer for each length, so
   that cancelled timers do not pile up with the `select` and `poll` engines.
 - `Ache.Websocket`: a WebSocket server (RFC 6455) for text and binary
@@ -144,6 +164,10 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   domain, `run` stops accepting, each connection drains in its own domain,
   `grace` seconds later the ones still open are cancelled with their
   WebSocket sessions, and `run` returns when every connection has ended.
+- `ache-lwt-tls`, `ache-miou-tls`: `?on_handshake_error` on
+  `Server.create_connection_handler_with_fd` gets the client address and the
+  exception of a failed or timed-out TLS handshake, as `on_error` does on
+  `ache-eio-tls`. The default does nothing.
 - `Server_connection.create ?keep_alive_timeout` adds `Keep-Alive:
   timeout=n` (and `max=m` with `Config.max_requests_per_connection`) to
   persistent responses, and `Client_connection.reuse_timeout` reads the
@@ -175,6 +199,17 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 
 ### Changed
 
+- Server and client timeouts use a monotonic clock (`CLOCK_MONOTONIC`), not
+  the wall clock, on every runtime, so a step of the wall clock no longer
+  ends connections early. On ache-miou, and on ache-lwt without the libev
+  engine, the runtime's sleep still counts in wall-clock time, so a backward
+  step can still delay a timeout until that sleep ends. `Ache_lwt.Timeout.create` and
+  `Ache_miou.Server.create_connection_handler` take `?clock`
+  (`Ache_lwt.Clock`, `Ache_miou.Clock`) for tests. The `Date` header keeps
+  the wall clock.
+- The client does not reuse a connection after a request body that ended
+  before its `Content-Length`. It shuts down its send side after the
+  response, as the server does after a short response body.
 - `Server_connection.lingers` tells a runtime whether the client may still
   be sending when the connection closes: a request partly read (an unread
   or dropped body, a parse error), input left after the last request, or a
@@ -193,6 +228,11 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `Connection: close` 220.1k to 70.4k. ache-eio forks its watchdog fiber
   with the first deadline and runs the write loop in the connection's
   fiber, and the ache-miou server reads without a reader task.
+- `Body.Writer.write_string`, `write_bigstring` and `schedule_bigstring`
+  raise `Invalid_argument` when `off` and `len` name a range outside the
+  source, and write nothing. They read outside it: a `len` past the end sent
+  other memory in the body, and an `off` past the end could crash the
+  process.
 - A streaming response whose body ends before the writer runs goes out in
   one write with its final chunk. A connection that shut down right after
   the body was closed could send it without the terminating `0\r\n\r\n`.
@@ -220,8 +260,10 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   is at least twice as large, up to 64 KiB, and the connection keeps it, so
   a keep-alive connection answering with `respond_with_string` no longer
   allocates a buffer for each response larger than
-  `Config.response_buffer_size`. A write that does not fit and is larger
-  than 64 KiB and the buffer gets a buffer of its own, which is not kept.
+  `Config.response_buffer_size`, as long as the response fits the kept
+  buffer and the previous output was written. A write that does not fit and
+  is larger than 64 KiB gets a buffer of its own, which is not kept, so a
+  128 KiB `respond_with_string` body still allocates on every response.
   The buffer was replaced by one sized for that write alone and was kept
   whatever its size.
 - The TLS runtimes join the buffers of a write into TLS records of up to
