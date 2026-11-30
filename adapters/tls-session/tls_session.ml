@@ -1,7 +1,10 @@
+(* [current] stays referenced until the next chunk replaces it: dropping it at
+   once raised major collections per 64 KiB TLS echo by a third. *)
 type t =
   { mutable state : Tls.Engine.state
-  ; plain : string Queue.t
-  ; mutable plain_off : int
+  ; mutable current : string
+  ; mutable current_off : int
+  ; pending : string Queue.t
   ; mutable close_notify_received : bool
   ; mutable tcp_eof : bool
   ; mutable close_notify_sent : bool
@@ -9,8 +12,9 @@ type t =
 
 let create state =
   { state
-  ; plain = Queue.create ()
-  ; plain_off = 0
+  ; current = ""
+  ; current_off = 0
+  ; pending = Queue.create ()
   ; close_notify_received = false
   ; tcp_eof = false
   ; close_notify_sent = false
@@ -18,53 +22,58 @@ let create state =
 
 let state t = t.state
 
+let push t data =
+  if t.current_off = String.length t.current && Queue.is_empty t.pending
+  then (
+    t.current <- data;
+    t.current_off <- 0)
+  else Queue.push data t.pending
+
 let feed t raw =
   match Tls.Engine.handle_tls t.state raw with
   | Ok (state, eof, `Response response, `Data data) ->
     t.state <- state;
     if Option.is_some eof then t.close_notify_received <- true;
-    Option.iter (fun data -> if data <> "" then Queue.push data t.plain) data;
+    Option.iter (fun data -> if data <> "" then push t data) data;
     Ok response
   | Error (failure, `Response response) -> Error (failure, response)
 
 let set_tcp_eof t = t.tcp_eof <- true
 let ended t = t.close_notify_received || t.tcp_eof
 
-let read t buffer ~off ~len ~close_delimited =
-  match Queue.peek_opt t.plain with
-  | Some chunk ->
-    let n = min len (String.length chunk - t.plain_off) in
+let rec read t buffer ~off ~len ~close_delimited =
+  let available = String.length t.current - t.current_off in
+  if available > 0
+  then (
+    let n = min len available in
     Ache.Bigstring.blit_from_string
-      chunk
-      ~src_off:t.plain_off
+      t.current
+      ~src_off:t.current_off
       buffer
       ~dst_off:off
       ~len:n;
-    t.plain_off <- t.plain_off + n;
-    if t.plain_off = String.length chunk
-    then (
-      ignore (Queue.pop t.plain : string);
-      t.plain_off <- 0);
-    `Data n
-  | None ->
-    if t.close_notify_received
-    then `Eof
-    else if t.tcp_eof
-    then if close_delimited then `Truncated else `Eof
-    else `Need_input
+    t.current_off <- t.current_off + n;
+    `Data n)
+  else
+    match Queue.take_opt t.pending with
+    | Some chunk ->
+      t.current <- chunk;
+      t.current_off <- 0;
+      read t buffer ~off ~len ~close_delimited
+    | None ->
+      if t.close_notify_received
+      then `Eof
+      else if t.tcp_eof
+      then if close_delimited then `Truncated else `Eof
+      else `Need_input
 
 let has_response_byte t =
-  let rec scan off = function
-    | Seq.Nil -> false
-    | Seq.Cons (chunk, rest) ->
-      let rec from i =
-        if i = String.length chunk
-        then scan 0 (rest ())
-        else match chunk.[i] with '\r' | '\n' -> from (i + 1) | _ -> true
-      in
-      from off
+  let rec from chunk i =
+    i < String.length chunk
+    && match chunk.[i] with '\r' | '\n' -> from chunk (i + 1) | _ -> true
   in
-  scan t.plain_off (Queue.to_seq t.plain ())
+  from t.current t.current_off
+  || Queue.fold (fun found chunk -> found || from chunk 0) false t.pending
 
 (* ocaml-tls makes one record for each string it is given, so the iovecs are
    joined into strings of up to 16 KiB, the largest record. *)

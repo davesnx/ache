@@ -2,13 +2,8 @@ exception Truncated
 
 type socket =
   { fd : Miou_unix.file_descr
-  ; mutable state : Tls.Engine.state
+  ; session : Tls_session.t
   ; input : bytes
-  ; mutable plain : string
-  ; mutable plain_off : int
-  ; mutable close_notify_received : bool
-  ; mutable tcp_eof : bool
-  ; mutable close_notify_sent : bool
   ; output : string Queue.t
   ; mutable writing : bool
   ; mutable close_delimited : bool
@@ -16,13 +11,8 @@ type socket =
 
 let create fd state =
   { fd
-  ; state
+  ; session = Tls_session.create state
   ; input = Bytes.create 0x4000
-  ; plain = ""
-  ; plain_off = 0
-  ; close_notify_received = false
-  ; tcp_eof = false
-  ; close_notify_sent = false
   ; output = Queue.create ()
   ; writing = false
   ; close_delimited = false
@@ -47,19 +37,9 @@ let send t data =
 let send_ignoring_errors t data = try send t data with Unix.Unix_error _ -> ()
 
 let feed t raw =
-  match Tls.Engine.handle_tls t.state raw with
-  | Ok (state, eof, `Response response, `Data data) ->
-    t.state <- state;
-    if Option.is_some eof then t.close_notify_received <- true;
-    Option.iter
-      (fun data ->
-         t.plain <-
-           String.sub t.plain t.plain_off (String.length t.plain - t.plain_off)
-           ^ data;
-         t.plain_off <- 0)
-      data;
-    Option.iter (send_ignoring_errors t) response
-  | Error (failure, `Response response) ->
+  match Tls_session.feed t.session raw with
+  | Ok response -> Option.iter (send_ignoring_errors t) response
+  | Error (failure, response) ->
     send_ignoring_errors t response;
     raise
       (match failure with
@@ -69,15 +49,15 @@ let feed t raw =
 let pull t =
   match Miou_unix.read t.fd t.input with
   | 0 | (exception Unix.Unix_error ((ECONNRESET | ENOTCONN), _, _)) ->
-    t.tcp_eof <- true
+    Tls_session.set_tcp_eof t.session
   | n -> feed t (Bytes.sub_string t.input 0 n)
 
-let ended t = t.close_notify_received || t.tcp_eof
+let ended t = Tls_session.ended t.session
 
 let handshake fd state ~init =
   let t = create fd state in
   Option.iter (send t) init;
-  while Tls.Engine.handshake_in_progress t.state do
+  while Tls.Engine.handshake_in_progress (Tls_session.state t.session) do
     if ended t then raise End_of_file;
     pull t
   done;
@@ -101,44 +81,7 @@ let client_of_fd config ~(peer : peer) fd =
   let state, init = Tls.Engine.client config in
   handshake fd state ~init:(Some init)
 
-let epoch t = Tls.Engine.epoch t.state
-
-(* ocaml-tls makes one record for each string it is given, so the iovecs are
-   joined into strings of up to 16 KiB, the largest record. *)
-let record_size = 0x4000
-
-let coalesce iovecs =
-  let rec fill chunk pos iovecs src_off =
-    let size = Bytes.length chunk in
-    match iovecs with
-    | [] -> [], 0
-    | _ when pos = size -> iovecs, src_off
-    | { Ache.IOVec.buffer; off; len } :: rest ->
-      let n = min (len - src_off) (size - pos) in
-      Ache.Bigstring.unsafe_blit_to_bytes
-        buffer
-        ~src_off:(off + src_off)
-        chunk
-        ~dst_off:pos
-        ~len:n;
-      if src_off + n = len
-      then fill chunk (pos + n) rest 0
-      else iovecs, src_off + n
-  in
-  let rec chunks acc remaining iovecs src_off =
-    if remaining = 0
-    then List.rev acc
-    else
-      let chunk = Bytes.create (min record_size remaining) in
-      let iovecs, src_off = fill chunk 0 iovecs src_off in
-      chunks
-        (Bytes.unsafe_to_string chunk :: acc)
-        (remaining - Bytes.length chunk)
-        iovecs
-        src_off
-  in
-  let length = Ache.IOVec.lengthv iovecs in
-  length, chunks [] length iovecs 0
+let epoch t = Tls.Engine.epoch (Tls_session.state t.session)
 
 (* An idle client connection: without blocking, read the TCP bytes that wait and
    give them to the TLS engine. Response bytes other than CR and LF, a
@@ -147,28 +90,24 @@ let coalesce iovecs =
    session ticket or a key update is not input. Reading stops at the first
    response byte. *)
 let input_waiting t =
-  let rec response_byte i =
-    i < String.length t.plain
-    && match t.plain.[i] with '\r' | '\n' -> response_byte (i + 1) | _ -> true
-  in
+  let waiting () = ended t || Tls_session.has_response_byte t.session in
   let fd = Miou_unix.to_file_descr t.fd in
   let buf = Bytes.create 0x4000 in
   let rec poll () =
-    if not (ended t || response_byte t.plain_off)
+    if not (waiting ())
     then
       match Unix.select [ fd ] [] [] 0. with
       | [], _, _ -> ()
       | _ :: _, _, _ ->
         (match Unix.read fd buf 0 (Bytes.length buf) with
-        | 0 -> t.tcp_eof <- true
+        | 0 -> Tls_session.set_tcp_eof t.session
         | n ->
           feed t (Bytes.sub_string buf 0 n);
           poll ())
   in
   match poll () with
-  | () -> ended t || response_byte t.plain_off
-  | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _) ->
-    ended t || response_byte t.plain_off
+  | () | (exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) ->
+    waiting ()
   | exception
       ( Unix.Unix_error _ | Tls_miou_unix.Tls_alert _
       | Tls_miou_unix.Tls_failure _ ) ->
@@ -178,39 +117,30 @@ module Io = struct
   type nonrec socket = socket
 
   let rec read t buffer ~off ~len =
-    let available = String.length t.plain - t.plain_off in
-    if available > 0
-    then (
-      let n = min len available in
-      Ache.Bigstring.blit_from_string
-        t.plain
-        ~src_off:t.plain_off
+    match
+      Tls_session.read
+        t.session
         buffer
-        ~dst_off:off
-        ~len:n;
-      t.plain_off <- t.plain_off + n;
-      n)
-    else if t.close_notify_received
-    then raise End_of_file
-    else if t.tcp_eof
-    then raise (if t.close_delimited then Truncated else End_of_file)
-    else (
+        ~off
+        ~len
+        ~close_delimited:t.close_delimited
+    with
+    | `Data n -> n
+    | `Eof -> raise End_of_file
+    | `Truncated -> raise Truncated
+    | `Need_input ->
       pull t;
-      read t buffer ~off ~len)
+      read t buffer ~off ~len
 
   let writev t iovecs =
-    if t.close_notify_sent
-    then `Closed
-    else
-      let length, strings = coalesce iovecs in
-      match Tls.Engine.send_application_data t.state strings with
-      | None -> invalid_arg "Ache_miou_tls: the TLS session is not ready"
-      | Some (state, data) ->
-        t.state <- state;
-        (match send t data with
-        | () -> `Ok length
-        | exception Unix.Unix_error ((EPIPE | ECONNRESET | ENOTCONN), _, _) ->
-          `Closed)
+    match Tls_session.send t.session iovecs with
+    | `Closed -> `Closed
+    | `Not_ready -> invalid_arg "Ache_miou_tls: the TLS session is not ready"
+    | `Records (length, data) ->
+      (match send t data with
+      | () -> `Ok length
+      | exception Unix.Unix_error ((EPIPE | ECONNRESET | ENOTCONN), _, _) ->
+        `Closed)
 
   let shutdown_tcp t command =
     try Unix.shutdown (Miou_unix.to_file_descr t.fd) command with
@@ -219,32 +149,23 @@ module Io = struct
   let shutdown t command =
     (match command with
     | Unix.SHUTDOWN_SEND ->
-      if not t.close_notify_sent
-      then (
-        t.close_notify_sent <- true;
-        let state, data = Tls.Engine.send_close_notify t.state in
-        t.state <- state;
-        send_ignoring_errors t data)
+      Option.iter (send_ignoring_errors t) (Tls_session.close_notify t.session)
     | SHUTDOWN_ALL ->
       (* The connection is stopped at once, maybe because a write is stuck: send
          close_notify only if it does not wait. *)
-      if not t.close_notify_sent
-      then (
-        t.close_notify_sent <- true;
-        if (not t.writing) && Queue.is_empty t.output
-        then (
-          let state, data = Tls.Engine.send_close_notify t.state in
-          t.state <- state;
-          try
-            ignore
-              (Unix.single_write_substring
-                 (Miou_unix.to_file_descr t.fd)
-                 data
-                 0
-                 (String.length data)
-               : int)
-          with
-          | Unix.Unix_error _ -> ()))
+      (match Tls_session.close_notify t.session with
+      | Some data when (not t.writing) && Queue.is_empty t.output ->
+        (try
+           ignore
+             (Unix.single_write_substring
+                (Miou_unix.to_file_descr t.fd)
+                data
+                0
+                (String.length data)
+              : int)
+         with
+        | Unix.Unix_error _ -> ())
+      | Some _ | None -> ())
     | SHUTDOWN_RECEIVE -> ());
     shutdown_tcp t command
 end
@@ -340,17 +261,6 @@ module Server = struct
       | Error exn -> on_handshake_error client_addr exn
 end
 
-let close_delimited (request : Ache.Request.t) (response : Ache.Response.t) =
-  let request_method =
-    match request.meth with
-    | #Ache.Method.standard as meth -> meth
-    | `Other _ -> `GET
-  in
-  match response.status, request_method with
-  | `Switching_protocols, _ -> false
-  | status, `CONNECT when Ache.Status.is_successful status -> false
-  | _ -> Ache.Response.body_length ~request_method response = `Close_delimited
-
 module Client = struct
   type socket = Io.socket
 
@@ -378,7 +288,7 @@ module Client = struct
       request
       ~error_handler
       ~response_handler:(fun response body ->
-        if close_delimited request response
+        if Tls_session.close_delimited request response
         then t.socket.close_delimited <- true;
         response_handler response body)
 
