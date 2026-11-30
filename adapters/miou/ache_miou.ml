@@ -1599,8 +1599,10 @@ module Server = struct
         (Printf.sprintf
            "Ache_miou.Server.run: domains must be between 1 and %d"
            available);
-    if Option.exists (fun n -> n <= 0) minor_heap_words
-    then invalid_arg "Ache_miou.Server.run: minor_heap_words must be positive";
+    (match minor_heap_words with
+    | Some n when n <= 0 ->
+      invalid_arg "Ache_miou.Server.run: minor_heap_words must be positive"
+    | Some _ | None -> ());
     let socket =
       match addr with
       | Unix.ADDR_UNIX _ ->
