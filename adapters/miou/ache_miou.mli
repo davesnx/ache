@@ -83,6 +83,7 @@ module Server : sig
     -> ?close_timeout:float option
     -> ?date:bool
     -> ?domains:int
+    -> ?minor_heap_words:int
     -> ?backlog:int
     -> ?tcp_nodelay:bool
     -> ?stop:unit Miou.Computation.t
@@ -119,9 +120,16 @@ module Server : sig
 
       In OCaml 5, each minor collection stops every domain. With the default
       minor heap (256k words per domain), a keep-alive request costs 104%
-      more CPU at 8 domains than at 1; with [OCAMLRUNPARAM=s=4M] it costs 3%
-      more. [Gc.set] changes the minor heap of the calling domain only: the
-      domains of [Miou_unix.run] begin with the size from [OCAMLRUNPARAM].
+      more CPU at 8 domains than at 1; with a minor heap of 4M words it
+      costs 3% more. When [minor_heap_words] is given, each domain that
+      [run] serves on, the calling domain too, sets its minor heap to that
+      many words before it accepts, and keeps that size after [run]
+      returns. Without it, [run] does not change the GC settings. With
+      several domains, 4M words is a good value: it takes 32 MiB per domain
+      on 64-bit (256 MiB at 8 domains), against 2 MiB with the default.
+      [Gc.set] and [OCAMLRUNPARAM=s=4M] are not the same: [Gc.set] changes
+      the minor heap of the calling domain only, and [OCAMLRUNPARAM] sets it
+      in every domain of the process.
       Each domain keeps the read and write buffers of ended connections for
       its next connections: at most 4 sizes of up to 64 KiB, and at most 64
       buffers and 256 KiB per size. Miou 0.10.2 allocates
@@ -161,6 +169,7 @@ module Server : sig
 
       @raise Invalid_argument
         if [domains] is less than 1 or more than the domains available, if
+        [minor_heap_words] is not positive, if
         [addr] is a Unix domain socket address, or for the reasons that
         {!create_connection_handler} gives. *)
 end
