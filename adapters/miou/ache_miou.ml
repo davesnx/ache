@@ -1040,7 +1040,6 @@ struct
       let serve socket client_addr =
         let head_deadline = ref None
         and close_deadline = ref None
-        and close_aborted = ref false
         and read_closed = Read_closed.create ()
         and body_spent = ref 0.
         and body_received = ref 0
@@ -1193,10 +1192,7 @@ struct
             | `Body ->
               body_spent := 0.;
               body_received := 0
-            | `Close ->
-              (* Our close frame is written: close without lingering. *)
-              close_aborted := true
-            | `Idle | `Head -> ());
+            | `Idle | `Head | `Close -> ());
             action ();
             true
           | Some _ | None -> false
@@ -1208,8 +1204,7 @@ struct
           ~read_closed
           ~interruptible:false
           ~timeout:{ IO_loop.timed; deadline; ended; expire }
-          ~linger:(fun () ->
-            (not !close_aborted) && Ache.Server_connection.lingers connection)
+          ~linger:(fun () -> Ache.Server_connection.lingers connection)
           ?write_timeout
           ~write_calls_back:Ache.Ache_private.Server_connection.write_calls_back
           ~interrupt

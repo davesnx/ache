@@ -768,9 +768,11 @@ module Server_connection : sig
         [max_requests_per_connection], an error response): the client may
         have sent a request that is not read yet;
       - after an upgrade, the protocol says so: on a WebSocket, [false] once
-        the client's close frame was read (the close handshake is complete),
-        [true] after a close without it (a protocol error, an idle timeout or
-        a drain); [true] for other protocols.
+        the client's close frame was read (the close handshake is complete)
+        and after the close timeout (the client did not answer the server's
+        close frame in time), [true] after another close without it (a
+        protocol error, an idle timeout or a drain); [true] for other
+        protocols.
 
       It is [false] after the end of input, and when every request was read
       whole and the last one closed the connection itself ([Connection:

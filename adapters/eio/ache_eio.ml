@@ -884,7 +884,6 @@ module Server = struct
     fun socket client_addr ->
       let head_deadline = ref None
       and close_deadline = ref None
-      and close_expired = ref false
       and body_spent = ref 0.
       and body_progress = ref 0
       and failure = ref None in
@@ -942,8 +941,6 @@ module Server = struct
         match Ache.Server_connection.read_timeout connection with
         | Some (phase, action)
           when (phase :> [ `None | `Idle | `Head | `Body | `Close ]) = !armed ->
-          (* Our close frame is written: close at once, without the linger. *)
-          if phase = `Close then close_expired := true;
           action ();
           true
         | Some _ | None -> false
@@ -1080,9 +1077,7 @@ module Server = struct
                    ; ended
                    ; expire
                    }
-                 ~linger:(fun () ->
-                   (not !close_expired)
-                   && Ache.Server_connection.lingers connection)
+                 ~linger:(fun () -> Ache.Server_connection.lingers connection)
                  ?write_timeout
                  ~interrupt
                  connection
