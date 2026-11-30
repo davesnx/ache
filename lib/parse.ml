@@ -817,6 +817,7 @@ module Reader = struct
     ; mutable paused : bool
     ; mutable closed : bool
     ; mutable wakeup : Optional_thunk.t
+    ; mutable last_body : Body.Reader.t option
     ; mutable seen : int (* [Message.Seen] bits of the last head's fields. *)
     }
 
@@ -839,6 +840,7 @@ module Reader = struct
     ; paused = false
     ; closed = false
     ; wakeup = Optional_thunk.none
+    ; last_body = None
     ; seen = 0
     }
 
@@ -862,8 +864,13 @@ module Reader = struct
       Optional_thunk.call_if_some f)
 
   let create_body t =
-    Body.Reader.create
-      ~when_ready_to_read:(Optional_thunk.some (fun () -> wakeup t))
+    let body =
+      Body.Reader.create
+        ~when_ready_to_read:(Optional_thunk.some (fun () -> wakeup t))
+    in
+    Option.iter (fun last -> Body.Reader.hand_over_buffer last body) t.last_body;
+    t.last_body <- Some body;
+    body
 
   let chunk_line t body =
     t.stage <- Chunk_size;

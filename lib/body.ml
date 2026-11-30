@@ -97,6 +97,20 @@ module Reader = struct
       Bigstring.blit bs ~src_off:off t.buffer ~dst_off:(t.off + t.len) ~len;
       t.len <- t.len + len)
 
+  (* A body that delivered its end gives its buffer to the next body of the
+     connection: [on_read] bytes are not valid after [on_read] returns (decision
+     0025). Up to 64 KiB, as for the encoder (decision 0022). *)
+  let hand_over_buffer t next =
+    if
+      t.eof_has_been_called
+      && t.len = 0
+      && (not t.in_on_read)
+      && Bigstring.length t.buffer <= 0x10000
+    then (
+      next.buffer <- t.buffer;
+      t.buffer <- Bigstring.empty;
+      t.off <- 0)
+
   let reset_callbacks t =
     t.read_scheduled <- false;
     if t.on_eof != default_on_eof then t.on_eof <- default_on_eof;
@@ -202,6 +216,23 @@ module Writer = struct
 
   let create ~send_trailers buffer ~encoding ~writer =
     of_encoder ~send_trailers (Encoder.of_bigstring buffer) ~encoding ~writer
+
+  type buffer =
+    { size : int
+    ; mutable last : Encoder.t option
+    }
+
+  let buffer size = { size; last = None }
+
+  let of_buffer ~send_trailers b ~encoding ~writer =
+    let bigstring =
+      match b.last with
+      | Some encoder -> Encoder.buffer encoder
+      | None -> Bigstring.create b.size
+    in
+    let t = create ~send_trailers bigstring ~encoding ~writer in
+    b.last <- Some t.encoder;
+    t
 
   let create_empty ~writer =
     let t =
