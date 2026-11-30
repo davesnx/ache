@@ -35,21 +35,21 @@ jobs:
           - miou
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Fetch h1spec
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: uNetworking/h1spec
           ref: f0a5650a20c575fbea0f7179a3a9cfa50f20ba6e
           path: _h1spec
 
       - name: Setup OCaml and dependencies
-        uses: ml-in-barcelona/gh-ci-action@v1.2.0
+        uses: ml-in-barcelona/gh-ci-action@2fe3c2cc9a4be30de32a4f137656792682924faa # v1.2.0
         with:
           ocaml-compiler: 5.3.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
 
@@ -62,7 +62,7 @@ jobs:
 
       - name: Upload report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: h1spec-${{ matrix.runtime }}
           path: h1spec-${{ matrix.runtime }}.txt

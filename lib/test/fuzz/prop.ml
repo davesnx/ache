@@ -2,6 +2,7 @@
    test] is reproducible); ACHE_FUZZ_SCALE multiplies every case count (default
    1), for longer runs; ACHE_FUZZ_VERBOSE=1 prints how the cases ended:
 
+   dune build lib/test/oracle/oracle.data lib/test/fuzz/fuzz.exe
    ACHE_FUZZ_SEED=7 ACHE_FUZZ_SCALE=20 dune exec lib/test/fuzz/fuzz.exe *)
 
 let env_int name default =

@@ -1,0 +1,55 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Seed to repeat a run; empty picks a random one
+        required: false
+      scale:
+        description: Multiplier of the case counts
+        required: false
+        default: '50'
+
+env:
+  OCAMLRUNPARAM: b
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash -xeuo pipefail {0}
+
+jobs:
+  fuzz:
+    name: Fuzz with a new seed
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup OCaml and dependencies
+        uses: ml-in-barcelona/gh-ci-action@2fe3c2cc9a4be30de32a4f137656792682924faa # v1.2.0
+        with:
+          ocaml-compiler: 5.3.0
+
+      - name: Build the fuzz tests
+        run: opam exec -- dune build --root . lib/test/oracle/oracle.data lib/test/fuzz/fuzz.exe
+
+      - name: Run the fuzz tests
+        env:
+          SEED_INPUT: ${{ inputs.seed }}
+          SCALE_INPUT: ${{ inputs.scale }}
+        run: |
+          seed=${SEED_INPUT:-$(( (RANDOM << 15) | RANDOM ))}
+          scale=${SCALE_INPUT:-50}
+          echo "ACHE_FUZZ_SEED=$seed ACHE_FUZZ_SCALE=$scale" | tee -a "$GITHUB_STEP_SUMMARY"
+          ACHE_FUZZ_SEED=$seed ACHE_FUZZ_SCALE=$scale opam exec -- dune exec --root . lib/test/fuzz/fuzz.exe
