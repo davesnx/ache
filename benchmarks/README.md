@@ -265,13 +265,15 @@ SERVER_CPU=386 WRK_CPUS=404,407 \
   18 s of it.
   Three local runs of each case agree within 1% on instructions and minor
   words. Promoted words depend on what is live at each minor collection,
-  so they vary more: up to 3%, and 5% for the lwt WebSocket echo. All 15
-  cases take about 7 min.
-- Eio runs on io_uring under Valgrind (checked with 3.24). `history.sh`
-  sets `EIO_BACKEND=linux`: with the variable unset, Eio would fall back to
-  its posix backend without an error when io_uring does not start, and the
-  eio numbers would change (`/fixed/5` keep-alive: 21,208 instructions on
-  posix against 15,777 on io_uring).
+  so they vary more, up to 5%. All 15 cases take about 7 min.
+- Eio runs on its posix backend (`EIO_BACKEND=posix`). Valgrind 3.22, the
+  version on the CI runner (Ubuntu 24.04), holds signals while the server
+  waits in `io_uring_enter`: an idle server on io_uring never handles
+  `SIGTERM`, and `/fixed/5` close lost its `SIGUSR1` counters. Valgrind
+  3.24 has neither problem. Eio's
+  backend is set rather than left to Eio, which falls back from io_uring to
+  posix without an error. The eio numbers are posix numbers (`/fixed/5`
+  keep-alive: 21,393 instructions against 15,777 on io_uring).
 - `.github/workflows/bench-history.yml` runs it on every push to `main` and
   appends the results to the `gh-pages` branch, under `bench/`. The charts
   are at <https://davesnx.github.io/ache/bench/>, one per case and metric.
