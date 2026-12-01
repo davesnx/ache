@@ -1752,6 +1752,7 @@ module Server = struct
       | () -> ignore (Miou.Computation.try_return started () : bool)
       | exception exn ->
         let bt = Printexc.get_raw_backtrace () in
+        ignore (Miou.Computation.try_cancel failed (exn, bt) : bool);
         ignore (Miou.Computation.try_cancel started (exn, bt) : bool);
         Printexc.raise_with_backtrace exn bt
     in

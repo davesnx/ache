@@ -3538,20 +3538,23 @@ let test_server_run_domain_start_error () =
 exception On_listen_failed
 
 let test_server_run_on_listen_raises domains () =
-  Miou_unix.run ~domains:1 (fun () ->
-    with_timeout 5.0 (fun () ->
-      match
-        Ache_miou.Server.run
-          ~date:false
-          ~domains
-          ~on_listen:(fun _ -> raise On_listen_failed)
-          ~on_error:raise
-          ~request_handler
-          ~error_handler
-          (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
-      with
-      | () -> Alcotest.fail "run returned"
-      | exception On_listen_failed -> ()))
+  List.iter
+    (fun on_listen_exn ->
+       Miou_unix.run ~domains:1 (fun () ->
+         with_timeout 5.0 (fun () ->
+           match
+             Ache_miou.Server.run
+               ~date:false
+               ~domains
+               ~on_listen:(fun _ -> raise on_listen_exn)
+               ~on_error:raise
+               ~request_handler
+               ~error_handler
+               (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+           with
+           | () -> Alcotest.fail "run returned"
+           | exception exn when exn == on_listen_exn -> ())))
+    [ On_listen_failed; Miou.Cancelled ]
 
 exception Error_handler_failed
 
