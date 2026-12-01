@@ -420,6 +420,7 @@ open Lwt.Infix
 
 let run ?(seconds = 10.0) f = Lwt_main.run (Lwt_unix.with_timeout seconds f)
 let server_sockets : Lwt_unix.file_descr list ref = ref []
+let client_connects = ref 0
 
 let with_server
       ?config
@@ -453,6 +454,7 @@ let with_server
   =
   server_errors := [];
   requests_seen := 0;
+  client_connects := 0;
   run (fun () ->
     let listening = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
     Lwt_unix.setsockopt listening Unix.SO_REUSEADDR true;
@@ -473,6 +475,7 @@ let with_server
     let acceptor = accept () in
     let connect () =
       let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+      incr client_connects;
       Lwt_unix.connect socket addr >|= fun () -> socket
     in
     f connect >>= fun () ->
@@ -1719,12 +1722,41 @@ let hello_with_hint seconds =
      hello world"
     seconds
 
-(* Real time for the bytes the test sent to reach the server, then turns of the
-   event loop for the server to take them, or the time it set. The sleep can end
-   in the same turn as the read that the server waits for, and Lwt's select
-   engine runs the sleep first. *)
+(* Waits until the server has accepted every connection the test made and has
+   read what the test sent, then turns the event loop for it to act on it. Some
+   tests leave bytes unread on purpose, so the wait for the read gives up after
+   50 ms of real time. *)
 let settle () =
-  Lwt_unix.sleep 0.01 >>= Lwt.pause >>= Lwt.pause >>= Lwt.pause >>= Lwt.pause
+  let unread () =
+    List.exists
+      (fun socket ->
+         Lwt_unix.state socket = Lwt_unix.Opened
+         &&
+         match Unix.select [ Lwt_unix.unix_file_descr socket ] [] [] 0. with
+         | [], _, _ -> false
+         | _ -> true)
+      !server_sockets
+  in
+  let accepted () = List.length !server_sockets >= !client_connects in
+  let rec wait_accepted until =
+    if accepted ()
+    then Lwt.return_unit
+    else if Unix.gettimeofday () > until
+    then
+      Alcotest.failf
+        "settle: %d of %d connections accepted after 5 s"
+        (List.length !server_sockets)
+        !client_connects
+    else Lwt_unix.sleep 0.001 >>= Lwt.pause >>= fun () -> wait_accepted until
+  in
+  let rec wait_read until =
+    if (not (unread ())) || Unix.gettimeofday () > until
+    then Lwt.return_unit
+    else Lwt_unix.sleep 0.001 >>= Lwt.pause >>= fun () -> wait_read until
+  in
+  wait_accepted (Unix.gettimeofday () +. 5.) >>= fun () ->
+  wait_read (Unix.gettimeofday () +. 0.05) >>= fun () ->
+  Lwt.pause () >>= Lwt.pause >>= Lwt.pause >>= Lwt.pause
 
 let readable socket =
   match Unix.select [ Lwt_unix.unix_file_descr socket ] [] [] 0. with
