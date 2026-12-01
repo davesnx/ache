@@ -10,6 +10,7 @@ Server.run cancelled after on_listen closes its socket	miou
 Server.run gives an error_handler exception to on_error	eio,miou
 Server.run keeps serving after EMFILE on accept	miou
 Server.run keeps serving after accept errors	eio
+Server.run raises before on_listen when a domain cannot start	eio,miou
 Server.run stops accepting, drains and returns	eio
 Server.run stops accepting, drains, and returns	miou
 Server.run stops and drains	lwt

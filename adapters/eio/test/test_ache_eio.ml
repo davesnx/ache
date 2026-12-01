@@ -2594,6 +2594,19 @@ let test_server_run_survives_accept_errors () =
         Eio.Process.signal child Sys.sigkill;
         ignore (Eio.Process.await child : Eio.Process.exit_status))))
 
+let test_server_run_domain_start_error () =
+  Eio_main.run (fun env ->
+    Alcotest.(check string)
+      "output"
+      "raised EMFILE\n"
+      (Eio.Process.parse_out
+         (Eio.Stdenv.process_mgr env)
+         Eio.Buf_read.take_all
+         [ "/bin/sh"
+         ; "-c"
+         ; "ulimit -n 64 && exec ./domain_start_error_server.exe"
+         ]))
+
 exception Error_handler_failed
 
 let test_server_run_error_handler_exception () =
@@ -4271,6 +4284,9 @@ let () =
         ; ( "Server.run keeps serving after accept errors"
           , `Quick
           , test_server_run_survives_accept_errors )
+        ; ( "Server.run raises before on_listen when a domain cannot start"
+          , `Quick
+          , test_server_run_domain_start_error )
         ; ( "Server.run gives an error_handler exception to on_error"
           , `Quick
           , test_server_run_error_handler_exception )

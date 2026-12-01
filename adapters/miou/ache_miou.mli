@@ -105,8 +105,9 @@ module Server : sig
       no state of ache. The calling domain listens first; the other domains
       then listen on the port it got, so with port 0 every domain listens on
       the one port that the system picked. [on_listen] (by default [ignore])
-      is called once with that address, as soon as the first socket listens:
-      connections made from then on are accepted.
+      is called once with that address, after every domain listens:
+      connections made from then on are accepted. If a domain fails to
+      listen, [run] raises before it calls [on_listen].
 
       Call it inside [Miou_unix.run]. Each accepted socket is served in its
       own task, in the domain that accepted it, by the handler from

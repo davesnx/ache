@@ -129,7 +129,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   between domains.
   `?tcp_nodelay:true` sets `TCP_NODELAY` on each accepted socket.
   `?on_listen` gets the bound address; with port 0, every domain listens
-  on the port that the system picked.
+  on the port that the system picked. It is called after every domain
+  listens, so a domain that cannot start or listen (for example at the
+  file descriptor limit) makes `run` raise before `on_listen`, not after.
 - `Ache_lwt.Server.run`: one accept loop on a `Unix.sockaddr`, with `stop`
   and `grace`; the promise resolves when every connection has ended.
 - `Ache_lwt.Timeout`: timeouts that share one Lwt timer for each length, so

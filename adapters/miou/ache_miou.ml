@@ -1739,15 +1739,24 @@ module Server = struct
     let ((first, close_first) as first_socket) = listen addr in
     Fun.protect ~finally:close_first @@ fun () ->
     let addr = Unix.getsockname (Miou_unix.to_file_descr first) in
-    on_listen addr;
+    let pins = List.filteri (fun i _ -> i < domains - 1) others in
+    let listening = List.map (fun _ -> Miou.Computation.create ()) pins in
     let loops () =
       let (_ : (unit, exn) result list) =
         Miou.await_all
-          (Miou.async (fun () -> serve (fun () -> first_socket))
-          :: List.map
-               (fun pin ->
-                  Miou.call ~pin (fun () -> serve (fun () -> listen addr)))
-               (List.filteri (fun i _ -> i < domains - 1) others))
+          (Miou.async (fun () ->
+             List.iter Miou.Computation.await_exn listening;
+             on_listen addr;
+             serve (fun () -> first_socket))
+          :: List.map2
+               (fun pin listening ->
+                  Miou.call ~pin (fun () ->
+                    serve (fun () ->
+                      let socket = listen addr in
+                      ignore (Miou.Computation.try_return listening () : bool);
+                      socket)))
+               pins
+               listening)
       in
       ()
     in

@@ -3452,6 +3452,49 @@ let test_server_run_accept_error () =
            Miou_unix.close fresh;
            Miou_unix.close first)))
 
+let domain_start_error_server_env = "ACHE_MIOU_TEST_DOMAIN_START_ERROR_SERVER"
+
+let domain_start_error_server () =
+  let rec fill_descriptors fds =
+    match Unix.openfile "/dev/null" [ O_RDONLY; O_CLOEXEC ] 0 with
+    | fd -> fill_descriptors (fd :: fds)
+    | exception Unix.Unix_error (EMFILE, _, _) -> fds
+  in
+  Miou_unix.run ~domains:1 (fun () ->
+    (match fill_descriptors [] with fd :: _ -> Unix.close fd | [] -> ());
+    match
+      Ache_miou.Server.run
+        ~domains:2
+        ~on_listen:(fun _ -> print_endline "on_listen")
+        ~on_error:raise
+        ~request_handler:(fun _ _ -> assert false)
+        ~error_handler:(fun _ ?request:_ _ _ -> assert false)
+        (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+    with
+    | () -> print_endline "returned"
+    | exception Unix.Unix_error (EMFILE, _, _) -> print_endline "raised EMFILE"
+    | exception exn -> Printf.printf "raised %s\n" (Printexc.to_string exn))
+
+let test_server_run_domain_start_error () =
+  let out_r, out_w = Unix.pipe ~cloexec:true () in
+  let child =
+    Unix.create_process_env
+      "/bin/sh"
+      [| "/bin/sh"; "-c"; "ulimit -n 64 && exec \"$0\""; Sys.executable_name |]
+      (Array.append
+         (Unix.environment ())
+         [| domain_start_error_server_env ^ "=1" |])
+      Unix.stdin
+      out_w
+      Unix.stderr
+  in
+  Unix.close out_w;
+  let output = Unix.in_channel_of_descr out_r in
+  let lines = In_channel.input_all output in
+  close_in output;
+  ignore (Unix.waitpid [] child : int * Unix.process_status);
+  Alcotest.(check string) "output" "raised EMFILE\n" lines
+
 exception Error_handler_failed
 
 let test_server_run_cancelled_after_listen () =
@@ -4241,6 +4284,11 @@ let () =
        accept_error_server ();
        exit 0)
     (Sys.getenv_opt accept_error_server_env);
+  Option.iter
+    (fun _ ->
+       domain_start_error_server ();
+       exit 0)
+    (Sys.getenv_opt domain_start_error_server_env);
   Alcotest.run
     "ache-miou loopback"
     [ ( "loopback"
@@ -4394,6 +4442,9 @@ let () =
         ; ( "Server.run keeps serving after EMFILE on accept"
           , `Quick
           , test_server_run_accept_error )
+        ; ( "Server.run raises before on_listen when a domain cannot start"
+          , `Quick
+          , test_server_run_domain_start_error )
         ; ( "Server.run gives an error_handler exception to on_error"
           , `Quick
           , test_server_run_on_error )
