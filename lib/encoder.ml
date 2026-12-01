@@ -260,7 +260,13 @@ let grow t len =
   t.write_pos <- 0;
   t.scheduled_pos <- 0
 
-let ensure_space t len = if free_bytes_in_buffer t < len then grow t len
+let[@inline] ensure_space t len =
+  if free_bytes_in_buffer t < len then grow t len
+
+let reserve t len =
+  if t.closed || free_bytes_in_buffer t < len then -1 else t.write_pos
+
+let advance t len = t.write_pos <- t.write_pos + len
 
 let schedule_copy t buffer ~len =
   flush_buffer t;

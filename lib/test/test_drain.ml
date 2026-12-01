@@ -324,6 +324,43 @@ let test_keep_alive_app_and_date () =
   | _ -> Alcotest.fail "expected Invalid_argument"
   | exception Invalid_argument _ -> ()
 
+let test_date_and_keep_alive_at_any_buffer_size () =
+  let long = String.make 300 'v' in
+  let one =
+    "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nx-long: "
+    ^ long
+    ^ "\r\n\
+       Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n\
+       Keep-Alive: timeout=5\r\n\
+       \r\n\
+       ok"
+  in
+  let head = String.length one - 2 in
+  List.iter
+    (fun size ->
+       let conn =
+         Server_connection.create
+           ~config:{ Config.default with response_buffer_size = size }
+           ~date:(fun () -> "Sun, 06 Nov 1994 08:49:37 GMT")
+           ~keep_alive_timeout:5
+           (fun reqd ->
+              Body.Reader.close (Request_descriptor.request_body reqd);
+              Request_descriptor.respond_with_string
+                reqd
+                (Response.create
+                   ~headers:
+                     (Headers.of_list [ "content-length", "2"; "x-long", long ])
+                   `OK)
+                "ok")
+       in
+       ignore (feed conn (get ^ get) : int);
+       let out, _ = output conn in
+       check_string
+         (Printf.sprintf "response buffer of %d bytes" size)
+         (one ^ one)
+         out)
+    [ 1; 64; 0x200; head - 1; head; 0x1000 ]
+
 (* Client: the hint of the last response. *)
 
 let client_exchange ?(close = false) headers =
@@ -424,6 +461,9 @@ let tests =
   ; ( "Keep-Alive from the application, with Date"
     , `Quick
     , test_keep_alive_app_and_date )
+  ; ( "Date and Keep-Alive at any response buffer size"
+    , `Quick
+    , test_date_and_keep_alive_at_any_buffer_size )
   ; "client: reuse_timeout from Keep-Alive", `Quick, test_client_reuse_timeout
   ; "max_requests_per_connection = 1", `Quick, test_max_requests_one
   ; "max_requests_per_connection < 1", `Quick, test_max_requests_invalid
