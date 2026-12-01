@@ -1518,7 +1518,8 @@ let test_no_record_after_fatal_alert () =
           (match Tls.Engine.handle_tls state record with
           | Ok (_, _, _, `Data (Some _)) -> true
           | Ok (state, _, _, `Data None) -> has_data state rest
-          | Error _ -> false)
+          | Error (failure, _) ->
+            Alcotest.failf "response record: %a" Tls.Engine.pp_failure failure)
       in
       let buf = Cstruct.create 4096 in
       let rec read_response_start prefix =
