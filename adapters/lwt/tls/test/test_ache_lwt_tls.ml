@@ -127,26 +127,32 @@ let with_server
       ?write_timeout
       ?stop
       ?grace
+      ?send_buffer
       f
   =
   server_errors := [];
   handshake_errors := [];
   partial_body_cut := false;
+  let handler =
+    Ache_lwt_tls.Server.create_connection_handler_with_fd
+      ~on_handshake_error:(fun _ exn ->
+        handshake_errors := exn :: !handshake_errors)
+      ~date:false
+      ~idle_timeout
+      ~head_timeout
+      ~body_timeout
+      ~write_timeout
+      ?stop
+      ?grace
+      ~tls:server_config
+      ~request_handler
+      ~error_handler
+  in
   run (fun () ->
     with_listener
-      (Ache_lwt_tls.Server.create_connection_handler_with_fd
-         ~on_handshake_error:(fun _ exn ->
-           handshake_errors := exn :: !handshake_errors)
-         ~date:false
-         ~idle_timeout
-         ~head_timeout
-         ~body_timeout
-         ~write_timeout
-         ?stop
-         ?grace
-         ~tls:server_config
-         ~request_handler
-         ~error_handler)
+      (fun fd addr ->
+         Option.iter (Lwt_unix.setsockopt_int fd Unix.SO_SNDBUF) send_buffer;
+         handler fd addr)
       f)
 
 type raw =
@@ -948,6 +954,72 @@ let test_write_timeout () =
     then Alcotest.failf "flush got `Closed after %.3f s" elapsed;
     Lwt_unix.close fd)
 
+let rec write_all fd data off =
+  if off = String.length data
+  then Lwt.return_unit
+  else
+    Lwt_unix.write_string fd data off (String.length data - off) >>= fun n ->
+    write_all fd data (off + n)
+
+let engine_handshake fd =
+  let state, init =
+    Tls.Engine.client (Tls.Config.peer client_config localhost)
+  in
+  write_all fd init 0 >>= fun () ->
+  let buf = Bytes.create 65536 in
+  let rec loop state =
+    if not (Tls.Engine.handshake_in_progress state)
+    then Lwt.return state
+    else
+      Lwt_unix.read fd buf 0 (Bytes.length buf) >>= fun n ->
+      if n = 0 then Alcotest.fail "handshake: end of input";
+      match Tls.Engine.handle_tls state (Bytes.sub_string buf 0 n) with
+      | Ok (state, _, `Response response, `Data _) ->
+        (match response with
+          | Some response -> write_all fd response 0
+          | None -> Lwt.return_unit)
+        >>= fun () -> loop state
+      | Error (failure, _) ->
+        Alcotest.failf "handshake: %a" Tls.Engine.pp_failure failure
+  in
+  loop state
+
+let test_key_update_answers_not_read () =
+  with_server ~write_timeout:0.3 ~send_buffer:4096 (fun connect ->
+    connect () >>= fun fd ->
+    Lwt_unix.setsockopt_int fd Unix.SO_RCVBUF 4096;
+    engine_handshake fd >>= fun state ->
+    let state = ref state in
+    let key_updates () =
+      let buffer = Buffer.create 65536 in
+      for _ = 1 to 1000 do
+        match Tls.Engine.key_update ~request:true !state with
+        | Ok (next, data) ->
+          state := next;
+          Buffer.add_string buffer data
+        | Error failure ->
+          Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
+      done;
+      Buffer.contents buffer
+    in
+    let since = Unix.gettimeofday () in
+    let rec send () =
+      Lwt.catch
+        (fun () -> write_all fd (key_updates ()) 0 >>= Lwt.pause >>= send)
+        (function
+          | Unix.Unix_error ((EPIPE | ECONNRESET), _, _) -> Lwt.return_unit
+          | exn -> Lwt.fail exn)
+    in
+    Lwt.pick
+      [ (send () >|= fun () -> `Closed)
+      ; (Lwt_unix.sleep 5.0 >|= fun () -> `Timeout)
+      ]
+    >>= fun outcome ->
+    if outcome = `Timeout then Alcotest.fail "still open after 5 s";
+    let elapsed = Unix.gettimeofday () -. since in
+    if elapsed > 2.5 then Alcotest.failf "closed after %.3f s" elapsed;
+    Lwt_unix.close fd)
+
 let stray_outcome client =
   let result, resolve = Lwt.wait () in
   let finish r = if Lwt.is_sleeping result then Lwt.wakeup_later resolve r in
@@ -1245,6 +1317,11 @@ let () =
             "a client that stops reading is closed at write_timeout"
             `Quick
             test_write_timeout
+        ; Alcotest.test_case
+            "a client that sends key updates and stops reading is closed after \
+             write_timeout"
+            `Quick
+            test_key_update_answers_not_read
         ; Alcotest.test_case "idle timeout" `Quick test_idle_timeout
         ; Alcotest.test_case "head timeout" `Quick test_head_timeout
         ; Alcotest.test_case

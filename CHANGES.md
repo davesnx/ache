@@ -298,10 +298,11 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   POST echo costs about 30 % fewer user instructions and 70 % fewer kernel
   instructions per request. Its answer to a client's TLS key update no longer
   goes out in the middle of a response write, which broke the TLS stream.
-- The `ache-eio-tls` server bounds with `?write_timeout` also the records
-  that are not responses: its answers to key updates, its alerts and
-  close_notify. A client that sent key updates and did not read kept the
-  connection open with no end.
+- The servers of `ache-eio-tls`, `ache-lwt-tls` and `ache-miou-tls` bound
+  with `?write_timeout` also the records that are not responses: their
+  answers to key updates, their alerts and close_notify. A client that sent
+  key updates and did not read kept the connection open with no end; on
+  `ache-lwt-tls` the answers that waited also took more and more memory.
 - The server stops reading new requests once a response will close the
   connection.
 - After a response that is sent before the request body has arrived, the

@@ -278,25 +278,33 @@ let with_server
       ?write_timeout
       ?stop
       ?grace
+      ?send_buffer
       f
   =
   server_errors := [];
   handshake_errors := [];
   partial_body_cut := false;
+  let handler =
+    Ache_miou_tls.Server.create_connection_handler_with_fd
+      ~on_handshake_error:(fun _ exn ->
+        handshake_errors := exn :: !handshake_errors)
+      ~date:false
+      ~idle_timeout
+      ~head_timeout
+      ~body_timeout
+      ~write_timeout
+      ?stop
+      ?grace
+      ~tls:server_config
+      ~request_handler
+      ~error_handler
+  in
   with_listener
-    (Ache_miou_tls.Server.create_connection_handler_with_fd
-       ~on_handshake_error:(fun _ exn ->
-         handshake_errors := exn :: !handshake_errors)
-       ~date:false
-       ~idle_timeout
-       ~head_timeout
-       ~body_timeout
-       ~write_timeout
-       ?stop
-       ?grace
-       ~tls:server_config
-       ~request_handler
-       ~error_handler)
+    (fun fd addr ->
+       Option.iter
+         (Unix.setsockopt_int (Miou_unix.to_file_descr fd) Unix.SO_SNDBUF)
+         send_buffer;
+       handler fd addr)
     f
 
 let check_no_handler_error () =
@@ -1380,6 +1388,35 @@ let test_write_timeout () =
       at_end ()));
   check_no_handler_error ()
 
+let test_key_update_answers_not_read () =
+  with_server ~write_timeout:0.3 ~send_buffer:4096 (fun connect ->
+    with_raw_client connect (fun fd ->
+      Unix.setsockopt_int (Miou_unix.to_file_descr fd) Unix.SO_RCVBUF 4096;
+      let raw = raw_client fd in
+      let key_updates () =
+        let buffer = Buffer.create 65536 in
+        for _ = 1 to 1000 do
+          match Tls.Engine.key_update ~request:true raw.state with
+          | Ok (next, data) ->
+            raw.state <- next;
+            Buffer.add_string buffer data
+          | Error failure ->
+            Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
+        done;
+        Buffer.contents buffer
+      in
+      let from = Unix.gettimeofday () in
+      let rec send () =
+        match Miou_unix.write fd (key_updates ()) with
+        | () ->
+          Miou.yield ();
+          send ()
+        | exception Unix.Unix_error ((EPIPE | ECONNRESET), _, _) -> ()
+      in
+      with_timeout 5.0 send;
+      check_bounded "key update answers" ~max:2.5 from));
+  check_no_handler_error ()
+
 let test_keep_alive_hint () =
   with_server ~idle_timeout:3.5 (fun connect ->
     with_raw_client connect (fun fd ->
@@ -1583,6 +1620,11 @@ let () =
             "write timeout: a client that stops reading"
             `Quick
             test_write_timeout
+        ; Alcotest.test_case
+            "a client that sends key updates and stops reading is closed after \
+             write_timeout"
+            `Quick
+            test_key_update_answers_not_read
         ; Alcotest.test_case
             "stop closes an idle connection"
             `Quick
