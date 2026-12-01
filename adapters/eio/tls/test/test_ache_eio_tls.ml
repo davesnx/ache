@@ -1567,60 +1567,74 @@ let test_no_record_after_fatal_alert () =
       Alcotest.(check bool) "response records before the alert" true (before > 0);
       Alcotest.(check int) "records after the alert" 0 after))
 
-let set_buffer opt flow size =
+let with_fd flow f =
   Option.iter
-    (fun fd ->
-       Eio_unix.Fd.use_exn "setsockopt" fd (fun fd ->
-         Unix.setsockopt_int fd opt size))
+    (fun fd -> Eio_unix.Fd.use_exn "setsockopt" fd f)
     (Eio_unix.Resource.fd_opt flow)
 
 let test_write_cancelled_behind_key_update () =
   let release, resolve_release = Eio.Promise.create () in
   paused_release := Some release;
-  let handler =
-    Ache_eio_tls.Server.create_connection_handler
-      ~date:false
-      ~idle_timeout:None
-      ~head_timeout:None
-      ~body_timeout:None
-      ~write_timeout:(Some 0.3)
-      ~tls:server_config
-      ~request_handler
-      ~error_handler
-  in
   run (fun env sw ->
+    let clock = Eio.Stdenv.clock env in
+    let within seconds what f =
+      match Eio.Time.with_timeout_exn clock seconds f with
+      | v -> v
+      | exception Eio.Time.Timeout ->
+        Alcotest.failf "%s after %.1f s" what seconds
+    in
     with_listener
       env
       sw
       (fun socket addr ->
-         set_buffer Unix.SO_SNDBUF socket 4096;
-         handler socket addr)
+         with_fd socket (fun fd ->
+           Unix.setsockopt fd TCP_NODELAY true;
+           Unix.setsockopt_int fd SO_SNDBUF 32768;
+           Unix.setsockopt_int fd SO_RCVBUF 32768);
+         Ache_eio_tls.Server.create_connection_handler
+           ~date:false
+           ~idle_timeout:None
+           ~head_timeout:None
+           ~body_timeout:None
+           ~write_timeout:(Some 0.3)
+           ~tls:server_config
+           ~request_handler
+           ~error_handler
+           socket
+           addr)
       (fun connect ->
          let socket = connect sw in
-         set_buffer Unix.SO_RCVBUF socket 4096;
-         let state = engine_handshake socket in
-         let state, request =
-           Option.get
-             (Tls.Engine.send_application_data
-                state
-                [ "POST /paused HTTP/1.1\r\n\
-                   host: localhost\r\n\
-                   content-length: 100000000\r\n\
-                   \r\n\
-                   a"
-                ])
+         with_fd socket (fun fd ->
+           Unix.setsockopt_int fd SO_SNDBUF 32768;
+           Unix.setsockopt_int fd SO_RCVBUF 32768);
+         let state = ref (engine_handshake socket) in
+         let request =
+           let s, request =
+             Option.get
+               (Tls.Engine.send_application_data
+                  !state
+                  [ "POST /paused HTTP/1.1\r\n\
+                     host: localhost\r\n\
+                     content-length: 100000000\r\n\
+                     \r\n\
+                     a"
+                  ])
+           in
+           state := s;
+           request
          in
          Eio.Flow.copy_string request socket;
          let buf = Cstruct.create 65536 in
-         let pending = ref "" in
-         let state = ref state in
+         let pending = Buffer.create 65536 in
          let data = Buffer.create 1024 in
          let close_notify = ref false in
          let records_after_close_notify = ref 0 in
          let consume () =
-           let rs = records !pending in
+           let rs = records (Buffer.contents pending) in
            let used = List.fold_left (fun n r -> n + String.length r) 0 rs in
-           pending := String.sub !pending used (String.length !pending - used);
+           let rest = Buffer.sub pending used (Buffer.length pending - used) in
+           Buffer.clear pending;
+           Buffer.add_string pending rest;
            List.iter
              (fun record ->
                 if !close_notify then incr records_after_close_notify;
@@ -1636,36 +1650,46 @@ let test_write_cancelled_behind_key_update () =
          let read () =
            match Eio.Flow.single_read socket buf with
            | n ->
-             pending := !pending ^ Cstruct.to_string buf ~off:0 ~len:n;
+             Buffer.add_string pending (Cstruct.to_string buf ~off:0 ~len:n);
              consume ();
              true
            | exception (End_of_file | Eio.Io _) -> false
          in
-         while Buffer.length data = 0 do
-           ignore (read () : bool)
-         done;
-         let updates =
-           let rec make st acc n =
+         within 1.0 "no response head" (fun () ->
+           while Buffer.length data = 0 do
+             if not (read ()) then Alcotest.fail "closed before the response"
+           done);
+         let last_write = ref (Eio.Time.now clock) in
+         let send_updates () =
+           let rec batch st acc n =
              if n = 0
              then st, String.concat "" (List.rev acc)
              else
                match Tls.Engine.key_update ~request:true st with
-               | Ok (st, out) -> make st (out :: acc) (n - 1)
+               | Ok (st, out) -> batch st (out :: acc) (n - 1)
                | Error _ -> Alcotest.fail "key_update"
            in
-           let st, out = make !state [] 20000 in
-           state := st;
-           out
+           let rec loop () =
+             let st, out = batch !state [] 256 in
+             state := st;
+             Eio.Flow.copy_string out socket;
+             last_write := Eio.Time.now clock;
+             loop ()
+           in
+           try loop () with Eio.Io _ -> Eio.Fiber.await_cancel ()
          in
-         Eio.Fiber.fork_daemon ~sw (fun () ->
-           (try Eio.Flow.copy_string updates socket with _ -> ());
-           `Stop_daemon);
-         Eio.Time.sleep (Eio.Stdenv.clock env) 0.5;
-         Eio.Promise.resolve resolve_release ();
-         Eio.Time.sleep (Eio.Stdenv.clock env) 1.0;
-         while read () do
-           ()
-         done;
+         let rec until_blocked () =
+           Eio.Time.sleep clock 0.05;
+           if Eio.Time.now clock -. !last_write < 0.5 then until_blocked ()
+         in
+         Eio.Fiber.first send_updates (fun () ->
+           within 5.0 "the client's writes never blocked" until_blocked;
+           Eio.Promise.resolve resolve_release ();
+           Eio.Time.sleep clock 1.0);
+         within 2.0 "the server did not close the connection" (fun () ->
+           while read () do
+             ()
+           done);
          let body = Buffer.contents data in
          Alcotest.(check bool)
            "no data of the timed-out write"
