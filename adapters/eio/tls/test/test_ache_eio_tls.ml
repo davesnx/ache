@@ -1,129 +1,13 @@
 open Ache
+open Ache_test_tls_suite
 
-let certs = Ache_test_certs.generate ()
-let server_config = Ache_test_certs.server_config certs
-let client_config = Ache_test_certs.client_config certs
-let localhost = Domain_name.(host_exn (of_string_exn "localhost"))
-let server_errors : Server_connection.error list ref = ref []
-let partial_body_cut = ref false
-
-module Echo = struct
-  type t =
-    { mutable pending : string
-    ; on_read : t -> string -> unit
-    ; mutable closed : bool
-    ; mutable reader_k : (unit -> unit) option
-    ; mutable writer_k : (unit -> unit) option
-    }
-
-  let create ?(pending = "") on_read =
-    { pending; on_read; closed = false; reader_k = None; writer_k = None }
-
-  let wake k = match k with None -> () | Some k -> k ()
-
-  let wakeup_writer t =
-    let k = t.writer_k in
-    t.writer_k <- None;
-    wake k
-
-  let send t s =
-    t.pending <- t.pending ^ s;
-    wakeup_writer t
-
-  let shutdown t =
-    t.closed <- true;
-    let k = t.reader_k in
-    t.reader_k <- None;
-    wake k;
-    wakeup_writer t
-
-  let next_read_operation t = if t.closed then `Close else `Read
-
-  let read t bs ~off ~len =
-    if len > 0 then t.on_read t (Ache.Bigstring.substring bs ~off ~len);
-    len
-
-  let read_eof t bs ~off ~len =
-    let n = read t bs ~off ~len in
-    shutdown t;
-    n
-
-  let yield_reader t k = t.reader_k <- Some k
-
-  let next_write_operation t =
-    let len = String.length t.pending in
-    if len > 0
-    then
-      `Write
-        [ { IOVec.buffer = Ache.Bigstring.of_string t.pending ~off:0 ~len
-          ; off = 0
-          ; len
-          }
-        ]
-    else if t.closed
-    then `Close 0
-    else `Yield
-
-  let report_write_result t = function
-    | `Ok n -> t.pending <- String.sub t.pending n (String.length t.pending - n)
-    | `Closed ->
-      t.pending <- "";
-      shutdown t
-
-  let yield_writer t k = t.writer_k <- Some k
-  let report_exn t _ = shutdown t
-  let is_closed t = t.closed && t.pending = ""
-end
-
-let pending_upgrade : Request_descriptor.t option ref = ref None
-let pending_body : Request_descriptor.t option ref = ref None
-let pending_body_failed = ref false
 let stream_closed : unit Eio.Promise.u option ref = ref None
-
-(* A chunked response of many small buffers, each its own iovec. *)
-let stream_piece = String.make 64 'x'
-let stream_pieces = 1024
 let big_chunks = 256
 
-let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
-  let request = Request_descriptor.request reqd in
+let request_handler addr reqd =
   let body = Request_descriptor.request_body reqd in
-  match request.meth, request.target with
-  | `POST, "/echo" ->
-    let headers =
-      Headers.of_list
-        [ ( "content-length"
-          , Option.get (Headers.get request.headers "content-length") )
-        ]
-    in
-    let response_body =
-      Request_descriptor.respond_with_streaming
-        reqd
-        (Response.create ~headers `OK)
-    in
-    let rec on_read buffer ~off ~len =
-      Body.Writer.write_string
-        response_body
-        (Ache.Bigstring.substring buffer ~off ~len);
-      Body.Writer.flush response_body (fun _ ->
-        Body.Reader.schedule_read body ~on_eof ~on_error ~on_read)
-    and on_eof () = Body.Writer.close response_body
-    and on_error () = Body.Writer.close response_body in
-    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
-  | `POST, "/partial" ->
-    let rec on_read _ ~off:_ ~len:_ =
-      Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
-    and on_eof () = Alcotest.fail "a cut body completed"
-    and on_error () = partial_body_cut := true in
-    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
-  | `GET, "/upgrade" ->
-    Body.Reader.close body;
-    Request_descriptor.respond_with_upgrade
-      reqd
-      (Headers.of_list [ "connection", "upgrade"; "upgrade", "echo" ])
-      (Runtime.make (module Echo) (Echo.create (fun t s -> Echo.send t s)))
-  | `GET, "/upgrade-later" -> pending_upgrade := Some reqd
-  | `GET, "/ws-echo" ->
+  match (Request_descriptor.request reqd).target with
+  | "/ws-echo" ->
     let rec echo ws =
       match Ache_eio.Websocket.receive ws with
       | Some (Text message) ->
@@ -137,14 +21,7 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
     (match Ache_eio.Websocket.upgrade reqd echo with
     | Ok () -> ()
     | Error _ -> Alcotest.fail "handshake rejected")
-  | `POST, "/respond-later" ->
-    pending_body := Some reqd;
-    let rec on_read _ ~off:_ ~len:_ =
-      Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
-    and on_eof () = ()
-    and on_error () = pending_body_failed := true in
-    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
-  | `GET, "/stream-forever" ->
+  | "/stream-forever" ->
     Body.Reader.close body;
     let response_body =
       Request_descriptor.respond_with_streaming reqd (Response.create `OK)
@@ -158,7 +35,7 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
           Option.iter (fun u -> Eio.Promise.resolve u ()) !stream_closed)
     in
     loop ()
-  | `POST, "/big" ->
+  | "/big" ->
     let rec on_read _ ~off:_ ~len:_ =
       Body.Reader.schedule_read body ~on_eof:ignore ~on_error:ignore ~on_read
     in
@@ -183,35 +60,7 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
           | `Closed -> ()))
     in
     loop big_chunks
-  | `GET, "/raise" -> failwith "handler failed"
-  | `GET, "/stream" ->
-    Body.Reader.close body;
-    let response_body =
-      Request_descriptor.respond_with_streaming
-        reqd
-        (Response.create
-           ~headers:(Headers.of_list [ "transfer-encoding", "chunked" ])
-           `OK)
-    in
-    let piece =
-      Ache.Bigstring.of_string
-        ~off:0
-        ~len:(String.length stream_piece)
-        stream_piece
-    in
-    for _ = 1 to stream_pieces do
-      Body.Writer.schedule_bigstring response_body piece
-    done;
-    Body.Writer.close response_body
-  | _, target ->
-    Body.Reader.close body;
-    Request_descriptor.respond_with_string reqd (Response.create `OK) target
-
-let error_handler (_ : Eio.Net.Sockaddr.stream) ?request:_ error start_response =
-  server_errors := error :: !server_errors;
-  Body.Writer.close (start_response Headers.empty)
-
-let open_fds () = Array.length (Sys.readdir "/dev/fd")
+  | _ -> request_handler addr reqd
 
 module Eof_flow = struct
   type t =
@@ -269,36 +118,37 @@ module Eof_flow = struct
     , eof )
 end
 
+type flow = [ `Generic | `Unix ] Eio.Net.stream_socket_ty Eio.Resource.t
+
 type raw =
   { tls : Tls_eio.t
   ; tcp_eof : bool ref
+  ; reader : Eio.Buf_read.t
+  ; socket : flow
   }
 
-let raw_client ?(config = client_config) socket =
+let raw_of socket tls_of_flow =
   let flow, tcp_eof = Eof_flow.wrap socket in
-  { tls = Tls_eio.client_of_flow config ~host:localhost flow; tcp_eof }
+  let tls = tls_of_flow flow in
+  { tls
+  ; tcp_eof
+  ; reader = Eio.Buf_read.of_flow tls ~max_size:1_000_000
+  ; socket
+  }
 
-let raw_server socket =
-  let flow, tcp_eof = Eof_flow.wrap socket in
-  { tls = Tls_eio.server_of_flow server_config flow; tcp_eof }
+let raw_client socket =
+  raw_of socket (Tls_eio.client_of_flow client_config ~host:localhost)
+
+let raw_server socket = raw_of socket (Tls_eio.server_of_flow server_config)
 
 let raw_read_until_eof raw =
-  let output =
-    Eio.Buf_read.parse_exn Eio.Buf_read.take_all ~max_size:1_000_000 raw.tls
-  in
+  let output = Eio.Buf_read.take_all raw.reader in
   output, if !(raw.tcp_eof) then `Tcp_eof else `Close_notify
-
-let raw_read_head raw =
-  let reader = Eio.Buf_read.of_flow raw.tls ~max_size:65536 in
-  let rec go () = if Eio.Buf_read.line reader = "" then () else go () in
-  go ()
 
 let run f =
   Eio_main.run (fun env ->
     Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 10.0 (fun () ->
       Eio.Switch.run (fun sw -> f env sw)))
-
-let handler_errors : exn list ref = ref []
 
 let with_listener env sw handler f =
   handler_errors := [];
@@ -347,8 +197,7 @@ let with_server
       ?write_timeout
       f
   =
-  server_errors := [];
-  partial_body_cut := false;
+  reset ();
   let fds = open_fds () in
   run (fun env sw ->
     let clock = if timeouts then Some (Eio.Stdenv.clock env) else None in
@@ -368,378 +217,131 @@ let with_server
       (f env));
   Alcotest.(check int) "no file descriptor leaked" fds (open_fds ())
 
-let check_no_handler_error () =
-  Alcotest.(check (list string))
-    "no exception from the connection handler"
-    []
-    (List.map Printexc.to_string !handler_errors)
-
-let read_body body =
-  let buf = Stdlib.Buffer.create 1024 in
-  let p, u = Eio.Promise.create () in
-  let rec on_read bs ~off ~len =
-    Stdlib.Buffer.add_string buf (Ache.Bigstring.substring bs ~off ~len);
-    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
-  and on_eof () = Eio.Promise.resolve u (Ok (Stdlib.Buffer.contents buf))
-  and on_error () =
-    Eio.Promise.resolve u (Error (Stdlib.Buffer.contents buf))
-  in
-  Body.Reader.schedule_read body ~on_eof ~on_error ~on_read;
-  p
-
-let request_with send ?(errors = ref []) ?(body = "") request =
-  let p, u = Eio.Promise.create () in
-  let request_body =
-    send
-      request
-      ~error_handler:(fun error -> errors := error :: !errors)
-      ~response_handler:(fun response response_body ->
-        Eio.Promise.resolve u (response, read_body response_body))
-  in
-  Body.Writer.write_string request_body body;
-  Body.Writer.close request_body;
-  let response, body = Eio.Promise.await p in
-  response, Eio.Promise.await body
-
-let request ?errors client ?body request =
-  request_with
-    (fun request ~error_handler ~response_handler ->
-       Ache_eio_tls.Client.request
-         client
-         request
-         ~error_handler
-         ~response_handler)
-    ?errors
-    ?body
-    request
-
-let get target =
-  Request.create ~headers:(Headers.of_list [ "host", "localhost" ]) `GET target
-
-let tls_client ~sw connect =
-  Ache_eio_tls.Client.create_connection
-    ~sw
-    ~tls:client_config
-    ~peer:(`Host localhost)
-    (connect sw)
-
-let plain_tls_client ~sw connect =
-  Ache_eio.Client.create_connection
-    ~sw
-    (Tls_eio.client_of_flow client_config ~host:localhost (connect sw))
-
-(* A TLS client that decrypts the bytes from the server one record at a time, to
-   count the records that carry response bytes. *)
-module Records = struct
-  type t =
-    { mutable state : Tls.Engine.state
-    ; mutable pending : string
-    ; plain : Stdlib.Buffer.t
-    ; mutable data_records : int
-    ; mutable closed : bool
-    }
-
-  let create state =
-    { state
-    ; pending = ""
-    ; plain = Stdlib.Buffer.create 4096
-    ; data_records = 0
-    ; closed = false
-    }
-
-  let rec take t replies =
-    let available = String.length t.pending in
-    let size =
-      if available < 5
-      then max_int
-      else 5 + ((Char.code t.pending.[3] lsl 8) lor Char.code t.pending.[4])
+let drain socket =
+  try
+    let (_ : string) =
+      Eio.Buf_read.parse_exn Eio.Buf_read.take_all ~max_size:65536 socket
     in
-    if available < size
-    then List.rev replies
-    else
-      let record = String.sub t.pending 0 size in
-      t.pending <- String.sub t.pending size (available - size);
-      match Tls.Engine.handle_tls t.state record with
-      | Ok (state, eof, `Response reply, `Data data) ->
-        t.state <- state;
-        if Option.is_some eof then t.closed <- true;
-        (match data with
-        | Some data when data <> "" ->
-          t.data_records <- t.data_records + 1;
-          Stdlib.Buffer.add_string t.plain data
-        | _ -> ());
-        take t (Option.fold ~none:replies ~some:(fun r -> r :: replies) reply)
-      | Error (failure, _) ->
-        Alcotest.failf "TLS client: %s" (Tls.Engine.string_of_failure failure)
+    ()
+  with
+  | Eio.Io _ -> ()
 
-  (* The replies to send back. *)
-  let feed t bytes =
-    t.pending <- t.pending ^ bytes;
-    take t []
+type socket =
+  { sw : Eio.Switch.t
+  ; flow : flow
+  }
 
-  let send t s =
-    match Tls.Engine.send_application_data t.state [ s ] with
-    | Some (state, data) ->
-      t.state <- state;
-      data
-    | None -> Alcotest.fail "TLS client not ready"
+let connected connect f =
+  Eio.Switch.run (fun sw -> f (fun () -> { sw; flow = connect sw }))
+
+let with_fd socket f =
+  Eio_unix.Fd.use_exn
+    "await"
+    (Option.get (Eio_unix.Resource.fd_opt socket.flow))
+    f
+
+module R = struct
+  include Direct
+
+  let both = Eio.Fiber.pair
+  let first f g = Eio.Fiber.first f g
+  let sleep = Eio_unix.sleep
+
+  type 'a promise = 'a Eio.Promise.t
+
+  let promise () =
+    let p, u = Eio.Promise.create () in
+    p, fun v -> ignore (Eio.Promise.try_resolve u v : bool)
+
+  let await = Eio.Promise.await
+
+  type nonrec socket = socket
+
+  let with_server ?idle_timeout ?head_timeout ?body_timeout ?write_timeout f =
+    with_server
+      ~timeouts:(Option.is_some idle_timeout || Option.is_some head_timeout)
+      ?idle_timeout
+      ?head_timeout
+      ?body_timeout
+      ?write_timeout
+      (fun _ connect -> connected connect f)
+
+  let with_listener handler f =
+    run (fun env sw ->
+      with_listener
+        env
+        sw
+        (fun flow _ -> handler { sw; flow })
+        (fun connect -> connected connect f))
+
+  let run ?rcvbuf:_ port f =
+    Eio_main.run (fun env ->
+      Eio.Switch.run (fun sw ->
+        f
+          { sw
+          ; flow =
+              Eio.Net.connect
+                ~sw
+                (Eio.Stdenv.net env)
+                (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+          }))
+
+  let write socket s = Eio.Flow.copy_string s socket.flow
+
+  let read socket buf =
+    let cs = Cstruct.create (Bytes.length buf) in
+    match Eio.Flow.single_read socket.flow cs with
+    | n ->
+      Cstruct.blit_to_bytes cs 0 buf 0 n;
+      n
+    | exception End_of_file -> 0
+
+  let hang_up socket = Eio.Flow.shutdown socket.flow `Send
+
+  let reset socket =
+    Eio.Net.setsockopt socket.flow Eio.Net.Sockopt.SO_LINGER (Some 0);
+    Eio.Flow.close socket.flow
+
+  let await_record socket = with_fd socket await_record
+  let await_bytes socket n = with_fd socket (fun fd -> await_waiting_bytes fd n)
+  let check_client_closed (_ : socket) = ()
+
+  type nonrec raw = raw
+
+  let raw_client socket = raw_client socket.flow
+  let raw_server socket = raw_server socket.flow
+  let raw_write raw s = Eio.Flow.copy_string s raw.tls
+  let raw_take raw n = Eio.Buf_read.take n raw.reader
+
+  let raw_read_head raw =
+    let rec go () = if Eio.Buf_read.line raw.reader = "" then () else go () in
+    go ()
+
+  let raw_read_until_eof = raw_read_until_eof
+  let raw_close raw = Eio.Flow.shutdown raw.tls `Send
+  let raw_drop raw = Eio.Flow.shutdown raw.socket `All
+  let raw_end = raw_close
+
+  type client = Ache_eio_tls.Client.t
+
+  let client ~tls ~peer socket =
+    Ache_eio_tls.Client.create_connection ~sw:socket.sw ~tls ~peer socket.flow
+
+  let request client request = Ache_eio_tls.Client.request client request
+  let upgrade = Ache_eio_tls.Client.upgrade
+  let shutdown client = Eio.Promise.await (Ache_eio_tls.Client.shutdown client)
+  let truncated = Ache_eio_tls.Truncated
+
+  let is_auth_failure = function
+    | Tls_eio.Tls_failure (`Error (`AuthenticationFailure _)) -> true
+    | _ -> false
+
+  let is_reset = function
+    | Eio.Io (Eio.Net.E (Connection_reset _), _) -> true
+    | _ -> false
 end
 
-let stream_request =
-  "GET /stream HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
-
-let check_stream_records (records : Records.t) =
-  let plain = Stdlib.Buffer.contents records.plain in
-  let body =
-    String.concat "" (List.init stream_pieces (fun _ -> stream_piece))
-  in
-  Alcotest.(check bool)
-    "chunked body"
-    true
-    (String.ends_with
-       ~suffix:
-         (Printf.sprintf "%x\r\n%s\r\n0\r\n\r\n" (String.length body) body)
-       plain);
-  (* One record for each 16 KiB, and one more in case the head goes in a write
-     of its own. Without coalescing it is one for each iovec. *)
-  let limit = ((String.length plain + 0x3fff) / 0x4000) + 1 in
-  if records.data_records > limit
-  then
-    Alcotest.failf
-      "%d application-data records for %d bytes, expected at most %d"
-      records.data_records
-      (String.length plain)
-      limit
-
-let test_stream_records () =
-  with_server (fun _ connect ->
-    Eio.Switch.run (fun sw ->
-      let socket = connect sw in
-      let state, init =
-        Tls.Engine.client (Tls.Config.peer client_config localhost)
-      in
-      let records = Records.create state in
-      Eio.Flow.copy_string init socket;
-      let buf = Cstruct.create 0x4000 in
-      let rec pump ~reply until =
-        if not (until ())
-        then
-          match Eio.Flow.single_read socket buf with
-          | exception End_of_file -> ()
-          | n ->
-            let replies = Records.feed records (Cstruct.to_string buf ~len:n) in
-            if reply
-            then List.iter (fun s -> Eio.Flow.copy_string s socket) replies;
-            pump ~reply until
-      in
-      pump ~reply:true (fun () ->
-        not (Tls.Engine.handshake_in_progress records.state));
-      Eio.Flow.copy_string (Records.send records stream_request) socket;
-      pump ~reply:false (fun () -> records.closed);
-      check_stream_records records));
-  check_no_handler_error ()
-
-let body_result = Alcotest.(result string string)
-
-let test_get () =
-  with_server (fun _ connect ->
-    Eio.Switch.run (fun sw ->
-      let client = tls_client ~sw connect in
-      let response, body = request client (get "/hello") in
-      Alcotest.(check int) "status" 200 (Status.to_code response.status);
-      Alcotest.check body_result "body" (Ok "/hello") body;
-      Eio.Promise.await (Ache_eio_tls.Client.shutdown client)));
-  check_no_handler_error ()
-
-let test_post_echo () =
-  with_server (fun _ connect ->
-    Eio.Switch.run (fun sw ->
-      let client = tls_client ~sw connect in
-      let payload = String.init 200_000 (fun i -> Char.chr (97 + (i mod 26))) in
-      let headers =
-        Headers.of_list
-          [ "host", "localhost"
-          ; "content-length", string_of_int (String.length payload)
-          ]
-      in
-      let response, body =
-        request client ~body:payload (Request.create ~headers `POST "/echo")
-      in
-      Alcotest.(check int) "status" 200 (Status.to_code response.status);
-      Alcotest.check body_result "body" (Ok payload) body;
-      Eio.Promise.await (Ache_eio_tls.Client.shutdown client)))
-
-let test_client_pipelined () =
-  with_server (fun _ connect ->
-    Eio.Switch.run (fun sw ->
-      let client = tls_client ~sw connect in
-      let (_, a), (_, b) =
-        Eio.Fiber.pair
-          (fun () -> request client (get "/a"))
-          (fun () -> request client (get "/b"))
-      in
-      Alcotest.check body_result "first" (Ok "/a") a;
-      Alcotest.check body_result "second" (Ok "/b") b;
-      Eio.Promise.await (Ache_eio_tls.Client.shutdown client)))
-
-let test_pipelined_connection_close () =
-  with_server (fun _ connect ->
-    Eio.Switch.run (fun sw ->
-      let raw = raw_client (connect sw) in
-      Eio.Flow.copy_string
-        "GET /a HTTP/1.1\r\n\
-         host: localhost\r\n\
-         \r\n\
-         GET /b HTTP/1.1\r\n\
-         host: localhost\r\n\
-         connection: close\r\n\
-         \r\n"
-        raw.tls;
-      let output, ending = raw_read_until_eof raw in
-      Alcotest.(check string)
-        "responses"
-        "HTTP/1.1 200 OK\r\n\
-         content-length: 2\r\n\
-         \r\n\
-         /aHTTP/1.1 200 OK\r\n\
-         content-length: 2\r\n\
-         connection: close\r\n\
-         \r\n\
-         /b"
-        output;
-      Alcotest.(check bool)
-        "server sent close_notify"
-        true
-        (ending = `Close_notify);
-      Eio.Flow.shutdown raw.tls `Send));
-  check_no_handler_error ()
-
-let test_client_sends_close_notify () =
-  let server_saw = ref None in
-  run (fun env sw ->
-    with_listener
-      env
-      sw
-      (fun socket _ ->
-         let raw = raw_server socket in
-         raw_read_head raw;
-         Eio.Flow.copy_string
-           "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
-           raw.tls;
-         server_saw := Some (raw_read_until_eof raw);
-         Eio.Flow.shutdown raw.tls `Send)
-      (fun connect ->
-         Eio.Switch.run (fun sw ->
-           let client = tls_client ~sw connect in
-           let _, body = request client (get "/") in
-           Alcotest.check body_result "body" (Ok "ok") body;
-           Eio.Promise.await (Ache_eio_tls.Client.shutdown client))));
-  Alcotest.(check bool)
-    "client sent close_notify and nothing else"
-    true
-    (!server_saw = Some ("", `Close_notify))
-
-let test_cut_request_body () =
-  with_server (fun env connect ->
-    Eio.Switch.run (fun sw ->
-      let socket = connect sw in
-      let raw = raw_client socket in
-      Eio.Flow.copy_string
-        "POST /partial HTTP/1.1\r\n\
-         host: localhost\r\n\
-         content-length: 1000\r\n\
-         \r\n\
-         0123456789"
-        raw.tls;
-      Eio.Time.sleep (Eio.Stdenv.clock env) 0.05;
-      Eio.Flow.shutdown socket `Send));
-  Alcotest.(check bool) "body reported cut" true !partial_body_cut;
-  check_no_handler_error ()
-
-let with_raw_server ~response ~close_notify client_side =
-  run (fun env sw ->
-    with_listener
-      env
-      sw
-      (fun socket _ ->
-         let raw = raw_server socket in
-         raw_read_head raw;
-         Eio.Flow.copy_string response raw.tls;
-         if close_notify then Eio.Flow.shutdown raw.tls `Send;
-         Eio.Flow.shutdown socket `All)
-      client_side)
-
-let response_then_close ~response ~close_notify () =
-  let errors = ref [] in
-  let result = ref (Error "no response") in
-  let responded = ref false in
-  with_raw_server ~response ~close_notify (fun connect ->
-    Eio.Switch.run (fun sw ->
-      let client = tls_client ~sw connect in
-      let p, u = Eio.Promise.create () in
-      let request_body =
-        Ache_eio_tls.Client.request
-          client
-          (get "/")
-          ~error_handler:(fun error ->
-            errors := error :: !errors;
-            if not !responded then Eio.Promise.resolve u ())
-          ~response_handler:(fun _ body ->
-            responded := true;
-            Eio.Fiber.fork ~sw (fun () ->
-              result := Eio.Promise.await (read_body body);
-              Eio.Promise.resolve u ()))
-      in
-      Body.Writer.close request_body;
-      Eio.Promise.await p;
-      Eio.Promise.await (Ache_eio_tls.Client.shutdown client)));
-  !result, !errors
-
-let close_delimited = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\npartial"
-
-let test_truncated_response () =
-  let body, errors =
-    response_then_close ~response:close_delimited ~close_notify:false ()
-  in
-  Alcotest.check body_result "body cut" (Error "partial") body;
-  Alcotest.(check bool)
-    "error handler got Truncated"
-    true
-    (match errors with [ `Exn Ache_eio_tls.Truncated ] -> true | _ -> false)
-
-let test_close_notify_response () =
-  let body, errors =
-    response_then_close ~response:close_delimited ~close_notify:true ()
-  in
-  Alcotest.check body_result "body complete" (Ok "partial") body;
-  Alcotest.(check int) "no error" 0 (List.length errors)
-
-let test_fixed_length_without_close_notify () =
-  let body, errors =
-    response_then_close
-      ~response:"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\ncomplete"
-      ~close_notify:false
-      ()
-  in
-  Alcotest.check body_result "body complete" (Ok "complete") body;
-  Alcotest.(check int) "no error" 0 (List.length errors)
-
-let test_chunked_without_close_notify () =
-  let body, errors =
-    response_then_close
-      ~response:
-        "HTTP/1.1 200 OK\r\n\
-         transfer-encoding: chunked\r\n\
-         \r\n\
-         8\r\n\
-         complete\r\n\
-         0\r\n\
-         \r\n"
-      ~close_notify:false
-      ()
-  in
-  Alcotest.check body_result "body complete" (Ok "complete") body;
-  Alcotest.(check int) "no error" 0 (List.length errors)
+include Make (R)
 
 (* tls-eio 2.1.5 raises End_of_file at the end of TCP with or without
    close_notify, so a client on a plain Tls_eio flow cannot see the
@@ -747,32 +349,50 @@ let test_chunked_without_close_notify () =
 let test_plain_tls_eio_flow_misses_truncation () =
   let errors = ref [] in
   let result = ref (Error "no response") in
-  with_raw_server ~response:close_delimited ~close_notify:false (fun connect ->
-    Eio.Switch.run (fun sw ->
-      let client = plain_tls_client ~sw connect in
-      let _, body =
-        request_with
-          (fun request ~error_handler ~response_handler ->
-             Ache_eio.Client.request
-               client
-               request
-               ~error_handler
-               ~response_handler)
-          ~errors
-          (get "/")
-      in
-      result := body;
-      Eio.Promise.await (Ache_eio.Client.shutdown client)));
+  with_raw_server ~response:close_delimited R.raw_drop (fun connect ->
+    let socket = connect () in
+    let client =
+      Ache_eio.Client.create_connection
+        ~sw:socket.sw
+        (Tls_eio.client_of_flow client_config ~host:localhost socket.flow)
+    in
+    let response, resolve = Eio.Promise.create () in
+    let request_body =
+      Ache_eio.Client.request
+        client
+        (get "/")
+        ~error_handler:(fun error -> errors := error :: !errors)
+        ~response_handler:(fun _ body ->
+          Eio.Promise.resolve resolve (read_body body))
+    in
+    Body.Writer.close request_body;
+    result := Eio.Promise.await (Eio.Promise.await response);
+    Eio.Promise.await (Ache_eio.Client.shutdown client));
   Alcotest.check body_result "body reported complete" (Ok "partial") !result;
   Alcotest.(check int) "no error" 0 (List.length !errors)
 
-let test_no_response_without_close_notify () =
-  let body, errors = response_then_close ~response:"" ~close_notify:false () in
-  Alcotest.check body_result "no response" (Error "no response") body;
-  Alcotest.(check bool)
-    "Connection_closed"
-    true
-    (match errors with [ `Connection_closed ] -> true | _ -> false)
+let test_handshake_no_timeout () =
+  with_server (fun env connect ->
+    Eio.Switch.run (fun sw ->
+      let socket = connect sw in
+      let state =
+        Eio.Fiber.first
+          (fun () ->
+             drain socket;
+             `Closed)
+          (fun () ->
+             Eio.Time.sleep (Eio.Stdenv.clock env) 0.5;
+             `Open)
+      in
+      Alcotest.(check bool) "still open after 0.5 s" true (state = `Open);
+      Eio.Flow.shutdown socket `Send))
+
+let test_untrusted_certificate () =
+  test_untrusted_certificate ();
+  Alcotest.(check int)
+    "handshake error given to on_error"
+    1
+    (List.length !handler_errors)
 
 let test_timeout_check_timing () =
   let raises f =
@@ -814,43 +434,10 @@ let test_timeout_check_timing () =
                 ~error_handler
               : _ -> _ -> unit)))))
 
-let test_untrusted_certificate () =
-  let other_ca = Ache_test_certs.generate () in
-  with_server (fun _ connect ->
-    Eio.Switch.run (fun sw ->
-      match
-        Ache_eio_tls.Client.create_connection
-          ~sw
-          ~tls:(Ache_test_certs.client_config other_ca)
-          ~peer:(`Host localhost)
-          (connect sw)
-      with
-      | _ -> Alcotest.fail "handshake succeeded"
-      | exception Tls_eio.Tls_failure (`Error (`AuthenticationFailure _)) -> ()));
-  Alcotest.(check int)
-    "handshake error given to on_error"
-    1
-    (List.length !handler_errors)
-
 let send_plain_request sw connect =
   let socket = connect sw in
   Eio.Flow.copy_string "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n" socket;
   socket
-
-let test_plain_text_client_closes () =
-  with_server (fun _ connect ->
-    Eio.Switch.run (fun sw ->
-      let socket = send_plain_request sw connect in
-      Eio.Flow.shutdown socket `Send))
-
-let drain socket =
-  try
-    let (_ : string) =
-      Eio.Buf_read.parse_exn Eio.Buf_read.take_all ~max_size:65536 socket
-    in
-    ()
-  with
-  | Eio.Io _ -> ()
 
 let test_plain_text_client_waits () =
   with_server ~timeouts:true ~idle_timeout:0.2 (fun env connect ->
@@ -873,31 +460,6 @@ let test_handshake_timeout () =
       drain socket;
       let elapsed = Eio.Time.now (Eio.Stdenv.clock env) -. since in
       Alcotest.(check bool) "closed by the handshake limit" true (elapsed < 2.0)))
-
-let test_idle_timeout () =
-  with_server ~timeouts:true ~idle_timeout:0.2 (fun _ connect ->
-    Eio.Switch.run (fun sw ->
-      let raw = raw_client (connect sw) in
-      let output, ending = raw_read_until_eof raw in
-      Alcotest.(check string) "no response" "" output;
-      Alcotest.(check bool) "close_notify" true (ending = `Close_notify);
-      Eio.Flow.shutdown raw.tls `Send));
-  check_no_handler_error ()
-
-let test_head_timeout () =
-  with_server ~timeouts:true ~head_timeout:0.2 (fun _ connect ->
-    Eio.Switch.run (fun sw ->
-      let raw = raw_client (connect sw) in
-      Eio.Flow.copy_string "GET /a HTTP/1.1\r\n" raw.tls;
-      let output, ending = raw_read_until_eof raw in
-      Alcotest.(check bool)
-        "408"
-        true
-        (String.starts_with ~prefix:"HTTP/1.1 408 Request Timeout\r\n" output);
-      Alcotest.(check bool) "close_notify" true (ending = `Close_notify);
-      Eio.Flow.shutdown raw.tls `Send));
-  Alcotest.(check int) "one error" 1 (List.length !server_errors);
-  check_no_handler_error ()
 
 let test_head_timeout_then_data () =
   with_server ~timeouts:true ~head_timeout:0.2 (fun _ connect ->
@@ -962,25 +524,6 @@ let respond_while_body_read_waits ~timeouts () =
   Alcotest.(check bool) "request body failed" true !pending_body_failed;
   check_no_handler_error ()
 
-let test_handler_exception () =
-  with_server (fun _ connect ->
-    Eio.Switch.run (fun sw ->
-      let client = tls_client ~sw connect in
-      let response, _ = request client (get "/raise") in
-      Alcotest.(check int) "status" 500 (Status.to_code response.status);
-      Eio.Promise.await (Ache_eio_tls.Client.shutdown client)));
-  check_no_handler_error ()
-
-let test_reset_mid_head () =
-  with_server (fun _ connect ->
-    Eio.Switch.run (fun sw ->
-      let socket = connect sw in
-      let raw = raw_client socket in
-      Eio.Flow.copy_string "GET /a HTTP/1.1\r\nHo" raw.tls;
-      Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_LINGER (Some 0);
-      Eio.Flow.close socket));
-  check_no_handler_error ()
-
 let test_cancel_connection_fiber () =
   server_errors := [];
   run (fun env sw ->
@@ -1010,129 +553,6 @@ let test_cancel_connection_fiber () =
            Eio.Time.sleep (Eio.Stdenv.clock env) 0.05;
            Alcotest.(check bool) "handler returned" true !returned)));
   Alcotest.(check int) "no error reported" 0 (List.length !server_errors);
-  check_no_handler_error ()
-
-let upgrade_headers =
-  Headers.of_list
-    [ "host", "localhost"
-    ; "connection", "upgrade"
-    ; "upgrade", "echo"
-    ; "content-length", "0"
-    ]
-
-let test_upgrade () =
-  with_server (fun _ connect ->
-    Eio.Switch.run (fun sw ->
-      let client = tls_client ~sw connect in
-      let upgraded, resolve_upgraded = Eio.Promise.create () in
-      let request_body =
-        Ache_eio_tls.Client.request
-          client
-          (Request.create ~headers:upgrade_headers `GET "/upgrade")
-          ~error_handler:(fun _ -> Alcotest.fail "request failed")
-          ~response_handler:(fun response _body ->
-            Eio.Promise.resolve resolve_upgraded response)
-      in
-      Body.Writer.close request_body;
-      let response = Eio.Promise.await upgraded in
-      Alcotest.(check int) "status" 101 (Status.to_code response.status);
-      let message = "hello over echo" in
-      let echoed, resolve_echoed = Eio.Promise.create () in
-      let received = Stdlib.Buffer.create 16 in
-      let echo_client =
-        Echo.create ~pending:message (fun t s ->
-          Stdlib.Buffer.add_string received s;
-          if Stdlib.Buffer.length received >= String.length message
-          then (
-            Echo.shutdown t;
-            Eio.Promise.resolve resolve_echoed (Stdlib.Buffer.contents received)))
-      in
-      Ache_eio_tls.Client.upgrade
-        client
-        (Runtime.make (module Echo) echo_client);
-      Alcotest.(check string) "echoed" message (Eio.Promise.await echoed);
-      Eio.Promise.await (Ache_eio_tls.Client.shutdown client)));
-  check_no_handler_error ()
-
-let test_upgrade_bytes_after_head () =
-  with_server (fun _ connect ->
-    Eio.Switch.run (fun sw ->
-      let raw = raw_client (connect sw) in
-      Eio.Flow.copy_string
-        "GET /upgrade HTTP/1.1\r\n\
-         host: localhost\r\n\
-         connection: upgrade\r\n\
-         upgrade: echo\r\n\
-         \r\n\
-         ping"
-        raw.tls;
-      let expected =
-        "HTTP/1.1 101 Switching Protocols\r\n\
-         connection: upgrade\r\n\
-         upgrade: echo\r\n\
-         \r\n\
-         ping"
-      in
-      let reader = Eio.Buf_read.of_flow raw.tls ~max_size:65536 in
-      Alcotest.(check string)
-        "101 then echoed bytes"
-        expected
-        (Eio.Buf_read.take (String.length expected) reader);
-      Eio.Flow.copy_string "pong" raw.tls;
-      Alcotest.(check string)
-        "later bytes echoed"
-        "pong"
-        (Eio.Buf_read.take 4 reader);
-      Eio.Flow.shutdown raw.tls `Send))
-
-let test_upgrade_with_read_pending () =
-  with_server (fun env connect ->
-    Eio.Switch.run (fun sw ->
-      let clock = Eio.Stdenv.clock env in
-      let raw = raw_client (connect sw) in
-      Eio.Flow.copy_string
-        "GET /upgrade-later HTTP/1.1\r\n\
-         host: localhost\r\n\
-         connection: upgrade\r\n\
-         upgrade: echo\r\n\
-         \r\n"
-        raw.tls;
-      Eio.Time.sleep clock 0.05;
-      Eio.Flow.copy_string "ping" raw.tls;
-      Eio.Time.sleep clock 0.05;
-      Request_descriptor.respond_with_upgrade
-        (Option.get !pending_upgrade)
-        (Headers.of_list [ "connection", "upgrade"; "upgrade", "echo" ])
-        (Runtime.make (module Echo) (Echo.create (fun t s -> Echo.send t s)));
-      let expected =
-        "HTTP/1.1 101 Switching Protocols\r\n\
-         connection: upgrade\r\n\
-         upgrade: echo\r\n\
-         \r\n\
-         ping"
-      in
-      let reader = Eio.Buf_read.of_flow raw.tls ~max_size:65536 in
-      Alcotest.(check string)
-        "101 then the bytes sent before it"
-        expected
-        (Eio.Buf_read.take (String.length expected) reader);
-      Eio.Flow.shutdown raw.tls `Send));
-  check_no_handler_error ()
-
-let test_idle_timeout_then_request () =
-  with_server ~timeouts:true ~idle_timeout:0.2 (fun env connect ->
-    Eio.Switch.run (fun sw ->
-      let raw = raw_client (connect sw) in
-      Eio.Time.sleep (Eio.Stdenv.clock env) 0.3;
-      Eio.Flow.copy_string "GET /a HTTP/1.1\r\nhost: localhost\r\n\r\n" raw.tls;
-      let output, ending = raw_read_until_eof raw in
-      Alcotest.(check string) "no response" "" output;
-      Alcotest.(check bool) "close_notify" true (ending = `Close_notify);
-      (* The idle close does not linger (decision 0023): the socket may be
-         closed, and our request reset it. *)
-      try Eio.Flow.shutdown raw.tls `Send with
-      | Eio.Io (Eio.Net.E (Connection_reset _), _) -> ()));
-  Alcotest.(check int) "no error" 0 (List.length !server_errors);
   check_no_handler_error ()
 
 let test_body_between_timed_reads () =
@@ -1172,82 +592,6 @@ let test_body_between_timed_reads () =
   Alcotest.(check int) "no error" 0 (List.length !server_errors);
   check_no_handler_error ()
 
-let test_client_shutdown_with_pending_read () =
-  let server_saw = ref None in
-  let errors = ref [] in
-  run (fun env sw ->
-    with_listener
-      env
-      sw
-      (fun socket _ ->
-         let raw = raw_server socket in
-         raw_read_head raw;
-         Eio.Flow.copy_string "HTTP/1.1 200 OK\r\ncontent-le" raw.tls;
-         server_saw := Some (raw_read_until_eof raw);
-         Eio.Flow.shutdown raw.tls `Send)
-      (fun connect ->
-         Eio.Switch.run (fun sw ->
-           let client = tls_client ~sw connect in
-           let request_body =
-             Ache_eio_tls.Client.request
-               client
-               (get "/")
-               ~error_handler:(fun error -> errors := error :: !errors)
-               ~response_handler:(fun _ _ ->
-                 Alcotest.fail "unexpected response")
-           in
-           Body.Writer.close request_body;
-           Eio.Time.sleep (Eio.Stdenv.clock env) 0.1;
-           Eio.Promise.await (Ache_eio_tls.Client.shutdown client))));
-  Alcotest.(check bool)
-    "client sent close_notify"
-    true
-    (!server_saw = Some ("", `Close_notify));
-  Alcotest.(check int) "one error" 1 (List.length !errors);
-  check_no_handler_error ()
-
-let handshake_with peer =
-  let result = ref None in
-  with_server (fun _ connect ->
-    Eio.Switch.run (fun sw ->
-      match
-        Ache_eio_tls.Client.create_connection
-          ~sw
-          ~tls:client_config
-          ~peer
-          (connect sw)
-      with
-      | client ->
-        result := Some (Ok ());
-        Eio.Promise.await (Ache_eio_tls.Client.shutdown client)
-      | exception exn -> result := Some (Error exn)));
-  Option.get !result
-
-let check_accepted name peer =
-  match handshake_with peer with
-  | Ok () -> ()
-  | Error exn ->
-    Alcotest.failf "%s: rejected with %s" name (Printexc.to_string exn)
-
-let check_rejected name peer =
-  match handshake_with peer with
-  | Error (Tls_eio.Tls_failure (`Error (`AuthenticationFailure _))) -> ()
-  | Error exn ->
-    Alcotest.failf "%s: unexpected %s" name (Printexc.to_string exn)
-  | Ok () -> Alcotest.failf "%s: handshake accepted" name
-
-let test_peer_host () =
-  check_accepted "localhost" (`Host localhost);
-  check_rejected
-    "example.com"
-    (`Host Domain_name.(host_exn (of_string_exn "example.com")))
-
-let test_peer_ip () =
-  check_accepted "127.0.0.1" (`Ip (Ipaddr.of_string_exn "127.0.0.1"));
-  check_rejected "127.0.0.2" (`Ip (Ipaddr.of_string_exn "127.0.0.2"))
-
-let test_peer_insecure () = check_accepted "no name" `Insecure_no_name_check
-
 let stalled_handshake ?idle_timeout ?head_timeout () =
   let elapsed = ref 0. in
   with_server ~timeouts:true ?idle_timeout ?head_timeout (fun env connect ->
@@ -1271,22 +615,6 @@ let test_handshake_smaller_timeout () =
   check_bounded
     "idle_timeout smaller"
     (stalled_handshake ~idle_timeout:0.2 ~head_timeout:5.0 ())
-
-let test_handshake_no_timeout () =
-  with_server (fun env connect ->
-    Eio.Switch.run (fun sw ->
-      let socket = connect sw in
-      let state =
-        Eio.Fiber.first
-          (fun () ->
-             drain socket;
-             `Closed)
-          (fun () ->
-             Eio.Time.sleep (Eio.Stdenv.clock env) 0.5;
-             `Open)
-      in
-      Alcotest.(check bool) "still open after 0.5 s" true (state = `Open);
-      Eio.Flow.shutdown socket `Send))
 
 let ws_frame opcode payload =
   let mask = "\x01\x02\x03\x04" in
@@ -1554,117 +882,6 @@ let test_no_record_after_fatal_alert () =
       Alcotest.(check bool) "response records before the alert" true (before > 0);
       Alcotest.(check int) "records after the alert" 0 after))
 
-let stray_outcome client =
-  let result, resolve = Eio.Promise.create () in
-  let finish r = ignore (Eio.Promise.try_resolve resolve r : bool) in
-  let writer =
-    Ache_eio_tls.Client.request
-      client
-      (Ache.Request.create
-         ~headers:(Ache.Headers.of_list [ "host", "localhost" ])
-         `GET
-         "/")
-      ~error_handler:(function
-        | `Connection_closed -> finish "Connection_closed"
-        | `Malformed_response _ -> finish "Malformed_response"
-        | `Invalid_response_body_length _ ->
-          finish "Invalid_response_body_length"
-        | `Exn exn -> finish (Printexc.to_string exn))
-      ~response_handler:(fun response reader ->
-        let body = Stdlib.Buffer.create 16 in
-        let rec loop () =
-          Ache.Body.Reader.schedule_read
-            reader
-            ~on_error:(fun () -> finish "body error")
-            ~on_eof:(fun () ->
-              finish
-                (Printf.sprintf
-                   "%d %s"
-                   (Ache.Status.to_code response.status)
-                   (Stdlib.Buffer.contents body)))
-            ~on_read:(fun bs ~off ~len ->
-              Stdlib.Buffer.add_string
-                body
-                (Ache.Bigstring.substring bs ~off ~len);
-              loop ())
-        in
-        loop ())
-  in
-  Ache.Body.Writer.close writer;
-  Eio.Promise.await result
-
-(* Waits until [n] bytes wait on [fd], without reading them. *)
-let await_waiting_bytes fd n =
-  let buf = Bytes.create n in
-  let deadline = Unix.gettimeofday () +. 10. in
-  let rec loop () =
-    let waiting =
-      match Unix.select [ fd ] [] [] 0.05 with
-      | [], _, _ -> 0
-      | _ :: _, _, _ -> Unix.recv fd buf 0 n [ Unix.MSG_PEEK ]
-    in
-    if waiting < n
-    then
-      if Unix.gettimeofday () > deadline
-      then Alcotest.failf "%d of %d bytes arrived" waiting n
-      else (
-        Unix.sleepf 0.001;
-        loop ())
-  in
-  loop ()
-
-(* Waits until a whole TLS record waits on [fd], without reading it. *)
-let await_record fd =
-  let header = Bytes.create 5 in
-  await_waiting_bytes fd 5;
-  let (_ : int) = Unix.recv fd header 0 5 [ Unix.MSG_PEEK ] in
-  await_waiting_bytes fd (5 + Bytes.get_uint16_be header 3)
-
-(* Client: TLS records that arrive on an idle connection (undici
-   GHSA-35p6-xmwp-9g52). Application data or a close_notify closes the
-   connection; a key update or an empty line does not. *)
-let test_stray_records_on_idle_connection () =
-  let port, server =
-    Ache_test_tls_stray.start server_config Ache_test_tls_stray.strays
-  in
-  List.iter
-    (fun (name, _, expected) ->
-       Eio_main.run (fun env ->
-         Eio.Switch.run (fun sw ->
-           let socket =
-             Eio.Net.connect
-               ~sw
-               (Eio.Stdenv.net env)
-               (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
-           in
-           let client =
-             Ache_eio_tls.Client.create_connection
-               ~sw
-               ~tls:client_config
-               ~peer:(`Host localhost)
-               socket
-           in
-           Alcotest.(check string)
-             (name ^ ": first")
-             "200 ok"
-             (stray_outcome client);
-           (* The stray records arrive while this domain does not run the read
-              loop. *)
-           Eio_unix.Fd.use_exn
-             "await_record"
-             (Option.get (Eio_unix.Resource.fd_opt socket))
-             await_record;
-           Alcotest.(check string)
-             (name ^ ": second")
-             expected
-             (stray_outcome client);
-           Eio.Promise.await (Ache_eio_tls.Client.shutdown client))))
-    Ache_test_tls_stray.cases;
-  Alcotest.(check (list bool))
-    "second requests sent"
-    Ache_test_tls_stray.second_requests_sent
-    (List.map (fun second -> second <> "") (Domain.join server))
-
 let () =
   (* On OCaml 5.5, the first Eio_main.run of a process opens a pipe pair that
      stays open: run it once so the descriptor counts of with_server do not
@@ -1699,23 +916,23 @@ let () =
         ; Alcotest.test_case
             "close-delimited response cut without close_notify"
             `Quick
-            test_truncated_response
+            (test_truncated_response response_then_close)
         ; Alcotest.test_case
             "close-delimited response ended by close_notify"
             `Quick
-            test_close_notify_response
+            (test_close_notify_response response_then_close)
         ; Alcotest.test_case
             "Content-Length response, no close_notify"
             `Quick
-            test_fixed_length_without_close_notify
+            (test_fixed_length_without_close_notify response_then_close)
         ; Alcotest.test_case
             "chunked response, no close_notify"
             `Quick
-            test_chunked_without_close_notify
+            (test_chunked_without_close_notify response_then_close)
         ; Alcotest.test_case
             "no response and no close_notify is Connection_closed"
             `Quick
-            test_no_response_without_close_notify
+            (test_no_response_without_close_notify response_then_close)
         ; Alcotest.test_case
             "a plain Tls_eio flow misses the truncation"
             `Quick
