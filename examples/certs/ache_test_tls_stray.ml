@@ -113,6 +113,11 @@ let cases =
     , Data "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"
     , "Connection_closed" )
   ; "part of a head", Data "HTTP/1.1 200 OK\r\n", "Connection_closed"
+  ; ( "a response after 8 KiB of empty lines"
+    , Data
+        (String.concat "" (List.init 0x1000 (fun _ -> "\r\n"))
+        ^ "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil")
+    , "Connection_closed" )
   ; "close_notify", Close_notify, "Connection_closed"
   ; "a key update", Key_update, "200 real"
   ; "an empty line", Data "\r\n", "200 real"
