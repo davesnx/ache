@@ -423,6 +423,7 @@ let server_sockets : Lwt_unix.file_descr list ref = ref []
 
 let with_server
       ?config
+      ?clock
       ?idle_timeout
       ?head_timeout
       ?body_timeout
@@ -435,6 +436,7 @@ let with_server
         fun ~request_handler ~error_handler socket addr ->
           Ache_lwt.Server.create_connection_handler
             ?config
+            ?clock
             ~date
             ~idle_timeout
             ~head_timeout
@@ -1731,6 +1733,44 @@ let hello_with_hint seconds =
      hello world"
     seconds
 
+(* Times and lengths are multiples of 1/8 s, so that seconds and microseconds
+   convert exactly. *)
+let manual_clock () =
+  let now = ref 0.
+  and sleepers = ref [] in
+  let sleep seconds =
+    let p, u = Lwt.wait () in
+    sleepers := (!now +. seconds, u) :: !sleepers;
+    p
+  in
+  let advance seconds =
+    now := !now +. seconds;
+    let due, later = List.partition (fun (at, _) -> at <= !now) !sleepers in
+    sleepers := later;
+    List.iter (fun (_, u) -> Lwt.wakeup u ()) due
+  in
+  { Ache_lwt.Clock.now = (fun () -> !now); sleep }, advance
+
+(* Real time for the server to take what the test sent, or the time it set. *)
+let settle () = Lwt_unix.sleep 0.01
+
+let readable socket =
+  match Unix.select [ Lwt_unix.unix_file_descr socket ] [] [] 0. with
+  | [], _, _ -> false
+  | _ :: _, _, _ -> true
+
+(* The body clock arms its next tick when one ends, so it moves one tick for
+   each [advance]. *)
+let advance_ticks advance ~ticks ~tick =
+  let rec go n =
+    if n = 0
+    then Lwt.return_unit
+    else (
+      advance tick;
+      settle () >>= fun () -> go (n - 1))
+  in
+  go ticks
+
 let check_elapsed name ~since ~at_least =
   let elapsed = Unix.gettimeofday () -. since in
   if elapsed < at_least || elapsed > 2.0
@@ -1748,19 +1788,24 @@ let test_idle_timeout () =
   check_server_sockets_closed ()
 
 let test_idle_timeout_between_requests () =
-  with_server ~idle_timeout:0.9 (fun connect ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~idle_timeout:0.5 (fun connect ->
     connect () >>= fun socket ->
     write_all socket get_hello >>= fun () ->
     read_exactly socket (String.length hello_response) >>= fun first ->
     Alcotest.(check string) "first response" hello_response first;
-    Lwt_unix.sleep 0.2 >>= fun () ->
+    settle () >>= fun () ->
+    advance 0.25;
     write_all socket get_hello >>= fun () ->
     read_exactly socket (String.length hello_response) >>= fun second ->
     Alcotest.(check string) "second response" hello_response second;
-    let since = Unix.gettimeofday () in
+    settle () >>= fun () ->
+    advance 0.375;
+    settle () >>= fun () ->
+    Alcotest.(check bool) "open at 0.625" false (readable socket);
+    advance 0.125;
     read_all socket >>= fun rest ->
-    check_elapsed "idle after a response" ~since ~at_least:0.8;
-    Alcotest.(check string) "then closed" "" rest;
+    Alcotest.(check string) "closed at 0.75" "" rest;
     Lwt_unix.close socket);
   Alcotest.(check int) "two requests" 2 !requests_seen
 
@@ -1820,20 +1865,23 @@ let test_late_error_response () =
     Lwt_unix.close socket)
 
 let test_head_deadline () =
-  with_server ~head_timeout:0.4 (fun connect ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~head_timeout:0.5 (fun connect ->
     connect () >>= fun socket ->
-    let since = Unix.gettimeofday () in
     write_all socket "GET /hello HTTP/1.1\r\n" >>= fun () ->
-    Lwt_unix.sleep 0.2 >>= fun () ->
+    settle () >>= fun () ->
+    advance 0.25;
     write_all socket "a: b\r\n" >>= fun () ->
+    settle () >>= fun () ->
+    advance 0.125;
+    settle () >>= fun () ->
+    Alcotest.(check bool) "open at 0.375" false (readable socket);
+    advance 0.125;
     read_all socket >>= fun output ->
-    let elapsed = Unix.gettimeofday () -. since in
-    if elapsed < 0.35 || elapsed > 0.55
-    then Alcotest.failf "head rejected after %.3f s, not 0.4 s" elapsed;
-    Alcotest.(check bool)
-      "4xx status line"
-      true
-      (String.starts_with ~prefix:"HTTP/1.1 4" output);
+    Alcotest.(check string)
+      "answered at 0.5, the head timeout after the first bytes"
+      "HTTP/1.1 408 Request Timeout"
+      (status_line output);
     Lwt_unix.close socket)
 
 let test_slow_body_not_cut () =
@@ -1961,52 +2009,62 @@ let test_unread_body_without_body_timeout () =
     Alcotest.(check string) "then closed at the idle timeout" "" rest;
     Lwt_unix.close socket)
 
-let respond_while_body_read_pending ?body_timeout ~expect_close () =
+let respond_while_body_read_pending ?clock () =
   pending_response := None;
   pending_body_failed := false;
   let stop, stop_now = Lwt.wait () in
-  with_server ?body_timeout ~stop ~grace:0.1 (fun connect ->
-    connect () >>= fun socket ->
-    write_all socket (unread_body_request "/respond-later") >>= fun () ->
-    let rec respond () =
-      match !pending_response with
-      | Some reqd ->
-        Request_descriptor.respond_with_string reqd (Response.create `OK) "late";
-        Lwt.return_unit
-      | None -> Lwt_unix.sleep 0.001 >>= respond
-    in
-    respond () >>= fun () ->
-    let response = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nlate" in
-    read_exactly socket (String.length response) >>= fun first ->
-    Alcotest.(check string) "response" response first;
-    (if expect_close
-     then (
-       let since = Unix.gettimeofday () in
-       read_all socket >|= fun rest ->
-       check_elapsed "closed" ~since ~at_least:0.25;
-       Alcotest.(check string) "then closed" "" rest)
-     else
-       still_open socket 0.5 >>= fun still ->
-       Alcotest.(check bool) "body not timed" true still;
-       Alcotest.(check bool) "body still pending" false !pending_body_failed;
-       (* A graceful stop ends the connection. *)
-       Lwt.wakeup_later stop_now ();
-       read_all_or_reset socket >|= fun rest ->
-       Alcotest.(check string) "closed by the stop" "" rest)
-    >>= fun () -> Lwt_unix.close socket);
-  if expect_close
+  with_server
+    ?clock:(Option.map fst clock)
+    ?body_timeout:(Option.map (fun _ -> 1.25) clock)
+    ~stop
+    ~grace:0.1
+    (fun connect ->
+       connect () >>= fun socket ->
+       write_all socket (unread_body_request "/respond-later") >>= fun () ->
+       let rec respond () =
+         match !pending_response with
+         | Some reqd ->
+           Request_descriptor.respond_with_string
+             reqd
+             (Response.create `OK)
+             "late";
+           Lwt.return_unit
+         | None -> Lwt_unix.sleep 0.001 >>= respond
+       in
+       respond () >>= fun () ->
+       let response = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nlate" in
+       read_exactly socket (String.length response) >>= fun first ->
+       Alcotest.(check string) "response" response first;
+       (match clock with
+         | Some (_, advance) ->
+           advance_ticks advance ~ticks:9 ~tick:0.125 >>= fun () ->
+           Alcotest.(check bool) "open after 9 ticks" false (readable socket);
+           advance 0.125;
+           read_all socket >|= fun rest ->
+           Alcotest.(check string) "closed at the 10th tick" "" rest
+         | None ->
+           still_open socket 0.5 >>= fun still ->
+           Alcotest.(check bool) "body not timed" true still;
+           Alcotest.(check bool) "body still pending" false !pending_body_failed;
+           (* A graceful stop ends the connection. *)
+           Lwt.wakeup_later stop_now ();
+           read_all_or_reset socket >|= fun rest ->
+           Alcotest.(check string) "closed by the stop" "" rest)
+       >>= fun () -> Lwt_unix.close socket);
+  if Option.is_some clock
   then Alcotest.(check bool) "request body failed" true !pending_body_failed
 
 let test_respond_while_body_read_pending () =
-  respond_while_body_read_pending ~body_timeout:0.3 ~expect_close:true ()
+  respond_while_body_read_pending ~clock:(manual_clock ()) ()
 
 let test_respond_while_body_read_pending_untimed () =
-  respond_while_body_read_pending ~expect_close:false ()
+  respond_while_body_read_pending ()
 
 let test_body_timeout_after_streamed_response () =
   pending_response := None;
   pending_body_failed := false;
-  with_server ~body_timeout:0.3 (fun connect ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~body_timeout:1.25 (fun connect ->
     connect () >>= fun socket ->
     write_all
       socket
@@ -2038,12 +2096,11 @@ let test_body_timeout_after_streamed_response () =
     Body.Writer.close response_body;
     read_exactly socket 2 >>= fun rest ->
     Alcotest.(check string) "rest" "te" rest;
-    let since = Unix.gettimeofday () in
+    advance_ticks advance ~ticks:9 ~tick:0.125 >>= fun () ->
+    Alcotest.(check bool) "open after 9 ticks" false (readable socket);
+    advance 0.125;
     read_all socket >>= fun rest ->
-    check_elapsed "closed" ~since ~at_least:0.25;
-    let elapsed = Unix.gettimeofday () -. since in
-    if elapsed > 1.0 then Alcotest.failf "closed after %.3f s" elapsed;
-    Alcotest.(check string) "then closed" "" rest;
+    Alcotest.(check string) "closed at the 10th tick" "" rest;
     Lwt_unix.close socket);
   Alcotest.(check bool) "request body failed" true !pending_body_failed
 
@@ -2415,24 +2472,6 @@ let test_report_exn_raises () =
     in
     until_closed ());
   Alcotest.(check int) "close called once" 1 !closes
-
-(* Times and lengths are multiples of 1/8 s, so that seconds and microseconds
-   convert exactly. *)
-let manual_clock () =
-  let now = ref 0.
-  and sleepers = ref [] in
-  let sleep seconds =
-    let p, u = Lwt.wait () in
-    sleepers := (!now +. seconds, u) :: !sleepers;
-    p
-  in
-  let advance seconds =
-    now := !now +. seconds;
-    let due, later = List.partition (fun (at, _) -> at <= !now) !sleepers in
-    sleepers := later;
-    List.iter (fun (_, u) -> Lwt.wakeup u ()) due
-  in
-  { Ache_lwt.Clock.now = (fun () -> !now); sleep }, advance
 
 let check_expired name expected promise =
   Alcotest.(check bool) name expected (not (Lwt.is_sleeping promise))
