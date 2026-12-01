@@ -213,16 +213,18 @@ let with_timeout seconds f =
 
 let handlers_returned = ref 0
 
-let with_listener handler f =
+let with_listener ?(listening = ignore) ?(connecting = ignore) handler f =
   handler_errors := [];
   handlers_returned := 0;
   let fds = open_fds () in
   Miou_unix.run ~domains:0 (fun () ->
+    let setup = listening in
     let listening = Miou_unix.tcpv4 () in
     Miou_unix.bind_and_listen
       ~backlog:16
       listening
       (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+    setup (Miou_unix.to_file_descr listening);
     let addr = Unix.getsockname (Miou_unix.to_file_descr listening) in
     let connected = ref 0
     and handlers_done = ref 0 in
@@ -247,6 +249,7 @@ let with_listener handler f =
     let connect () =
       incr connected;
       let socket = Miou_unix.tcpv4 () in
+      connecting (Miou_unix.to_file_descr socket);
       Miou_unix.connect socket addr;
       socket
     in
@@ -278,26 +281,30 @@ let with_server
       ?write_timeout
       ?stop
       ?grace
+      ?(wrap = Fun.id)
+      ?listening
+      ?connecting
       f
   =
   server_errors := [];
   handshake_errors := [];
   partial_body_cut := false;
-  with_listener
-    (Ache_miou_tls.Server.create_connection_handler_with_fd
-       ~on_handshake_error:(fun _ exn ->
-         handshake_errors := exn :: !handshake_errors)
-       ~date:false
-       ~idle_timeout
-       ~head_timeout
-       ~body_timeout
-       ~write_timeout
-       ?stop
-       ?grace
-       ~tls:server_config
-       ~request_handler
-       ~error_handler)
-    f
+  let handler =
+    Ache_miou_tls.Server.create_connection_handler_with_fd
+      ~on_handshake_error:(fun _ exn ->
+        handshake_errors := exn :: !handshake_errors)
+      ~date:false
+      ~idle_timeout
+      ~head_timeout
+      ~body_timeout
+      ~write_timeout
+      ?stop
+      ?grace
+      ~tls:server_config
+      ~request_handler
+      ~error_handler
+  in
+  with_listener ?listening ?connecting (wrap (fun fd addr -> handler fd addr)) f
 
 let check_no_handler_error () =
   Alcotest.(check (list string))
@@ -1380,6 +1387,309 @@ let test_write_timeout () =
       at_end ()));
   check_no_handler_error ()
 
+(* On the macOS CI runner the client's key updates go out at about 370 per
+   second and the kernel raises the socket buffers (a 32 KiB SO_RCVBUF reads
+   back as 326640), so filling them takes longer than the test's limit. *)
+let skip_on_macos () =
+  let uname = Unix.open_process_in "uname -s" in
+  let system = try input_line uname with End_of_file -> "" in
+  ignore (Unix.close_process_in uname : Unix.process_status);
+  if system = "Darwin" then Alcotest.skip ()
+
+let set_buffers ~send ~receive fd =
+  Unix.setsockopt fd TCP_NODELAY true;
+  Unix.setsockopt_int fd SO_SNDBUF send;
+  Unix.setsockopt_int fd SO_RCVBUF receive
+
+let buffer_sizes fd =
+  Unix.getsockopt_int fd SO_SNDBUF, Unix.getsockopt_int fd SO_RCVBUF
+
+type key_updates_run =
+  { start : float
+  ; mutable phase : string
+  ; mutable sent : int
+  ; mutable received : int
+  ; mutable writing : bool
+  ; mutable last_progress : float
+  ; mutable longest_stall : float
+  ; mutable client_stalled_since : float option
+  ; mutable server_writable : bool
+  ; mutable server_blocked_since : float option
+  ; mutable server_writable_again : float option
+  ; mutable closed_at : float option
+  ; mutable timed_out : bool
+  ; mutable server_buffers : int * int
+  ; mutable client_buffers : int * int
+  }
+
+let key_updates_run () =
+  let now = Unix.gettimeofday () in
+  { start = now
+  ; phase = "connecting"
+  ; sent = 0
+  ; received = 0
+  ; writing = false
+  ; last_progress = now
+  ; longest_stall = 0.
+  ; client_stalled_since = None
+  ; server_writable = true
+  ; server_blocked_since = None
+  ; server_writable_again = None
+  ; closed_at = None
+  ; timed_out = false
+  ; server_buffers = 0, 0
+  ; client_buffers = 0, 0
+  }
+
+let wrote run n =
+  run.sent <- run.sent + n;
+  run.last_progress <- Unix.gettimeofday ()
+
+let observe run server =
+  let now = Unix.gettimeofday () in
+  if run.writing
+  then (
+    let stall = now -. run.last_progress in
+    if stall > run.longest_stall then run.longest_stall <- stall;
+    if stall >= 0.5 && Option.is_none run.client_stalled_since
+    then run.client_stalled_since <- Some run.last_progress);
+  match Unix.select [] [ server ] [] 0.0 with
+  | _, [], _ ->
+    if run.server_writable
+    then (
+      run.server_writable <- false;
+      run.server_blocked_since <- Some now)
+  | _, _ :: _, _ ->
+    if not run.server_writable
+    then (
+      run.server_writable <- true;
+      run.server_writable_again <- Some now)
+
+let diagnosis run =
+  let at = function
+    | None -> "never"
+    | Some time -> Printf.sprintf "at %.3f s" (time -. run.start)
+  in
+  Printf.sprintf
+    "phase %s at %.3f s; server socket blocked %s, writable again %s; server \
+     handler returned %s; client sent %d bytes of key updates and read %d \
+     bytes, last progress at %.3f s, longest write stall %.3f s, stalled for \
+     0.5 s %s; SO_SNDBUF/SO_RCVBUF server %d/%d, client %d/%d"
+    run.phase
+    (Unix.gettimeofday () -. run.start)
+    (at run.server_blocked_since)
+    (at run.server_writable_again)
+    (at run.closed_at)
+    run.sent
+    run.received
+    (run.last_progress -. run.start)
+    run.longest_stall
+    (at run.client_stalled_since)
+    (fst run.server_buffers)
+    (snd run.server_buffers)
+    (fst run.client_buffers)
+    (snd run.client_buffers)
+
+let report run f =
+  match f () with
+  | () -> ()
+  | exception exn ->
+    Printf.eprintf "%s\n%!" (diagnosis run);
+    raise exn
+
+let check_closed run ~write_timeout =
+  match run.closed_at with
+  | None -> Alcotest.failf "still open after 8 s: %s" (diagnosis run)
+  | Some _ when run.timed_out ->
+    Alcotest.failf "still open after 8 s: %s" (diagnosis run)
+  | Some closed ->
+    let blocked =
+      match run.server_blocked_since, run.client_stalled_since with
+      | Some time, _ | None, Some time -> time
+      | None, None ->
+        Alcotest.failf "closed but the writes never blocked: %s" (diagnosis run)
+    in
+    if closed -. blocked > write_timeout +. 0.5
+    then
+      Alcotest.failf
+        "closed %.3f s after the writes blocked: %s"
+        (closed -. blocked)
+        (diagnosis run)
+
+let test_key_update_answers_not_read () =
+  skip_on_macos ();
+  let write_timeout = 0.3 in
+  let run = key_updates_run () in
+  let server = ref None in
+  let wrap handler fd addr =
+    let unix_fd = Miou_unix.to_file_descr fd in
+    Unix.setsockopt unix_fd TCP_NODELAY true;
+    run.server_buffers <- buffer_sizes unix_fd;
+    server := Some unix_fd;
+    Fun.protect
+      ~finally:(fun () -> run.closed_at <- Some (Unix.gettimeofday ()))
+      (fun () -> handler fd addr)
+  in
+  report run (fun () ->
+    with_server
+      ~write_timeout
+      ~wrap
+      ~listening:(set_buffers ~send:32768 ~receive:(1 lsl 20))
+      ~connecting:(set_buffers ~send:(1 lsl 20) ~receive:32768)
+      (fun connect ->
+         with_raw_client connect (fun fd ->
+           let unix_fd = Miou_unix.to_file_descr fd in
+           run.phase <- "connected";
+           run.client_buffers <- buffer_sizes unix_fd;
+           let raw = raw_client fd in
+           run.phase <- "handshake done";
+           let server = Option.get !server in
+           let key_updates () =
+             let buffer = Buffer.create 32768 in
+             for _ = 1 to 1000 do
+               match Tls.Engine.key_update ~request:true raw.state with
+               | Ok (next, data) ->
+                 raw.state <- next;
+                 Buffer.add_string buffer data
+               | Error failure ->
+                 Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
+             done;
+             Buffer.contents buffer
+           in
+           let rec write data off =
+             if off < String.length data
+             then (
+               run.writing <- true;
+               match
+                 Unix.single_write_substring
+                   unix_fd
+                   data
+                   off
+                   (String.length data - off)
+               with
+               | n ->
+                 run.writing <- false;
+                 wrote run n;
+                 write data (off + n)
+               | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)
+                 ->
+                 Miou_unix.blocking_write unix_fd;
+                 write data off)
+           in
+           let rec send () =
+             match write (key_updates ()) 0 with
+             | () ->
+               Miou.yield ();
+               send ()
+             | exception Unix.Unix_error ((EPIPE | ECONNRESET), _, _) ->
+               run.writing <- false
+           in
+           let rec watch () =
+             if Option.is_none run.closed_at
+             then (
+               observe run server;
+               Miou_unix.sleep 0.01;
+               watch ())
+           in
+           run.phase <- "sending";
+           let sender = Miou.async send in
+           let deadline =
+             Miou.async (fun () ->
+               Miou_unix.sleep 8.0;
+               run.timed_out <- true)
+           in
+           let outcome = Miou.await_first [ Miou.async watch; deadline ] in
+           Miou.cancel sender;
+           run.phase <- "closing";
+           match outcome with Ok () -> () | Error exn -> raise exn));
+    check_closed run ~write_timeout;
+    check_no_handler_error ())
+
+let test_key_update_answers_read_slowly () =
+  skip_on_macos ();
+  let run = key_updates_run () in
+  let server = ref None in
+  let wrap handler fd addr =
+    let unix_fd = Miou_unix.to_file_descr fd in
+    set_buffers ~send:32768 ~receive:32768 unix_fd;
+    run.server_buffers <- buffer_sizes unix_fd;
+    server := Some unix_fd;
+    Fun.protect
+      ~finally:(fun () -> run.closed_at <- Some (Unix.gettimeofday ()))
+      (fun () -> handler fd addr)
+  in
+  report run (fun () ->
+    with_server ~write_timeout:1.0 ~wrap (fun connect ->
+      with_raw_client connect (fun fd ->
+        run.phase <- "connected";
+        let unix_fd = Miou_unix.to_file_descr fd in
+        set_buffers ~send:32768 ~receive:32768 unix_fd;
+        run.client_buffers <- buffer_sizes unix_fd;
+        let raw = raw_client fd in
+        run.phase <- "handshake done";
+        let key_updates () =
+          let buffer = Buffer.create 32768 in
+          for _ = 1 to 1000 do
+            match Tls.Engine.key_update ~request:true raw.state with
+            | Ok (next, data) ->
+              raw.state <- next;
+              Buffer.add_string buffer data
+            | Error failure ->
+              Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
+          done;
+          Buffer.contents buffer
+        in
+        let closed () = Alcotest.fail "closed while the client read" in
+        let rec send () =
+          let data = key_updates () in
+          match Miou_unix.write fd data with
+          | () ->
+            wrote run (String.length data);
+            Miou.yield ();
+            send ()
+          | exception Unix.Unix_error ((EPIPE | ECONNRESET), _, _) -> closed ()
+        in
+        let buf = Bytes.create 16384 in
+        let rec read () =
+          Miou_unix.sleep 0.01;
+          match Miou_unix.read fd buf with
+          | 0 | (exception Unix.Unix_error (ECONNRESET, _, _)) -> closed ()
+          | n ->
+            run.received <- run.received + n;
+            read ()
+        in
+        let live_words () =
+          Gc.full_major ();
+          (Gc.stat ()).live_words
+        in
+        let growth () =
+          Miou_unix.sleep 0.5;
+          run.phase <- "measuring";
+          let before = live_words () in
+          Miou_unix.sleep 2.0;
+          live_words () - before
+        in
+        run.phase <- "sending";
+        let outcome =
+          Miou.await_first
+            [ Miou.async send; Miou.async read; Miou.async growth ]
+        in
+        (* TCP can hold the client's end back behind key updates that the server
+           has not received, and no timeout of this server ends a read that
+           waits: end the server's reads, so that the test ends. *)
+        if Option.is_none run.closed_at
+        then
+          Option.iter
+            (fun fd ->
+               try Unix.shutdown fd SHUTDOWN_ALL with Unix.Unix_error _ -> ())
+            !server;
+        match outcome with
+        | Error exn -> raise exn
+        | Ok words ->
+          if words > 65536
+          then Alcotest.failf "the live heap grew by %d words in 2 s" words));
+    check_no_handler_error ())
+
 let test_keep_alive_hint () =
   with_server ~idle_timeout:3.5 (fun connect ->
     with_raw_client connect (fun fd ->
@@ -1583,6 +1893,16 @@ let () =
             "write timeout: a client that stops reading"
             `Quick
             test_write_timeout
+        ; Alcotest.test_case
+            "a client that sends key updates and stops reading is closed after \
+             write_timeout"
+            `Quick
+            test_key_update_answers_not_read
+        ; Alcotest.test_case
+            "a client that sends key updates and reads slowly does not grow \
+             the heap"
+            `Quick
+            test_key_update_answers_read_slowly
         ; Alcotest.test_case
             "stop closes an idle connection"
             `Quick

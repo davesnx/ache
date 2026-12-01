@@ -306,15 +306,21 @@ let raw_read_head raw =
   let rec go () = if Eio.Buf_read.line reader = "" then () else go () in
   go ()
 
-let run f =
-  Eio_main.run (fun env ->
+let run ?(posix = false) f =
+  (if posix then Eio_posix.run else fun f -> Eio_main.run f) (fun env ->
     Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 10.0 (fun () ->
       Eio.Switch.run (fun sw -> f env sw)))
 
 let handler_errors : exn list ref = ref []
 
-let with_listener env sw handler f =
+let with_unix_fd socket f =
+  match Eio_unix.Resource.fd_opt socket with
+  | Some fd -> Eio_unix.Fd.use_exn "socket" fd f
+  | None -> Alcotest.fail "the socket has no file descriptor"
+
+let with_listener ?(listening = ignore) ?connecting env sw handler f =
   handler_errors := [];
+  let setup = listening in
   let listening =
     Eio.Net.listen
       ~sw
@@ -323,6 +329,7 @@ let with_listener env sw handler f =
       (Eio.Stdenv.net env)
       (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
   in
+  with_unix_fd listening setup;
   let handlers_done = ref 0 in
   let connected = ref 0 in
   Eio.Fiber.fork_daemon ~sw (fun () ->
@@ -340,7 +347,20 @@ let with_listener env sw handler f =
     accept ());
   let connect sw =
     incr connected;
-    Eio.Net.connect ~sw (Eio.Stdenv.net env) (Eio.Net.listening_addr listening)
+    match connecting with
+    | None ->
+      Eio.Net.connect
+        ~sw
+        (Eio.Stdenv.net env)
+        (Eio.Net.listening_addr listening)
+    | Some setup ->
+      let fd = Unix.socket ~cloexec:true PF_INET SOCK_STREAM 0 in
+      setup fd;
+      Unix.connect
+        fd
+        (Eio_unix.Net.sockaddr_to_unix (Eio.Net.listening_addr listening));
+      (Eio_unix.Net.import_socket_stream ~sw ~close_unix:true fd
+        :> [ `Generic | `Unix ] Eio.Net.stream_socket_ty Eio.Resource.t)
   in
   f connect;
   let rec wait n =
@@ -353,31 +373,40 @@ let with_listener env sw handler f =
   Alcotest.(check int) "connection handlers returned" !connected !handlers_done
 
 let with_server
+      ?posix
       ?(timeouts = false)
       ?idle_timeout
       ?head_timeout
       ?body_timeout
       ?write_timeout
+      ?(wrap = Fun.id)
+      ?listening
+      ?connecting
       f
   =
   server_errors := [];
   partial_body_cut := false;
   let fds = open_fds () in
-  run (fun env sw ->
+  run ?posix (fun env sw ->
     let clock = if timeouts then Some (Eio.Stdenv.clock env) else None in
+    let handler =
+      Ache_eio_tls.Server.create_connection_handler
+        ~date:false
+        ?clock
+        ~idle_timeout
+        ~head_timeout
+        ~body_timeout
+        ~write_timeout
+        ~tls:server_config
+        ~request_handler
+        ~error_handler
+    in
     with_listener
+      ?listening
+      ?connecting
       env
       sw
-      (Ache_eio_tls.Server.create_connection_handler
-         ~date:false
-         ?clock
-         ~idle_timeout
-         ~head_timeout
-         ~body_timeout
-         ~write_timeout
-         ~tls:server_config
-         ~request_handler
-         ~error_handler)
+      (wrap (fun socket addr -> handler socket addr))
       (f env));
   Alcotest.(check int) "no file descriptor leaked" fds (open_fds ())
 
@@ -1493,6 +1522,365 @@ let engine_handshake socket =
   in
   loop state
 
+(* On the macOS CI runner the client's key updates go out at about 370 per
+   second and the kernel raises the socket buffers (a 32 KiB SO_RCVBUF reads
+   back as 326640), so filling them takes longer than the test's limit. *)
+let skip_on_macos () =
+  let uname = Unix.open_process_in "uname -s" in
+  let system = try input_line uname with End_of_file -> "" in
+  ignore (Unix.close_process_in uname : Unix.process_status);
+  if system = "Darwin" then Alcotest.skip ()
+
+let set_buffers ~send ~receive fd =
+  Unix.setsockopt fd TCP_NODELAY true;
+  Unix.setsockopt_int fd SO_SNDBUF send;
+  Unix.setsockopt_int fd SO_RCVBUF receive
+
+let buffer_sizes fd =
+  Unix.getsockopt_int fd SO_SNDBUF, Unix.getsockopt_int fd SO_RCVBUF
+
+type key_updates_run =
+  { start : float
+  ; mutable phase : string
+  ; mutable sent : int
+  ; mutable received : int
+  ; mutable writing : bool
+  ; mutable last_progress : float
+  ; mutable longest_stall : float
+  ; mutable client_stalled_since : float option
+  ; mutable server_writable : bool
+  ; mutable server_blocked_since : float option
+  ; mutable server_writable_again : float option
+  ; mutable closed_at : float option
+  ; mutable timed_out : bool
+  ; mutable server_buffers : int * int
+  ; mutable client_buffers : int * int
+  }
+
+let key_updates_run () =
+  let now = Unix.gettimeofday () in
+  { start = now
+  ; phase = "connecting"
+  ; sent = 0
+  ; received = 0
+  ; writing = false
+  ; last_progress = now
+  ; longest_stall = 0.
+  ; client_stalled_since = None
+  ; server_writable = true
+  ; server_blocked_since = None
+  ; server_writable_again = None
+  ; closed_at = None
+  ; timed_out = false
+  ; server_buffers = 0, 0
+  ; client_buffers = 0, 0
+  }
+
+let wrote run n =
+  run.sent <- run.sent + n;
+  run.last_progress <- Unix.gettimeofday ()
+
+let observe run server =
+  let now = Unix.gettimeofday () in
+  if run.writing
+  then (
+    let stall = now -. run.last_progress in
+    if stall > run.longest_stall then run.longest_stall <- stall;
+    if stall >= 0.5 && Option.is_none run.client_stalled_since
+    then run.client_stalled_since <- Some run.last_progress);
+  match Unix.select [] [ server ] [] 0.0 with
+  | _, [], _ ->
+    if run.server_writable
+    then (
+      run.server_writable <- false;
+      run.server_blocked_since <- Some now)
+  | _, _ :: _, _ ->
+    if not run.server_writable
+    then (
+      run.server_writable <- true;
+      run.server_writable_again <- Some now)
+
+let diagnosis run =
+  let at = function
+    | None -> "never"
+    | Some time -> Printf.sprintf "at %.3f s" (time -. run.start)
+  in
+  Printf.sprintf
+    "phase %s at %.3f s; server socket blocked %s, writable again %s; server \
+     handler returned %s; client sent %d bytes of key updates and read %d \
+     bytes, last progress at %.3f s, longest write stall %.3f s, stalled for \
+     0.5 s %s; SO_SNDBUF/SO_RCVBUF server %d/%d, client %d/%d"
+    run.phase
+    (Unix.gettimeofday () -. run.start)
+    (at run.server_blocked_since)
+    (at run.server_writable_again)
+    (at run.closed_at)
+    run.sent
+    run.received
+    (run.last_progress -. run.start)
+    run.longest_stall
+    (at run.client_stalled_since)
+    (fst run.server_buffers)
+    (snd run.server_buffers)
+    (fst run.client_buffers)
+    (snd run.client_buffers)
+
+let report run f =
+  match f () with
+  | () -> ()
+  | exception exn ->
+    Printf.eprintf "%s\n%!" (diagnosis run);
+    raise exn
+
+let check_closed run ~write_timeout =
+  match run.closed_at with
+  | None -> Alcotest.failf "still open after 8 s: %s" (diagnosis run)
+  | Some _ when run.timed_out ->
+    Alcotest.failf "still open after 8 s: %s" (diagnosis run)
+  | Some closed ->
+    let blocked =
+      match run.server_blocked_since, run.client_stalled_since with
+      | Some time, _ | None, Some time -> time
+      | None, None ->
+        Alcotest.failf "closed but the writes never blocked: %s" (diagnosis run)
+    in
+    if closed -. blocked > write_timeout +. 0.5
+    then
+      Alcotest.failf
+        "closed %.3f s after the writes blocked: %s"
+        (closed -. blocked)
+        (diagnosis run)
+
+let test_key_update_answers_not_read () =
+  skip_on_macos ();
+  let write_timeout = 0.3 in
+  let run = key_updates_run () in
+  let server = ref None in
+  let wrap handler socket addr =
+    with_unix_fd socket (fun fd ->
+      Unix.setsockopt fd TCP_NODELAY true;
+      run.server_buffers <- buffer_sizes fd);
+    server := Eio_unix.Resource.fd_opt socket;
+    Fun.protect
+      ~finally:(fun () -> run.closed_at <- Some (Unix.gettimeofday ()))
+      (fun () -> handler socket addr)
+  in
+  report run (fun () ->
+    with_server
+      ~write_timeout
+      ~wrap
+      ~listening:(set_buffers ~send:32768 ~receive:(1 lsl 20))
+      ~connecting:(set_buffers ~send:(1 lsl 20) ~receive:32768)
+      (fun env connect ->
+         Eio.Switch.run (fun sw ->
+           let clock = Eio.Stdenv.clock env in
+           let socket = connect sw in
+           run.phase <- "connected";
+           run.client_buffers <- with_unix_fd socket buffer_sizes;
+           let state = ref (engine_handshake socket) in
+           run.phase <- "handshake done";
+           let server =
+             match !server with
+             | Some fd -> fd
+             | None -> Alcotest.fail "the server socket has no file descriptor"
+           in
+           let key_updates () =
+             let buffer = Buffer.create 32768 in
+             for _ = 1 to 1000 do
+               match Tls.Engine.key_update ~request:true !state with
+               | Ok (next, data) ->
+                 state := next;
+                 Buffer.add_string buffer data
+               | Error failure ->
+                 Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
+             done;
+             Cstruct.of_string (Buffer.contents buffer)
+           in
+           let rec write data =
+             if Cstruct.length data > 0
+             then (
+               run.writing <- true;
+               let n = Eio.Flow.single_write socket [ data ] in
+               run.writing <- false;
+               wrote run n;
+               write (Cstruct.shift data n))
+           in
+           let rec send () =
+             match write (key_updates ()) with
+             | () ->
+               Eio.Fiber.yield ();
+               send ()
+             | exception (End_of_file | Eio.Io _) ->
+               run.writing <- false;
+               Eio.Fiber.await_cancel ()
+           in
+           let rec watch () =
+             if Option.is_none run.closed_at
+             then (
+               Eio_unix.Fd.use_exn "select" server (observe run);
+               Eio.Time.sleep clock 0.01;
+               watch ())
+           in
+           run.phase <- "sending";
+           (match
+              Eio.Time.with_timeout clock 8.0 (fun () ->
+                Ok (Eio.Fiber.first send watch))
+            with
+           | Ok () -> ()
+           | Error `Timeout -> run.timed_out <- true);
+           run.phase <- "closing"));
+    check_closed run ~write_timeout;
+    check_no_handler_error ())
+
+let test_close_notify_blocked () =
+  let write_timeout = 0.3 in
+  let server = ref None in
+  let closed_at = ref None in
+  let wrap handler socket addr =
+    server := Eio_unix.Resource.fd_opt socket;
+    Fun.protect
+      ~finally:(fun () -> closed_at := Some (Unix.gettimeofday ()))
+      (fun () -> handler socket addr)
+  in
+  with_server
+    ~posix:true
+    ~write_timeout
+    ~wrap
+    ~listening:(set_buffers ~send:32768 ~receive:32768)
+    ~connecting:(set_buffers ~send:32768 ~receive:32768)
+    (fun env connect ->
+       Eio.Switch.run (fun sw ->
+         let clock = Eio.Stdenv.clock env in
+         let socket = connect sw in
+         let (_ : Tls.Engine.state) = engine_handshake socket in
+         let server =
+           match !server with
+           | Some fd -> fd
+           | None -> Alcotest.fail "the server socket has no file descriptor"
+         in
+         Eio.Time.sleep clock 0.1;
+         let junk = String.make 4096 'x' in
+         let filled = ref 0 in
+         let rec fill () =
+           let before = !filled in
+           Eio_unix.Fd.use_exn "fill" server (fun fd ->
+             let rec write () =
+               match Unix.single_write_substring fd junk 0 4096 with
+               | n ->
+                 filled := !filled + n;
+                 write ()
+               | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK), _, _) -> ()
+             in
+             write ());
+           if !filled > before
+           then (
+             Eio.Time.sleep clock 0.05;
+             fill ())
+         in
+         fill ();
+         let full = Unix.gettimeofday () in
+         with_unix_fd socket (fun fd -> Unix.shutdown fd SHUTDOWN_SEND);
+         let rec wait () =
+           if Option.is_none !closed_at && Unix.gettimeofday () -. full < 5.0
+           then (
+             Eio.Time.sleep clock 0.01;
+             wait ())
+         in
+         wait ();
+         match !closed_at with
+         | None ->
+           Alcotest.failf
+             "still open 5 s after its send buffer filled with %d bytes"
+             !filled
+         | Some closed ->
+           if closed -. full > write_timeout +. 0.5
+           then
+             Alcotest.failf
+               "closed %.3f s after its send buffer filled"
+               (closed -. full)));
+  check_no_handler_error ()
+
+let test_key_update_answers_read_slowly () =
+  skip_on_macos ();
+  let run = key_updates_run () in
+  let server = ref None in
+  let wrap handler socket addr =
+    with_unix_fd socket (fun fd ->
+      set_buffers ~send:32768 ~receive:32768 fd;
+      run.server_buffers <- buffer_sizes fd);
+    server := Eio_unix.Resource.fd_opt socket;
+    Fun.protect
+      ~finally:(fun () -> run.closed_at <- Some (Unix.gettimeofday ()))
+      (fun () -> handler socket addr)
+  in
+  report run (fun () ->
+    with_server ~write_timeout:1.0 ~wrap (fun env connect ->
+      Eio.Switch.run (fun sw ->
+        let clock = Eio.Stdenv.clock env in
+        let socket = connect sw in
+        run.phase <- "connected";
+        with_unix_fd socket (fun fd ->
+          set_buffers ~send:32768 ~receive:32768 fd;
+          run.client_buffers <- buffer_sizes fd);
+        let state = ref (engine_handshake socket) in
+        run.phase <- "handshake done";
+        let key_updates () =
+          let buffer = Buffer.create 32768 in
+          for _ = 1 to 1000 do
+            match Tls.Engine.key_update ~request:true !state with
+            | Ok (next, data) ->
+              state := next;
+              Buffer.add_string buffer data
+            | Error failure ->
+              Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
+          done;
+          Buffer.contents buffer
+        in
+        let closed () = Alcotest.fail "closed while the client read" in
+        let rec send () =
+          let data = key_updates () in
+          match Eio.Flow.copy_string data socket with
+          | () ->
+            wrote run (String.length data);
+            Eio.Fiber.yield ();
+            send ()
+          | exception (End_of_file | Eio.Io _) -> closed ()
+        in
+        let buf = Cstruct.create 16384 in
+        let rec read () =
+          Eio.Time.sleep clock 0.01;
+          match Eio.Flow.single_read socket buf with
+          | n ->
+            run.received <- run.received + n;
+            read ()
+          | exception (End_of_file | Eio.Io _) -> closed ()
+        in
+        let live_words () =
+          Gc.full_major ();
+          (Gc.stat ()).live_words
+        in
+        let growth () =
+          Eio.Time.sleep clock 0.5;
+          run.phase <- "measuring";
+          let before = live_words () in
+          Eio.Time.sleep clock 2.0;
+          live_words () - before
+        in
+        run.phase <- "sending";
+        let words = Eio.Fiber.any [ send; read; growth ] in
+        run.phase <- "closing";
+        (* TCP can hold the client's end back behind key updates that the server
+           has not received, and no timeout of this server ends a read that
+           waits: end the server's reads, so that the test ends. *)
+        Option.iter
+          (fun fd ->
+             Eio_unix.Fd.use fd ~if_closed:ignore (fun fd ->
+               try Unix.shutdown fd SHUTDOWN_ALL with Unix.Unix_error _ -> ()))
+          !server;
+        if words > 65536
+        then Alcotest.failf "the live heap grew by %d words in 2 s" words));
+    check_no_handler_error ())
+
 let records data =
   let rec split off acc =
     if off + 5 > String.length data
@@ -1962,6 +2350,20 @@ let () =
         ] )
     ; ( "progress"
       , [ Alcotest.test_case
+            "a client that sends key updates and stops reading is closed after \
+             write_timeout"
+            `Quick
+            test_key_update_answers_not_read
+        ; Alcotest.test_case
+            "a client that sends key updates and reads slowly does not grow \
+             the heap"
+            `Quick
+            test_key_update_answers_read_slowly
+        ; Alcotest.test_case
+            "a close_notify that cannot be written ends after write_timeout"
+            `Quick
+            test_close_notify_blocked
+        ; Alcotest.test_case
             "a client that stops reading is closed after write_timeout"
             `Quick
             test_write_timeout
