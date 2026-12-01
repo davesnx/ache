@@ -229,6 +229,7 @@ module Server = struct
   let create_connection_handler_with_fd
         ?(on_handshake_error = fun (_ : Unix.sockaddr) (_ : exn) -> ())
         ?config
+        ?clock
         ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
         ?(head_timeout = Ache.Ache_private.Server_timeouts.default_head)
         ?body_timeout
@@ -272,7 +273,7 @@ module Server = struct
         with
         | None -> handshake
         | Some seconds ->
-          let timer = Ache_lwt.Timeout.create seconds in
+          let timer = Ache_lwt.Timeout.create ?clock seconds in
           Ache_lwt.Timeout.set timer;
           Lwt.finalize
             (fun () ->
@@ -299,6 +300,7 @@ module Server = struct
         (fun socket ->
            create_connection_handler
              ?config
+             ?clock
              ~idle_timeout
              ~head_timeout
              ?body_timeout
