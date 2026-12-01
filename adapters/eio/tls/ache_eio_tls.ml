@@ -172,6 +172,11 @@ module Server_flow = struct
     ; mutable broken : bool
     }
 
+  let break t exn =
+    t.broken <- true;
+    Queue.clear t.records;
+    raise exn
+
   let write_records t data =
     let rec write off =
       let n = min (Cstruct.length t.output) (String.length data - off) in
@@ -181,18 +186,14 @@ module Server_flow = struct
         Eio.Flow.write t.tcp [ Cstruct.sub t.output 0 n ];
         write (off + n))
     in
-    try write 0 with
-    | exn ->
-      t.broken <- true;
-      Queue.clear t.records;
-      raise exn
+    try write 0 with exn -> break t exn
 
   let rec flush t =
     if not (Queue.is_empty t.records)
     then
       if t.writing
       then (
-        Eio.Condition.await_no_mutex t.written;
+        (try Eio.Condition.await_no_mutex t.written with exn -> break t exn);
         if t.broken then raise End_of_file else flush t)
       else (
         t.writing <- true;
