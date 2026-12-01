@@ -229,8 +229,7 @@ module Server_flow = struct
     then
       if t.writing
       then (
-        (try Eio.Condition.await_no_mutex t.written with
-        | exn -> break t exn);
+        (try Eio.Condition.await_no_mutex t.written with exn -> break t exn);
         if t.broken then raise End_of_file else flush t)
       else (
         t.writing <- true;
