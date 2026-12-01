@@ -351,4 +351,12 @@ the main task runs the connection's timeout actions and sessions and may
 lead the domain's timers; a leader blocked in a flush callback delayed
 another connection's 0.5 s head timeout to 5.4 s (PR #8 review). The plain
 path keeps task 72's saving (miou close +0.05%, keep-alive +0.4%). The
-predicate must follow any new callback path in the core write path.
+predicate must follow any new callback path in the core write path. The
+client does the same with `Ache_private.Client_connection.write_calls_back`
+(a flush callback, the error handler, an upgraded protocol): a connection
+per request costs 14% fewer client instructions (127.0k to 109.1k), and
+keep-alive is unchanged (+0.2%). The main task still answers the flushes
+of a write that an abort cancelled (`report_write_result t `Closed`); it
+leaves the timers and stops its ticker before that, so a callback that
+waits there does not hold them (it delayed a 0.3 s head timeout to 2.8 s
+when the aborted connection was elected leader).
