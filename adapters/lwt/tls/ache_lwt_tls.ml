@@ -212,15 +212,8 @@ module Io = struct
   type addr = Unix.sockaddr
 
   let rec read t buffer ~off ~len =
-    match
-      Tls_session.read
-        t.session
-        buffer
-        ~off
-        ~len
-        ~close_delimited:t.close_delimited
-    with
-    | `Data n -> Lwt.return n
+    match Tls_session.status t.session ~close_delimited:t.close_delimited with
+    | `Data -> Lwt.return (Tls_session.read t.session buffer ~off ~len)
     | `Eof -> Lwt.fail End_of_file
     | `Truncated -> Lwt.fail Truncated
     | `Need_input -> pull t >>= fun () -> read t buffer ~off ~len

@@ -145,15 +145,8 @@ module Io = struct
   type nonrec socket = socket
 
   let rec read t buffer ~off ~len =
-    match
-      Tls_session.read
-        t.session
-        buffer
-        ~off
-        ~len
-        ~close_delimited:t.close_delimited
-    with
-    | `Data n -> n
+    match Tls_session.status t.session ~close_delimited:t.close_delimited with
+    | `Data -> Tls_session.read t.session buffer ~off ~len
     | `Eof -> raise End_of_file
     | `Truncated -> raise Truncated
     | `Need_input ->

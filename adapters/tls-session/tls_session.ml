@@ -23,35 +23,39 @@ let feed t raw =
   | Ok (state, eof, `Response response, `Data data) ->
     t.state <- state;
     if Option.is_some eof then t.close_notify_received <- true;
-    Option.iter (fun data -> if data <> "" then Queue.push data t.plain) data;
+    (match data with
+    | Some data when data <> "" -> Queue.push data t.plain
+    | Some _ | None -> ());
     Ok response
   | Error (failure, `Response response) -> Error (failure, response)
 
 let set_tcp_eof t = t.tcp_eof <- true
 let ended t = t.close_notify_received || t.tcp_eof
 
-let read t buffer ~off ~len ~close_delimited =
-  match Queue.peek_opt t.plain with
-  | Some chunk ->
-    let n = min len (String.length chunk - t.plain_off) in
-    Ache.Bigstring.blit_from_string
-      chunk
-      ~src_off:t.plain_off
-      buffer
-      ~dst_off:off
-      ~len:n;
-    t.plain_off <- t.plain_off + n;
-    if t.plain_off = String.length chunk
-    then (
-      ignore (Queue.pop t.plain : string);
-      t.plain_off <- 0);
-    `Data n
-  | None ->
-    if t.close_notify_received
-    then `Eof
-    else if t.tcp_eof
-    then if close_delimited then `Truncated else `Eof
-    else `Need_input
+let status t ~close_delimited =
+  if not (Queue.is_empty t.plain)
+  then `Data
+  else if t.close_notify_received
+  then `Eof
+  else if t.tcp_eof
+  then if close_delimited then `Truncated else `Eof
+  else `Need_input
+
+let read t buffer ~off ~len =
+  let chunk = Queue.peek t.plain in
+  let n = min len (String.length chunk - t.plain_off) in
+  Ache.Bigstring.blit_from_string
+    chunk
+    ~src_off:t.plain_off
+    buffer
+    ~dst_off:off
+    ~len:n;
+  t.plain_off <- t.plain_off + n;
+  if t.plain_off = String.length chunk
+  then (
+    ignore (Queue.pop t.plain : string);
+    t.plain_off <- 0);
+  n
 
 let has_response_byte t =
   let rec scan off = function
