@@ -61,7 +61,7 @@ let pull t =
     (function
       | Unix.Unix_error ((EBADF | ECONNRESET | ENOTCONN | EPIPE), _, _) ->
         Lwt.return 0
-      | exn -> Lwt.reraise exn)
+      | exn -> Lwt.fail exn)
   >|= function
   | 0 -> Tls_session.set_tcp_eof t.session
   | n -> feed t (Bytes.sub_string t.input 0 n)
@@ -81,7 +81,7 @@ let handshake fd state ~init =
          else pull t >>= loop
        in
        loop ())
-    (fun exn -> close_fd fd >>= fun () -> Lwt.reraise exn)
+    (fun exn -> close_fd fd >>= fun () -> Lwt.fail exn)
 
 let server_of_fd config fd =
   Lwt.wrap (fun () -> Tls.Engine.server config) >>= fun state ->
@@ -169,7 +169,7 @@ module Io = struct
         (function
           | Unix.Unix_error ((EBADF | EPIPE | ECONNRESET | ENOTCONN), _, _) ->
             Lwt.return `Closed
-          | exn -> Lwt.reraise exn)
+          | exn -> Lwt.fail exn)
 
   let shutdown_receive t =
     if Lwt_unix.state t.fd <> Lwt_unix.Closed

@@ -1574,6 +1574,7 @@ module Server = struct
         ?close_timeout
         ?date
         ?domains
+        ?minor_heap_words
         ?(backlog = 128)
         ?(tcp_nodelay = false)
         ?stop
@@ -1598,6 +1599,10 @@ module Server = struct
         (Printf.sprintf
            "Ache_miou.Server.run: domains must be between 1 and %d"
            available);
+    (match minor_heap_words with
+    | Some n when n <= 0 ->
+      invalid_arg "Ache_miou.Server.run: minor_heap_words must be positive"
+    | Some _ | None -> ());
     let socket =
       match addr with
       | Unix.ADDR_UNIX _ ->
@@ -1659,6 +1664,9 @@ module Server = struct
         raise exn
     in
     let serve listen =
+      Option.iter
+        (fun n -> Gc.set { (Gc.get ()) with minor_heap_size = n })
+        minor_heap_words;
       let listening, close = listen () in
       Fun.protect ~finally:close @@ fun () ->
       let orphans = Miou.orphans ()
