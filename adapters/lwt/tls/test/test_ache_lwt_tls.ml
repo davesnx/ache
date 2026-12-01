@@ -128,7 +128,7 @@ let with_server
       ?write_timeout
       ?stop
       ?grace
-      ?send_buffer
+      ?(wrap = Fun.id)
       f
   =
   server_errors := [];
@@ -150,12 +150,7 @@ let with_server
       ~request_handler
       ~error_handler
   in
-  run (fun () ->
-    with_listener
-      (fun fd addr ->
-         Option.iter (Lwt_unix.setsockopt_int fd Unix.SO_SNDBUF) send_buffer;
-         handler fd addr)
-      f)
+  run (fun () -> with_listener (wrap (fun fd addr -> handler fd addr)) f)
 
 type raw =
   { tls : Tls_lwt.Unix.t
@@ -1005,14 +1000,32 @@ let engine_handshake fd =
   in
   loop state
 
+let set_buffers ~send ~receive fd =
+  Unix.setsockopt fd TCP_NODELAY true;
+  Unix.setsockopt_int fd SO_SNDBUF send;
+  Unix.setsockopt_int fd SO_RCVBUF receive
+
 let test_key_update_answers_not_read () =
-  with_server ~write_timeout:0.3 ~send_buffer:4096 (fun connect ->
+  let write_timeout = 0.3 in
+  let server = ref None in
+  let closed = ref false in
+  let wrap handler fd addr =
+    set_buffers ~send:32768 ~receive:(1 lsl 20) (Lwt_unix.unix_file_descr fd);
+    server := Some fd;
+    Lwt.finalize
+      (fun () -> handler fd addr)
+      (fun () ->
+         closed := true;
+         Lwt.return_unit)
+  in
+  with_server ~write_timeout ~wrap (fun connect ->
     connect () >>= fun fd ->
-    Lwt_unix.setsockopt_int fd Unix.SO_RCVBUF 4096;
+    set_buffers ~send:(1 lsl 20) ~receive:32768 (Lwt_unix.unix_file_descr fd);
     engine_handshake fd >>= fun state ->
     let state = ref state in
+    let server = Option.get !server in
     let key_updates () =
-      let buffer = Buffer.create 65536 in
+      let buffer = Buffer.create 32768 in
       for _ = 1 to 1000 do
         match Tls.Engine.key_update ~request:true !state with
         | Ok (next, data) ->
@@ -1023,22 +1036,40 @@ let test_key_update_answers_not_read () =
       done;
       Buffer.contents buffer
     in
-    let since = Unix.gettimeofday () in
     let rec send () =
       Lwt.catch
         (fun () -> write_all fd (key_updates ()) 0 >>= Lwt.pause >>= send)
         (function
-          | Unix.Unix_error ((EPIPE | ECONNRESET), _, _) -> Lwt.return_unit
+          | Unix.Unix_error ((EPIPE | ECONNRESET), _, _) -> fst (Lwt.wait ())
           | exn -> Lwt.fail exn)
     in
-    Lwt.pick
-      [ (send () >|= fun () -> `Closed)
-      ; (Lwt_unix.sleep 5.0 >|= fun () -> `Timeout)
-      ]
+    let writable = ref true in
+    let blocked_since = ref None in
+    let rec watch () =
+      if !closed || Lwt_unix.state server <> Lwt_unix.Opened
+      then Lwt.return `Closed
+      else (
+        (match Unix.select [] [ Lwt_unix.unix_file_descr server ] [] 0.0 with
+        | _, [], _ ->
+          if !writable
+          then (
+            writable := false;
+            blocked_since := Some (Unix.gettimeofday ()))
+        | _, _ :: _, _ -> writable := true);
+        Lwt_unix.sleep 0.01 >>= watch)
+    in
+    Lwt.pick [ send (); watch (); (Lwt_unix.sleep 8.0 >|= fun () -> `Timeout) ]
     >>= fun outcome ->
-    if outcome = `Timeout then Alcotest.fail "still open after 5 s";
-    let elapsed = Unix.gettimeofday () -. since in
-    if elapsed > 2.5 then Alcotest.failf "closed after %.3f s" elapsed;
+    if outcome = `Timeout then Alcotest.fail "still open after 8 s";
+    (match !blocked_since with
+    | None -> Alcotest.fail "the server's writes never blocked"
+    | Some since ->
+      let blocked_for = Unix.gettimeofday () -. since in
+      if blocked_for > write_timeout +. 0.5
+      then
+        Alcotest.failf
+          "closed %.3f s after the server's writes blocked"
+          blocked_for);
     Lwt_unix.close fd)
 
 let stray_outcome client =

@@ -278,7 +278,7 @@ let with_server
       ?write_timeout
       ?stop
       ?grace
-      ?send_buffer
+      ?(wrap = Fun.id)
       f
   =
   server_errors := [];
@@ -299,13 +299,7 @@ let with_server
       ~request_handler
       ~error_handler
   in
-  with_listener
-    (fun fd addr ->
-       Option.iter
-         (Unix.setsockopt_int (Miou_unix.to_file_descr fd) Unix.SO_SNDBUF)
-         send_buffer;
-       handler fd addr)
-    f
+  with_listener (wrap (fun fd addr -> handler fd addr)) f
 
 let check_no_handler_error () =
   Alcotest.(check (list string))
@@ -1388,13 +1382,27 @@ let test_write_timeout () =
       at_end ()));
   check_no_handler_error ()
 
+let set_buffers ~send ~receive fd =
+  Unix.setsockopt fd TCP_NODELAY true;
+  Unix.setsockopt_int fd SO_SNDBUF send;
+  Unix.setsockopt_int fd SO_RCVBUF receive
+
 let test_key_update_answers_not_read () =
-  with_server ~write_timeout:0.3 ~send_buffer:4096 (fun connect ->
+  let write_timeout = 0.3 in
+  let server = ref None in
+  let closed = ref false in
+  let wrap handler fd addr =
+    set_buffers ~send:32768 ~receive:(1 lsl 20) (Miou_unix.to_file_descr fd);
+    server := Some (Miou_unix.to_file_descr fd);
+    Fun.protect ~finally:(fun () -> closed := true) (fun () -> handler fd addr)
+  in
+  with_server ~write_timeout ~wrap (fun connect ->
     with_raw_client connect (fun fd ->
-      Unix.setsockopt_int (Miou_unix.to_file_descr fd) Unix.SO_RCVBUF 4096;
+      set_buffers ~send:(1 lsl 20) ~receive:32768 (Miou_unix.to_file_descr fd);
       let raw = raw_client fd in
+      let server = Option.get !server in
       let key_updates () =
-        let buffer = Buffer.create 65536 in
+        let buffer = Buffer.create 32768 in
         for _ = 1 to 1000 do
           match Tls.Engine.key_update ~request:true raw.state with
           | Ok (next, data) ->
@@ -1405,7 +1413,6 @@ let test_key_update_answers_not_read () =
         done;
         Buffer.contents buffer
       in
-      let from = Unix.gettimeofday () in
       let rec send () =
         match Miou_unix.write fd (key_updates ()) with
         | () ->
@@ -1413,8 +1420,39 @@ let test_key_update_answers_not_read () =
           send ()
         | exception Unix.Unix_error ((EPIPE | ECONNRESET), _, _) -> ()
       in
-      with_timeout 5.0 send;
-      check_bounded "key update answers" ~max:2.5 from));
+      let writable = ref true in
+      let blocked_since = ref None in
+      let rec watch () =
+        if not !closed
+        then (
+          (match Unix.select [] [ server ] [] 0.0 with
+          | _, [], _ ->
+            if !writable
+            then (
+              writable := false;
+              blocked_since := Some (Unix.gettimeofday ()))
+          | _, _ :: _, _ -> writable := true);
+          Miou_unix.sleep 0.01;
+          watch ())
+      in
+      let sender = Miou.async send in
+      let deadline =
+        Miou.async (fun () ->
+          Miou_unix.sleep 8.0;
+          Alcotest.fail "still open after 8 s")
+      in
+      let outcome = Miou.await_first [ Miou.async watch; deadline ] in
+      Miou.cancel sender;
+      (match outcome with Ok () -> () | Error exn -> raise exn);
+      match !blocked_since with
+      | None -> Alcotest.fail "the server's writes never blocked"
+      | Some since ->
+        let blocked_for = Unix.gettimeofday () -. since in
+        if blocked_for > write_timeout +. 0.5
+        then
+          Alcotest.failf
+            "closed %.3f s after the server's writes blocked"
+            blocked_for));
   check_no_handler_error ()
 
 let test_keep_alive_hint () =

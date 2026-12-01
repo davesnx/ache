@@ -358,7 +358,7 @@ let with_server
       ?head_timeout
       ?body_timeout
       ?write_timeout
-      ?send_buffer
+      ?(wrap = Fun.id)
       f
   =
   server_errors := [];
@@ -378,15 +378,7 @@ let with_server
         ~request_handler
         ~error_handler
     in
-    with_listener
-      env
-      sw
-      (fun socket addr ->
-         Option.iter
-           (Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_SNDBUF)
-           send_buffer;
-         handler socket addr)
-      (f env));
+    with_listener env sw (wrap (fun socket addr -> handler socket addr)) (f env));
   Alcotest.(check int) "no file descriptor leaked" fds (open_fds ())
 
 let check_no_handler_error () =
@@ -1501,15 +1493,35 @@ let engine_handshake socket =
   in
   loop state
 
+let set_buffers ~send ~receive socket =
+  Eio.Net.setsockopt socket Eio.Net.Sockopt.TCP_NODELAY true;
+  Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_SNDBUF send;
+  Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_RCVBUF receive
+
 let test_key_update_answers_not_read () =
-  with_server ~write_timeout:0.3 ~send_buffer:4096 (fun env connect ->
+  let write_timeout = 0.3 in
+  let server = ref None in
+  let closed = ref false in
+  let wrap handler socket addr =
+    set_buffers ~send:32768 ~receive:(1 lsl 20) socket;
+    server := Eio_unix.Resource.fd_opt socket;
+    Fun.protect
+      ~finally:(fun () -> closed := true)
+      (fun () -> handler socket addr)
+  in
+  with_server ~write_timeout ~wrap (fun env connect ->
     Eio.Switch.run (fun sw ->
       let clock = Eio.Stdenv.clock env in
       let socket = connect sw in
-      Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_RCVBUF 4096;
+      set_buffers ~send:(1 lsl 20) ~receive:32768 socket;
       let state = ref (engine_handshake socket) in
+      let server =
+        match !server with
+        | Some fd -> fd
+        | None -> Alcotest.fail "the server socket has no file descriptor"
+      in
       let key_updates () =
-        let buffer = Buffer.create 65536 in
+        let buffer = Buffer.create 32768 in
         for _ = 1 to 1000 do
           match Tls.Engine.key_update ~request:true !state with
           | Ok (next, data) ->
@@ -1520,17 +1532,44 @@ let test_key_update_answers_not_read () =
         done;
         Buffer.contents buffer
       in
-      let start = Eio.Time.now clock in
       let rec send () =
         match Eio.Flow.copy_string (key_updates ()) socket with
-        | () -> send ()
-        | exception (End_of_file | Eio.Io _) -> ()
+        | () ->
+          Eio.Fiber.yield ();
+          send ()
+        | exception (End_of_file | Eio.Io _) -> Eio.Fiber.await_cancel ()
       in
-      (match Eio.Time.with_timeout clock 5.0 (fun () -> Ok (send ())) with
+      let writable = ref true in
+      let blocked_since = ref None in
+      let rec watch () =
+        if not !closed
+        then (
+          Eio_unix.Fd.use_exn "select" server (fun fd ->
+            match Unix.select [] [ fd ] [] 0.0 with
+            | _, [], _ ->
+              if !writable
+              then (
+                writable := false;
+                blocked_since := Some (Eio.Time.now clock))
+            | _, _ :: _, _ -> writable := true);
+          Eio.Time.sleep clock 0.01;
+          watch ())
+      in
+      (match
+         Eio.Time.with_timeout clock 8.0 (fun () ->
+           Ok (Eio.Fiber.first send watch))
+       with
       | Ok () -> ()
-      | Error `Timeout -> Alcotest.fail "still open after 5 s");
-      let elapsed = Eio.Time.now clock -. start in
-      if elapsed > 2.5 then Alcotest.failf "closed after %.3f s" elapsed));
+      | Error `Timeout -> Alcotest.fail "still open after 8 s");
+      match !blocked_since with
+      | None -> Alcotest.fail "the server's writes never blocked"
+      | Some since ->
+        let blocked_for = Eio.Time.now clock -. since in
+        if blocked_for > write_timeout +. 0.5
+        then
+          Alcotest.failf
+            "closed %.3f s after the server's writes blocked"
+            blocked_for));
   check_no_handler_error ()
 
 let records data =
