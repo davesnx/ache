@@ -1501,8 +1501,15 @@ let test_no_record_after_fatal_alert () =
         Option.get
           (Tls.Engine.send_application_data
              state
-             [ "GET /stream-forever HTTP/1.1\r\nhost: localhost\r\n\r\n" ])
+             [ "POST /big HTTP/1.1\r\n\
+                host: localhost\r\n\
+                content-length: 65536\r\n\
+                \r\n"
+             ; String.make 4096 'y'
+             ])
       in
+      (* The server reads a request body while it responds, but no request while
+         a response is in progress: the bad record must be in the body. *)
       Eio.Flow.copy_string request socket;
       Eio.Flow.copy_string
         ("\x17\x03\x03\x00\x20" ^ String.make 32 '\000')
