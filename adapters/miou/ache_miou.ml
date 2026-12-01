@@ -986,6 +986,12 @@ struct
       | `Abort ->
         Miou.cancel reading;
         Option.iter Miou.cancel !writing;
+        (* The flushes may call the application, which may wait: the connection
+           leaves the timers first, so that it neither leads them nor is elected
+           to. *)
+        leave ();
+        Option.iter Miou.cancel !ticker;
+        ticker := None;
         (* A write that was cancelled before it returned is lost: tell the core,
            so that the flushes that wait for it get [`Closed]. *)
         if !in_writev
@@ -1349,6 +1355,9 @@ struct
             ~interruptible:true
             ~timeout:{ IO_loop.timed = true; deadline; ended = ignore; expire }
             ~linger:(fun () -> true)
+            ~write_calls_back:(fun _ ->
+              reuse.upgraded
+              || Ache.Ache_private.Client_connection.write_calls_back connection)
             ~main
             ~stopped
             runtime

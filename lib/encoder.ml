@@ -343,6 +343,7 @@ let pending_bytes t =
 let has_pending_output t = pending_bytes t <> 0
 let has_pending_flushes t = not (Flushes.is_empty t.flushed)
 let yield t = t.yield <- true
+let unyield t = t.yield <- false
 
 let rec shift_buffers t written =
   match Buffers.dequeue_exn t.scheduled with

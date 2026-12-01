@@ -1357,6 +1357,12 @@ module Ache_private : sig
     val is_waiting : Client_connection.t -> bool
     (** [is_waiting t] is [true] when [t] is open and no request waits for a
         response. *)
+
+    val write_calls_back : Client_connection.t -> bool
+    (** [write_calls_back t] is [false] when the next
+        [Client_connection.next_write_operation] and the
+        [Client_connection.report_write_result] after it call no code of the
+        application: no flush callback or error handler. *)
   end
 
   module Parse : sig

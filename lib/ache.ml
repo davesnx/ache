@@ -55,6 +55,7 @@ module Ache_private = struct
 
   module Client_connection = struct
     let is_waiting = Client_connection.is_waiting
+    let write_calls_back = Client_connection.write_calls_back
   end
 
   module Parse = Parse
