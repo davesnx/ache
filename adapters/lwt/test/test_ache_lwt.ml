@@ -1719,10 +1719,12 @@ let hello_with_hint seconds =
      hello world"
     seconds
 
-(* Turns of the event loop for the server to take what the test sent, or the
-   time it set. A real sleep can end in the same turn as the read that the
-   server waits for, and Lwt's select engine runs the sleep first. *)
-let settle () = Lwt.pause () >>= Lwt.pause >>= Lwt.pause >>= Lwt.pause
+(* Real time for the bytes the test sent to reach the server, then turns of the
+   event loop for the server to take them, or the time it set. The sleep can end
+   in the same turn as the read that the server waits for, and Lwt's select
+   engine runs the sleep first. *)
+let settle () =
+  Lwt_unix.sleep 0.01 >>= Lwt.pause >>= Lwt.pause >>= Lwt.pause >>= Lwt.pause
 
 let readable socket =
   match Unix.select [ Lwt_unix.unix_file_descr socket ] [] [] 0. with
