@@ -17,6 +17,7 @@ Server.run stops and drains	lwt
 Server.run stops while clients connect	lwt
 Server.run with 2 domains serves, from both on Linux	eio,miou
 Server.run ~clock drives the timeouts	miou
+Server.run ~minor_heap_words sets it in each domain	eio,miou
 Server.run ~reuse_port:true: two runs serve one port	lwt
 Server.run: grace must be positive	lwt
 WebSocket cancelled receive	miou

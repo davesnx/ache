@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ache cost per request: miou</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>ache cost per request: miou</h1>
+      <nav id="nav"></nav>
+      <span class="note">Per request, counted by callgrind on GitHub runners. Updated <span id="updated"></span>. Click a commit or a point to open it.</span>
+    </header>
+    <main id="charts"></main>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+    <script src="data.js"></script>
+    <script>window.BENCH_ADAPTER = "miou";</script>
+    <script src="app.js"></script>
+  </body>
+</html>
