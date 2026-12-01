@@ -209,9 +209,12 @@ module Server_flow = struct
     ; mutable broken : bool
     }
 
-  let break t exn =
+  let mark_broken t =
     t.broken <- true;
-    Queue.clear t.records;
+    Queue.clear t.records
+
+  let break t exn =
+    mark_broken t;
     raise exn
 
   let write_records t data =
@@ -254,8 +257,7 @@ module Server_flow = struct
   let bounded t f =
     try t.bound f with
     | Eio.Time.Timeout ->
-      t.broken <- true;
-      Queue.clear t.records;
+      mark_broken t;
       Tls_session.set_tcp_eof t.session
 
   let feed t raw =
