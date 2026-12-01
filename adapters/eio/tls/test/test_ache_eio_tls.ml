@@ -83,6 +83,7 @@ let stream_closed : unit Eio.Promise.u option ref = ref None
 (* A chunked response of many small buffers, each its own iovec. *)
 let stream_piece = String.make 64 'x'
 let stream_pieces = 1024
+let big_chunks = 256
 
 let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
   let request = Request_descriptor.request reqd in
@@ -157,6 +158,31 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
           Option.iter (fun u -> Eio.Promise.resolve u ()) !stream_closed)
     in
     loop ()
+  | `POST, "/big" ->
+    let rec on_read _ ~off:_ ~len:_ =
+      Body.Reader.schedule_read body ~on_eof:ignore ~on_error:ignore ~on_read
+    in
+    Body.Reader.schedule_read body ~on_eof:ignore ~on_error:ignore ~on_read;
+    let response_body =
+      Request_descriptor.respond_with_streaming
+        reqd
+        (Response.create
+           ~headers:
+             (Headers.of_list
+                [ "content-length", string_of_int (big_chunks * 65536) ])
+           `OK)
+    in
+    let chunk = String.make 65536 'x' in
+    let rec loop n =
+      if n = 0
+      then Body.Writer.close response_body
+      else (
+        Body.Writer.write_string response_body chunk;
+        Body.Writer.flush response_body (function
+          | `Written -> loop (n - 1)
+          | `Closed -> ()))
+    in
+    loop big_chunks
   | `GET, "/raise" -> failwith "handler failed"
   | `GET, "/stream" ->
     Body.Reader.close body;
@@ -1396,6 +1422,138 @@ let test_write_timeout () =
   stream_closed := None;
   check_no_handler_error ()
 
+let test_key_update_during_response () =
+  with_server (fun env connect ->
+    Eio.Switch.run (fun sw ->
+      let raw = raw_client (connect sw) in
+      let chunk = String.make 65536 'y' in
+      let chunks = 64 in
+      Eio.Flow.copy_string
+        (Printf.sprintf
+           "POST /big HTTP/1.1\r\nhost: localhost\r\ncontent-length: %d\r\n\r\n"
+           (chunks * 65536))
+        raw.tls;
+      let size = big_chunks * 65536 in
+      let received = ref 0 in
+      Eio.Fiber.both
+        (fun () ->
+           for i = 1 to chunks do
+             if i = chunks / 2 then Tls_eio.key_update ~request:true raw.tls;
+             Eio.Flow.copy_string chunk raw.tls
+           done)
+        (fun () ->
+           Eio.Time.sleep (Eio.Stdenv.clock env) 0.3;
+           let reader = Eio.Buf_read.of_flow raw.tls ~max_size:65536 in
+           let rec head () = if Eio.Buf_read.line reader <> "" then head () in
+           head ();
+           while !received < size do
+             let part =
+               Eio.Buf_read.take (min 65536 (size - !received)) reader
+             in
+             if not (String.for_all (Char.equal 'x') part)
+             then Alcotest.fail "body";
+             received := !received + String.length part
+           done);
+      Alcotest.(check int) "body" size !received;
+      Eio.Flow.shutdown raw.tls `Send));
+  check_no_handler_error ()
+
+let engine_handshake socket =
+  let state, init =
+    Tls.Engine.client (Tls.Config.peer client_config localhost)
+  in
+  Eio.Flow.copy_string init socket;
+  let buf = Cstruct.create 65536 in
+  let rec loop state =
+    if not (Tls.Engine.handshake_in_progress state)
+    then state
+    else
+      let n = Eio.Flow.single_read socket buf in
+      match
+        Tls.Engine.handle_tls state (Cstruct.to_string buf ~off:0 ~len:n)
+      with
+      | Ok (state, _, `Response response, `Data _) ->
+        Option.iter (fun r -> Eio.Flow.copy_string r socket) response;
+        loop state
+      | Error (failure, _) ->
+        Alcotest.failf "handshake: %a" Tls.Engine.pp_failure failure
+  in
+  loop state
+
+let records data =
+  let rec split off acc =
+    if off + 5 > String.length data
+    then List.rev acc
+    else
+      let len = 5 + String.get_uint16_be data (off + 3) in
+      if off + len > String.length data
+      then List.rev acc
+      else split (off + len) (String.sub data off len :: acc)
+  in
+  split 0 []
+
+let test_no_record_after_fatal_alert () =
+  with_server (fun _env connect ->
+    Eio.Switch.run (fun sw ->
+      let socket = connect sw in
+      let state = engine_handshake socket in
+      let state, request =
+        Option.get
+          (Tls.Engine.send_application_data
+             state
+             [ "POST /big HTTP/1.1\r\n\
+                host: localhost\r\n\
+                content-length: 65536\r\n\
+                \r\n"
+             ; String.make 4096 'y'
+             ])
+      in
+      (* The server reads a request body while it responds, but no request while
+         a response is in progress: the bad record must be in the body, and sent
+         after the response starts. *)
+      Eio.Flow.copy_string request socket;
+      let rec has_data state = function
+        | [] -> false
+        | record :: rest ->
+          (match Tls.Engine.handle_tls state record with
+          | Ok (_, _, _, `Data (Some _)) -> true
+          | Ok (state, _, _, `Data None) -> has_data state rest
+          | Error (failure, _) ->
+            Alcotest.failf "response record: %a" Tls.Engine.pp_failure failure)
+      in
+      let buf = Cstruct.create 4096 in
+      let rec read_response_start prefix =
+        if has_data state (records prefix)
+        then prefix
+        else
+          let n = Eio.Flow.single_read socket buf in
+          read_response_start (prefix ^ Cstruct.to_string buf ~off:0 ~len:n)
+      in
+      let prefix = read_response_start "" in
+      Eio.Flow.copy_string
+        ("\x17\x03\x03\x00\x20" ^ String.make 32 '\000')
+        socket;
+      let received =
+        prefix
+        ^ Eio.Buf_read.parse_exn
+            Eio.Buf_read.take_all
+            ~max_size:max_int
+            (socket :> Eio.Flow.source_ty Eio.Resource.t)
+      in
+      let rec split state data = function
+        | [] -> Alcotest.fail "no fatal alert"
+        | record :: rest ->
+          (match Tls.Engine.handle_tls state record with
+          | Ok (state, _, _, `Data (Some _)) -> split state (data + 1) rest
+          | Ok (state, _, _, `Data None) -> split state data rest
+          | Error (`Alert _, _) -> data, List.length rest
+          | Error (failure, _) ->
+            Alcotest.failf "record: %a" Tls.Engine.pp_failure failure)
+      in
+      let before, after = split state 0 (records received) in
+      Alcotest.(check bool) "response records before the alert" true (before > 0);
+      Alcotest.(check int) "records after the alert" 0 after))
+
 let stray_outcome client =
   let result, resolve = Eio.Promise.create () in
   let finish r = ignore (Eio.Promise.try_resolve resolve r : bool) in
@@ -1615,6 +1773,14 @@ let () =
             "Client.shutdown with a read pending"
             `Quick
             test_client_shutdown_with_pending_read
+        ; Alcotest.test_case
+            "a key update while the response waits"
+            `Quick
+            test_key_update_during_response
+        ; Alcotest.test_case
+            "no record after a fatal alert"
+            `Quick
+            test_no_record_after_fatal_alert
         ] )
     ; ( "progress"
       , [ Alcotest.test_case
