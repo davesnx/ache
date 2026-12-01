@@ -1213,12 +1213,23 @@ module Server = struct
       | `Tcp (ip, port) -> `Tcp (ip, port)
       | `Unix _ -> assert false
     in
-    on_listen addr;
+    let listening = List.init (domains - 1) (fun _ -> Promise.create ())
+    and started, start = Promise.create () in
     Fiber.all
-      ((fun () -> serve ~sw socket)
-      :: List.init (domains - 1) (fun _ () ->
-        Eio.Domain_manager.run domain_mgr (fun () ->
-          Switch.run @@ fun sw -> serve ~sw (listen ~sw addr))))
+      ((fun () ->
+         List.iter (fun (p, _) -> Promise.await p) listening;
+         on_listen addr;
+         Promise.resolve start ();
+         serve ~sw socket)
+      :: List.map
+           (fun (_, resolver) () ->
+              Eio.Domain_manager.run domain_mgr (fun () ->
+                Switch.run @@ fun sw ->
+                let socket = listen ~sw addr in
+                Promise.resolve resolver ();
+                Promise.await started;
+                serve ~sw socket))
+           listening)
 end
 
 module Client = struct

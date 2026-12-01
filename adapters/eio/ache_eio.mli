@@ -202,8 +202,11 @@ module Server : sig
       no state of ache. The calling domain listens first; the other domains
       then listen on the port it got, so with port 0 every domain listens on
       the one port that the system picked. [on_listen] (by default [ignore])
-      is called once with that address, as soon as the first socket listens:
-      connections made from then on are accepted.
+      is called once with that address, after every domain has started and
+      listens and before any domain accepts: connections made from then on
+      are accepted once it returns. If a domain fails to start, [run] raises
+      without calling [on_listen]. If [on_listen] raises, no domain accepts
+      and [run] raises its exception.
 
       Each loop accepts connections with [Eio.Net.accept_fork] and [on_error],
       and serves them with the handler from {!create_connection_handler},

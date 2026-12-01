@@ -411,6 +411,21 @@ let report_write_result t result =
   | `Ok _ -> ()
   | `Closed -> Queue.iter Response_descriptor.flush_request_body t.request_queue
 
+(* A write step calls the application back when it answers a flush: of the
+   connection's writer, or of a request body whose bytes it has not taken yet
+   (taking them from a closed writer answers it). It also calls the error
+   handler of a request that it writes to a closed writer. *)
+let write_calls_back t =
+  Encoder.has_pending_flushes (Writer.encoder t.writer)
+  || (is_active t && Writer.is_closed t.writer)
+  || Queue.fold
+       (fun found respd ->
+          found
+          || Body.Writer.has_pending_flushes
+               respd.Response_descriptor.request_body)
+       false
+       t.request_queue
+
 let reuse_timeout t =
   if is_active t
   then None

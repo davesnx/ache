@@ -2631,6 +2631,128 @@ let test_body_timeout_while_handler_blocks () =
          if elapsed < 0.25 || elapsed > 1.5
          then Alcotest.failf "body timeout: %.3f s" elapsed)
 
+let socket_pair () =
+  let client, server = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  Miou_unix.of_file_descr client, Miou_unix.of_file_descr server
+
+(* A server connection on [socket] with a 0.3 s head timeout. *)
+let serve_beside ?stop ?grace ?(write_timeout = None) ~request_handler socket =
+  Miou.async (fun () ->
+    Fun.protect
+      ~finally:(fun () -> Miou_unix.close socket)
+      (fun () ->
+         Ache_miou.Server.create_connection_handler
+           ~date:false
+           ~idle_timeout:(Some 5.0)
+           ~head_timeout:(Some 0.3)
+           ~body_timeout:None
+           ~write_timeout
+           ~close_timeout:None
+           ?stop
+           ?grace
+           ~request_handler
+           ~error_handler
+           socket
+           (Unix.ADDR_UNIX "")))
+
+let connect_beside () =
+  let client, server = socket_pair () in
+  client, serve_beside ~request_handler server
+
+(* A client leads the domain's timers: a response with [Keep-Alive: timeout=60]
+   gives its reads a deadline. A flush callback of its next request body blocks;
+   a server connection of the domain still gets its head timeout on time. *)
+let test_client_flush_callback_blocks_leader () =
+  Miou_unix.run ~domains:0 (fun () ->
+    with_timeout 10.0 (fun () ->
+      application_blocked := false;
+      let socket, peer = socket_pair () in
+      let client = Ache_miou.Client.create_connection socket in
+      let respond =
+        Miou.async (fun () ->
+          let (_ : int) = Miou_unix.read peer (Bytes.create 4096) in
+          send
+            peer
+            "HTTP/1.1 200 OK\r\n\
+             keep-alive: timeout=60\r\n\
+             content-length: 0\r\n\
+             \r\n")
+      in
+      let (_ : Response.t * string) =
+        request
+          client
+          (Request.create
+             ~headers:(Headers.of_list [ "host", "localhost" ])
+             `GET
+             "/hint")
+      in
+      Miou.await_exn respond;
+      let body =
+        Ache_miou.Client.request
+          client
+          (Request.create
+             ~headers:
+               (Headers.of_list
+                  [ "host", "localhost"; "transfer-encoding", "chunked" ])
+             `POST
+             "/block")
+          ~error_handler:ignore
+          ~response_handler:(fun _ _ -> ())
+      in
+      Body.Writer.write_string body "first";
+      Body.Writer.flush body (fun _ ->
+        block ();
+        Body.Writer.close body);
+      Miou_unix.sleep 0.1;
+      Alcotest.(check bool) "the application blocks" true !application_blocked;
+      head_timeout_beside ~from:0. connect_beside;
+      Miou_unix.close peer;
+      Ache_miou.Client.shutdown client;
+      Miou_unix.close socket))
+
+(* [aborted] streams a response that its peer does not read, and its flush
+   callback blocks when the write is given up. [stop] and [grace] abort it while
+   its write waits and while it still has a deadline in the timers. The leader
+   of the timers then ends, which may elect [aborted]: a head timeout of another
+   connection still fires on time. *)
+let test_aborted_flush_callback_blocks () =
+  Miou_unix.run ~domains:0 (fun () ->
+    with_timeout 10.0 (fun () ->
+      application_blocked := false;
+      let leader_client, leader_server = socket_pair () in
+      let leader = serve_beside ~request_handler leader_server in
+      settle ();
+      let stop = Miou.Computation.create () in
+      let aborted_client, aborted_server = socket_pair () in
+      let aborted =
+        serve_beside
+          ~stop
+          ~grace:0.1
+          ~write_timeout:(Some 60.0)
+          ~request_handler:(fun _ reqd ->
+            let body =
+              Request_descriptor.respond_with_streaming
+                reqd
+                (Response.create `OK)
+            in
+            Body.Writer.write_string body (String.make 0x400000 'x');
+            Body.Writer.flush body (function
+              | `Closed -> block ()
+              | `Written -> ()))
+          aborted_server
+      in
+      send aborted_client "GET /big HTTP/1.1\r\nhost: localhost\r\n\r\n";
+      settle ();
+      ignore (Miou.Computation.try_return stop () : bool);
+      Miou_unix.sleep 0.3;
+      Alcotest.(check bool) "the application blocks" true !application_blocked;
+      Miou_unix.close leader_client;
+      let (_ : (unit, exn) result) = Miou.await leader in
+      head_timeout_beside ~from:0. connect_beside;
+      Miou_unix.close aborted_client;
+      let (_ : (unit, exn) result) = Miou.await aborted in
+      ()))
+
 let test_head_deadline () =
   let clock, advance = manual_clock () in
   with_server ~clock ~head_timeout:0.5 (fun addr ->
@@ -3011,27 +3133,38 @@ let test_timeout_check_timing () =
     Miou_unix.close socket)
 
 let test_pipelined_head_deadline () =
-  with_server ~head_timeout:0.5 (fun addr ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~head_timeout:0.5 (fun addr ->
     let socket = connect addr in
     send socket "GET /a HTTP/1.1\r\n";
-    Miou_unix.sleep 0.3;
-    let from = Unix.gettimeofday () in
+    settle ();
+    advance 0.375;
     send socket "host: x\r\n\r\nGET /b HTTP/1.1\r\n";
     let first = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n/a" in
     Alcotest.(check string)
       "first response"
       first
       (take socket (String.length first));
-    let output = read_all socket in
-    check_elapsed
-      "second head times out 0.5 s after its own first byte"
-      ~from
-      ~min:0.45
-      ~max:0.8;
+    settle ();
+    advance 0.125;
+    settle ();
+    Alcotest.(check bool)
+      "open at 0.5, the first head's deadline"
+      false
+      (readable socket);
+    advance 0.25;
+    settle ();
+    Alcotest.(check bool) "open at 0.75" false (readable socket);
+    advance 0.125;
+    settle ();
+    Alcotest.(check bool)
+      "answered at 0.875, 0.5 s after the second head's first byte"
+      true
+      (readable socket);
     Alcotest.(check string)
       "second response"
       "HTTP/1.1 408 Request Timeout"
-      (status_line output);
+      (status_line (read_all socket));
     Miou_unix.close socket;
     wait_connection_done ())
 
@@ -3476,6 +3609,122 @@ let test_server_run_accept_error () =
              (get fresh);
            Miou_unix.close fresh;
            Miou_unix.close first)))
+
+let domain_start_error_server_env = "ACHE_MIOU_TEST_DOMAIN_START_ERROR_SERVER"
+
+let domain_start_error_server () =
+  let rec fill_descriptors fds =
+    match Unix.openfile "/dev/null" [ O_RDONLY; O_CLOEXEC ] 0 with
+    | fd -> fill_descriptors (fd :: fds)
+    | exception Unix.Unix_error (EMFILE, _, _) -> fds
+  in
+  Miou_unix.run ~domains:1 (fun () ->
+    (match fill_descriptors [] with fd :: _ -> Unix.close fd | [] -> ());
+    match
+      Ache_miou.Server.run
+        ~domains:2
+        ~on_listen:(fun _ -> print_endline "on_listen")
+        ~on_error:raise
+        ~request_handler:(fun _ _ -> assert false)
+        ~error_handler:(fun _ ?request:_ _ _ -> assert false)
+        (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+    with
+    | () -> print_endline "returned"
+    | exception Unix.Unix_error (EMFILE, _, _) -> print_endline "raised EMFILE"
+    | exception exn -> Printf.printf "raised %s\n" (Printexc.to_string exn))
+
+let test_server_run_domain_start_error () =
+  let out_r, out_w = Unix.pipe ~cloexec:true () in
+  let child =
+    Unix.create_process_env
+      "/bin/sh"
+      [| "/bin/sh"; "-c"; "ulimit -n 64 && exec \"$0\""; Sys.executable_name |]
+      (Array.append
+         (Unix.environment ())
+         [| domain_start_error_server_env ^ "=1" |])
+      Unix.stdin
+      out_w
+      Unix.stderr
+  in
+  Unix.close out_w;
+  let output = Unix.in_channel_of_descr out_r in
+  let lines = In_channel.input_all output in
+  close_in output;
+  ignore (Unix.waitpid [] child : int * Unix.process_status);
+  Alcotest.(check string) "output" "raised EMFILE\n" lines
+
+let test_server_run_accepts_nothing_before_on_listen () =
+  let get =
+    "GET /hello HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+  in
+  Miou_unix.run ~domains:1 (fun () ->
+    with_timeout 10.0 (fun () ->
+      let clients = ref []
+      and answered_early = ref (-1) in
+      let listening = Miou.Computation.create ()
+      and stop = Miou.Computation.create () in
+      let on_listen = function
+        | Unix.ADDR_INET (_, port) ->
+          clients :=
+            List.init 20 (fun _ ->
+              let fd = Unix.socket ~cloexec:true PF_INET SOCK_STREAM 0 in
+              Unix.connect fd (ADDR_INET (Unix.inet_addr_loopback, port));
+              ignore (Unix.write_substring fd get 0 (String.length get) : int);
+              fd);
+          let answered, _, _ = Unix.select !clients [] [] 0.5 in
+          answered_early := List.length answered;
+          resolve listening ()
+        | ADDR_UNIX _ -> assert false
+      in
+      let server =
+        Miou.async (fun () ->
+          Ache_miou.Server.run
+            ~date:false
+            ~domains:2
+            ~stop
+            ~on_listen
+            ~on_error:raise
+            ~request_handler
+            ~error_handler
+            (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))
+      in
+      await listening;
+      Alcotest.(check int)
+        "responses before on_listen returned"
+        0
+        !answered_early;
+      List.iter
+        (fun fd ->
+           let socket = Miou_unix.of_file_descr fd in
+           Alcotest.(check string)
+             "response"
+             hello_response_close
+             (read_all socket);
+           Miou_unix.close socket)
+        !clients;
+      resolve stop ();
+      Miou.await_exn server))
+
+exception On_listen_failed
+
+let test_server_run_on_listen_raises domains () =
+  List.iter
+    (fun on_listen_exn ->
+       Miou_unix.run ~domains:1 (fun () ->
+         with_timeout 5.0 (fun () ->
+           match
+             Ache_miou.Server.run
+               ~date:false
+               ~domains
+               ~on_listen:(fun _ -> raise on_listen_exn)
+               ~on_error:raise
+               ~request_handler
+               ~error_handler
+               (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+           with
+           | () -> Alcotest.fail "run returned"
+           | exception exn when exn == on_listen_exn -> ())))
+    [ On_listen_failed; Miou.Cancelled ]
 
 exception Error_handler_failed
 
@@ -4265,6 +4514,11 @@ let () =
        accept_error_server ();
        exit 0)
     (Sys.getenv_opt accept_error_server_env);
+  Option.iter
+    (fun _ ->
+       domain_start_error_server ();
+       exit 0)
+    (Sys.getenv_opt domain_start_error_server_env);
   Alcotest.run
     "ache-miou loopback"
     [ ( "loopback"
@@ -4419,6 +4673,18 @@ let () =
         ; ( "Server.run keeps serving after EMFILE on accept"
           , `Quick
           , test_server_run_accept_error )
+        ; ( "Server.run raises before on_listen when a domain cannot start"
+          , `Quick
+          , test_server_run_domain_start_error )
+        ; ( "Server.run raises the exception of on_listen: 1 domain"
+          , `Quick
+          , test_server_run_on_listen_raises 1 )
+        ; ( "Server.run raises the exception of on_listen: 2 domains"
+          , `Quick
+          , test_server_run_on_listen_raises 2 )
+        ; ( "Server.run accepts nothing before on_listen returns"
+          , `Quick
+          , test_server_run_accepts_nothing_before_on_listen )
         ; ( "Server.run gives an error_handler exception to on_error"
           , `Quick
           , test_server_run_on_error )
@@ -4484,6 +4750,14 @@ let () =
         ; ( "a head timeout fires while the leader blocks in a pipelined handler"
           , `Quick
           , test_pipelined_handler_blocks_leader )
+        ; ( "a head timeout fires while a leading client blocks in a flush \
+             callback"
+          , `Quick
+          , test_client_flush_callback_blocks_leader )
+        ; ( "a head timeout fires while an aborted connection blocks in a \
+             flush callback"
+          , `Quick
+          , test_aborted_flush_callback_blocks )
         ; ( "a body timeout fires while the request's handler blocks"
           , `Quick
           , test_body_timeout_while_handler_blocks )
