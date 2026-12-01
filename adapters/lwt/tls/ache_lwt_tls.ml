@@ -13,7 +13,10 @@ type socket =
   ; mutable close_delimited : bool
   ; mutable broken : bool
   ; mutable answers : int
+  ; mutable written : int
+  ; mutable answering : unit Lwt.t
   ; mutable answer_timeout : Ache_lwt.Timeout.t option
+  ; mutable start_answer_timeout : unit -> unit
   }
 
 let create fd state =
@@ -24,7 +27,10 @@ let create fd state =
   ; close_delimited = false
   ; broken = false
   ; answers = 0
+  ; written = 0
+  ; answering = Lwt.return_unit
   ; answer_timeout = None
+  ; start_answer_timeout = ignore
   }
 
 let close_fd fd =
@@ -33,6 +39,16 @@ let close_fd fd =
   | _ ->
     (try Lwt_unix.shutdown fd SHUTDOWN_ALL with Unix.Unix_error _ -> ());
     Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return_unit)
+
+let progress t n =
+  match t.answer_timeout with
+  | Some timeout when t.answers > 0 && not t.broken ->
+    t.written <- t.written + n;
+    if t.written >= Ache.Ache_private.Server_timeouts.progress_bytes
+    then (
+      t.written <- 0;
+      Ache_lwt.Timeout.set timeout)
+  | Some _ | None -> ()
 
 (* Records go out in the order the engine made them: [send] takes the lock in
    the same step as the engine call that made [data]. *)
@@ -43,7 +59,9 @@ let send t data =
       then Lwt.return_unit
       else
         Lwt_unix.write_string t.fd data off (String.length data - off)
-        >>= fun n -> write (off + n)
+        >>= fun n ->
+        progress t n;
+        write (off + n)
     in
     if t.broken then Lwt.fail End_of_file else write 0)
 
@@ -58,31 +76,40 @@ let break t =
 let answer t data =
   if t.broken
   then Lwt.return_unit
-  else (
-    (match t.answer_timeout with
-    | Some timeout when t.answers = 0 -> Ache_lwt.Timeout.set timeout
-    | Some _ | None -> ());
-    t.answers <- t.answers + 1;
-    Lwt.finalize
-      (fun () -> send t data)
-      (fun () ->
-         t.answers <- t.answers - 1;
-         Option.iter
-           (fun timeout ->
-              if t.answers = 0
-              then Ache_lwt.Timeout.stop timeout
-              else Ache_lwt.Timeout.set timeout)
-           t.answer_timeout;
-         Lwt.return_unit))
+  else
+    let sent = send t data in
+    match Lwt.state sent with
+    | Lwt.Return () | Lwt.Fail _ -> sent
+    | Lwt.Sleep ->
+      if Option.is_none t.answer_timeout then t.start_answer_timeout ();
+      (match t.answer_timeout with
+      | Some timeout when t.answers = 0 ->
+        t.written <- 0;
+        Ache_lwt.Timeout.set timeout
+      | Some _ | None -> ());
+      t.answers <- t.answers + 1;
+      Lwt.finalize
+        (fun () -> sent)
+        (fun () ->
+           t.answers <- t.answers - 1;
+           if t.answers = 0
+           then Option.iter Ache_lwt.Timeout.stop t.answer_timeout;
+           Lwt.return_unit)
 
+(* The reader waits for [answering] before it reads more, so that answers cannot
+   pile up behind a client that does not read them. *)
 let send_ignoring_errors t data =
-  Lwt.async (fun () ->
-    Lwt.catch (fun () -> answer t data) (fun _ -> Lwt.return_unit))
+  let sent = answer t data in
+  if Lwt.is_sleeping sent
+  then t.answering <- Lwt.catch (fun () -> sent) (fun _ -> Lwt.return_unit)
 
 let bound_answers ?clock t seconds =
-  let timeout = Ache_lwt.Timeout.create ?clock seconds in
-  t.answer_timeout <- Some timeout;
-  Lwt.async (fun () -> Ache_lwt.Timeout.expired timeout >|= fun () -> break t)
+  t.start_answer_timeout <-
+    (fun () ->
+      let timeout = Ache_lwt.Timeout.create ?clock seconds in
+      t.answer_timeout <- Some timeout;
+      Lwt.async (fun () ->
+        Ache_lwt.Timeout.expired timeout >|= fun () -> break t))
 
 let feed t raw =
   match Tls_session.feed t.session raw with
@@ -95,6 +122,7 @@ let feed t raw =
       | failure -> Tls_lwt.Tls_failure failure)
 
 let pull t =
+  t.answering >>= fun () ->
   Lwt.catch
     (fun () -> Lwt_unix.read t.fd t.input 0 (Bytes.length t.input))
     (function
@@ -154,7 +182,7 @@ let input_waiting t =
   let fd = Lwt_unix.unix_file_descr t.fd in
   let buf = Bytes.create 0x4000 in
   let rec poll () =
-    if not (waiting ())
+    if not (waiting () || Lwt.is_sleeping t.answering)
     then
       match Unix.read fd buf 0 (Bytes.length buf) with
       | 0 -> Tls_session.set_tcp_eof t.session
@@ -242,6 +270,7 @@ module Io = struct
       && (not (Lwt_mutex.is_locked t.writing))
       && Lwt_unix.state t.fd = Lwt_unix.Opened
     in
+    t.broken <- true;
     (match Tls_session.close_notify t.session with
     | Some data when writable ->
       (try

@@ -113,7 +113,13 @@ module Server : sig
       The handshake must be complete within the smaller of [idle_timeout]
       and [head_timeout] (30 s with the defaults); when both are [None], it
       has no time limit. [write_timeout] applies to the TLS records: a peer
-      that stops reading is closed after it, without [close_notify].
+      that stops reading is closed after it, without [close_notify]. It
+      applies also to the records that are not response bytes: the answers
+      to the client's key updates, alerts and [close_notify]. While such a
+      record waits to be written, the connection reads nothing more from
+      the client. This limit does not restart on progress, as it does for
+      responses: these records must be written in full within
+      [write_timeout].
 
       When the handshake fails or takes too long,
       [on_handshake_error addr exn] is called and the handler returns. A

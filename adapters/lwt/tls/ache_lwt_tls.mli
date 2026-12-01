@@ -112,7 +112,12 @@ module Server : sig
       TLS handshake on the accepted file descriptor and then serves HTTP/1.1 as
       {!Ache_lwt.Server.create_connection_handler} does, with the same
       [clock], timeouts and defaults, [date], [stop] and [grace]. The write
-      timeout applies to TLS records. A handshake in progress when [stop]
+      timeout applies to TLS records, and also to the records that are not
+      response bytes: the answers to the client's key updates, alerts and
+      [close_notify]. While such a record waits to be written, the
+      connection reads nothing more from the client, and a clock runs; it
+      restarts after each 2048 bytes written, and the connection closes when
+      it reaches [write_timeout]. A handshake in progress when [stop]
       resolves is closed, as an idle connection. The handshake must be
       complete within the smaller of [idle_timeout] and [head_timeout] (30 s
       by default), on [clock]; when both are [None], it has no time limit.

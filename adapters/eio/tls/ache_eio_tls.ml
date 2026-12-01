@@ -199,7 +199,7 @@ end
 module Server_flow = struct
   type t =
     { tcp : flow
-    ; bound : (unit -> unit) -> unit
+    ; mutable bound : (unit -> unit) -> unit
     ; session : Tls_session.t
     ; input : Cstruct.t
     ; output : Cstruct.t
@@ -291,7 +291,7 @@ module Server_flow = struct
   let handshake ~bound tcp config =
     let t =
       { tcp
-      ; bound
+      ; bound = (fun f -> f ())
       ; session = Tls_session.create (Tls.Engine.server config)
       ; input = Cstruct.create buffer_size
       ; output = Cstruct.create buffer_size
@@ -305,6 +305,7 @@ module Server_flow = struct
       if Tls_session.ended t.session then raise End_of_file;
       pull t
     done;
+    t.bound <- bound;
     t
 
   let read_methods = []

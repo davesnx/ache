@@ -49,13 +49,29 @@ let send t data =
 
 let send_ignoring_errors t data = try send t data with Unix.Unix_error _ -> ()
 
-let send_bounded t data =
+let bounded t data =
   match t.bound (fun () -> send_ignoring_errors t data) with
   | () -> ()
   | exception Write_timeout ->
     t.close_notify_sent <- true;
     Queue.clear t.output;
     t.tcp_eof <- true
+
+(* [fd] is non-blocking, as the [single_write] of close_notify in [Io.shutdown]
+   already needs. *)
+let send_bounded t data =
+  if t.writing || not (Queue.is_empty t.output)
+  then bounded t data
+  else
+    let len = String.length data in
+    match
+      Unix.single_write_substring (Miou_unix.to_file_descr t.fd) data 0 len
+    with
+    | n when n = len -> ()
+    | n -> bounded t (String.sub data n (len - n))
+    | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _) ->
+      bounded t data
+    | exception Unix.Unix_error _ -> ()
 
 let feed t raw =
   match Tls.Engine.handle_tls t.state raw with
