@@ -15,6 +15,7 @@ Server.run stops accepting, drains, and returns	miou
 Server.run stops and drains	lwt
 Server.run stops while clients connect	lwt
 Server.run with 2 domains serves, from both on Linux	eio,miou
+Server.run ~minor_heap_words sets it in each domain	eio,miou
 Server.run ~tcp_nodelay:true	eio,miou
 Server.run: TCP_NODELAY off by default	eio,miou
 Server.run: grace must be positive	lwt

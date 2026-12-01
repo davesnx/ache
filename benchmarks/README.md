@@ -273,7 +273,11 @@ SERVER_CPU=386 WRK_CPUS=404,407 \
   (checked with 3.24 locally; the CI runner has 3.22).
 - `.github/workflows/bench-history.yml` runs it on every push to `main` and
   appends the results to the `gh-pages` branch, under `bench/`. The charts
-  are at <https://davesnx.github.io/ache/bench/>, one per case and metric.
+  are at <https://davesnx.github.io/ache/bench/>: one per case and metric
+  with a line for each adapter, and `eio.html`, `miou.html` and `lwt.html`
+  with one adapter each. A commit under the x axis, or a point, opens the
+  commit. The pages are `vs/pages/`; the workflow copies them to
+  `gh-pages` after each publish.
   Pull requests show the table in the job summary and publish nothing.
   GitHub Pages deploys from the `gh-pages` branch.
 - Older commits: a manual run of the workflow on `main` with `commits`
