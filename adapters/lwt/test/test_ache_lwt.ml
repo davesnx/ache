@@ -1751,8 +1751,10 @@ let manual_clock () =
   in
   { Ache_lwt.Clock.now = (fun () -> !now); sleep }, advance
 
-(* Real time for the server to take what the test sent, or the time it set. *)
-let settle () = Lwt_unix.sleep 0.01
+(* Turns of the event loop for the server to take what the test sent, or the
+   time it set. A real sleep can end in the same turn as the read that the
+   server waits for, and Lwt's select engine runs the sleep first. *)
+let settle () = Lwt.pause () >>= Lwt.pause >>= Lwt.pause >>= Lwt.pause
 
 let readable socket =
   match Unix.select [ Lwt_unix.unix_file_descr socket ] [] [] 0. with
@@ -1866,20 +1868,20 @@ let test_late_error_response () =
 
 let test_head_deadline () =
   let clock, advance = manual_clock () in
-  with_server ~clock ~head_timeout:0.5 (fun connect ->
+  with_server ~clock ~head_timeout:60. (fun connect ->
     connect () >>= fun socket ->
     write_all socket "GET /hello HTTP/1.1\r\n" >>= fun () ->
     settle () >>= fun () ->
-    advance 0.25;
+    advance 30.;
     write_all socket "a: b\r\n" >>= fun () ->
     settle () >>= fun () ->
-    advance 0.125;
+    advance 15.;
     settle () >>= fun () ->
-    Alcotest.(check bool) "open at 0.375" false (readable socket);
-    advance 0.125;
+    Alcotest.(check bool) "open at 45" false (readable socket);
+    advance 15.;
     read_all socket >>= fun output ->
     Alcotest.(check string)
-      "answered at 0.5, the head timeout after the first bytes"
+      "answered at 60, the head timeout after the first bytes"
       "HTTP/1.1 408 Request Timeout"
       (status_line output);
     Lwt_unix.close socket)
