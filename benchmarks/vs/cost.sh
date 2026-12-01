@@ -63,10 +63,15 @@
 #               snapshots. user_instr is then the instructions of the
 #               program as callgrind counts them, and kernel_instr is 0.
 #               The server runs about 50 times slower.
+#   CALLGRIND_OUT  directory: with COUNTER=callgrind, copy the callgrind
+#               dumps there (callgrind.out.N)
 #   PERF_RECORD file: also record the window into this perf.data, with call
 #               branch stacks (perf record -e instructions:u -c 20000
 #               -j any_call,u); read it with
 #               perf script -F ip,sym,brstacksym -i file
+#   PERF_PERIOD instructions between two PERF_RECORD samples (20000); keep
+#               the sample rate under kernel.perf_event_max_sample_rate, or
+#               throttling places the samples after kernel entries
 #
 # Needs wrk, perf (perf_event_paranoid <= 1 for instructions:k) or valgrind,
 # taskset and curl.
@@ -391,7 +396,8 @@ sleep 1
 kill -USR1 "$server_pid"
 record_pid=
 if [ -n "${PERF_RECORD:-}" ]; then
-  perf record -q -o "$PERF_RECORD" -e instructions:u -c 20000 -j any_call,u \
+  perf record -q -o "$PERF_RECORD" -e instructions:u -c "${PERF_PERIOD:-20000}" \
+    -j any_call,u \
     -p "$server_pid" -- sleep "$window" 2>"$tmp/record.err" &
   record_pid=$!
 fi
@@ -418,6 +424,7 @@ if [ "$counter" = callgrind ]; then
     echo "cost.sh: no callgrind dump of the window" >&2
     exit 1
   }
+  [ -n "${CALLGRIND_OUT:-}" ] && cp "$tmp"/callgrind.out.* "$CALLGRIND_OUT"/
   kernel=0
 else
   user=$(awk -F, '$3 ~ /^instructions:u/ { print $1 }' "$tmp/perf.out")
