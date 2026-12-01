@@ -178,6 +178,10 @@ val is_closed : t -> bool
 (** [is_closed t] is [true] if [close] has been called on [t] and [false]
     otherwise. A closed [t] may still have pending output. *)
 
+val buffer : t -> bigstring
+(** [buffer t] is [t]'s internal buffer: the one given to {!of_bigstring}, or
+    the larger one that replaced it. *)
+
 val shift : t -> int -> unit
 (** [shift t n] removes the first [n] bytes in [t]'s write queue. Any flush
     callbacks registered with [t] within this span of the write queue will be

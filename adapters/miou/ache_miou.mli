@@ -41,8 +41,8 @@ module Clock : sig
 
   val monotonic : t
   (** [CLOCK_MONOTONIC] and [Miou_unix.sleep]: it does not step when the
-      wall clock is set. It is the default of [create_connection_handler],
-      and the clock of [Server.run] and of the clients. *)
+      wall clock is set. It is the default of [create_connection_handler]
+      and of [Server.run], and the clock of the clients. *)
 end
 
 module type Server = Ache_miou_intf.Server
@@ -76,6 +76,7 @@ module Server : sig
 
   val run :
      ?config:Ache.Config.t
+    -> ?clock:Clock.t
     -> ?idle_timeout:float option
     -> ?head_timeout:float option
     -> ?body_timeout:float option
@@ -110,9 +111,9 @@ module Server : sig
 
       Call it inside [Miou_unix.run]. Each accepted socket is served in its
       own task, in the domain that accepted it, by the handler from
-      {!create_connection_handler}, which takes [config], the five timeouts
-      (on by default), [date], [stop], [grace], [request_handler] and
-      [error_handler].
+      {!create_connection_handler}, which takes [config], [clock], the five
+      timeouts (on by default), [date], [stop], [grace], [request_handler]
+      and [error_handler].
       [request_handler] and [error_handler] run in several domains at the
       same time. When the handler of a connection raises (see
       {!create_connection_handler}), [on_error] is called with the exception
@@ -127,6 +128,11 @@ module Server : sig
       returns. Without it, [run] does not change the GC settings. With
       several domains, 4M words is a good value: it takes 32 MiB per domain
       on 64-bit (256 MiB at 8 domains), against 2 MiB with the default.
+      [minor_heap_words] is at most [2^28] (268435456) words, OCaml 4.14's
+      [Minor_heap_max]. A size within that bound can still fail: the
+      runtime reserves [minor_heap_words * 8] bytes of address space for
+      each of its max domains (128 by default) and aborts the process if it
+      cannot.
       [Gc.set] and [OCAMLRUNPARAM=s=4M] are not the same: [Gc.set] changes
       the minor heap of the calling domain only, and [OCAMLRUNPARAM] sets it
       in every domain of the process.
@@ -169,8 +175,8 @@ module Server : sig
 
       @raise Invalid_argument
         if [domains] is less than 1 or more than the domains available, if
-        [minor_heap_words] is not positive, if
-        [addr] is a Unix domain socket address, or for the reasons that
+        [minor_heap_words] is less than 1 or more than [2^28], if [addr] is
+        a Unix domain socket address, or for the reasons that
         {!create_connection_handler} gives. *)
 end
 

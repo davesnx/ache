@@ -22,9 +22,10 @@
 # with the others and exits with 1.
 #
 # Environment: SERVER_CPU and WRK_CPUS (required), PORT, NO_BUILD and DUNE,
-# as for cost.sh. DURATION is 20 here: with a window of 18 s, three runs of a
-# case agree within 1% on instructions and minor words, and within a few
-# percent on promoted words (up to 14% with 8 s). A run takes about 7 min.
+# as for cost.sh. EIO_BACKEND is linux (io_uring) here. DURATION is 20 here:
+# with a window of 18 s, three runs of a case agree within 1% on instructions
+# and minor words, and within a few percent on promoted words (up to 14% with
+# 8 s). A run takes about 7 min.
 # Needs valgrind, wrk, taskset and curl.
 
 set -u
@@ -56,6 +57,10 @@ done
 : "${WRK_CPUS:?WRK_CPUS is required (a CPU list)}"
 
 export DURATION=${DURATION:-20}
+# Without EIO_BACKEND, Eio falls back to its posix backend when io_uring does
+# not start, without an error, and the eio numbers would jump (about +35%
+# instructions on /fixed/5). linux makes the eio cases fail instead.
+export EIO_BACKEND=${EIO_BACKEND:-linux}
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)

@@ -2987,6 +2987,142 @@ let test_server_run_timeout_must_be_positive () =
   | (_ : unit Lwt.t) -> Alcotest.fail "expected Invalid_argument"
   | exception Invalid_argument _ -> ()
 
+let inet_port = function
+  | Unix.ADDR_INET (_, port) -> port
+  | ADDR_UNIX _ -> Alcotest.fail "not an Internet address"
+
+let test_server_run_on_listen () =
+  let stop, stop_now = Lwt.wait () in
+  let listening, listen = Lwt.wait () in
+  run (fun () ->
+    let server =
+      Ache_lwt.Server.run
+        ~date:false
+        ~idle_timeout:None
+        ~stop
+        ~on_listen:(Lwt.wakeup listen)
+        ~on_error:raise
+        ~request_handler
+        ~error_handler
+        (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+    in
+    listening >>= fun addr ->
+    Alcotest.(check bool) "port picked" true (inet_port addr <> 0);
+    connect_to addr >>= fun socket ->
+    write_all socket get_hello >>= fun () ->
+    read_exactly socket (String.length hello_response) >>= fun response ->
+    Alcotest.(check string) "response" hello_response response;
+    Lwt_unix.close socket >>= fun () ->
+    Lwt.wakeup stop_now ();
+    server)
+
+let test_server_run_reuse_port () =
+  let stop, stop_now = Lwt.wait () in
+  let first, listen_first = Lwt.wait () in
+  let second, listen_second = Lwt.wait () in
+  let start on_listen addr =
+    Ache_lwt.Server.run
+      ~date:false
+      ~idle_timeout:None
+      ~reuse_port:true
+      ~stop
+      ~on_listen
+      ~on_error:raise
+      ~request_handler
+      ~error_handler
+      addr
+  in
+  run (fun () ->
+    let server_a =
+      start
+        (Lwt.wakeup listen_first)
+        (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+    in
+    first >>= fun addr ->
+    let server_b = start (Lwt.wakeup listen_second) addr in
+    Lwt.choose
+      [ second; (server_b >>= fun () -> Alcotest.fail "the second run ended") ]
+    >>= fun addr_b ->
+    Alcotest.(check int) "same port" (inet_port addr) (inet_port addr_b);
+    connect_to addr >>= fun socket ->
+    write_all socket get_hello >>= fun () ->
+    read_exactly socket (String.length hello_response) >>= fun response ->
+    Alcotest.(check string) "response" hello_response response;
+    Lwt_unix.close socket >>= fun () ->
+    Lwt.wakeup stop_now ();
+    server_a >>= fun () -> server_b)
+
+let accepted_socket_nodelay ~server_port ~client_port =
+  (* Unix.file_descr is int on Unix: otherlibs/unix/unix.ml. *)
+  let fd_of_int : int -> Unix.file_descr = Obj.magic in
+  let port = function
+    | Unix.ADDR_INET (_, port) -> Some port
+    | ADDR_UNIX _ -> None
+  in
+  let rec find n =
+    if n = 1024
+    then Alcotest.fail "no accepted socket"
+    else
+      let fd = fd_of_int n in
+      match port (Unix.getsockname fd), port (Unix.getpeername fd) with
+      | Some local, Some peer when local = server_port && peer = client_port ->
+        Unix.getsockopt fd TCP_NODELAY
+      | _ | (exception Unix.Unix_error _) -> find (n + 1)
+  in
+  find 0
+
+let test_server_run_tcp_nodelay ?tcp_nodelay expected () =
+  let stop, stop_now = Lwt.wait () in
+  let listening, listen = Lwt.wait () in
+  let server_port = ref 0 in
+  let request_handler client reqd =
+    let body =
+      string_of_bool
+        (accepted_socket_nodelay
+           ~server_port:!server_port
+           ~client_port:(inet_port client))
+    in
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create
+         ~headers:
+           (Headers.of_list
+              [ "content-length", string_of_int (String.length body) ])
+         `OK)
+      body
+  in
+  let expected =
+    let body = string_of_bool expected in
+    Printf.sprintf
+      "HTTP/1.1 200 OK\r\ncontent-length: %d\r\nconnection: close\r\n\r\n%s"
+      (String.length body)
+      body
+  in
+  run (fun () ->
+    let server =
+      Ache_lwt.Server.run
+        ~date:false
+        ?tcp_nodelay
+        ~stop
+        ~on_listen:(Lwt.wakeup listen)
+        ~on_error:raise
+        ~request_handler
+        ~error_handler
+        (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+    in
+    listening >>= fun addr ->
+    server_port := inet_port addr;
+    connect_to addr >>= fun socket ->
+    write_all
+      socket
+      "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+    >>= fun () ->
+    read_all socket >>= fun response ->
+    Alcotest.(check string) "response" expected response;
+    Lwt_unix.close socket >>= fun () ->
+    Lwt.wakeup stop_now ();
+    server)
+
 let test_grace_must_be_positive () =
   let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
   (match
@@ -3050,6 +3186,26 @@ let test_body_trickle_times_out () =
     [ "/count", "HTTP/1.1 408 Request Timeout\r\n"
     ; "/count-started", "HTTP/1.1 200 OK\r\n"
     ]
+
+(* Each tick of the body clock wakes up half a tick late: the 1.25 s
+   [body_timeout] still runs out by 1.375 s, a tenth late. *)
+let test_body_timeout_late_ticks () =
+  let clock, advance = manual_clock () in
+  with_server ~clock ~body_timeout:1.25 (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket (count_request 100) >>= fun () ->
+    settle () >>= fun () ->
+    advance_ticks advance ~ticks:6 ~tick:0.1875 >>= fun () ->
+    Alcotest.(check bool) "open at 1.125 s" false (readable socket);
+    advance 0.1875;
+    settle () >>= fun () ->
+    Alcotest.(check bool) "answered at 1.3125 s" true (readable socket);
+    read_all socket >>= fun output ->
+    Alcotest.(check bool)
+      "408 at 1.3125 s"
+      true
+      (String.starts_with ~prefix:"HTTP/1.1 408 Request Timeout\r\n" output);
+    Lwt_unix.close socket)
 
 let response_408 = "HTTP/1.1 408 Request Timeout\r\nconnection: close\r\n\r\n"
 
@@ -3746,6 +3902,9 @@ let () =
         ; ( "a streamed response while a body read waits: body_timeout"
           , `Quick
           , test_body_timeout_after_streamed_response )
+        ; ( "body_timeout with late ticks: a tenth late at most"
+          , `Quick
+          , test_body_timeout_late_ticks )
         ; "a timeout must be positive", `Quick, test_timeout_must_be_positive
         ; ( "when the timeout arguments are checked"
           , `Quick
@@ -3792,6 +3951,18 @@ let () =
         ; ( "Server.run: grace must be positive"
           , `Quick
           , test_server_run_timeout_must_be_positive )
+        ; ( "Server.run on_listen gives the port that port 0 got"
+          , `Quick
+          , test_server_run_on_listen )
+        ; ( "Server.run ~reuse_port:true: two runs serve one port"
+          , `Quick
+          , test_server_run_reuse_port )
+        ; ( "Server.run: TCP_NODELAY off by default"
+          , `Quick
+          , test_server_run_tcp_nodelay false )
+        ; ( "Server.run ~tcp_nodelay:true"
+          , `Quick
+          , test_server_run_tcp_nodelay ~tcp_nodelay:true true )
         ; ( "a pending stop does not grow with connections or requests"
           , `Quick
           , test_pending_stop_bounded )

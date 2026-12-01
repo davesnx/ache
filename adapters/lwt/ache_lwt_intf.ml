@@ -65,6 +65,10 @@ module type Server = sig
     -> socket
     -> addr
     -> unit Lwt.t
+
+  val linger_without_idle_timeout : float
+  (** Seconds a connection without [idle_timeout] waits for the peer to
+      close after its last write: 2.0. *)
 end
 
 module type Client = sig

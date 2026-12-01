@@ -92,3 +92,9 @@
  (modules server_ache_miou_tls)
  (optional)
  (libraries ache-miou-tls ache_test_certs miou miou.unix unix vs vs_ache))
+
+(executable
+ (name server_ache_lwt_tls)
+ (modules server_ache_lwt_tls)
+ (optional)
+ (libraries ache-lwt-tls ache_test_certs vs vs_ache vs_lwt))
