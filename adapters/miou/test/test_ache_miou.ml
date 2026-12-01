@@ -2838,7 +2838,6 @@ let test_unread_body_closing_response () =
     Miou_unix.close socket;
     wait_connection_done ())
 
-(* Decision 0010: the server drains at most 256 KiB of an unread body. *)
 let large_413_head =
   "POST /early-413 HTTP/1.1\r\n\
    host: localhost\r\n\
@@ -2852,7 +2851,7 @@ let large_413_response =
    \r\n\
    no"
 
-let test_unread_body_drain_limit () =
+let test_unread_body_large_413 () =
   with_server ~idle_timeout:5.0 (fun addr ->
     let socket = connect addr in
     send socket large_413_head;
@@ -2863,9 +2862,62 @@ let test_unread_body_drain_limit () =
     let from = Unix.gettimeofday () in
     (try send socket (String.make 0x50000 'x') with Unix.Unix_error _ -> ());
     Alcotest.(check string) "then closed" "" (read_all socket);
-    check_elapsed "closed after 256 KiB" ~from ~min:0. ~max:2.0;
+    check_elapsed "closed before the idle timeout" ~from ~min:0. ~max:2.0;
     wait_connection_done ();
     Miou_unix.close socket)
+
+(* Decision 0010: after a response that keeps the connection, the server drains
+   at most 256 KiB of an unread body. No timeout is set, so only that limit can
+   close the connection. 63 chunks of 4 KiB end within it, 64 pass it. *)
+let chunked_413_head =
+  "POST /early-413 HTTP/1.1\r\n\
+   host: localhost\r\n\
+   transfer-encoding: chunked\r\n\
+   \r\n"
+
+let chunks n =
+  String.concat
+    ""
+    (List.init n (fun _ -> "1000\r\n" ^ String.make 0x1000 'x' ^ "\r\n"))
+  ^ "0\r\n\r\n"
+
+let drain_limit_cases =
+  [ ( "content-length 100 KiB"
+    , "POST /early-413 HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 102400\r\n\
+       \r\n"
+    , String.make 102400 'x'
+    , true )
+  ; "63 chunks", chunked_413_head, chunks 63, true
+  ; "64 chunks", chunked_413_head, chunks 64, false
+  ]
+
+let test_unread_body_drain_limit () =
+  List.iter
+    (fun (label, head, body, served) ->
+       with_server (fun addr ->
+         let socket = connect addr in
+         send socket head;
+         Alcotest.(check string)
+           (label ^ ": response keeps the connection")
+           early_413_response
+           (take socket (String.length early_413_response));
+         (try send socket (body ^ get_hello) with Unix.Unix_error _ -> ());
+         if served
+         then
+           Alcotest.(check string)
+             (label ^ ": body drained, next request served")
+             hello_response
+             (take socket (String.length hello_response))
+         else
+           Alcotest.(check bool)
+             (label ^ ": closed, next request not read")
+             true
+             (at_end_of_input socket);
+         Miou_unix.close socket;
+         wait_connection_done ()))
+    drain_limit_cases
 
 let test_unread_body_body_timeout () =
   with_server ~body_timeout:0.3 (fun addr ->
@@ -4822,7 +4874,10 @@ let () =
         ; ( "unread body after the response: body_timeout"
           , `Quick
           , test_unread_body_body_timeout )
-        ; ( "unread body past 256 KiB closes the connection"
+        ; ( "413 to a 10 MB body: connection: close, then closed"
+          , `Quick
+          , test_unread_body_large_413 )
+        ; ( "unread body: drained up to 256 KiB, closed past it"
           , `Quick
           , test_unread_body_drain_limit )
         ; ( "response while a body read waits: body_timeout"
