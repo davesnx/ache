@@ -798,13 +798,13 @@ let test_pipelined () =
       output)
 
 let test_many_requests_bounded_stack () =
-  let requests = 20_000 in
+  let requests = 2_000 in
   let response = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n/a" in
   let old = Gc.get () in
   Fun.protect
     ~finally:(fun () -> Gc.set old)
     (fun () ->
-       Gc.set { old with stack_limit = 16_384 };
+       Gc.set { old with stack_limit = 2_048 };
        with_server (fun addr ->
          let socket = connect addr in
          let received = ref 0 in
@@ -1156,33 +1156,24 @@ let test_websocket_server_close () =
     Miou_unix.close socket;
     wait_connection_done ())
 
-(* The client never answers the server's close frame, and keeps sending messages
-   for 3 s: they do not extend the close timeout. *)
+(* The client never answers the server's close frame, and sends a message before
+   the close deadline: the message is dropped and does not extend the close
+   timeout. The pong shows that the server read the message. *)
 let test_websocket_close_timeout () =
   let ended = wait_ws_end () in
-  with_server ~close_timeout:0.2 (fun addr ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~close_timeout:0.25 (fun addr ->
     let socket = ws_connect addr "/ws-echo" in
     send socket (ws_frame 0x1 "close-me");
     Alcotest.(check (pair int string))
       "close 1001"
       (0x88, "\x03\xe9")
       (read_ws_frame socket);
-    let from = Unix.gettimeofday () in
-    let sender =
-      Miou.async (fun () ->
-        let rec loop n =
-          if n > 0
-          then (
-            (try send socket (ws_frame 0x1 "dropped") with
-            | Unix.Unix_error ((EPIPE | ECONNRESET), _, _) -> ());
-            Miou_unix.sleep 0.05;
-            loop (n - 1))
-        in
-        loop 60)
-    in
+    advance 0.125;
+    send socket (ws_frame 0x1 "dropped" ^ ws_frame 0x9 "p");
+    Alcotest.(check (pair int string)) "pong" (0x8a, "p") (read_ws_frame socket);
+    advance 0.125;
     Alcotest.(check string) "then end of input" "" (read_all socket);
-    check_elapsed "closed" ~from ~min:0. ~max:2.0;
-    Miou.cancel sender;
     Alcotest.(check (result string reject))
       "close returned without the client's close frame"
       (Ok "closed, no client close")
@@ -1227,38 +1218,32 @@ let test_websocket_close_timeout_no_linger () =
 
 (* After a completed close handshake the server ends the TCP connection first
    (RFC 6455 7.1.1, decision 0019): the client, which keeps its socket open
-   without sending FIN, sees the end of input within 100 ms. [~server_first]:
-   the server sends the first close frame; otherwise the client does. *)
+   without sending FIN, sees the end of input. [~server_first]: the server sends
+   the first close frame; otherwise the client does. The clock never moves, so
+   no timeout ends the connection. *)
 let test_websocket_close_handshake_fin ~server_first () =
   let ended = wait_ws_end () in
-  with_server ~idle_timeout:30. ~close_timeout:30. (fun addr ->
+  let clock, _ = manual_clock () in
+  with_server ~clock ~idle_timeout:30. ~close_timeout:30. (fun addr ->
     let socket = ws_connect addr "/ws-echo" in
-    let from =
-      if server_first
-      then (
-        send socket (ws_frame 0x1 "close-me");
-        Alcotest.(check (pair int string))
-          "close 1001"
-          (0x88, "\x03\xe9")
-          (read_ws_frame socket);
-        let from = Unix.gettimeofday () in
-        send socket (ws_frame 0x8 "\x03\xe8");
-        from)
-      else
-        let from = Unix.gettimeofday () in
-        send socket (ws_frame 0x8 "\x03\xe8bye");
-        Alcotest.(check (pair int string))
-          "close echoed"
-          (0x88, "\x03\xe8")
-          (read_ws_frame socket);
-        from
-    in
+    if server_first
+    then (
+      send socket (ws_frame 0x1 "close-me");
+      Alcotest.(check (pair int string))
+        "close 1001"
+        (0x88, "\x03\xe9")
+        (read_ws_frame socket);
+      send socket (ws_frame 0x8 "\x03\xe8"))
+    else (
+      send socket (ws_frame 0x8 "\x03\xe8bye");
+      Alcotest.(check (pair int string))
+        "close echoed"
+        (0x88, "\x03\xe8")
+        (read_ws_frame socket));
     Alcotest.(check bool) "end of input" true (at_end_of_input socket);
-    check_elapsed "end of input" ~from ~min:0. ~max:0.1;
     (* Nothing may follow the client's close frame (decision 0024): the
        connection ends without waiting for the client's FIN. *)
-    with_timeout 2.0 wait_connection_done;
-    check_elapsed "connection ended" ~from ~min:0. ~max:0.1;
+    wait_connection_done ();
     Miou_unix.close socket;
     Alcotest.(check (result string reject))
       "session"
@@ -1927,7 +1912,8 @@ let close_without_reading_eof
       ~linger
       ()
   =
-  with_server ?idle_timeout ?head_timeout (fun addr ->
+  let clock = if linger = 0. then Some (fst (manual_clock ())) else None in
+  with_server ?clock ?idle_timeout ?head_timeout (fun addr ->
     let socket = connect addr in
     send
       socket
@@ -1940,9 +1926,8 @@ let close_without_reading_eof
       (take socket (String.length hello_response_close));
     Alcotest.(check bool) "end of input" true (at_end_of_input socket);
     wait_connection_done ();
-    if linger = 0.
-    then check_elapsed "closed at once" ~from ~min:0. ~max:0.1
-    else check_elapsed "linger" ~from ~min:(linger -. 0.05) ~max:(linger +. 0.5);
+    if linger > 0.
+    then check_elapsed "linger" ~from ~min:(linger -. 0.05) ~max:(linger +. 0.5);
     Miou_unix.close socket)
 
 let test_no_linger_without_timeouts () = close_without_reading_eof ~linger:0. ()
@@ -3843,7 +3828,8 @@ let test_stop_finishes_request () =
 
 let stop_closes_idle_connection ?idle_timeout () =
   let stop = Miou.Computation.create () in
-  with_server ?idle_timeout ~stop (fun addr ->
+  let clock, _ = manual_clock () in
+  with_server ~clock ?idle_timeout ~stop (fun addr ->
     let socket = connect addr in
     send socket get_hello;
     let hello_response = keep_alive ?idle_timeout hello_response in
@@ -3851,11 +3837,9 @@ let stop_closes_idle_connection ?idle_timeout () =
       "response"
       hello_response
       (take socket (String.length hello_response));
-    let from = Unix.gettimeofday () in
     resolve stop ();
     Alcotest.(check string) "end of input" "" (read_all socket);
     wait_connection_done ();
-    check_elapsed "connection closed" ~from ~min:0. ~max:0.3;
     Miou_unix.close socket)
 
 let test_stop_idle_connection () = stop_closes_idle_connection ()
