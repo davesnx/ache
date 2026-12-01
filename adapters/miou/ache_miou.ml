@@ -1674,12 +1674,13 @@ module Server = struct
         close ();
         raise exn
     in
-    let serve listen =
+    let serve listen ~ready =
       Option.iter
         (fun n -> Gc.set { (Gc.get ()) with minor_heap_size = n })
         minor_heap_words;
       let listening, close = listen () in
       Fun.protect ~finally:close @@ fun () ->
+      ready ();
       let orphans = Miou.orphans ()
       and live = ref 0
       and ended = Signal.create () in
@@ -1728,8 +1729,8 @@ module Server = struct
       Signal.wait_until ended (fun () -> !live = 0);
       await_orphans orphans
     in
-    let serve listen =
-      match serve listen with
+    let serve listen ~ready =
+      match serve listen ~ready with
       | () -> ()
       | exception (Miou.Cancelled as exn) -> raise exn
       | exception exn ->
@@ -1740,21 +1741,31 @@ module Server = struct
     Fun.protect ~finally:close_first @@ fun () ->
     let addr = Unix.getsockname (Miou_unix.to_file_descr first) in
     let pins = List.filteri (fun i _ -> i < domains - 1) others in
-    let listening = List.map (fun _ -> Miou.Computation.create ()) pins in
+    let listening = List.map (fun _ -> Miou.Computation.create ()) pins
+    and started = Miou.Computation.create () in
+    let start () =
+      match
+        List.iter Miou.Computation.await_exn listening;
+        on_listen addr
+      with
+      | () -> ignore (Miou.Computation.try_return started () : bool)
+      | exception exn ->
+        let bt = Printexc.get_raw_backtrace () in
+        ignore (Miou.Computation.try_cancel started (exn, bt) : bool);
+        Printexc.raise_with_backtrace exn bt
+    in
     let loops () =
       let (_ : (unit, exn) result list) =
         Miou.await_all
-          (Miou.async (fun () ->
-             List.iter Miou.Computation.await_exn listening;
-             on_listen addr;
-             serve (fun () -> first_socket))
+          (Miou.async (fun () -> serve (fun () -> first_socket) ~ready:start)
           :: List.map2
                (fun pin listening ->
                   Miou.call ~pin (fun () ->
-                    serve (fun () ->
-                      let socket = listen addr in
-                      ignore (Miou.Computation.try_return listening () : bool);
-                      socket)))
+                    serve
+                      (fun () -> listen addr)
+                      ~ready:(fun () ->
+                        ignore (Miou.Computation.try_return listening () : bool);
+                        Miou.Computation.await_exn started)))
                pins
                listening)
       in
@@ -1766,7 +1777,10 @@ module Server = struct
         ; Miou.async loops
         ]
     with
-    | Ok () -> ()
+    | Ok () ->
+      Option.iter
+        (fun (exn, bt) -> Printexc.raise_with_backtrace exn bt)
+        (Miou.Computation.cancelled failed)
     | Error exn -> raise exn
 end
 

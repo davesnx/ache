@@ -3495,6 +3495,24 @@ let test_server_run_domain_start_error () =
   ignore (Unix.waitpid [] child : int * Unix.process_status);
   Alcotest.(check string) "output" "raised EMFILE\n" lines
 
+exception On_listen_failed
+
+let test_server_run_on_listen_raises domains () =
+  Miou_unix.run ~domains:1 (fun () ->
+    with_timeout 5.0 (fun () ->
+      match
+        Ache_miou.Server.run
+          ~date:false
+          ~domains
+          ~on_listen:(fun _ -> raise On_listen_failed)
+          ~on_error:raise
+          ~request_handler
+          ~error_handler
+          (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+      with
+      | () -> Alcotest.fail "run returned"
+      | exception On_listen_failed -> ()))
+
 exception Error_handler_failed
 
 let test_server_run_cancelled_after_listen () =
@@ -4445,6 +4463,12 @@ let () =
         ; ( "Server.run raises before on_listen when a domain cannot start"
           , `Quick
           , test_server_run_domain_start_error )
+        ; ( "Server.run raises the exception of on_listen: 1 domain"
+          , `Quick
+          , test_server_run_on_listen_raises 1 )
+        ; ( "Server.run raises the exception of on_listen: 2 domains"
+          , `Quick
+          , test_server_run_on_listen_raises 2 )
         ; ( "Server.run gives an error_handler exception to on_error"
           , `Quick
           , test_server_run_on_error )
