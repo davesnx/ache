@@ -343,6 +343,8 @@ Timeouts read `CLOCK_MONOTONIC` (`Ache_lwt.Clock.monotonic`), so a forward
 step of the wall clock does not end connections early. Lwt's select and poll
 engines sleep in wall-clock time, so with them a backward step can delay a
 timeout until that sleep ends; the libev engine does not.
+`~clock` on `create_connection_handler` or `Server.run` replaces the clock
+and its sleep, for tests.
 
 The body and write timeouts measure progress, not single reads or writes:
 their clock restarts only after 2048 bytes, so a client that sends or reads
@@ -427,6 +429,12 @@ let serve listen_address =
     listen_address
 ```
 
+`~on_listen` gets the address of the listening socket once it listens,
+so with port 0 it gives the port that the system picked. With
+`~tcp_nodelay:true`, `run` sets `TCP_NODELAY` on each accepted socket, so
+that small writes are not held back by Nagle's algorithm. It is off by
+default.
+
 To write the loop by hand, for example around
 `Lwt_io.establish_server_with_client_socket`, give the same `stop` to each
 connection, count the open connections, call `Lwt_io.shutdown_server` at
@@ -435,6 +443,67 @@ connection, count the open connections, call `Lwt_io.shutdown_server` at
 The callback that each connection puts on `stop` is removed when the
 connection ends, so a `stop` that stays pending for the life of the server
 does not grow with the number of connections served.
+
+### Using several cores
+
+An Lwt program runs on one core. To use several, run several processes
+on one port: fork N - 1 times with `Lwt_unix.fork`, before or after
+`Lwt_main.run` starts, and call `Ache_lwt.Server.run ~reuse_port:true` in
+each process. Each process then has its own listening socket with
+`SO_REUSEPORT`. On Linux, the kernel spreads new connections between them;
+on macOS and FreeBSD, one socket gets them. Use `Lwt_unix.fork`, not
+`Unix.fork`: after `Unix.fork`, the processes share the file descriptor
+on which Lwt is told that its system calls ended, and they take each
+other's wake-ups.
+
+<!-- example: examples/lwt/lwt_multicore_server.ml -->
+```ocaml
+open Ache
+
+let request_handler _client_address reqd =
+  let body = "Hello, world!\n" in
+  let headers = Headers.of_list [ "content-type", "text/plain" ] in
+  Request_descriptor.respond_with_string
+    reqd
+    (Response.create ~headers `OK)
+    body
+
+let error_handler _client_address ?request:_ error start_response =
+  let body = start_response Headers.empty in
+  (match error with
+  | `Exn exn -> prerr_endline (Printexc.to_string exn)
+  | _ -> ());
+  Body.Writer.write_string
+    body
+    (Status.to_string (Server_connection.error_status error));
+  Body.Writer.close body
+
+let () =
+  Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+  let port = int_of_string Sys.argv.(1) in
+  let processes = int_of_string Sys.argv.(2) in
+  let rec fork n = if n > 1 && Lwt_unix.fork () <> 0 then fork (n - 1) in
+  fork processes;
+  Lwt_main.run
+    (Ache_lwt.Server.run
+       ~reuse_port:true
+       ~on_listen:(function
+         | Unix.ADDR_INET (_, port) ->
+           Printf.printf
+             "Listening on 127.0.0.1:%d in process %d\n%!"
+             port
+             (Unix.getpid ())
+         | ADDR_UNIX _ -> ())
+       ~on_error:(fun exn ->
+         prerr_endline ("connection error: " ^ Printexc.to_string exn))
+       ~request_handler
+       ~error_handler
+       Unix.(ADDR_INET (inet_addr_loopback, port)))
+```
+
+```sh
+$ dune exec examples/lwt/lwt_multicore_server.exe -- 8080 8
+```
 
 ## TLS
 

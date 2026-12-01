@@ -22,6 +22,13 @@
   ADVISED OF THE * POSSIBILITY OF SUCH DAMAGE.
   *---------------------------------------------------------------------------*)
 
+module Clock = struct
+  type t =
+    { now : unit -> float
+    ; sleep : float -> unit Lwt.t
+    }
+end
+
 module type IO = sig
   type socket
   type addr
@@ -44,6 +51,7 @@ module type Server = sig
 
   val create_connection_handler :
      ?config:Ache.Config.t
+    -> ?clock:Clock.t
     -> ?idle_timeout:float option
     -> ?head_timeout:float option
     -> ?body_timeout:float option
@@ -57,6 +65,10 @@ module type Server = sig
     -> socket
     -> addr
     -> unit Lwt.t
+
+  val linger_without_idle_timeout : float
+  (** Seconds a connection without [idle_timeout] waits for the peer to
+      close after its last write: 2.0. *)
 end
 
 module type Client = sig

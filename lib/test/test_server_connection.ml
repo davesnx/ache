@@ -5265,6 +5265,114 @@ let test_lingers () =
   | _ -> Alcotest.fail "expected an idle timeout");
   check "idle timeout after a request" false t
 
+let custom_blocks_after_first t request =
+  let rec drain () =
+    match current_write_operation t with
+    | `Write iovecs ->
+      do_write t (fun conn _ ->
+        Server_connection.report_write_result conn (`Ok (IOVec.lengthv iovecs)));
+      drain ()
+    | `Yield | `Close _ -> ()
+  in
+  let len = String.length request in
+  let input = Ache.Bigstring.of_string request ~off:0 ~len in
+  let exchange () =
+    Alcotest.(check int) "request read" len (read t input ~off:0 ~len);
+    drain ()
+  in
+  exchange ();
+  let custom_blocks = ref 0 in
+  let count (info : Gc.Memprof.allocation) =
+    if info.source = Custom then incr custom_blocks;
+    None
+  in
+  let (_ : Gc.Memprof.t) =
+    Gc.Memprof.start
+      ~sampling_rate:1.0
+      { Gc.Memprof.null_tracker with alloc_minor = count; alloc_major = count }
+  in
+  Fun.protect ~finally:Gc.Memprof.stop (fun () ->
+    for _ = 1 to 3 do
+      exchange ()
+    done);
+  !custom_blocks
+
+let test_request_body_buffer_kept () =
+  let t =
+    create (fun reqd ->
+      let body = Request_descriptor.request_body reqd in
+      let rec on_read _ ~off:_ ~len:_ =
+        Body.Reader.schedule_read body ~on_eof ~on_error:ignore ~on_read
+      and on_eof () =
+        Request_descriptor.respond_with_string
+          reqd
+          (Response.create ~headers:(Headers.encoding_fixed 0) `OK)
+          ""
+      in
+      Body.Reader.schedule_read body ~on_eof ~on_error:ignore ~on_read)
+  in
+  let request =
+    "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1024\r\n\r\n"
+    ^ String.make 1024 'x'
+  in
+  Alcotest.(check int)
+    "custom blocks allocated by later request bodies"
+    0
+    (custom_blocks_after_first t request)
+
+let test_grown_response_body_buffer_kept () =
+  let body = String.make 0x4000 'x' in
+  let t =
+    create (fun reqd ->
+      let writer =
+        Request_descriptor.respond_with_streaming reqd (Response.create `OK)
+      in
+      Body.Writer.write_string writer body;
+      Body.Writer.close writer)
+  in
+  let request = "GET / HTTP/1.1\r\nHost: a\r\n\r\n" in
+  Alcotest.(check int)
+    "custom blocks allocated by later responses"
+    0
+    (custom_blocks_after_first t request)
+
+let test_large_request_body_buffer_dropped () =
+  let size = 0x30000 in
+  let read_buffer = Weak.create 1 in
+  let pending = ref None in
+  let t = create (fun reqd -> pending := Some reqd) in
+  let request =
+    Printf.sprintf
+      "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n\r\n%s"
+      size
+      (String.make size 'x')
+  in
+  read_string t request;
+  let reqd = Option.get !pending in
+  pending := None;
+  let body = Request_descriptor.request_body reqd in
+  let received = ref 0 in
+  let rec on_read bs ~off:_ ~len =
+    Weak.set read_buffer 0 (Some bs);
+    received := !received + len;
+    Body.Reader.schedule_read body ~on_eof ~on_error:ignore ~on_read
+  and on_eof () =
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create ~headers:(Headers.encoding_fixed 0) `OK)
+      ""
+  in
+  Body.Reader.schedule_read body ~on_eof ~on_error:ignore ~on_read;
+  Alcotest.(check int) "body received" size !received;
+  write_response t (Response.create ~headers:(Headers.encoding_fixed 0) `OK);
+  reader_ready t;
+  Gc.full_major ();
+  Alcotest.(check bool)
+    "a body buffer over 64 KiB is not kept"
+    false
+    (Weak.check read_buffer 0);
+  reader_ready t
+
 (* A connection gives its write buffer back once its writer is closed, and only
    once. A handler that responds after that writes nothing into the buffer,
    which the next connection took. Sizes no other test uses, so that the pool of
@@ -5340,6 +5448,15 @@ let test_buffer_acquire_after_release () =
 let tests =
   [ "initial reader state", `Quick, test_initial_reader_state
   ; "release gives the write buffer back", `Quick, test_release_write_buffer
+  ; ( "a grown response body buffer serves the next responses"
+    , `Quick
+    , test_grown_response_body_buffer_kept )
+  ; ( "a request body buffer serves the next requests"
+    , `Quick
+    , test_request_body_buffer_kept )
+  ; ( "a request body buffer over 64 KiB is not kept"
+    , `Quick
+    , test_large_request_body_buffer_dropped )
   ; ( "a pooled read buffer starts empty"
     , `Quick
     , test_buffer_acquire_after_release )

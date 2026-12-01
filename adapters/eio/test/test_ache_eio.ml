@@ -601,13 +601,13 @@ let test_pipelined () =
       output)
 
 let test_many_requests_bounded_stack () =
-  let requests = 20_000 in
+  let requests = 2_000 in
   let response = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n/a" in
   let old = Gc.get () in
   Fun.protect
     ~finally:(fun () -> Gc.set old)
     (fun () ->
-       Gc.set { old with stack_limit = 16_384 };
+       Gc.set { old with stack_limit = 2_048 };
        with_server (fun ~sw ~net addr ->
          let socket = Eio.Net.connect ~sw net addr in
          let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
@@ -1030,25 +1030,6 @@ let read_all socket =
   Eio.Buf_read.parse_exn Eio.Buf_read.take_all ~max_size:65536 socket
 
 let get_hello = "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n"
-
-(* A connection handler returns within [seconds] of [from]. *)
-let check_done_within seconds ~from =
-  match
-    Eio.Fiber.first
-      (fun () ->
-         Eio.Stream.take connections_done;
-         Some (Unix.gettimeofday () -. from))
-      (fun () ->
-         !real_sleep 2.0;
-         None)
-  with
-  | Some elapsed ->
-    Alcotest.(check bool)
-      (Printf.sprintf "connection ended within %.3f s (%.3f s)" seconds elapsed)
-      true
-      (elapsed < seconds)
-  | None -> Alcotest.fail "the connection did not end"
-
 let hello_response = "HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\nhello world"
 
 let hello_response_close =
@@ -1882,12 +1863,13 @@ let close_without_reading_eof ?clock ?idle_timeout ?head_timeout () =
 let test_linger_system_clock () = close_without_reading_eof ~idle_timeout:0.2 ()
 
 (* A request read whole leaves nothing in flight: the server closes at once,
-   although the client keeps its socket open (decision 0023). *)
+   although the client keeps its socket open (decision 0023). The clock never
+   moves, so no timeout ends the connection. *)
 let test_close_request_read_whole () =
-  with_server ~idle_timeout:30. (fun ~sw ~net addr ->
+  let clock = Eio_mock.Clock.make () in
+  with_server ~clock ~idle_timeout:30. (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
     let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-    let from = Unix.gettimeofday () in
     Eio.Flow.copy_string
       "GET /hello HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
       socket;
@@ -1899,7 +1881,7 @@ let test_close_request_read_whole () =
       "end of input"
       true
       (Eio.Buf_read.at_end_of_input reader);
-    check_done_within 0.1 ~from;
+    Eio.Stream.take connections_done;
     Eio.Flow.close socket)
 
 (* The server closes a connection the client kept open, while a request the
@@ -2227,7 +2209,12 @@ let test_upgrade_with_read_pending () =
     Eio.Flow.close socket)
 
 let domain_handler (_ : Eio.Net.Sockaddr.stream) reqd =
-  let body = string_of_int (Stdlib.Domain.self () :> int) in
+  let body =
+    Printf.sprintf
+      "%d %d"
+      (Stdlib.Domain.self () :> int)
+      (Gc.get ()).minor_heap_size
+  in
   Request_descriptor.respond_with_string
     reqd
     (Response.create
@@ -2244,7 +2231,9 @@ let kernel_spreads_connections =
   | ostype -> String.trim ostype = "Linux"
   | exception Sys_error _ -> false
 
-let check_domain_response seen response =
+let default_minor_heap_size = (Gc.get ()).minor_heap_size
+
+let check_domain_response ~minor_heap_size seen response =
   let body =
     match String.split_on_char '\n' response |> List.rev with
     | body :: _ -> body
@@ -2257,11 +2246,19 @@ let check_domain_response seen response =
        (String.length body)
        body)
     response;
-  Hashtbl.replace seen (int_of_string body) ()
+  Scanf.sscanf body "%d %d" (fun domain size ->
+    Alcotest.(check int) "minor heap size" minor_heap_size size;
+    Hashtbl.replace seen domain ())
 
 let get_close = "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
 
-let test_server_run_domains () =
+let test_server_run_domains minor_heap_words () =
+  let minor_heap_size =
+    Option.value minor_heap_words ~default:default_minor_heap_size
+  in
+  Fun.protect ~finally:(fun () ->
+    Gc.set { (Gc.get ()) with minor_heap_size = default_minor_heap_size })
+  @@ fun () ->
   Eio_main.run (fun env ->
     let net = Eio.Stdenv.net env in
     let listening, on_listen = Eio.Promise.create () in
@@ -2271,6 +2268,7 @@ let test_server_run_domains () =
            Ache_eio.Server.run
              ~date:false
              ~domains:2
+             ?minor_heap_words
              ~on_listen:(Eio.Promise.resolve on_listen)
              ~on_error:raise
              ~net
@@ -2291,7 +2289,7 @@ let test_server_run_domains () =
            in
            let batch () =
              Eio.Fiber.List.iter
-               (fun () -> check_domain_response seen (get ()))
+               (fun () -> check_domain_response ~minor_heap_size seen (get ()))
                (List.init 16 (fun _ -> ()))
            in
            batch ();
@@ -2301,6 +2299,29 @@ let test_server_run_domains () =
                batch ()
              done;
              Alcotest.(check int) "domains that served" 2 (Hashtbl.length seen)))))
+
+let test_server_run_minor_heap_bounds () =
+  let max = 1 lsl 28 in
+  List.iter
+    (fun minor_heap_words ->
+       Alcotest.check_raises
+         (string_of_int minor_heap_words)
+         (Invalid_argument
+            (Printf.sprintf
+               "Ache_eio.Server.run: minor_heap_words must be between 1 and %d"
+               max))
+         (fun () ->
+            Eio_main.run (fun env ->
+              Ache_eio.Server.run
+                ~minor_heap_words
+                ~on_listen:(fun _ -> failwith "listened")
+                ~on_error:raise
+                ~net:(Eio.Stdenv.net env)
+                ~domain_mgr:(Eio.Stdenv.domain_mgr env)
+                ~request_handler:domain_handler
+                ~error_handler
+                (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))))
+    [ 0; max + 1; max_int ]
 
 let accepted_socket_nodelay ~server_port ~client_port =
   (* Unix.file_descr is int on Unix: otherlibs/unix/unix.ml. *)
@@ -2555,6 +2576,93 @@ let test_server_run_survives_accept_errors () =
         Eio.Process.signal child Sys.sigkill;
         ignore (Eio.Process.await child : Eio.Process.exit_status))))
 
+let test_server_run_domain_start_error () =
+  Eio_main.run (fun env ->
+    Alcotest.(check string)
+      "output"
+      "raised EMFILE\n"
+      (Eio.Process.parse_out
+         (Eio.Stdenv.process_mgr env)
+         Eio.Buf_read.take_all
+         [ "/bin/sh"
+         ; "-c"
+         ; "ulimit -n 64 && exec ./domain_start_error_server.exe"
+         ]))
+
+let test_server_run_accepts_nothing_before_on_listen () =
+  let get =
+    "GET /hello HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+  in
+  Eio_main.run (fun env ->
+    Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 10.0 (fun () ->
+      Eio.Switch.run (fun sw ->
+        let clients = ref []
+        and answered_early = ref (-1) in
+        let listening, listened = Eio.Promise.create ()
+        and stop, stopping = Eio.Promise.create () in
+        let on_listen (`Tcp (_, port)) =
+          clients :=
+            List.init 20 (fun _ ->
+              let fd = Unix.socket ~cloexec:true PF_INET SOCK_STREAM 0 in
+              Unix.connect fd (ADDR_INET (Unix.inet_addr_loopback, port));
+              ignore (Unix.write_substring fd get 0 (String.length get) : int);
+              fd);
+          let answered, _, _ = Unix.select !clients [] [] 0.5 in
+          answered_early := List.length answered;
+          Eio.Promise.resolve listened ()
+        in
+        Eio.Fiber.both
+          (fun () ->
+             Ache_eio.Server.run
+               ~date:false
+               ~domains:2
+               ~stop
+               ~on_listen
+               ~on_error:raise
+               ~net:(Eio.Stdenv.net env)
+               ~domain_mgr:(Eio.Stdenv.domain_mgr env)
+               ~request_handler
+               ~error_handler
+               (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))
+          (fun () ->
+             Eio.Promise.await listening;
+             Alcotest.(check int)
+               "responses before on_listen returned"
+               0
+               !answered_early;
+             List.iter
+               (fun fd ->
+                  Alcotest.(check string)
+                    "response"
+                    hello_response_close
+                    (read_all
+                       (Eio_unix.Net.import_socket_stream
+                          ~sw
+                          ~close_unix:true
+                          fd)))
+               !clients;
+             Eio.Promise.resolve stopping ()))))
+
+exception On_listen_failed
+
+let test_server_run_on_listen_raises domains () =
+  Eio_main.run (fun env ->
+    Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 5.0 (fun () ->
+      match
+        Ache_eio.Server.run
+          ~date:false
+          ~domains
+          ~on_listen:(fun _ -> raise On_listen_failed)
+          ~on_error:raise
+          ~net:(Eio.Stdenv.net env)
+          ~domain_mgr:(Eio.Stdenv.domain_mgr env)
+          ~request_handler
+          ~error_handler
+          (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+      with
+      | () -> Alcotest.fail "run returned"
+      | exception On_listen_failed -> ()))
+
 exception Error_handler_failed
 
 let test_server_run_error_handler_exception () =
@@ -2712,33 +2820,27 @@ let test_websocket_server_close () =
     Eio.Flow.close socket;
     Eio.Stream.take connections_done)
 
+(* The client never answers the server's close frame, and sends a message before
+   the close deadline: the message is dropped and does not extend the close
+   timeout. The pong shows that the server read the message. *)
 let test_websocket_close_timeout () =
-  with_server ~close_timeout:0.2 (fun ~sw ~net addr ->
+  let clock = Eio_mock.Clock.make () in
+  with_server ~clock ~close_timeout:0.25 (fun ~sw ~net addr ->
     let socket, reader = ws_connect ~sw ~net addr "/ws-echo" in
     Eio.Flow.copy_string (ws_frame 0x1 "close-me") socket;
     Alcotest.check frame "close 1001" (0x88, "\x03\xe9") (read_ws_frame reader);
-    let closed_at = Unix.gettimeofday () in
-    (* The client never answers, and sends a message every 50 ms: the messages
-       are dropped and do not extend the close timeout. *)
-    let rec send () =
-      match Eio.Flow.copy_string (ws_frame 0x1 "dropped") socket with
-      | () ->
-        !real_sleep 0.05;
-        send ()
-      | exception (Eio.Io _ | End_of_file) -> Eio.Fiber.await_cancel ()
-    in
-    Eio.Fiber.first
-      (fun () ->
-         Alcotest.(check string)
-           "then end of input"
-           ""
-           (Eio.Buf_read.take_all reader))
-      send;
-    let elapsed = Unix.gettimeofday () -. closed_at in
-    Alcotest.(check bool)
-      (Printf.sprintf "closed within 2.5 s (%.3f s)" elapsed)
-      true
-      (elapsed < 2.5);
+    Eio_mock.Clock.set_time clock 0.125;
+    Eio.Flow.copy_string (ws_frame 0x1 "dropped" ^ ws_frame 0x9 "p") socket;
+    Alcotest.check frame "pong" (0x8a, "p") (read_ws_frame reader);
+    advance clock;
+    Alcotest.(check (float 0.))
+      "ended at the close timeout"
+      0.25
+      (Eio.Time.now clock);
+    Alcotest.(check string)
+      "then end of input"
+      ""
+      (Eio.Buf_read.take_all reader);
     Alcotest.(check string)
       "close returned without the client's close frame"
       "closed, no client close"
@@ -2834,45 +2936,36 @@ let test_websocket_close_timeout_no_linger () =
 
 (* After a completed close handshake the server ends the TCP connection first
    (RFC 6455 7.1.1, decision 0019): the client, which keeps its socket open
-   without sending FIN, sees the end of input within 100 ms. [~server_first]:
-   the server sends the first close frame; otherwise the client does. *)
+   without sending FIN, sees the end of input. [~server_first]: the server sends
+   the first close frame; otherwise the client does. The clock never moves, so
+   no timeout ends the connection. *)
 let test_websocket_close_handshake_fin ~server_first () =
-  with_server ~idle_timeout:30. ~close_timeout:30. (fun ~sw ~net addr ->
+  let clock = Eio_mock.Clock.make () in
+  with_server ~clock ~idle_timeout:30. ~close_timeout:30. (fun ~sw ~net addr ->
     let socket, reader = ws_connect ~sw ~net addr "/ws-echo" in
-    let from =
-      if server_first
-      then (
-        Eio.Flow.copy_string (ws_frame 0x1 "close-me") socket;
-        Alcotest.check
-          frame
-          "close 1001"
-          (0x88, "\x03\xe9")
-          (read_ws_frame reader);
-        let from = Unix.gettimeofday () in
-        Eio.Flow.copy_string (ws_frame 0x8 "\x03\xe8") socket;
-        from)
-      else
-        let from = Unix.gettimeofday () in
-        Eio.Flow.copy_string (ws_frame 0x8 "\x03\xe8bye") socket;
-        Alcotest.check
-          frame
-          "close echoed"
-          (0x88, "\x03\xe8")
-          (read_ws_frame reader);
-        from
-    in
+    if server_first
+    then (
+      Eio.Flow.copy_string (ws_frame 0x1 "close-me") socket;
+      Alcotest.check
+        frame
+        "close 1001"
+        (0x88, "\x03\xe9")
+        (read_ws_frame reader);
+      Eio.Flow.copy_string (ws_frame 0x8 "\x03\xe8") socket)
+    else (
+      Eio.Flow.copy_string (ws_frame 0x8 "\x03\xe8bye") socket;
+      Alcotest.check
+        frame
+        "close echoed"
+        (0x88, "\x03\xe8")
+        (read_ws_frame reader));
     Alcotest.(check bool)
       "end of input"
       true
       (Eio.Buf_read.at_end_of_input reader);
-    let elapsed = Unix.gettimeofday () -. from in
-    Alcotest.(check bool)
-      (Printf.sprintf "end of input within 100 ms (%.3f s)" elapsed)
-      true
-      (elapsed < 0.1);
     (* Nothing may follow the client's close frame (decision 0024): the
        connection ends without waiting for the client's FIN. *)
-    check_done_within 0.1 ~from;
+    Eio.Stream.take connections_done;
     Eio.Flow.close socket;
     Alcotest.(check string)
       "session"
@@ -4222,10 +4315,28 @@ let () =
           , test_run_server )
         ; ( "Server.run with 2 domains serves, from both on Linux"
           , `Quick
-          , test_server_run_domains )
+          , test_server_run_domains None )
+        ; ( "Server.run ~minor_heap_words sets it in each domain"
+          , `Quick
+          , test_server_run_domains (Some (1024 * 1024)) )
+        ; ( "Server.run ~minor_heap_words rejects 0 and more than 2^28"
+          , `Quick
+          , test_server_run_minor_heap_bounds )
         ; ( "Server.run keeps serving after accept errors"
           , `Quick
           , test_server_run_survives_accept_errors )
+        ; ( "Server.run raises before on_listen when a domain cannot start"
+          , `Quick
+          , test_server_run_domain_start_error )
+        ; ( "Server.run raises the exception of on_listen: 1 domain"
+          , `Quick
+          , test_server_run_on_listen_raises 1 )
+        ; ( "Server.run raises the exception of on_listen: 2 domains"
+          , `Quick
+          , test_server_run_on_listen_raises 2 )
+        ; ( "Server.run accepts nothing before on_listen returns"
+          , `Quick
+          , test_server_run_accepts_nothing_before_on_listen )
         ; ( "Server.run gives an error_handler exception to on_error"
           , `Quick
           , test_server_run_error_handler_exception )

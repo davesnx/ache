@@ -641,6 +641,48 @@ let test_plain_text_handshake_error () =
     Lwt_unix.close fd);
   check_handshake_errors 1
 
+let test_closed_before_handshake () =
+  handshake_errors := [];
+  let async_errors = ref [] in
+  let hook = !Lwt.async_exception_hook in
+  let async_method = Lwt_unix.default_async_method () in
+  (Lwt.async_exception_hook := fun exn -> async_errors := exn :: !async_errors);
+  (* With [Async_none] the close of the socket ends at once, so the handshake
+     fails before the handler returns. *)
+  Lwt_unix.set_default_async_method Lwt_unix.Async_none;
+  Fun.protect
+    ~finally:(fun () ->
+      Lwt.async_exception_hook := hook;
+      Lwt_unix.set_default_async_method async_method)
+    (fun () ->
+       run (fun () ->
+         let fd, client = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+         Lwt_unix.close client >>= fun () ->
+         let finished, finish = Lwt.wait () in
+         Lwt.async (fun () ->
+           Ache_lwt_tls.Server.create_connection_handler_with_fd
+             ~on_handshake_error:(fun _ exn ->
+               handshake_errors := exn :: !handshake_errors)
+             ~date:false
+             ~tls:server_config
+             ~request_handler
+             ~error_handler
+             fd
+             (Unix.ADDR_UNIX "")
+           >|= Lwt.wakeup_later finish);
+         Lwt.pick [ finished; Lwt_unix.sleep 1. ] >|= fun () ->
+         Alcotest.(check bool)
+           "server file descriptor closed"
+           true
+           (Lwt_unix.state fd = Lwt_unix.Closed)));
+  let names errors = String.concat "; " (List.map Printexc.to_string errors) in
+  (match !async_errors with
+  | [] -> ()
+  | errors -> Alcotest.failf "async exceptions: [%s]" (names errors));
+  match !handshake_errors with
+  | [ End_of_file ] -> ()
+  | errors -> Alcotest.failf "handshake errors: [%s]" (names errors)
+
 let test_handshake_timeout_reported () =
   with_server ~idle_timeout:0.2 (fun connect ->
     connect () >>= fun fd ->
@@ -945,6 +987,33 @@ let stray_outcome client =
   Ache.Body.Writer.close writer;
   result
 
+(* Waits until [n] bytes wait on [fd], without reading them. *)
+let await_waiting_bytes fd n =
+  let buf = Bytes.create n in
+  let deadline = Unix.gettimeofday () +. 10. in
+  let rec loop () =
+    let waiting =
+      match Unix.select [ fd ] [] [] 0.05 with
+      | [], _, _ -> 0
+      | _ :: _, _, _ -> Unix.recv fd buf 0 n [ Unix.MSG_PEEK ]
+    in
+    if waiting < n
+    then
+      if Unix.gettimeofday () > deadline
+      then Alcotest.failf "%d of %d bytes arrived" waiting n
+      else (
+        Unix.sleepf 0.001;
+        loop ())
+  in
+  loop ()
+
+(* Waits until a whole TLS record waits on [fd], without reading it. *)
+let await_record fd =
+  let header = Bytes.create 5 in
+  await_waiting_bytes fd 5;
+  let (_ : int) = Unix.recv fd header 0 5 [ Unix.MSG_PEEK ] in
+  await_waiting_bytes fd (5 + Bytes.get_uint16_be header 3)
+
 (* Client: TLS records that arrive on an idle connection (undici
    GHSA-35p6-xmwp-9g52). Application data or a close_notify closes the
    connection; a key update or an empty line does not. *)
@@ -968,7 +1037,7 @@ let test_stray_records_on_idle_connection () =
             Alcotest.(check string) (name ^ ": first") "200 ok" first;
             (* The stray records arrive while this thread does not run the read
                loop. *)
-            Unix.sleepf 0.2;
+            await_record (Lwt_unix.unix_file_descr fd);
             stray_outcome client >>= fun second ->
             Alcotest.(check string) (name ^ ": second") expected second;
             Ache_lwt_tls.Client.shutdown client)))
@@ -1052,7 +1121,7 @@ let test_idle_flood () =
        >>= fun client ->
        stray_outcome client >>= fun first ->
        Alcotest.(check string) "first" "200 ok" first;
-       Unix.sleepf 0.2;
+       await_waiting_bytes (Lwt_unix.unix_file_descr fd) (2 * 0x4020);
        stray_outcome client >>= fun second ->
        Alcotest.(check string) "second" "Connection_closed" second;
        Ache_lwt_tls.Client.shutdown client));
@@ -1142,6 +1211,10 @@ let () =
             "plain-text client reported to on_handshake_error"
             `Quick
             test_plain_text_handshake_error
+        ; Alcotest.test_case
+            "client closed before the handshake reported to on_handshake_error"
+            `Quick
+            test_closed_before_handshake
         ; Alcotest.test_case
             "handshake timeout reported to on_handshake_error"
             `Quick

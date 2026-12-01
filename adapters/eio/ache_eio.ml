@@ -1103,6 +1103,14 @@ module Server = struct
 
   let accept_retry_delay = 0.05
 
+  (* OCaml 5's Gc.set checks no upper bound. The runtime aborts when the
+     reservation for all minor heaps, size * 8 * max_domains bytes, does not fit
+     in the address space, and wraps sizes from 2^61 words (runtime/domain.c:
+     caml_norm_minor_heap_size,
+     reserve_minor_heaps_reservation_from_stw_single). OCaml 4.14's
+     Minor_heap_max, 2^28, fits even at OCAMLRUNPARAM's 4096 domains. *)
+  let max_minor_heap_words = 1 lsl 28
+
   let lasting_accept_error = function
     | Eio.Io
         ( Eio.Exn.X
@@ -1124,6 +1132,7 @@ module Server = struct
         ?stop
         ?grace
         ?(domains = Domain.recommended_domain_count ())
+        ?minor_heap_words
         ?(backlog = 128)
         ?(tcp_nodelay = false)
         ?(on_listen = ignore)
@@ -1136,6 +1145,13 @@ module Server = struct
     =
     if domains < 1
     then invalid_arg "Ache_eio.Server.run: domains must be at least 1";
+    (match minor_heap_words with
+    | Some n when n < 1 || n > max_minor_heap_words ->
+      invalid_arg
+        (Printf.sprintf
+           "Ache_eio.Server.run: minor_heap_words must be between 1 and %d"
+           max_minor_heap_words)
+    | Some _ | None -> ());
     let handler =
       create_connection_handler
         ?config
@@ -1173,6 +1189,9 @@ module Server = struct
         (addr :> Eio.Net.Sockaddr.stream)
     in
     let serve ~sw socket =
+      Option.iter
+        (fun n -> Gc.set { (Gc.get ()) with minor_heap_size = n })
+        minor_heap_words;
       let rec accept () =
         (match Eio.Net.accept_fork ~sw socket ~on_error handler with
         | () -> ()
@@ -1194,12 +1213,23 @@ module Server = struct
       | `Tcp (ip, port) -> `Tcp (ip, port)
       | `Unix _ -> assert false
     in
-    on_listen addr;
+    let listening = List.init (domains - 1) (fun _ -> Promise.create ())
+    and started, start = Promise.create () in
     Fiber.all
-      ((fun () -> serve ~sw socket)
-      :: List.init (domains - 1) (fun _ () ->
-        Eio.Domain_manager.run domain_mgr (fun () ->
-          Switch.run @@ fun sw -> serve ~sw (listen ~sw addr))))
+      ((fun () ->
+         List.iter (fun (p, _) -> Promise.await p) listening;
+         on_listen addr;
+         Promise.resolve start ();
+         serve ~sw socket)
+      :: List.map
+           (fun (_, resolver) () ->
+              Eio.Domain_manager.run domain_mgr (fun () ->
+                Switch.run @@ fun sw ->
+                let socket = listen ~sw addr in
+                Promise.resolve resolver ();
+                Promise.await started;
+                serve ~sw socket))
+           listening)
 end
 
 module Client = struct

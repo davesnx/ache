@@ -178,6 +178,7 @@ module Server : sig
     -> ?stop:unit Eio.Promise.t
     -> ?grace:float
     -> ?domains:int
+    -> ?minor_heap_words:int
     -> ?backlog:int
     -> ?tcp_nodelay:bool
     -> ?on_listen:([ `Tcp of Eio.Net.Ipaddr.v4v6 * int ] -> unit)
@@ -201,8 +202,11 @@ module Server : sig
       no state of ache. The calling domain listens first; the other domains
       then listen on the port it got, so with port 0 every domain listens on
       the one port that the system picked. [on_listen] (by default [ignore])
-      is called once with that address, as soon as the first socket listens:
-      connections made from then on are accepted.
+      is called once with that address, after every domain has started and
+      listens and before any domain accepts: connections made from then on
+      are accepted once it returns. If a domain fails to start, [run] raises
+      without calling [on_listen]. If [on_listen] raises, no domain accepts
+      and [run] raises its exception.
 
       Each loop accepts connections with [Eio.Net.accept_fork] and [on_error],
       and serves them with the handler from {!create_connection_handler},
@@ -215,9 +219,21 @@ module Server : sig
 
       In OCaml 5, each minor collection stops every domain. With the default
       minor heap (256k words per domain), a keep-alive request costs 24%
-      more CPU at 8 domains than at 1; with [OCAMLRUNPARAM=s=4M] it costs 1%
-      more. [Gc.set] changes the minor heap of the calling domain only: the
-      domains that [run] starts begin with the size from [OCAMLRUNPARAM].
+      more CPU at 8 domains than at 1; with a minor heap of 4M words it
+      costs 1% more. When [minor_heap_words] is given, each domain that
+      [run] serves on, the calling domain too, sets its minor heap to that
+      many words before it accepts, and keeps that size after [run]
+      returns. Without it, [run] does not change the GC settings. With
+      several domains, 4M words is a good value: it takes 32 MiB per domain
+      on 64-bit (256 MiB at 8 domains), against 2 MiB with the default.
+      [minor_heap_words] is at most [2^28] (268435456) words, OCaml 4.14's
+      [Minor_heap_max]. A size within that bound can still fail: the
+      runtime reserves [minor_heap_words * 8] bytes of address space for
+      each of its max domains (128 by default) and aborts the process if it
+      cannot.
+      [Gc.set] and [OCAMLRUNPARAM=s=4M] are not the same: [Gc.set] changes
+      the minor heap of the calling domain only, and [OCAMLRUNPARAM] sets it
+      in every domain of the process.
       Each domain keeps the read and write buffers of ended connections for
       its next connections: at most 4 sizes of up to 64 KiB, and at most 64
       buffers and 256 KiB per size.
@@ -252,7 +268,8 @@ module Server : sig
       cancels all domains and raises the exception.
 
       @raise Invalid_argument
-        if [domains] is less than 1, or for the reasons that
+        if [domains] is less than 1, if [minor_heap_words] is less than 1
+        or more than [2^28], or for the reasons that
         {!create_connection_handler} gives. *)
 
   val linger_without_idle_timeout : float

@@ -2,25 +2,7 @@ exception Truncated
 
 type flow = [ Eio.Flow.two_way_ty | Eio.Resource.close_ty ] Eio.Resource.t
 
-(* tls-eio makes one record for each buffer it is given. [single_write] joins
-   the leading buffers into one record of up to 16 KiB, the largest record,
-   through [scratch], one buffer for each connection. A first buffer of 16 KiB
-   or more goes as is. [Eio.Flow.write] calls it again for the rest. *)
 let record_size = 0x4000
-let scratch () = Cstruct.create record_size
-
-let single_write tls scratch = function
-  | first :: _ when Cstruct.length first >= record_size ->
-    Eio.Flow.single_write tls [ first ]
-  | bufs ->
-    let rec fill pos = function
-      | [] -> pos
-      | buf :: rest ->
-        let n = min (Cstruct.length buf) (record_size - pos) in
-        Cstruct.blit buf 0 scratch pos n;
-        if pos + n < record_size then fill (pos + n) rest else pos + n
-    in
-    Eio.Flow.single_write tls [ Cstruct.sub scratch 0 (fill 0 bufs) ]
 
 (* The client side: a TLS session driven by [Tls.Engine] on the TCP flow, so
    that an idle connection can read the records that wait without blocking (see
@@ -177,23 +159,159 @@ module Client_flow = struct
   let close t = Eio.Resource.close t.tcp
 end
 
+(* The server side: a TLS session driven by [Tls.Engine] on the TCP flow.
+   tls-eio 2.1.5 reads TCP 4 KiB at a time and writes through
+   [Eio.Flow.copy_string], which eio 1.7 splits into 4 KiB writes. *)
 module Server_flow = struct
   type t =
-    { tls : Tls_eio.t
-    ; tcp : flow
-    ; scratch : Cstruct.t
+    { tcp : flow
+    ; session : Tls_session.t
+    ; input : Cstruct.t
+    ; output : Cstruct.t
+    ; records : string Queue.t
+    ; mutable writing : bool
+    ; written : Eio.Condition.t
+    ; mutable broken : bool
     }
 
+  let write_records t data =
+    let rec write off =
+      let n = min (Cstruct.length t.output) (String.length data - off) in
+      if n > 0
+      then (
+        Cstruct.blit_from_string data off t.output 0 n;
+        Eio.Flow.write t.tcp [ Cstruct.sub t.output 0 n ];
+        write (off + n))
+    in
+    try write 0 with
+    | exn ->
+      t.broken <- true;
+      Queue.clear t.records;
+      raise exn
+
+  let rec flush t =
+    if not (Queue.is_empty t.records)
+    then
+      if t.writing
+      then (
+        Eio.Condition.await_no_mutex t.written;
+        if t.broken then raise End_of_file else flush t)
+      else (
+        t.writing <- true;
+        Fun.protect
+          ~finally:(fun () ->
+            t.writing <- false;
+            Eio.Condition.broadcast t.written)
+          (fun () ->
+             while not (Queue.is_empty t.records) do
+               write_records t (Queue.pop t.records)
+             done))
+
+  let ignoring_errors f =
+    try f () with Eio.Cancel.Cancelled _ as exn -> raise exn | _ -> ()
+
+  let send t data =
+    if t.broken then raise End_of_file;
+    Queue.push data t.records;
+    flush t
+
+  let feed t raw =
+    match Tls_session.feed t.session raw with
+    | Ok response ->
+      Option.iter (fun data -> ignoring_errors (fun () -> send t data)) response
+    | Error (failure, alert) ->
+      if not t.broken
+      then (
+        Queue.push alert t.records;
+        t.broken <- true;
+        ignoring_errors (fun () -> flush t));
+      raise
+        (match failure with
+        | `Alert alert -> Tls_eio.Tls_alert alert
+        | failure -> Tls_eio.Tls_failure failure)
+
+  let pull t =
+    match Eio.Flow.single_read t.tcp t.input with
+    | n -> feed t (Cstruct.to_string t.input ~off:0 ~len:n)
+    | exception (End_of_file | Eio.Io (Eio.Net.E (Connection_reset _), _)) ->
+      Tls_session.set_tcp_eof t.session
+
+  (* A TLS 1.3 record: a 5-byte header and up to 2^14 + 256 bytes (RFC 8446
+     §5.2). *)
+  let buffer_size = 5 + 0x4000 + 0x100
+
+  let handshake tcp config =
+    let t =
+      { tcp
+      ; session = Tls_session.create (Tls.Engine.server config)
+      ; input = Cstruct.create buffer_size
+      ; output = Cstruct.create buffer_size
+      ; records = Queue.create ()
+      ; writing = false
+      ; written = Eio.Condition.create ()
+      ; broken = false
+      }
+    in
+    while Tls.Engine.handshake_in_progress (Tls_session.state t.session) do
+      if Tls_session.ended t.session then raise End_of_file;
+      pull t
+    done;
+    t
+
   let read_methods = []
-  let single_read t buf = Eio.Flow.single_read t.tls buf
-  let single_write t bufs = single_write t.tls t.scratch bufs
+
+  let rec single_read t (buf : Cstruct.t) =
+    match
+      Tls_session.read
+        t.session
+        buf.buffer
+        ~off:buf.off
+        ~len:buf.len
+        ~close_delimited:false
+    with
+    | `Data n -> n
+    | `Eof | `Truncated -> raise End_of_file
+    | `Need_input ->
+      pull t;
+      single_read t buf
+
+  let max_write = 4 * 0x4000
+
+  let rec take n = function
+    | [] -> []
+    | buf :: rest ->
+      let len = Cstruct.length buf in
+      if len >= n then [ Cstruct.sub buf 0 n ] else buf :: take (n - len) rest
+
+  let single_write t bufs =
+    match
+      Tls_session.send
+        t.session
+        (List.map
+           (fun ({ buffer; off; len } : Cstruct.t) ->
+              { Ache.IOVec.buffer; off; len })
+           (take max_write bufs))
+    with
+    | `Closed -> raise End_of_file
+    | `Not_ready -> invalid_arg "Ache_eio_tls: the TLS session is not ready"
+    | `Records (length, data) ->
+      send t data;
+      length
+
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
 
   let shutdown t = function
     | `Receive -> Eio.Flow.shutdown t.tcp `Receive
-    | (`Send | `All) as command -> Eio.Flow.shutdown t.tls command
+    | `Send when t.broken -> ()
+    | `Send -> Option.iter (send t) (Tls_session.close_notify t.session)
+    | `All ->
+      (match Tls_session.close_notify t.session with
+      | Some data
+        when (not t.broken) && (not t.writing) && Queue.is_empty t.records ->
+        send t data
+      | Some _ | None -> ())
 
-  let close t = Eio.Resource.close t.tls
+  let close t = Eio.Resource.close t.tcp
 end
 
 let two_way
@@ -308,7 +426,7 @@ module Server = struct
         head_timeout
     in
     fun tcp client_addr ->
-      let handshake () = Tls_eio.server_of_flow tls tcp in
+      let handshake () = Server_flow.handshake (tcp :> flow) tls in
       let handshake () =
         match clock, limit with
         | Some clock, Some seconds ->
@@ -334,11 +452,6 @@ module Server = struct
       in
       Option.iter
         (fun flow ->
-           handler
-             (Eio.Resource.T
-                ( { Server_flow.tls = flow; tcp :> flow; scratch = scratch () }
-                , server_handler )
-              : flow)
-             client_addr)
+           handler (Eio.Resource.T (flow, server_handler) : flow) client_addr)
         flow
 end

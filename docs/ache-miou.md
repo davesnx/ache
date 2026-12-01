@@ -195,23 +195,38 @@ let () =
 In OCaml 5, a minor collection stops every domain, and it runs when the
 first minor heap of any domain fills. With the default minor heap of 256k
 words per domain, a keep-alive request costs 104% more user CPU at 8 domains
-than at 1 in ache's benchmark. With a minor heap of 4M words (32 MiB on
-64-bit), it costs 3% more. Set the size for every domain with
-`OCAMLRUNPARAM`:
+than at 1 in ache's benchmark. With a minor heap of 4M words, it costs 3%
+more.
+
+`run` does not change the GC settings unless you give it
+`~minor_heap_words`. With it, each domain that `run` serves on, the calling
+domain too, sets its own minor heap to that many words before it accepts,
+and keeps that size after `run` returns:
+
+```ocaml
+Ache_miou.Server.run ~domains ~minor_heap_words:(4 * 1024 * 1024) (* ... *)
+```
+
+Give it when you serve on several domains: below 4 domains it makes no
+difference in ache's benchmark. 4M words takes 32 MiB of memory per domain
+on 64-bit (256 MiB at 8 domains), against 2 MiB per domain with the
+default.
+
+`OCAMLRUNPARAM=s=4M` sets the same size for every domain of the process,
+including domains that ache does not serve on:
 
 ```sh
 $ OCAMLRUNPARAM=s=4M dune exec examples/miou/miou_multicore_server.exe -- 8080 8
 ```
 
 `Gc.set` changes the minor heap of the calling domain only. The domains of
-`Miou_unix.run` begin with the size from `OCAMLRUNPARAM`, so to use
-`Gc.set`, call it once in each domain, for example the first time a handler
-runs there.
+`Miou_unix.run` begin with the size from `OCAMLRUNPARAM`.
 
 Each domain keeps the read and write buffers of the connections that ended
 and gives them to its next connections. A domain keeps at most 4 buffer
-sizes of up to 64 KiB each, and at most 64 buffers and 256 KiB per size:
-about 320 KiB with the default `Config`. With these buffers and `s=4M`, a
+sizes of up to 64 KiB each, and at most 64 buffers and 256 KiB per size,
+so at most 1 MiB. The default `Config` uses two sizes, 4 KiB read buffers
+and 1 KiB write buffers, so 320 KiB. With these buffers and `s=4M`, a
 connection that closes after one request costs 16-21% more at 8 domains
 than at 1, mostly in Miou's scheduler.
 
@@ -528,7 +543,8 @@ Timeouts read `CLOCK_MONOTONIC` (`Ache_miou.Clock.monotonic`) and sleep
 with `Miou_unix.sleep`. A forward step of the wall clock does not end
 connections early, but `Miou_unix.sleep` counts in wall-clock time, so a
 backward step can delay a timeout until that sleep ends.
-`create_connection_handler ~clock` replaces both, for tests. When the
+`~clock` on `create_connection_handler` or `Server.run` replaces both,
+for tests. When the
 server stops reading while the client may still be sending (`Server_connection.lingers`:
 a request partly read, input left after the last one, or a close that the
 client did not ask for), it reads and

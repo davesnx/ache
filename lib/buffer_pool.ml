@@ -5,7 +5,13 @@
    A pool belongs to one domain ([Domain.DLS]); a buffer given back on another
    domain joins that domain's pool. Only the code that owns a buffer gives it
    back, once nothing reads or writes it any more. The next owner reads only the
-   bytes it wrote itself, so the buffer is not cleared. *)
+   bytes it wrote itself, so the buffer is not cleared.
+
+   There is no lock. Systhreads of one domain share its pool, which is safe only
+   because [take] and [give] neither allocate nor poll between reading
+   [pool.count] and updating it. Adding a size class allocates: two threads that
+   add one at once may drop one class and the buffers it holds, which the GC
+   then collects. ache never calls the pool from a systhread. *)
 
 (* Bounds of what a domain keeps: [max_classes] sizes, each up to [max_size]
    bytes, and per size at most [max_buffers] buffers and [max_bytes] bytes. *)

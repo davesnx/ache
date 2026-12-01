@@ -335,6 +335,7 @@ let close t =
   flush_buffer t
 
 let is_closed t = t.closed
+let buffer t = t.buffer
 
 let pending_bytes t =
   t.write_pos - t.scheduled_pos + (t.bytes_received - t.bytes_written)
@@ -342,6 +343,7 @@ let pending_bytes t =
 let has_pending_output t = pending_bytes t <> 0
 let has_pending_flushes t = not (Flushes.is_empty t.flushed)
 let yield t = t.yield <- true
+let unyield t = t.yield <- false
 
 let rec shift_buffers t written =
   match Buffers.dequeue_exn t.scheduled with

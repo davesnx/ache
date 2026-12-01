@@ -377,7 +377,7 @@ module IO_loop = struct
 end
 
 module Clock = struct
-  type t =
+  type t = Ache_lwt_intf.Clock.t =
     { now : unit -> float
     ; sleep : float -> unit Lwt.t
     }
@@ -552,17 +552,20 @@ module Timeout = struct
         (queue.clock.sleep (float (front.at - now) /. 1e6))
         (run queue)
 
-  let set t =
+  let set_at t at =
     let queue = t.queue in
     (match t.expired with
     | Some (p, _) when not (Lwt.is_sleeping p) -> t.expired <- None
     | Some _ | None -> ());
-    t.at <- now queue + queue.span;
+    t.at <- at;
     if t.next == t then enqueue queue t;
     if not queue.sleeping
     then (
       queue.sleeping <- true;
       Lwt.on_success (queue.clock.sleep queue.seconds) (run queue))
+
+  let set t = set_at t (now t.queue + t.queue.span)
+  let set_next t = set_at t (t.at + t.queue.span)
 
   let expired t =
     match t.expired with
@@ -813,6 +816,7 @@ struct
        stays: the next read, or the linger, takes its bytes. *)
     type timers =
       { socket : socket
+      ; clock : Clock.t
       ; idle_timeout : float option
       ; head_timeout : float option
       ; (* The length of a body clock tick. *)
@@ -962,7 +966,7 @@ struct
         then (
           t.ticking <- false;
           expire c `Body)
-        else Timeout.set timer)
+        else Timeout.set_next timer)
       else t.ticking <- false
 
     and head_timer c seconds =
@@ -970,7 +974,9 @@ struct
       match t.head_timer with
       | Some timer -> timer
       | None ->
-        let timer = Timeout.create_with seconds (on_expire c `Head) in
+        let timer =
+          Timeout.create_with ~clock:t.clock seconds (on_expire c `Head)
+        in
         t.head_timer <- Some timer;
         timer
 
@@ -980,7 +986,9 @@ struct
       | (Some _ as timer), _ -> timer
       | None, None -> None
       | None, Some seconds ->
-        let timer = Some (Timeout.create_with seconds (on_expire c `Idle)) in
+        let timer =
+          Some (Timeout.create_with ~clock:t.clock seconds (on_expire c `Idle))
+        in
         t.idle_timer <- timer;
         timer
 
@@ -990,7 +998,11 @@ struct
       | (Some _ as timer), _ -> timer
       | None, Some seconds when t.keep_alive_hint ->
         let timer =
-          Some (Timeout.create_with (seconds +. 1.) (on_expire c `Idle))
+          Some
+            (Timeout.create_with
+               ~clock:t.clock
+               (seconds +. 1.)
+               (on_expire c `Idle))
         in
         t.between_requests_timer <- timer;
         timer
@@ -1001,7 +1013,9 @@ struct
       match t.tick_timer with
       | Some _ as timer -> timer
       | None ->
-        let timer = Some (Timeout.create_with seconds (tick c)) in
+        let timer =
+          Some (Timeout.create_with ~clock:t.clock seconds (tick c))
+        in
         t.tick_timer <- timer;
         timer
 
@@ -1014,7 +1028,9 @@ struct
       | Some (`Close, _), Some seconds
         when Option.is_none (close_timer t) && c.is_websocket () ->
         let websocket = websocket t in
-        let timer = Timeout.create_with seconds (on_expire c `Close) in
+        let timer =
+          Timeout.create_with ~clock:t.clock seconds (on_expire c `Close)
+        in
         websocket.close_timer <- Some timer;
         Timeout.set timer;
         (match t.phase with
@@ -1078,7 +1094,7 @@ struct
       match t.write_timer with
       | Some timer -> timer
       | None ->
-        let timer = Timeout.create seconds in
+        let timer = Timeout.create ~clock:t.clock seconds in
         t.write_timer <- Some timer;
         timer
 
@@ -1146,6 +1162,7 @@ struct
           (fun on_expire ->
             let timer =
               Timeout.create_with
+                ~clock:t.clock
                 (Option.value
                    t.idle_timeout
                    ~default:linger_without_idle_timeout)
@@ -1218,7 +1235,7 @@ struct
       match grace with
       | None -> ()
       | Some seconds ->
-        let timer = Timeout.create seconds in
+        let timer = Timeout.create ~clock:c.timers.clock seconds in
         Timeout.set timer;
         Lwt.on_termination
           (Lwt.choose [ Timeout.expired timer; ended ])
@@ -1228,6 +1245,7 @@ struct
 
     let create_connection_handler
           ?(config = Ache.Config.default)
+          ?(clock = Clock.monotonic)
           ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
           ?(head_timeout = Ache.Ache_private.Server_timeouts.default_head)
           ?(body_timeout = Ache.Ache_private.Server_timeouts.default_body)
@@ -1257,6 +1275,7 @@ struct
         let ended, notify_ended = Lwt.wait () in
         let timers =
           { socket
+          ; clock
           ; idle_timeout
           ; head_timeout
           ; tick_timeout =
@@ -1555,6 +1574,7 @@ module Server = struct
 
   let run
         ?config
+        ?clock
         ?idle_timeout
         ?head_timeout
         ?body_timeout
@@ -1562,8 +1582,11 @@ module Server = struct
         ?close_timeout
         ?date
         ?(backlog = 128)
+        ?(reuse_port = false)
+        ?(tcp_nodelay = false)
         ?stop
         ?grace
+        ?(on_listen = ignore)
         ~on_error
         ~request_handler
         ~error_handler
@@ -1587,6 +1610,7 @@ module Server = struct
     let handler =
       create_connection_handler
         ?config
+        ?clock
         ?idle_timeout
         ?head_timeout
         ?body_timeout
@@ -1597,6 +1621,14 @@ module Server = struct
         ?grace
         ~request_handler
         ~error_handler
+    in
+    let handler =
+      if tcp_nodelay
+      then (
+        fun client addr ->
+          Lwt_unix.setsockopt client TCP_NODELAY true;
+          handler client addr)
+      else handler
     in
     let stopped =
       match stop with
@@ -1671,8 +1703,10 @@ module Server = struct
     Lwt.finalize
       (fun () ->
          Lwt_unix.setsockopt listening SO_REUSEADDR true;
+         if reuse_port then Lwt_unix.setsockopt listening SO_REUSEPORT true;
          Lwt_unix.bind listening addr >>= fun () ->
          Lwt_unix.listen listening backlog;
+         on_listen (Lwt_unix.getsockname listening);
          accept ())
       (fun () -> Lwt_unix.close listening)
     >>= fun () -> Lwt.choose [ all_ended (); failed ]

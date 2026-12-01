@@ -41,8 +41,8 @@ module Clock : sig
 
   val monotonic : t
   (** [CLOCK_MONOTONIC] and [Miou_unix.sleep]: it does not step when the
-      wall clock is set. It is the default of [create_connection_handler],
-      and the clock of [Server.run] and of the clients. *)
+      wall clock is set. It is the default of [create_connection_handler]
+      and of [Server.run], and the clock of the clients. *)
 end
 
 module type Server = Ache_miou_intf.Server
@@ -76,6 +76,7 @@ module Server : sig
 
   val run :
      ?config:Ache.Config.t
+    -> ?clock:Clock.t
     -> ?idle_timeout:float option
     -> ?head_timeout:float option
     -> ?body_timeout:float option
@@ -83,6 +84,7 @@ module Server : sig
     -> ?close_timeout:float option
     -> ?date:bool
     -> ?domains:int
+    -> ?minor_heap_words:int
     -> ?backlog:int
     -> ?tcp_nodelay:bool
     -> ?stop:unit Miou.Computation.t
@@ -104,14 +106,17 @@ module Server : sig
       no state of ache. The calling domain listens first; the other domains
       then listen on the port it got, so with port 0 every domain listens on
       the one port that the system picked. [on_listen] (by default [ignore])
-      is called once with that address, as soon as the first socket listens:
-      connections made from then on are accepted.
+      is called once with that address, after every domain listens and
+      before any domain accepts: connections made from then on are accepted
+      once it returns. If a domain fails to listen, [run] raises without
+      calling [on_listen]. If [on_listen] raises, no domain accepts and [run]
+      raises its exception.
 
       Call it inside [Miou_unix.run]. Each accepted socket is served in its
       own task, in the domain that accepted it, by the handler from
-      {!create_connection_handler}, which takes [config], the five timeouts
-      (on by default), [date], [stop], [grace], [request_handler] and
-      [error_handler].
+      {!create_connection_handler}, which takes [config], [clock], the five
+      timeouts (on by default), [date], [stop], [grace], [request_handler]
+      and [error_handler].
       [request_handler] and [error_handler] run in several domains at the
       same time. When the handler of a connection raises (see
       {!create_connection_handler}), [on_error] is called with the exception
@@ -119,9 +124,21 @@ module Server : sig
 
       In OCaml 5, each minor collection stops every domain. With the default
       minor heap (256k words per domain), a keep-alive request costs 104%
-      more CPU at 8 domains than at 1; with [OCAMLRUNPARAM=s=4M] it costs 3%
-      more. [Gc.set] changes the minor heap of the calling domain only: the
-      domains of [Miou_unix.run] begin with the size from [OCAMLRUNPARAM].
+      more CPU at 8 domains than at 1; with a minor heap of 4M words it
+      costs 3% more. When [minor_heap_words] is given, each domain that
+      [run] serves on, the calling domain too, sets its minor heap to that
+      many words before it accepts, and keeps that size after [run]
+      returns. Without it, [run] does not change the GC settings. With
+      several domains, 4M words is a good value: it takes 32 MiB per domain
+      on 64-bit (256 MiB at 8 domains), against 2 MiB with the default.
+      [minor_heap_words] is at most [2^28] (268435456) words, OCaml 4.14's
+      [Minor_heap_max]. A size within that bound can still fail: the
+      runtime reserves [minor_heap_words * 8] bytes of address space for
+      each of its max domains (128 by default) and aborts the process if it
+      cannot.
+      [Gc.set] and [OCAMLRUNPARAM=s=4M] are not the same: [Gc.set] changes
+      the minor heap of the calling domain only, and [OCAMLRUNPARAM] sets it
+      in every domain of the process.
       Each domain keeps the read and write buffers of ended connections for
       its next connections: at most 4 sizes of up to 64 KiB, and at most 64
       buffers and 256 KiB per size. Miou 0.10.2 allocates
@@ -161,7 +178,8 @@ module Server : sig
 
       @raise Invalid_argument
         if [domains] is less than 1 or more than the domains available, if
-        [addr] is a Unix domain socket address, or for the reasons that
+        [minor_heap_words] is less than 1 or more than [2^28], if [addr] is
+        a Unix domain socket address, or for the reasons that
         {!create_connection_handler} gives. *)
 end
 

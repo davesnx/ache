@@ -17,7 +17,7 @@
 #   --method M         request method (GET, or POST with --body)
 #   --chunked N        send the body with chunked coding, in chunks of N bytes
 #   --pipeline N       write N requests at once on each connection
-#   --tls              serve HTTPS (server_ache_SERVER_tls.exe, eio and miou)
+#   --tls              serve HTTPS (server_ache_SERVER_tls.exe)
 #   --ws N             WebSocket echo of N-byte binary messages, with
 #                      ws_load.exe instead of wrk (PATH /ws, CONN keep-alive);
 #                      a request is then one echoed message
@@ -166,7 +166,6 @@ case $profile in host | curl | browser) ;; *) usage ;; esac
 [ -z "$method" ] && method=${body:+POST}
 [ -n "$chunk" ] && [ -z "$body" ] && usage
 [ "$pipeline" -ge 1 ] || usage
-[ -n "$tls" ] && [ "$server" = lwt ] && usage
 if [ -n "$ws" ] && { [ "$conn" != keep-alive ] || [ -n "$tls" ]; }; then
   usage
 fi
@@ -265,10 +264,32 @@ for _ in $(seq 600); do
   kill -0 "$server_pid" 2>/dev/null || break
   sleep 0.1
 done
+
+# Prints the server's exit status, or that it still runs, and the end of its
+# stderr, then exits with 1.
+server_failed() {
+  local status
+  if kill -0 "$server_pid" 2>/dev/null; then
+    echo "cost.sh: the server still runs" >&2
+  else
+    wait "$server_pid"
+    status=$?
+    server_pid=
+    if [ "$status" -gt 128 ]; then
+      echo "cost.sh: the server exited with $status" \
+        "(SIG$(kill -l $((status - 128))))" >&2
+    else
+      echo "cost.sh: the server exited with $status" >&2
+    fi
+  fi
+  echo "cost.sh: the last 20 lines of the server's stderr:" >&2
+  tail -n 20 "$tmp/server.err" >&2
+  exit 1
+}
+
 [ -n "$ready" ] || {
   echo "cost.sh: the server did not start" >&2
-  cat "$tmp/server.err" >&2
-  exit 1
+  server_failed
 }
 
 fields=()
@@ -385,8 +406,8 @@ kill -USR1 "$server_pid"
 wait "$wrk_pid"
 wrk_pid=
 
-first=$(counters 1) || exit 1
-second=$(counters 2) || exit 1
+first=$(counters 1) || server_failed
+second=$(counters 2) || server_failed
 if [ "$counter" = callgrind ]; then
   # callgrind.out.1 holds the start and the warm-up; the window is the
   # largest of the later dumps, the others hold a few thousand instructions.

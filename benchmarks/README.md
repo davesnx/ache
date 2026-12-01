@@ -220,6 +220,8 @@ SERVER_CPU=386 WRK_CPUS=404,407,431,496 \
   timeout off (`None`), `on` (the default) keeps the defaults.
 - `PATH` is a route above; `CONN` is `keep-alive` or `close` (each request
   sends `Connection: close`).
+- `--tls` serves HTTPS with ocaml-tls (`server_ache_SERVER_tls.exe`, for
+  `lwt`, `eio` and `miou`).
 - It builds the server with `--profile=release`, pins it to `SERVER_CPU`,
   warms up with wrk for 2 s, then runs `wrk -t4 -c64` for `DURATION` (10 s)
   pinned to `WRK_CPUS`. Over `DURATION - 2` seconds of that run it reads
@@ -267,11 +269,20 @@ SERVER_CPU=386 WRK_CPUS=404,407 \
   words. Promoted words depend on what is live at each minor collection,
   so they vary more: up to 3%, and 5% for the lwt WebSocket echo. All 15
   cases take about 7 min.
-- Eio keeps its default io_uring backend: Valgrind supports io_uring
-  (checked with 3.24 locally; the CI runner has 3.22).
+- Eio runs on its default io_uring backend; the CI runner (Ubuntu 26.04)
+  has Valgrind 3.26. `history.sh` sets `EIO_BACKEND=linux`: with the
+  variable unset, Eio falls back to its posix backend without an error
+  when io_uring does not start, and the eio numbers would jump (`/fixed/5`
+  keep-alive: about 21,300 instructions on posix against 15,700 on
+  io_uring). Valgrind 3.22 (Ubuntu 24.04) holds signals while the server
+  waits in `io_uring_enter`, so there the eio cases fail.
 - `.github/workflows/bench-history.yml` runs it on every push to `main` and
   appends the results to the `gh-pages` branch, under `bench/`. The charts
-  are at <https://davesnx.github.io/ache/bench/>, one per case and metric.
+  are at <https://davesnx.github.io/ache/bench/>: one per case and metric
+  with a line for each adapter, and `eio.html`, `miou.html` and `lwt.html`
+  with one adapter each. A commit under the x axis, or a point, opens the
+  commit. The pages are `vs/pages/`; the workflow copies them to
+  `gh-pages` after each publish.
   Pull requests show the table in the job summary and publish nothing.
   GitHub Pages deploys from the `gh-pages` branch.
 - Older commits: a manual run of the workflow on `main` with `commits`

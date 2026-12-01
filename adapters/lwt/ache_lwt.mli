@@ -77,7 +77,7 @@ module type Client = Ache_lwt_intf.Client
 
 (** The time source of {!Timeout}. *)
 module Clock : sig
-  type t =
+  type t = Ache_lwt_intf.Clock.t =
     { now : unit -> float  (** seconds from any fixed start *)
     ; sleep : float -> unit Lwt.t
       (** [sleep seconds] resolves when [now] has moved by at least
@@ -86,8 +86,9 @@ module Clock : sig
 
   val monotonic : t
   (** [CLOCK_MONOTONIC] and [Lwt_unix.sleep]: it does not step when the
-      wall clock is set. The servers and clients of [ache-lwt] and
-      [ache-lwt-tls] use it. *)
+      wall clock is set. It is the default of [create_connection_handler]
+      and [Server.run], and the clients of [ache-lwt] and [ache-lwt-tls]
+      use it. *)
 end
 
 (** Timeouts that share one Lwt timer for each length.
@@ -267,7 +268,9 @@ end
     order: wrap it as [(fun addr fd -> handler fd addr)].
 
     Timeouts of [create_connection_handler] are in seconds. Each is on by
-    default; [~idle_timeout:None] (and so on) turns one off.
+    default; [~idle_timeout:None] (and so on) turns one off. They and [grace]
+    read [clock] (default {!Clock.monotonic}), for example a manual clock in
+    tests.
     - [idle_timeout] (default [Some 60.]): when no request is in progress and
       no byte arrives for [idle_timeout], the connection closes without a
       response. On a connection upgraded with {!Websocket.upgrade}: when no
@@ -346,7 +349,8 @@ end
     sends a body, input left after the last request, a close that the
     client did not ask for, a WebSocket closed without the client's close
     frame), it reads and drops input
-    until the end of input, or until [idle_timeout] (2 s when [None]) after
+    until the end of input, or until [idle_timeout]
+    ({!Server.linger_without_idle_timeout} when [None]) after
     [shutdown_send], so that the close does not reset the connection under
     unread input and the client can read the response. Then it calls
     [shutdown_receive] and closes the socket. After the end of input, and
@@ -367,6 +371,7 @@ module Server : sig
 
   val run :
      ?config:Ache.Config.t
+    -> ?clock:Clock.t
     -> ?idle_timeout:float option
     -> ?head_timeout:float option
     -> ?body_timeout:float option
@@ -374,8 +379,11 @@ module Server : sig
     -> ?close_timeout:float option
     -> ?date:bool
     -> ?backlog:int
+    -> ?reuse_port:bool
+    -> ?tcp_nodelay:bool
     -> ?stop:unit Lwt.t
     -> ?grace:float
+    -> ?on_listen:(Unix.sockaddr -> unit)
     -> on_error:(exn -> unit)
     -> request_handler:(Unix.sockaddr -> Ache.Request_descriptor.t -> unit)
     -> error_handler:(Unix.sockaddr -> Ache.Server_connection.error_handler)
@@ -383,9 +391,27 @@ module Server : sig
     -> unit Lwt.t
   (** [run ~on_error ~request_handler ~error_handler addr] listens on [addr]
       with [SO_REUSEADDR] and serves HTTP/1.1 on each accepted socket with the
-      handler from {!create_connection_handler}, which takes [config], the
-      five timeouts (on by default), [date], [stop], [grace],
-      [request_handler] and [error_handler]. [backlog] defaults to 128.
+      handler from {!create_connection_handler}, which takes [config],
+      [clock], the five timeouts (on by default), [date], [stop], [grace],
+      [request_handler] and [error_handler]. [on_listen] (by default
+      [ignore]) is called once with the address of the listening socket, as
+      soon as it listens: with port 0 it gives the port that the system
+      picked, and connections made from then on are accepted unless [stop]
+      has resolved. It is called even when [stop] resolved before [run]
+      started.
+
+      When [tcp_nodelay] is [true], [run] sets [TCP_NODELAY] on each
+      accepted socket before it is served, so that small writes are sent at
+      once and are not held back by Nagle's algorithm.
+
+      When [reuse_port] is [true], [run] sets [SO_REUSEPORT] on the
+      listening socket, so that several processes can listen on the same
+      port, each with its own [run]. On Linux, the kernel spreads new
+      connections between these sockets. On macOS and FreeBSD, one socket
+      gets them. Where the system has no [SO_REUSEPORT], the promise fails
+      with [Unix.Unix_error (ENOPROTOOPT, _, _)].
+
+      [backlog] defaults to 128, [reuse_port] and [tcp_nodelay] to [false].
 
       When the handler of a connection fails, [on_error] is called with the
       exception and the socket is closed. When [accept] fails because the
@@ -403,9 +429,10 @@ module Server : sig
       [stop] and [grace]. The promise resolves when every connection has
       ended. Without [stop], it does not resolve.
 
-      The promise fails, after the listening socket is closed, when [bind]
-      fails, when [accept] fails with another error, or when [on_error]
-      raises; connections still open are then not waited for.
+      The promise fails, after the listening socket is closed, when
+      [setsockopt] or [bind] fails, when [accept] fails with another error,
+      or when [on_listen] or [on_error] raises; connections still open are
+      then not waited for.
 
       @raise Invalid_argument if a timeout or [grace] is not positive. *)
 end

@@ -986,6 +986,12 @@ struct
       | `Abort ->
         Miou.cancel reading;
         Option.iter Miou.cancel !writing;
+        (* The flushes may call the application, which may wait: the connection
+           leaves the timers first, so that it neither leads them nor is elected
+           to. *)
+        leave ();
+        Option.iter Miou.cancel !ticker;
+        ticker := None;
         (* A write that was cancelled before it returned is lost: tell the core,
            so that the flushes that wait for it get [`Closed]. *)
         if !in_writev
@@ -1349,6 +1355,9 @@ struct
             ~interruptible:true
             ~timeout:{ IO_loop.timed = true; deadline; ended = ignore; expire }
             ~linger:(fun () -> true)
+            ~write_calls_back:(fun _ ->
+              reuse.upgraded
+              || Ache.Ache_private.Client_connection.write_calls_back connection)
             ~main
             ~stopped
             runtime
@@ -1565,8 +1574,17 @@ module Server = struct
 
   let accept_pause = 0.1
 
+  (* OCaml 5's Gc.set checks no upper bound. The runtime aborts when the
+     reservation for all minor heaps, size * 8 * max_domains bytes, does not fit
+     in the address space, and wraps sizes from 2^61 words (runtime/domain.c:
+     caml_norm_minor_heap_size,
+     reserve_minor_heaps_reservation_from_stw_single). OCaml 4.14's
+     Minor_heap_max, 2^28, fits even at OCAMLRUNPARAM's 4096 domains. *)
+  let max_minor_heap_words = 1 lsl 28
+
   let run
         ?config
+        ?(clock = Clock.monotonic)
         ?idle_timeout
         ?head_timeout
         ?body_timeout
@@ -1574,6 +1592,7 @@ module Server = struct
         ?close_timeout
         ?date
         ?domains
+        ?minor_heap_words
         ?(backlog = 128)
         ?(tcp_nodelay = false)
         ?stop
@@ -1598,6 +1617,13 @@ module Server = struct
         (Printf.sprintf
            "Ache_miou.Server.run: domains must be between 1 and %d"
            available);
+    (match minor_heap_words with
+    | Some n when n < 1 || n > max_minor_heap_words ->
+      invalid_arg
+        (Printf.sprintf
+           "Ache_miou.Server.run: minor_heap_words must be between 1 and %d"
+           max_minor_heap_words)
+    | Some _ | None -> ());
     let socket =
       match addr with
       | Unix.ADDR_UNIX _ ->
@@ -1610,7 +1636,7 @@ module Server = struct
     let handler =
       create_connection_handler
         ?config
-        ~clock:Clock.monotonic
+        ~clock
         ?idle_timeout
         ?head_timeout
         ?body_timeout
@@ -1658,9 +1684,13 @@ module Server = struct
         close ();
         raise exn
     in
-    let serve listen =
+    let serve listen ~ready =
+      Option.iter
+        (fun n -> Gc.set { (Gc.get ()) with minor_heap_size = n })
+        minor_heap_words;
       let listening, close = listen () in
       Fun.protect ~finally:close @@ fun () ->
+      ready ();
       let orphans = Miou.orphans ()
       and live = ref 0
       and ended = Signal.create () in
@@ -1709,8 +1739,8 @@ module Server = struct
       Signal.wait_until ended (fun () -> !live = 0);
       await_orphans orphans
     in
-    let serve listen =
-      match serve listen with
+    let serve listen ~ready =
+      match serve listen ~ready with
       | () -> ()
       | exception (Miou.Cancelled as exn) -> raise exn
       | exception exn ->
@@ -1720,15 +1750,35 @@ module Server = struct
     let ((first, close_first) as first_socket) = listen addr in
     Fun.protect ~finally:close_first @@ fun () ->
     let addr = Unix.getsockname (Miou_unix.to_file_descr first) in
-    on_listen addr;
+    let pins = List.filteri (fun i _ -> i < domains - 1) others in
+    let listening = List.map (fun _ -> Miou.Computation.create ()) pins
+    and started = Miou.Computation.create () in
+    let start () =
+      match
+        List.iter Miou.Computation.await_exn listening;
+        on_listen addr
+      with
+      | () -> ignore (Miou.Computation.try_return started () : bool)
+      | exception exn ->
+        let bt = Printexc.get_raw_backtrace () in
+        ignore (Miou.Computation.try_cancel failed (exn, bt) : bool);
+        ignore (Miou.Computation.try_cancel started (exn, bt) : bool);
+        Printexc.raise_with_backtrace exn bt
+    in
     let loops () =
       let (_ : (unit, exn) result list) =
         Miou.await_all
-          (Miou.async (fun () -> serve (fun () -> first_socket))
-          :: List.map
-               (fun pin ->
-                  Miou.call ~pin (fun () -> serve (fun () -> listen addr)))
-               (List.filteri (fun i _ -> i < domains - 1) others))
+          (Miou.async (fun () -> serve (fun () -> first_socket) ~ready:start)
+          :: List.map2
+               (fun pin listening ->
+                  Miou.call ~pin (fun () ->
+                    serve
+                      (fun () -> listen addr)
+                      ~ready:(fun () ->
+                        ignore (Miou.Computation.try_return listening () : bool);
+                        Miou.Computation.await_exn started)))
+               pins
+               listening)
       in
       ()
     in
@@ -1738,7 +1788,10 @@ module Server = struct
         ; Miou.async loops
         ]
     with
-    | Ok () -> ()
+    | Ok () ->
+      Option.iter
+        (fun (exn, bt) -> Printexc.raise_with_backtrace exn bt)
+        (Miou.Computation.cancelled failed)
     | Error exn -> raise exn
 end
 
