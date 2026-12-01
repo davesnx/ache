@@ -132,7 +132,12 @@ module Server : sig
       record), and the connection stays open until the client closes it.
       [write_timeout] applies to the TLS records: a write that is cancelled
       leaves the TLS session unusable, and the connection closes without
-      [close_notify].
+      [close_notify]. It applies also to the records that are not response
+      bytes: the answers to the client's key updates, alerts and
+      [close_notify]. While such a record waits to be written, the
+      connection reads nothing more from the client. This limit does not
+      restart on progress, as it does for responses: these records must be
+      written in full within [write_timeout].
 
       When the handshake fails, it raises the exception of [tls-eio]
       ([End_of_file], [Tls_eio.Tls_alert], [Tls_eio.Tls_failure], an

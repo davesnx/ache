@@ -91,9 +91,11 @@ let error_handler (_ : Unix.sockaddr) ?request:_ error start_response =
 
 let run f = Lwt_main.run (Lwt_unix.with_timeout 10.0 f)
 
-let with_listener handler f =
+let with_listener ?(listening = ignore) ?(connecting = ignore) handler f =
+  let setup = listening in
   let listening = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
   Lwt_unix.setsockopt listening Unix.SO_REUSEADDR true;
+  setup (Lwt_unix.unix_file_descr listening);
   Lwt_unix.bind listening Unix.(ADDR_INET (inet_addr_loopback, 0)) >>= fun () ->
   Lwt_unix.listen listening 16;
   let addr = Lwt_unix.getsockname listening in
@@ -106,6 +108,7 @@ let with_listener handler f =
   let acceptor = accept () in
   let connect () =
     let fd = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    connecting (Lwt_unix.unix_file_descr fd);
     Lwt_unix.connect fd addr >|= fun () -> fd
   in
   f connect >>= fun () ->
@@ -121,32 +124,42 @@ let with_listener handler f =
     !accepted
 
 let with_server
+      ?clock
       ?idle_timeout
       ?head_timeout
       ?body_timeout
       ?write_timeout
       ?stop
       ?grace
+      ?(wrap = Fun.id)
+      ?listening
+      ?connecting
       f
   =
   server_errors := [];
   handshake_errors := [];
   partial_body_cut := false;
+  let handler =
+    Ache_lwt_tls.Server.create_connection_handler_with_fd
+      ~on_handshake_error:(fun _ exn ->
+        handshake_errors := exn :: !handshake_errors)
+      ~date:false
+      ?clock
+      ~idle_timeout
+      ~head_timeout
+      ~body_timeout
+      ~write_timeout
+      ?stop
+      ?grace
+      ~tls:server_config
+      ~request_handler
+      ~error_handler
+  in
   run (fun () ->
     with_listener
-      (Ache_lwt_tls.Server.create_connection_handler_with_fd
-         ~on_handshake_error:(fun _ exn ->
-           handshake_errors := exn :: !handshake_errors)
-         ~date:false
-         ~idle_timeout
-         ~head_timeout
-         ~body_timeout
-         ~write_timeout
-         ?stop
-         ?grace
-         ~tls:server_config
-         ~request_handler
-         ~error_handler)
+      ?listening
+      ?connecting
+      (wrap (fun fd addr -> handler fd addr))
       f)
 
 type raw =
@@ -683,9 +696,28 @@ let test_closed_before_handshake () =
   | [ End_of_file ] -> ()
   | errors -> Alcotest.failf "handshake errors: [%s]" (names errors)
 
+let manual_clock () =
+  let now = ref 0.
+  and sleepers = ref [] in
+  let sleep seconds =
+    let p, u = Lwt.wait () in
+    sleepers := (!now +. seconds, u) :: !sleepers;
+    p
+  in
+  let advance seconds =
+    now := !now +. seconds;
+    let due, later = List.partition (fun (at, _) -> at <= !now) !sleepers in
+    sleepers := later;
+    List.iter (fun (_, u) -> Lwt.wakeup u ()) due
+  in
+  { Ache_lwt.Clock.now = (fun () -> !now); sleep }, advance
+
 let test_handshake_timeout_reported () =
-  with_server ~idle_timeout:0.2 (fun connect ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~idle_timeout:60. (fun connect ->
     connect () >>= fun fd ->
+    Lwt.pause () >>= Lwt.pause >>= Lwt.pause >>= Lwt.pause >>= fun () ->
+    advance 60.;
     Lwt_unix.read fd (Bytes.create 16) 0 16 >>= fun (_ : int) ->
     Lwt_unix.close fd);
   match !handshake_errors with
@@ -947,6 +979,326 @@ let test_write_timeout () =
     if elapsed < 0.3 || elapsed > 1.5
     then Alcotest.failf "flush got `Closed after %.3f s" elapsed;
     Lwt_unix.close fd)
+
+let rec write_all fd data off =
+  if off = String.length data
+  then Lwt.return_unit
+  else
+    Lwt_unix.write_string fd data off (String.length data - off) >>= fun n ->
+    write_all fd data (off + n)
+
+let engine_handshake fd =
+  let state, init =
+    Tls.Engine.client (Tls.Config.peer client_config localhost)
+  in
+  write_all fd init 0 >>= fun () ->
+  let buf = Bytes.create 65536 in
+  let rec loop state =
+    if not (Tls.Engine.handshake_in_progress state)
+    then Lwt.return state
+    else
+      Lwt_unix.read fd buf 0 (Bytes.length buf) >>= fun n ->
+      if n = 0 then Alcotest.fail "handshake: end of input";
+      match Tls.Engine.handle_tls state (Bytes.sub_string buf 0 n) with
+      | Ok (state, _, `Response response, `Data _) ->
+        (match response with
+          | Some response -> write_all fd response 0
+          | None -> Lwt.return_unit)
+        >>= fun () -> loop state
+      | Error (failure, _) ->
+        Alcotest.failf "handshake: %a" Tls.Engine.pp_failure failure
+  in
+  loop state
+
+(* On the macOS CI runner the client's key updates go out at about 370 per
+   second and the kernel raises the socket buffers (a 32 KiB SO_RCVBUF reads
+   back as 326640), so filling them takes longer than the test's limit. *)
+let skip_on_macos () =
+  let uname = Unix.open_process_in "uname -s" in
+  let system = try input_line uname with End_of_file -> "" in
+  ignore (Unix.close_process_in uname : Unix.process_status);
+  if system = "Darwin" then Alcotest.skip ()
+
+let set_buffers ~send ~receive fd =
+  Unix.setsockopt fd TCP_NODELAY true;
+  Unix.setsockopt_int fd SO_SNDBUF send;
+  Unix.setsockopt_int fd SO_RCVBUF receive
+
+let buffer_sizes fd =
+  Unix.getsockopt_int fd SO_SNDBUF, Unix.getsockopt_int fd SO_RCVBUF
+
+type key_updates_run =
+  { start : float
+  ; mutable phase : string
+  ; mutable sent : int
+  ; mutable received : int
+  ; mutable writing : bool
+  ; mutable last_progress : float
+  ; mutable longest_stall : float
+  ; mutable client_stalled_since : float option
+  ; mutable server_writable : bool
+  ; mutable server_blocked_since : float option
+  ; mutable server_writable_again : float option
+  ; mutable closed_at : float option
+  ; mutable timed_out : bool
+  ; mutable server_buffers : int * int
+  ; mutable client_buffers : int * int
+  }
+
+let key_updates_run () =
+  let now = Unix.gettimeofday () in
+  { start = now
+  ; phase = "connecting"
+  ; sent = 0
+  ; received = 0
+  ; writing = false
+  ; last_progress = now
+  ; longest_stall = 0.
+  ; client_stalled_since = None
+  ; server_writable = true
+  ; server_blocked_since = None
+  ; server_writable_again = None
+  ; closed_at = None
+  ; timed_out = false
+  ; server_buffers = 0, 0
+  ; client_buffers = 0, 0
+  }
+
+let wrote run n =
+  run.sent <- run.sent + n;
+  run.last_progress <- Unix.gettimeofday ()
+
+let observe run server =
+  let now = Unix.gettimeofday () in
+  if run.writing
+  then (
+    let stall = now -. run.last_progress in
+    if stall > run.longest_stall then run.longest_stall <- stall;
+    if stall >= 0.5 && Option.is_none run.client_stalled_since
+    then run.client_stalled_since <- Some run.last_progress);
+  match Unix.select [] [ server ] [] 0.0 with
+  | _, [], _ ->
+    if run.server_writable
+    then (
+      run.server_writable <- false;
+      run.server_blocked_since <- Some now)
+  | _, _ :: _, _ ->
+    if not run.server_writable
+    then (
+      run.server_writable <- true;
+      run.server_writable_again <- Some now)
+
+let diagnosis run =
+  let at = function
+    | None -> "never"
+    | Some time -> Printf.sprintf "at %.3f s" (time -. run.start)
+  in
+  Printf.sprintf
+    "phase %s at %.3f s; server socket blocked %s, writable again %s; server \
+     handler returned %s; client sent %d bytes of key updates and read %d \
+     bytes, last progress at %.3f s, longest write stall %.3f s, stalled for \
+     0.5 s %s; SO_SNDBUF/SO_RCVBUF server %d/%d, client %d/%d"
+    run.phase
+    (Unix.gettimeofday () -. run.start)
+    (at run.server_blocked_since)
+    (at run.server_writable_again)
+    (at run.closed_at)
+    run.sent
+    run.received
+    (run.last_progress -. run.start)
+    run.longest_stall
+    (at run.client_stalled_since)
+    (fst run.server_buffers)
+    (snd run.server_buffers)
+    (fst run.client_buffers)
+    (snd run.client_buffers)
+
+let report run f =
+  match f () with
+  | () -> ()
+  | exception exn ->
+    Printf.eprintf "%s\n%!" (diagnosis run);
+    raise exn
+
+let check_closed run ~write_timeout =
+  match run.closed_at with
+  | None -> Alcotest.failf "still open after 8 s: %s" (diagnosis run)
+  | Some _ when run.timed_out ->
+    Alcotest.failf "still open after 8 s: %s" (diagnosis run)
+  | Some closed ->
+    let blocked =
+      match run.server_blocked_since, run.client_stalled_since with
+      | Some time, _ | None, Some time -> time
+      | None, None ->
+        Alcotest.failf "closed but the writes never blocked: %s" (diagnosis run)
+    in
+    if closed -. blocked > write_timeout +. 0.5
+    then
+      Alcotest.failf
+        "closed %.3f s after the writes blocked: %s"
+        (closed -. blocked)
+        (diagnosis run)
+
+let test_key_update_answers_not_read () =
+  skip_on_macos ();
+  let write_timeout = 0.3 in
+  let run = key_updates_run () in
+  let server = ref None in
+  let wrap handler fd addr =
+    let unix_fd = Lwt_unix.unix_file_descr fd in
+    Unix.setsockopt unix_fd TCP_NODELAY true;
+    run.server_buffers <- buffer_sizes unix_fd;
+    server := Some fd;
+    Lwt.finalize
+      (fun () -> handler fd addr)
+      (fun () ->
+         run.closed_at <- Some (Unix.gettimeofday ());
+         Lwt.return_unit)
+  in
+  report run (fun () ->
+    with_server
+      ~write_timeout
+      ~wrap
+      ~listening:(set_buffers ~send:32768 ~receive:(1 lsl 20))
+      ~connecting:(set_buffers ~send:(1 lsl 20) ~receive:32768)
+      (fun connect ->
+         connect () >>= fun fd ->
+         run.phase <- "connected";
+         run.client_buffers <- buffer_sizes (Lwt_unix.unix_file_descr fd);
+         engine_handshake fd >>= fun state ->
+         run.phase <- "handshake done";
+         let state = ref state in
+         let server = Option.get !server in
+         let key_updates () =
+           let buffer = Buffer.create 32768 in
+           for _ = 1 to 1000 do
+             match Tls.Engine.key_update ~request:true !state with
+             | Ok (next, data) ->
+               state := next;
+               Buffer.add_string buffer data
+             | Error failure ->
+               Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
+           done;
+           Buffer.contents buffer
+         in
+         let rec write data off =
+           if off = String.length data
+           then Lwt.return_unit
+           else (
+             run.writing <- true;
+             Lwt_unix.write_string fd data off (String.length data - off)
+             >>= fun n ->
+             run.writing <- false;
+             wrote run n;
+             write data (off + n))
+         in
+         let rec send () =
+           Lwt.catch
+             (fun () -> write (key_updates ()) 0 >>= Lwt.pause >>= send)
+             (function
+               | Unix.Unix_error ((EPIPE | ECONNRESET), _, _) ->
+                 run.writing <- false;
+                 fst (Lwt.wait ())
+               | exn -> Lwt.fail exn)
+         in
+         let rec watch () =
+           if
+             Option.is_some run.closed_at
+             || Lwt_unix.state server <> Lwt_unix.Opened
+           then Lwt.return_unit
+           else (
+             observe run (Lwt_unix.unix_file_descr server);
+             Lwt_unix.sleep 0.01 >>= watch)
+         in
+         run.phase <- "sending";
+         Lwt.pick
+           [ send ()
+           ; watch ()
+           ; (Lwt_unix.sleep 8.0 >|= fun () -> run.timed_out <- true)
+           ]
+         >>= fun () ->
+         run.phase <- "closing";
+         Lwt_unix.close fd);
+    check_closed run ~write_timeout)
+
+let test_key_update_answers_read_slowly () =
+  skip_on_macos ();
+  let run = key_updates_run () in
+  let server = ref None in
+  let wrap handler fd addr =
+    let unix_fd = Lwt_unix.unix_file_descr fd in
+    set_buffers ~send:32768 ~receive:32768 unix_fd;
+    run.server_buffers <- buffer_sizes unix_fd;
+    server := Some fd;
+    Lwt.finalize
+      (fun () -> handler fd addr)
+      (fun () ->
+         run.closed_at <- Some (Unix.gettimeofday ());
+         Lwt.return_unit)
+  in
+  report run (fun () ->
+    with_server ~write_timeout:1.0 ~wrap (fun connect ->
+      connect () >>= fun fd ->
+      run.phase <- "connected";
+      let unix_fd = Lwt_unix.unix_file_descr fd in
+      set_buffers ~send:32768 ~receive:32768 unix_fd;
+      run.client_buffers <- buffer_sizes unix_fd;
+      engine_handshake fd >>= fun state ->
+      run.phase <- "handshake done";
+      let state = ref state in
+      let key_updates () =
+        let buffer = Buffer.create 32768 in
+        for _ = 1 to 1000 do
+          match Tls.Engine.key_update ~request:true !state with
+          | Ok (next, data) ->
+            state := next;
+            Buffer.add_string buffer data
+          | Error failure ->
+            Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
+        done;
+        Buffer.contents buffer
+      in
+      let rec send () =
+        let data = key_updates () in
+        write_all fd data 0 >>= fun () ->
+        wrote run (String.length data);
+        Lwt.pause () >>= send
+      in
+      let buf = Bytes.create 16384 in
+      let rec read () =
+        Lwt_unix.sleep 0.01 >>= fun () ->
+        Lwt_unix.read fd buf 0 (Bytes.length buf) >>= function
+        | 0 -> Lwt.return `Closed
+        | n ->
+          run.received <- run.received + n;
+          read ()
+      in
+      let live_words () =
+        Gc.full_major ();
+        (Gc.stat ()).live_words
+      in
+      let growth () =
+        Lwt_unix.sleep 0.5 >>= fun () ->
+        run.phase <- "measuring";
+        let before = live_words () in
+        Lwt_unix.sleep 2.0 >|= fun () -> `Grew (live_words () - before)
+      in
+      run.phase <- "sending";
+      Lwt.pick [ send (); read (); growth () ] >>= fun outcome ->
+      run.phase <- "closing";
+      (* TCP can hold the client's end back behind key updates that the server
+         has not received, and no timeout of this server ends a read that waits:
+         end the server's reads, so that the test ends. *)
+      (match !server with
+      | Some fd when Lwt_unix.state fd = Lwt_unix.Opened ->
+        (try Lwt_unix.shutdown fd SHUTDOWN_ALL with Unix.Unix_error _ -> ())
+      | Some _ | None -> ());
+      (match outcome with
+      | `Closed -> Alcotest.fail "closed while the client read"
+      | `Grew words ->
+        if words > 65536
+        then Alcotest.failf "the live heap grew by %d words in 2 s" words);
+      Lwt_unix.close fd))
 
 let stray_outcome client =
   let result, resolve = Lwt.wait () in
@@ -1245,6 +1597,16 @@ let () =
             "a client that stops reading is closed at write_timeout"
             `Quick
             test_write_timeout
+        ; Alcotest.test_case
+            "a client that sends key updates and stops reading is closed after \
+             write_timeout"
+            `Quick
+            test_key_update_answers_not_read
+        ; Alcotest.test_case
+            "a client that sends key updates and reads slowly does not grow \
+             the heap"
+            `Quick
+            test_key_update_answers_read_slowly
         ; Alcotest.test_case "idle timeout" `Quick test_idle_timeout
         ; Alcotest.test_case "head timeout" `Quick test_head_timeout
         ; Alcotest.test_case

@@ -178,6 +178,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `Server.create_connection_handler_with_fd` gets the client address and the
   exception of a failed or timed-out TLS handshake, as `on_error` does on
   `ache-eio-tls`. The default does nothing.
+- `ache-lwt-tls`: `Server.create_connection_handler_with_fd` takes `?clock`
+  (`Ache_lwt.Clock`), for the TLS handshake timeout and the HTTP timeouts,
+  as `Ache_lwt.Server.create_connection_handler` does.
 - `Server_connection.create ?keep_alive_timeout` adds `Keep-Alive:
   timeout=n` (and `max=m` with `Config.max_requests_per_connection`) to
   persistent responses, and `Client_connection.reuse_timeout` reads the
@@ -302,6 +305,17 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   POST echo costs about 30 % fewer user instructions and 70 % fewer kernel
   instructions per request. Its answer to a client's TLS key update no longer
   goes out in the middle of a response write, which broke the TLS stream.
+- The servers of `ache-eio-tls`, `ache-lwt-tls` and `ache-miou-tls` bound
+  with `?write_timeout` their answers to a client's TLS key updates, and
+  also their alerts and close_notify. A client that sent key updates and
+  did not read the answers kept the connection open with no end; now it is
+  closed. On `ache-lwt-tls` and `ache-miou-tls`, this applies to servers
+  made with `Server.create_connection_handler_with_fd`, not to
+  `server_of_fd` followed by `Server.create_connection_handler`. On
+  `ache-lwt-tls`, the answers that waited also took more and more memory,
+  even when the client read them slowly: now the connection reads nothing
+  more until an answer is written. This holds also for `ache-lwt-tls`
+  clients and `server_of_fd` servers, without a time limit.
 - The server stops reading new requests once a response will close the
   connection.
 - After a response that is sent before the request body has arrived, the

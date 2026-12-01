@@ -11,6 +11,12 @@ type socket =
   ; input : Bytes.t
   ; writing : Lwt_mutex.t
   ; mutable close_delimited : bool
+  ; mutable broken : bool
+  ; mutable answers : int
+  ; mutable written : int
+  ; mutable answering : unit Lwt.t
+  ; mutable answer_timeout : Ache_lwt.Timeout.t option
+  ; mutable start_answer_timeout : unit -> unit
   }
 
 let create fd state =
@@ -19,6 +25,12 @@ let create fd state =
   ; input = Bytes.create 0x4000
   ; writing = Lwt_mutex.create ()
   ; close_delimited = false
+  ; broken = false
+  ; answers = 0
+  ; written = 0
+  ; answering = Lwt.return_unit
+  ; answer_timeout = None
+  ; start_answer_timeout = ignore
   }
 
 let close_fd fd =
@@ -27,6 +39,16 @@ let close_fd fd =
   | _ ->
     (try Lwt_unix.shutdown fd SHUTDOWN_ALL with Unix.Unix_error _ -> ());
     Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return_unit)
+
+let progress t n =
+  match t.answer_timeout with
+  | Some timeout when t.answers > 0 && not t.broken ->
+    t.written <- t.written + n;
+    if t.written >= Ache.Ache_private.Server_timeouts.progress_bytes
+    then (
+      t.written <- 0;
+      Ache_lwt.Timeout.set timeout)
+  | Some _ | None -> ()
 
 (* Records go out in the order the engine made them: [send] takes the lock in
    the same step as the engine call that made [data]. *)
@@ -37,13 +59,57 @@ let send t data =
       then Lwt.return_unit
       else
         Lwt_unix.write_string t.fd data off (String.length data - off)
-        >>= fun n -> write (off + n)
+        >>= fun n ->
+        progress t n;
+        write (off + n)
     in
-    write 0)
+    if t.broken then Lwt.fail End_of_file else write 0)
 
+let break t =
+  if not t.broken
+  then (
+    t.broken <- true;
+    Tls_session.set_tcp_eof t.session;
+    if Lwt_unix.state t.fd = Lwt_unix.Opened
+    then try Lwt_unix.shutdown t.fd SHUTDOWN_ALL with Unix.Unix_error _ -> ())
+
+let answer t data =
+  if t.broken
+  then Lwt.return_unit
+  else
+    let sent = send t data in
+    match Lwt.state sent with
+    | Lwt.Return () | Lwt.Fail _ -> sent
+    | Lwt.Sleep ->
+      if Option.is_none t.answer_timeout then t.start_answer_timeout ();
+      (match t.answer_timeout with
+      | Some timeout when t.answers = 0 ->
+        t.written <- 0;
+        Ache_lwt.Timeout.set timeout
+      | Some _ | None -> ());
+      t.answers <- t.answers + 1;
+      Lwt.finalize
+        (fun () -> sent)
+        (fun () ->
+           t.answers <- t.answers - 1;
+           if t.answers = 0
+           then Option.iter Ache_lwt.Timeout.stop t.answer_timeout;
+           Lwt.return_unit)
+
+(* The reader waits for [answering] before it reads more, so that answers cannot
+   pile up behind a client that does not read them. *)
 let send_ignoring_errors t data =
-  Lwt.async (fun () ->
-    Lwt.catch (fun () -> send t data) (fun _ -> Lwt.return_unit))
+  let sent = answer t data in
+  if Lwt.is_sleeping sent
+  then t.answering <- Lwt.catch (fun () -> sent) (fun _ -> Lwt.return_unit)
+
+let bound_answers ?clock t seconds =
+  t.start_answer_timeout <-
+    (fun () ->
+      let timeout = Ache_lwt.Timeout.create ?clock seconds in
+      t.answer_timeout <- Some timeout;
+      Lwt.async (fun () ->
+        Ache_lwt.Timeout.expired timeout >|= fun () -> break t))
 
 let feed t raw =
   match Tls_session.feed t.session raw with
@@ -56,6 +122,7 @@ let feed t raw =
       | failure -> Tls_lwt.Tls_failure failure)
 
 let pull t =
+  t.answering >>= fun () ->
   Lwt.catch
     (fun () -> Lwt_unix.read t.fd t.input 0 (Bytes.length t.input))
     (function
@@ -115,7 +182,7 @@ let input_waiting t =
   let fd = Lwt_unix.unix_file_descr t.fd in
   let buf = Bytes.create 0x4000 in
   let rec poll () =
-    if not (waiting ())
+    if not (waiting () || Lwt.is_sleeping t.answering)
     then
       match Unix.read fd buf 0 (Bytes.length buf) with
       | 0 -> Tls_session.set_tcp_eof t.session
@@ -167,6 +234,7 @@ module Io = struct
       Lwt.catch
         (fun () -> send t data >|= fun () -> `Ok length)
         (function
+          | End_of_file
           | Unix.Unix_error ((EBADF | EPIPE | ECONNRESET | ENOTCONN), _, _) ->
             Lwt.return `Closed
           | exn -> Lwt.fail exn)
@@ -187,7 +255,7 @@ module Io = struct
            Lwt.async (fun () ->
              Lwt.catch
                (fun () ->
-                  send t data >|= fun () ->
+                  answer t data >|= fun () ->
                   if Lwt_unix.state t.fd = Lwt_unix.Opened
                   then Lwt_unix.shutdown t.fd Unix.SHUTDOWN_SEND)
                (fun (_ : exn) -> Lwt.return_unit)))
@@ -196,10 +264,13 @@ module Io = struct
   (* close_notify goes out only if it does not wait: not behind a write in
      progress, and in one write that does not block. *)
   let close t =
+    Option.iter Ache_lwt.Timeout.stop t.answer_timeout;
     let writable =
-      (not (Lwt_mutex.is_locked t.writing))
+      (not t.broken)
+      && (not (Lwt_mutex.is_locked t.writing))
       && Lwt_unix.state t.fd = Lwt_unix.Opened
     in
+    t.broken <- true;
     (match Tls_session.close_notify t.session with
     | Some data when writable ->
       (try
@@ -229,6 +300,7 @@ module Server = struct
   let create_connection_handler_with_fd
         ?(on_handshake_error = fun (_ : Unix.sockaddr) (_ : exn) -> ())
         ?config
+        ?clock
         ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
         ?(head_timeout = Ache.Ache_private.Server_timeouts.default_head)
         ?body_timeout
@@ -272,7 +344,7 @@ module Server = struct
         with
         | None -> handshake
         | Some seconds ->
-          let timer = Ache_lwt.Timeout.create seconds in
+          let timer = Ache_lwt.Timeout.create ?clock seconds in
           Ache_lwt.Timeout.set timer;
           Lwt.finalize
             (fun () ->
@@ -297,8 +369,14 @@ module Server = struct
       Lwt.try_bind
         (fun () -> handshake)
         (fun socket ->
+           Option.iter
+             (bound_answers ?clock socket)
+             (Option.value
+                write_timeout
+                ~default:Ache.Ache_private.Server_timeouts.default_write);
            create_connection_handler
              ?config
+             ?clock
              ~idle_timeout
              ~head_timeout
              ?body_timeout
