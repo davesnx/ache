@@ -2171,11 +2171,25 @@ let test_idle_timeout_then_request () =
     (fun ~sw ~net addr ->
        let socket = Eio.Net.connect ~sw net addr in
        advance clock;
-       !real_sleep 0.05;
-       Eio.Flow.copy_string get_hello socket;
-       Eio.Flow.shutdown socket `Send;
-       Alcotest.(check string) "no response" "" (read_all socket);
-       Eio.Stream.take connections_done;
+       (match
+          Eio.Time.with_timeout !real_clock 5.0 (fun () ->
+            Ok (Eio.Stream.take connections_done))
+        with
+       | Ok () -> ()
+       | Error `Timeout ->
+         Alcotest.fail "the server did not close the connection on idle");
+       (match
+          Eio.Flow.copy_string get_hello socket;
+          Eio.Flow.shutdown socket `Send
+        with
+       | () -> ()
+       | exception Eio.Io (Eio.Net.E (Connection_reset _), _) -> ());
+       let output =
+         match read_all socket with
+         | output -> output
+         | exception Eio.Io (Eio.Net.E (Connection_reset _), _) -> ""
+       in
+       Alcotest.(check string) "no response" "" output;
        Eio.Flow.close socket);
   Alcotest.(check int) "no request handled" 0 !requests_seen;
   Alcotest.(check int) "no error" 0 (List.length !server_errors);
