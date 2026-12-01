@@ -1239,7 +1239,6 @@ let test_unread_body_without_body_timeout () =
     Eio.Flow.close socket;
     Eio.Stream.take connections_done)
 
-(* Decision 0010: the server drains at most 256 KiB of an unread body. *)
 let large_413_head =
   "POST /early-413 HTTP/1.1\r\n\
    host: localhost\r\n\
@@ -1253,7 +1252,7 @@ let large_413_response =
    \r\n\
    no"
 
-let test_unread_body_drain_limit () =
+let test_unread_body_large_413 () =
   let clock = Eio_mock.Clock.make () in
   with_server ~clock ~idle_timeout:0.1 (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
@@ -1272,6 +1271,61 @@ let test_unread_body_drain_limit () =
     Alcotest.(check (float 0.)) "no time passed" 0. (Eio.Time.now clock);
     Eio.Flow.close socket;
     Eio.Stream.take connections_done)
+
+(* Decision 0010: after a response that keeps the connection, the server drains
+   at most 256 KiB of an unread body. No timeout is set, so only that limit can
+   close the connection. 63 chunks of 4 KiB end within it, 64 pass it. *)
+let chunked_413_head =
+  "POST /early-413 HTTP/1.1\r\n\
+   host: localhost\r\n\
+   transfer-encoding: chunked\r\n\
+   \r\n"
+
+let chunks n =
+  String.concat
+    ""
+    (List.init n (fun _ -> "1000\r\n" ^ String.make 0x1000 'x' ^ "\r\n"))
+  ^ "0\r\n\r\n"
+
+let drain_limit_cases =
+  [ ( "content-length 100 KiB"
+    , "POST /early-413 HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 102400\r\n\
+       \r\n"
+    , String.make 102400 'x'
+    , true )
+  ; "63 chunks", chunked_413_head, chunks 63, true
+  ; "64 chunks", chunked_413_head, chunks 64, false
+  ]
+
+let test_unread_body_drain_limit () =
+  List.iter
+    (fun (label, head, body, served) ->
+       with_server (fun ~sw ~net addr ->
+         let socket = Eio.Net.connect ~sw net addr in
+         let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
+         Eio.Flow.copy_string head socket;
+         Alcotest.(check string)
+           (label ^ ": response keeps the connection")
+           early_413_response
+           (Eio.Buf_read.take (String.length early_413_response) reader);
+         (try Eio.Flow.copy_string (body ^ get_hello) socket with
+         | Eio.Io _ -> ());
+         if served
+         then
+           Alcotest.(check string)
+             (label ^ ": body drained, next request served")
+             hello_response
+             (Eio.Buf_read.take (String.length hello_response) reader)
+         else
+           Alcotest.(check bool)
+             (label ^ ": closed, next request not read")
+             true
+             (try Eio.Buf_read.at_end_of_input reader with Eio.Io _ -> true);
+         Eio.Flow.close socket;
+         Eio.Stream.take connections_done))
+    drain_limit_cases
 
 let test_unread_body_timeout () =
   let clock = Eio_mock.Clock.make () in
@@ -4575,7 +4629,10 @@ let () =
         ; ( "unread body after the response: body_timeout"
           , `Quick
           , test_unread_body_timeout )
-        ; ( "unread body past 256 KiB closes the connection"
+        ; ( "413 to a 10 MB body: connection: close, then closed"
+          , `Quick
+          , test_unread_body_large_413 )
+        ; ( "unread body: drained up to 256 KiB, closed past it"
           , `Quick
           , test_unread_body_drain_limit )
         ; ( "response while a body read waits: body_timeout, system clock"
