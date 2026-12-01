@@ -3084,6 +3084,26 @@ let test_body_trickle_times_out () =
     ; "/count-started", "HTTP/1.1 200 OK\r\n"
     ]
 
+(* Each tick of the body clock wakes up half a tick late: the 1.25 s
+   [body_timeout] still runs out by 1.375 s, a tenth late. *)
+let test_body_timeout_late_ticks () =
+  let clock, advance = manual_clock () in
+  with_server ~clock ~body_timeout:1.25 (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket (count_request 100) >>= fun () ->
+    settle () >>= fun () ->
+    advance_ticks advance ~ticks:6 ~tick:0.1875 >>= fun () ->
+    Alcotest.(check bool) "open at 1.125 s" false (readable socket);
+    advance 0.1875;
+    settle () >>= fun () ->
+    Alcotest.(check bool) "answered at 1.3125 s" true (readable socket);
+    read_all socket >>= fun output ->
+    Alcotest.(check bool)
+      "408 at 1.3125 s"
+      true
+      (String.starts_with ~prefix:"HTTP/1.1 408 Request Timeout\r\n" output);
+    Lwt_unix.close socket)
+
 let response_408 = "HTTP/1.1 408 Request Timeout\r\nconnection: close\r\n\r\n"
 
 (* A client that keeps sending after the 408 reads all of it, then the end of
@@ -3779,6 +3799,9 @@ let () =
         ; ( "a streamed response while a body read waits: body_timeout"
           , `Quick
           , test_body_timeout_after_streamed_response )
+        ; ( "body_timeout with late ticks: a tenth late at most"
+          , `Quick
+          , test_body_timeout_late_ticks )
         ; "a timeout must be positive", `Quick, test_timeout_must_be_positive
         ; ( "when the timeout arguments are checked"
           , `Quick

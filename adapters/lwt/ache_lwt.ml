@@ -552,17 +552,20 @@ module Timeout = struct
         (queue.clock.sleep (float (front.at - now) /. 1e6))
         (run queue)
 
-  let set t =
+  let set_at t at =
     let queue = t.queue in
     (match t.expired with
     | Some (p, _) when not (Lwt.is_sleeping p) -> t.expired <- None
     | Some _ | None -> ());
-    t.at <- now queue + queue.span;
+    t.at <- at;
     if t.next == t then enqueue queue t;
     if not queue.sleeping
     then (
       queue.sleeping <- true;
       Lwt.on_success (queue.clock.sleep queue.seconds) (run queue))
+
+  let set t = set_at t (now t.queue + t.queue.span)
+  let set_next t = set_at t (t.at + t.queue.span)
 
   let expired t =
     match t.expired with
@@ -963,7 +966,7 @@ struct
         then (
           t.ticking <- false;
           expire c `Body)
-        else Timeout.set timer)
+        else Timeout.set_next timer)
       else t.ticking <- false
 
     and head_timer c seconds =
