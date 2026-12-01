@@ -700,9 +700,9 @@ after it are not served. A WebSocket connection sends a close frame with
 code 1001. `drain` is not thread-safe: call it where the connection runs.
 
 The runtimes call `drain` for you. Their servers take a `stop` signal and a
-`grace` period in seconds: when `stop` resolves, `Server.run` (Eio, Miou)
-stops accepting, every connection drains, and what is left closes `grace`
-seconds later. With Lwt the caller stops its accept loop. See
+`grace` period in seconds: when `stop` resolves, `Server.run` stops
+accepting, every connection drains, and what is left closes `grace`
+seconds later. See
 [ache-eio](ache-eio.md#graceful-stop),
 [ache-lwt](ache-lwt.md#graceful-stop) and
 [ache-miou](ache-miou.md#graceful-stop).
