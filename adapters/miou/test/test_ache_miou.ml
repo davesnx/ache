@@ -3535,6 +3535,58 @@ let test_server_run_domain_start_error () =
   ignore (Unix.waitpid [] child : int * Unix.process_status);
   Alcotest.(check string) "output" "raised EMFILE\n" lines
 
+let test_server_run_accepts_nothing_before_on_listen () =
+  let get =
+    "GET /hello HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+  in
+  Miou_unix.run ~domains:1 (fun () ->
+    with_timeout 10.0 (fun () ->
+      let clients = ref []
+      and answered_early = ref (-1) in
+      let listening = Miou.Computation.create ()
+      and stop = Miou.Computation.create () in
+      let on_listen = function
+        | Unix.ADDR_INET (_, port) ->
+          clients :=
+            List.init 20 (fun _ ->
+              let fd = Unix.socket ~cloexec:true PF_INET SOCK_STREAM 0 in
+              Unix.connect fd (ADDR_INET (Unix.inet_addr_loopback, port));
+              ignore (Unix.write_substring fd get 0 (String.length get) : int);
+              fd);
+          let answered, _, _ = Unix.select !clients [] [] 0.5 in
+          answered_early := List.length answered;
+          resolve listening ()
+        | ADDR_UNIX _ -> assert false
+      in
+      let server =
+        Miou.async (fun () ->
+          Ache_miou.Server.run
+            ~date:false
+            ~domains:2
+            ~stop
+            ~on_listen
+            ~on_error:raise
+            ~request_handler
+            ~error_handler
+            (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))
+      in
+      await listening;
+      Alcotest.(check int)
+        "responses before on_listen returned"
+        0
+        !answered_early;
+      List.iter
+        (fun fd ->
+           let socket = Miou_unix.of_file_descr fd in
+           Alcotest.(check string)
+             "response"
+             hello_response_close
+             (read_all socket);
+           Miou_unix.close socket)
+        !clients;
+      resolve stop ();
+      Miou.await_exn server))
+
 exception On_listen_failed
 
 let test_server_run_on_listen_raises domains () =
@@ -4513,6 +4565,9 @@ let () =
         ; ( "Server.run raises the exception of on_listen: 2 domains"
           , `Quick
           , test_server_run_on_listen_raises 2 )
+        ; ( "Server.run accepts nothing before on_listen returns"
+          , `Quick
+          , test_server_run_accepts_nothing_before_on_listen )
         ; ( "Server.run gives an error_handler exception to on_error"
           , `Quick
           , test_server_run_on_error )

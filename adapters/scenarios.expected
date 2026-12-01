@@ -6,6 +6,7 @@ Client.shutdown with a write blocked	miou
 Closed from a session is ignored	eio
 Keep-Alive hint	miou
 None turns every timeout off	lwt
+Server.run accepts nothing before on_listen returns	eio,miou
 Server.run cancelled after on_listen closes its socket	miou
 Server.run gives an error_handler exception to on_error	eio,miou
 Server.run keeps serving after EMFILE on accept	miou

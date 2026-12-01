@@ -2607,6 +2607,60 @@ let test_server_run_domain_start_error () =
          ; "ulimit -n 64 && exec ./domain_start_error_server.exe"
          ]))
 
+let test_server_run_accepts_nothing_before_on_listen () =
+  let get =
+    "GET /hello HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+  in
+  Eio_main.run (fun env ->
+    Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 10.0 (fun () ->
+      Eio.Switch.run (fun sw ->
+        let clients = ref []
+        and answered_early = ref (-1) in
+        let listening, listened = Eio.Promise.create ()
+        and stop, stopping = Eio.Promise.create () in
+        let on_listen (`Tcp (_, port)) =
+          clients :=
+            List.init 20 (fun _ ->
+              let fd = Unix.socket ~cloexec:true PF_INET SOCK_STREAM 0 in
+              Unix.connect fd (ADDR_INET (Unix.inet_addr_loopback, port));
+              ignore (Unix.write_substring fd get 0 (String.length get) : int);
+              fd);
+          let answered, _, _ = Unix.select !clients [] [] 0.5 in
+          answered_early := List.length answered;
+          Eio.Promise.resolve listened ()
+        in
+        Eio.Fiber.both
+          (fun () ->
+             Ache_eio.Server.run
+               ~date:false
+               ~domains:2
+               ~stop
+               ~on_listen
+               ~on_error:raise
+               ~net:(Eio.Stdenv.net env)
+               ~domain_mgr:(Eio.Stdenv.domain_mgr env)
+               ~request_handler
+               ~error_handler
+               (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))
+          (fun () ->
+             Eio.Promise.await listening;
+             Alcotest.(check int)
+               "responses before on_listen returned"
+               0
+               !answered_early;
+             List.iter
+               (fun fd ->
+                  Alcotest.(check string)
+                    "response"
+                    hello_response_close
+                    (read_all
+                       (Eio_unix.Net.import_socket_stream
+                          ~sw
+                          ~close_unix:true
+                          fd)))
+               !clients;
+             Eio.Promise.resolve stopping ()))))
+
 exception On_listen_failed
 
 let test_server_run_on_listen_raises domains () =
@@ -4313,6 +4367,9 @@ let () =
         ; ( "Server.run raises the exception of on_listen: 2 domains"
           , `Quick
           , test_server_run_on_listen_raises 2 )
+        ; ( "Server.run accepts nothing before on_listen returns"
+          , `Quick
+          , test_server_run_accepts_nothing_before_on_listen )
         ; ( "Server.run gives an error_handler exception to on_error"
           , `Quick
           , test_server_run_error_handler_exception )
