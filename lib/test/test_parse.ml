@@ -854,6 +854,87 @@ let test_reader_every_split () =
     Alcotest.(check (list string)) "head" [ get_summary ] !heads
   done
 
+let tchar = function
+  | '0' .. '9'
+  | 'a' .. 'z'
+  | 'A' .. 'Z'
+  | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`'
+  | '|' | '~' ->
+    true
+  | _ -> false
+
+let read_part r bs ~off ~len =
+  Reader.read_with_more r bs ~off ~len Ache_private.Parse.Incomplete
+
+(* Each head cut at each byte into two reads of one buffer that holds the whole
+   head, so a load past the end of the first read would see the bytes that
+   follow. *)
+let test_reader_split_head_methods () =
+  let targets =
+    [ "/"
+    ; "/fixed/5"
+    ; "/wp-content/uploads/2010/03/hello-kitty-darth-vader.jpg"
+    ]
+  in
+  let methods =
+    [ "GET"
+    ; "PUT"
+    ; "POST"
+    ; "HEAD"
+    ; "DELETE"
+    ; "CONNECT"
+    ; "OPTIONS"
+    ; "TRACE"
+    ; "GETS"
+    ; "GE"
+    ; "POS"
+    ; "get"
+    ; "PATCH"
+    ; "G(T"
+    ; "GE\001T"
+    ; "OPTIONSX"
+    ]
+  in
+  List.iter
+    (fun m ->
+       let bad =
+         snd
+           (String.fold_left
+              (fun (i, b) c -> i + 1, if b < 0 && not (tchar c) then i else b)
+              (0, -1)
+              m)
+       in
+       List.iter
+         (fun t ->
+            let head = m ^ " " ^ t ^ " HTTP/1.1\r\nHost: a\r\n\r\n" in
+            let len = String.length head in
+            let bs = Ache.Bigstring.of_string head ~off:0 ~len in
+            let whole, whole_heads, _ = reader () in
+            let n = read_part whole bs ~off:0 ~len in
+            let expected = n, next whole, !whole_heads in
+            for k = 1 to len - 1 do
+              let r, heads, _ = reader () in
+              let first = read_part r bs ~off:0 ~len:k in
+              let name = Printf.sprintf "%S cut at %d" head k in
+              let failed_early = bad >= 0 && k > bad in
+              Alcotest.(check (pair string (list string)))
+                (name ^ ", after the first read")
+                (if failed_early then next whole, [] else "read", [])
+                (next r, !heads);
+              if not failed_early
+              then Alcotest.(check int) (name ^ ", first read") k first;
+              let second =
+                if failed_early then 0 else read_part r bs ~off:k ~len:(len - k)
+              in
+              let consumed = if bad >= 0 then n else first + second in
+              Alcotest.(check (triple int string (list string)))
+                name
+                expected
+                (consumed, next r, !heads)
+            done)
+         targets)
+    methods
+
 let test_reader_limit_per_stage () =
   let limit = 64 in
   let check_stage stage prefix error make_reader =
@@ -1577,6 +1658,9 @@ let tests =
   ; "pipelined bodies read late", `Quick, test_pipelined_body_read_late
   ; "unread body: backpressure", `Quick, test_unread_body_backpressure
   ; "reader: head at every split and byte", `Quick, test_reader_every_split
+  ; ( "reader: method and target cut at every byte"
+    , `Quick
+    , test_reader_split_head_methods )
   ; ( "reader: limit -1, at, +1 in each stage"
     , `Quick
     , test_reader_limit_per_stage )

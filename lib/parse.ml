@@ -135,32 +135,55 @@ let hex =
   table (function '0' .. '9' | 'a' .. 'f' | 'A' .. 'F' -> true | _ -> false)
 
 external bytes_set64 : bytes -> int -> int64 -> unit = "%caml_bytes_set64u"
+external bytes_set32 : bytes -> int -> int32 -> unit = "%caml_bytes_set32u"
 
+(* Each load and store below stays inside [off, off + len) of [bs] and [0, len)
+   of [b]: the words that end the copy overlap the ones before them. *)
 let[@inline] substring bs ~off ~len =
   if len < 0 || off < 0 || Bigstring.length bs - off < len
   then invalid_arg "Parse.substring";
   let b = Bytes.create len in
-  if len <= 64
+  if len >= 8 && len <= 64
   then (
     let i = ref 0 in
-    while !i + 8 <= len do
+    while !i + 8 < len do
       bytes_set64 b !i (Bigstring.unsafe_get_int64_ne bs (off + !i));
       i := !i + 8
     done;
-    while !i < len do
-      Bytes.unsafe_set b !i (Bigstring.unsafe_get bs (off + !i));
-      incr i
-    done)
-  else Bigstring.unsafe_blit_to_bytes bs ~src_off:off b ~dst_off:0 ~len;
+    bytes_set64 b (len - 8) (Bigstring.unsafe_get_int64_ne bs (off + len - 8)))
+  else if len >= 4 && len < 8
+  then (
+    bytes_set32 b 0 (Bigstring.unsafe_get_int32_ne bs off);
+    bytes_set32 b (len - 4) (Bigstring.unsafe_get_int32_ne bs (off + len - 4)))
+  else if len > 64
+  then Bigstring.unsafe_blit_to_bytes bs ~src_off:off b ~dst_off:0 ~len
+  else
+    for i = 0 to len - 1 do
+      Bytes.unsafe_set b i (Bigstring.unsafe_get bs (off + i))
+    done;
   Bytes.unsafe_to_string b
 
 (* Past [stop] every byte reads as NUL, which no rule accepts. *)
-let get bs stop i = if i < stop then Bigstring.unsafe_get bs i else '\000'
+let[@inline] get bs stop i =
+  if i < stop then Bigstring.unsafe_get bs i else '\000'
+
+let rec skip_tail table bs stop i =
+  if i < stop && is table (Bigstring.unsafe_get bs i)
+  then skip_tail table bs stop (i + 1)
+  else i
 
 let rec skip table bs stop i =
-  if i < stop && is table (Bigstring.unsafe_get bs i)
-  then skip table bs stop (i + 1)
-  else i
+  if i + 4 > stop
+  then skip_tail table bs stop i
+  else if not (is table (Bigstring.unsafe_get bs i))
+  then i
+  else if not (is table (Bigstring.unsafe_get bs (i + 1)))
+  then i + 1
+  else if not (is table (Bigstring.unsafe_get bs (i + 2)))
+  then i + 2
+  else if not (is table (Bigstring.unsafe_get bs (i + 3)))
+  then i + 3
+  else skip table bs stop (i + 4)
 
 let[@inline] zero_bytes x =
   Int64.logand
@@ -227,7 +250,7 @@ let unexpected ~eof o bs stop p where =
   then fail o "unexpected end of input"
   else partial
 
-let end_line ~eof o bs stop p where =
+let[@inline] end_line ~eof o bs stop p where =
   if get bs stop p <> '\r'
   then unexpected ~eof o bs stop p where
   else if get bs stop (p + 1) <> '\n'
@@ -242,59 +265,97 @@ let rec http_slash ~eof o bs stop p i where =
   else http_slash ~eof o bs stop p (i + 1) where
 
 let http = if Sys.big_endian then 0x48545450l else 0x50545448l
+let http_1_1 = Bytes.get_int64_ne (Bytes.of_string "HTTP/1.1") 0
 
 let version ~eof o bs stop p where =
-  let p =
-    if
-      p + 5 <= stop
-      && Int32.equal (Bigstring.unsafe_get_int32_ne bs p) http
-      && Bigstring.unsafe_get bs (p + 4) = '/'
-    then p + 5
-    else http_slash ~eof o bs stop p 0 where
-  in
-  if p < 0
-  then p
+  if p + 8 <= stop && Int64.equal (Bigstring.unsafe_get_int64_ne bs p) http_1_1
+  then (
+    if o.version != Version.v1_1 then o.version <- Version.v1_1;
+    p + 8)
   else
-    let major = get bs stop p
-    and minor = get bs stop (p + 2) in
-    if not (is digit major)
-    then unexpected ~eof o bs stop p where
-    else if get bs stop (p + 1) <> '.'
-    then unexpected ~eof o bs stop (p + 1) where
-    else if not (is digit minor)
-    then unexpected ~eof o bs stop (p + 2) where
+    let p =
+      if
+        p + 5 <= stop
+        && Int32.equal (Bigstring.unsafe_get_int32_ne bs p) http
+        && Bigstring.unsafe_get bs (p + 4) = '/'
+      then p + 5
+      else http_slash ~eof o bs stop p 0 where
+    in
+    if p < 0
+    then p
     else
-      let v =
-        match major, minor with
-        | '1', '1' -> Version.v1_1
-        | '1', '0' -> Version.v1_0
-        | _ ->
-          { Version.major = Char.code major - 48; minor = Char.code minor - 48 }
-      in
-      if o.version != v then o.version <- v;
-      p + 3
+      let major = get bs stop p
+      and minor = get bs stop (p + 2) in
+      if not (is digit major)
+      then unexpected ~eof o bs stop p where
+      else if get bs stop (p + 1) <> '.'
+      then unexpected ~eof o bs stop (p + 1) where
+      else if not (is digit minor)
+      then unexpected ~eof o bs stop (p + 2) where
+      else
+        let v =
+          match major, minor with
+          | '1', '1' -> Version.v1_1
+          | '1', '0' -> Version.v1_0
+          | _ ->
+            { Version.major = Char.code major - 48
+            ; minor = Char.code minor - 48
+            }
+        in
+        if o.version != v then o.version <- v;
+        p + 3
 
 let rec same bs off s i =
   i = String.length s
   || (Bigstring.unsafe_get bs (off + i) = String.unsafe_get s i
      && same bs off s (i + 1))
 
-let literal bs off len s = String.length s = len && same bs off s 0
+external string_get64 : string -> int -> int64 = "%caml_string_get64u"
+external string_get32 : string -> int -> int32 = "%caml_string_get32u"
 
-let methods =
-  [ "GET", `GET
-  ; "POST", `POST
-  ; "HEAD", `HEAD
-  ; "PUT", `PUT
-  ; "DELETE", `DELETE
-  ; "CONNECT", `CONNECT
-  ; "OPTIONS", `OPTIONS
-  ; "TRACE", `TRACE
-  ]
+let rec same_words bs off s i last =
+  if i >= last
+  then
+    Int64.equal
+      (Bigstring.unsafe_get_int64_ne bs (off + last))
+      (string_get64 s last)
+  else
+    Int64.equal (Bigstring.unsafe_get_int64_ne bs (off + i)) (string_get64 s i)
+    && same_words bs off s (i + 8) last
 
-let rec meth bs off len = function
-  | [] -> Method.of_string (substring bs ~off ~len)
-  | (s, m) :: rest -> if literal bs off len s then m else meth bs off len rest
+(* Whether the bytes at [off] are [s], exactly. *)
+let same_at bs off s =
+  let len = String.length s in
+  if len >= 8
+  then same_words bs off s 0 (len - 8)
+  else if len >= 4
+  then
+    Int32.equal (Bigstring.unsafe_get_int32_ne bs off) (string_get32 s 0)
+    && Int32.equal
+         (Bigstring.unsafe_get_int32_ne bs (off + len - 4))
+         (string_get32 s (len - 4))
+  else same bs off s 0
+
+(* The bytes at [off] are a method of [len] bytes followed by SP, so the
+   compared strings, SP included, stay inside the request-line. *)
+let meth bs off len =
+  if len = 3 && same_at bs off "GET "
+  then `GET
+  else if len = 4 && same_at bs off "POST "
+  then `POST
+  else if len = 4 && same_at bs off "HEAD "
+  then `HEAD
+  else if len = 3 && same_at bs off "PUT "
+  then `PUT
+  else if len = 6 && same_at bs off "DELETE "
+  then `DELETE
+  else if len = 7 && same_at bs off "CONNECT "
+  then `CONNECT
+  else if len = 7 && same_at bs off "OPTIONS "
+  then `OPTIONS
+  else if len = 5 && same_at bs off "TRACE "
+  then `TRACE
+  else Method.of_string (substring bs ~off ~len)
 
 let request_line ~eof o bs off stop =
   let where = "request-line" in
@@ -310,7 +371,7 @@ let request_line ~eof o bs off stop =
       let p = if p < 0 then p else end_line ~eof o bs stop p where in
       if p >= 0
       then (
-        (let m = meth bs off (meth_end - off) methods in
+        (let m = meth bs off (meth_end - off) in
          if o.meth != m then o.meth <- m);
         o.text <-
           substring bs ~off:(meth_end + 1) ~len:(target_end - meth_end - 1));
@@ -378,32 +439,6 @@ let rec trim_end bs off i =
   if i > off && is space (Bigstring.unsafe_get bs (i - 1))
   then trim_end bs off (i - 1)
   else i
-
-external string_get64 : string -> int -> int64 = "%caml_string_get64u"
-external string_get32 : string -> int -> int32 = "%caml_string_get32u"
-
-let rec same_words bs off s i last =
-  if i >= last
-  then
-    Int64.equal
-      (Bigstring.unsafe_get_int64_ne bs (off + last))
-      (string_get64 s last)
-  else
-    Int64.equal (Bigstring.unsafe_get_int64_ne bs (off + i)) (string_get64 s i)
-    && same_words bs off s (i + 8) last
-
-(* Whether the bytes at [off] are [s], exactly. *)
-let same_at bs off s =
-  let len = String.length s in
-  if len >= 8
-  then same_words bs off s 0 (len - 8)
-  else if len >= 4
-  then
-    Int32.equal (Bigstring.unsafe_get_int32_ne bs off) (string_get32 s 0)
-    && Int32.equal
-         (Bigstring.unsafe_get_int32_ne bs (off + len - 4))
-         (string_get32 s (len - 4))
-  else same bs off s 0
 
 (* Field names that most requests and responses carry, as clients spell them. A
    name received in exactly this spelling is this shared string, so parsing it
