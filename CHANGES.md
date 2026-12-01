@@ -200,8 +200,10 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   heap of each domain that `run` serves on. 4M words (32 MiB per domain on
   64-bit) cuts the CPU per request with several domains. Without it, `run`
   does not change the GC settings. It raises `Invalid_argument` outside 1 to
-  2^28 words; much larger sizes make the OCaml 5 runtime abort the process
-  or wrap the size.
+  2^28 words (OCaml 4.14's `Minor_heap_max`). A smaller size can still
+  fail: the runtime reserves `minor_heap_words * 8` bytes of address space
+  for each of its max domains (128 by default) and aborts the process if it
+  cannot.
 
 ### Changed
 

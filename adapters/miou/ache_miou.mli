@@ -127,9 +127,11 @@ module Server : sig
       returns. Without it, [run] does not change the GC settings. With
       several domains, 4M words is a good value: it takes 32 MiB per domain
       on 64-bit (256 MiB at 8 domains), against 2 MiB with the default.
-      [minor_heap_words] is at most [2^28] (268435456) words, 2 GiB per
-      domain on 64-bit: much larger sizes make the OCaml 5 runtime abort the
-      process or wrap the size.
+      [minor_heap_words] is at most [2^28] (268435456) words, OCaml 4.14's
+      [Minor_heap_max]. A size within that bound can still fail: the
+      runtime reserves [minor_heap_words * 8] bytes of address space for
+      each of its max domains (128 by default) and aborts the process if it
+      cannot.
       [Gc.set] and [OCAMLRUNPARAM=s=4M] are not the same: [Gc.set] changes
       the minor heap of the calling domain only, and [OCAMLRUNPARAM] sets it
       in every domain of the process.

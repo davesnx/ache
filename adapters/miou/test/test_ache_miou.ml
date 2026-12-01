@@ -3293,6 +3293,7 @@ let test_server_run_minor_heap_bounds () =
             Miou_unix.run ~domains:0 (fun () ->
               Ache_miou.Server.run
                 ~minor_heap_words
+                ~on_listen:(fun _ -> failwith "listened")
                 ~on_error:raise
                 ~request_handler:domain_handler
                 ~error_handler

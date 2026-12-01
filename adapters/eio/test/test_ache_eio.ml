@@ -2332,6 +2332,7 @@ let test_server_run_minor_heap_bounds () =
             Eio_main.run (fun env ->
               Ache_eio.Server.run
                 ~minor_heap_words
+                ~on_listen:(fun _ -> failwith "listened")
                 ~on_error:raise
                 ~net:(Eio.Stdenv.net env)
                 ~domain_mgr:(Eio.Stdenv.domain_mgr env)
