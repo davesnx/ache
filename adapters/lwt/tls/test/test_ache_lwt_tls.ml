@@ -40,7 +40,6 @@ let with_listener handler f =
   Lwt_unix.listen listening 16;
   let addr = Lwt_unix.getsockname listening in
   let accepted = ref [] in
-  let clients = ref [] in
   let rec accept () =
     Lwt_unix.accept listening >>= fun (fd, client_addr) ->
     accepted := (fd, handler fd client_addr) :: !accepted;
@@ -49,11 +48,9 @@ let with_listener handler f =
   let acceptor = accept () in
   let connect () =
     let fd = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
-    clients := fd :: !clients;
     Lwt_unix.connect fd addr >|= fun () -> fd
   in
   f connect >>= fun () ->
-  Lwt_list.iter_s close_if_open !clients >>= fun () ->
   Lwt.cancel acceptor;
   Lwt_unix.close listening >>= fun () ->
   Lwt.join (List.map snd !accepted) >|= fun () ->
@@ -151,7 +148,7 @@ module R = struct
 
   let promise () =
     let p, u = Lwt.wait () in
-    p, fun v -> if Lwt.is_sleeping p then Lwt.wakeup_later u v
+    p, Lwt.wakeup_later u
 
   let await p = p
 
@@ -169,8 +166,7 @@ module R = struct
       let fd = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
       Option.iter (Lwt_unix.setsockopt_int fd Unix.SO_RCVBUF) rcvbuf;
       Lwt_unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_loopback, port))
-      >>= fun () ->
-      f fd >>= fun () -> close_if_open fd)
+      >>= fun () -> f fd)
 
   let rec write fd s =
     if s = ""
@@ -189,6 +185,7 @@ module R = struct
     Lwt.catch go (fun (_ : exn) -> Lwt.return_unit)
 
   let hang_up = Lwt_unix.close
+  let close = Lwt_unix.close
 
   let reset fd =
     Lwt_unix.setsockopt_optint fd Unix.SO_LINGER (Some 0);
@@ -212,7 +209,7 @@ module R = struct
     Tls_lwt.Unix.server_of_channels server_config channels >|= fun tls ->
     { tls; output; tcp_eof; fd }
 
-  let raw_write = raw_write
+  let raw_write raw s = if s = "" then Lwt.return_unit else raw_write raw s
 
   let raw_take raw n =
     let buf = Bytes.create n in

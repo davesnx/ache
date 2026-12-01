@@ -264,7 +264,7 @@ module R = struct
 
   let promise () =
     let p, u = Eio.Promise.create () in
-    p, fun v -> ignore (Eio.Promise.try_resolve u v : bool)
+    p, Eio.Promise.resolve u
 
   let await = Eio.Promise.await
 
@@ -310,6 +310,7 @@ module R = struct
     | exception End_of_file -> 0
 
   let hang_up socket = Eio.Flow.shutdown socket.flow `Send
+  let close (_ : socket) = ()
 
   let reset socket =
     Eio.Net.setsockopt socket.flow Eio.Net.Sockopt.SO_LINGER (Some 0);

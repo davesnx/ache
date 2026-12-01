@@ -301,6 +301,7 @@ module R = struct
   let write (socket : socket) s = Miou_unix.write socket.fd s
   let read (socket : socket) buf = Miou_unix.read socket.fd buf
   let hang_up = shutdown_send
+  let close = close
 
   let reset (socket : socket) =
     Unix.setsockopt_optint
@@ -320,7 +321,7 @@ module R = struct
   let raw_server (socket : socket) =
     raw_handshake socket.fd (Tls.Engine.server server_config)
 
-  let raw_write = raw_write
+  let raw_write raw s = if s <> "" then raw_write raw s
   let raw_take = raw_take
   let raw_read_head = raw_read_head
   let raw_read_until_eof = raw_read_until_eof

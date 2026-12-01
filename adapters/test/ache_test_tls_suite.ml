@@ -409,8 +409,6 @@ module type RUNTIME = sig
   type 'a promise
 
   val promise : unit -> 'a promise * ('a -> unit)
-  (** The resolver ignores every call after the first. *)
-
   val await : 'a promise -> 'a io
 
   type socket
@@ -432,6 +430,7 @@ module type RUNTIME = sig
   val write : socket -> string -> unit io
   val read : socket -> bytes -> int io
   val hang_up : socket -> unit io
+  val close : socket -> unit io
   val reset : socket -> unit io
   val await_record : socket -> unit
   val await_bytes : socket -> int -> unit
@@ -545,7 +544,7 @@ module Make (R : RUNTIME) = struct
       let* () = write socket (Records.send records stream_request) in
       let* () = pump ~reply:false (fun () -> records.closed) in
       check_stream_records records;
-      return ());
+      close socket);
     check_no_handler_error ()
 
   let test_get () =
@@ -633,9 +632,7 @@ module Make (R : RUNTIME) = struct
       (fun socket ->
          let* raw = raw_server socket in
          let* () = raw_read_head raw in
-         let* () =
-           if response = "" then return () else raw_write raw response
-         in
+         let* () = raw_write raw response in
          f raw)
       client_side
 
@@ -985,7 +982,14 @@ module Make (R : RUNTIME) = struct
     check_no_handler_error ()
 
   let stray_outcome client =
-    let result, finish = promise () in
+    let result, resolve = promise () in
+    let finished = ref false in
+    let finish r =
+      if not !finished
+      then (
+        finished := true;
+        resolve r)
+    in
     let writer =
       R.request
         client
