@@ -69,7 +69,7 @@ let break t =
   if not t.broken
   then (
     t.broken <- true;
-    Tls_session.set_tcp_eof t.session;
+    Tls_session.abort t.session;
     if Lwt_unix.state t.fd = Lwt_unix.Opened
     then try Lwt_unix.shutdown t.fd SHUTDOWN_ALL with Unix.Unix_error _ -> ())
 

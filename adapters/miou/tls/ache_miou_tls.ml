@@ -45,9 +45,8 @@ let send_bounded t data =
     match t.bound (fun () -> try drain t with Unix.Unix_error _ -> ()) with
     | () -> ()
     | exception Write_timeout ->
-      ignore (Tls_session.close_notify t.session : string option);
-      Queue.clear t.output;
-      Tls_session.set_tcp_eof t.session
+      Tls_session.abort t.session;
+      Queue.clear t.output
   in
   if t.writing || not (Queue.is_empty t.output)
   then queue data

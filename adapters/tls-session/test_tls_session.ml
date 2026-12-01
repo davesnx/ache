@@ -156,6 +156,33 @@ let test_tcp_eof () =
   check true `Truncated;
   check false `Eof
 
+let test_abort () =
+  let check ~unread close_delimited expected =
+    let client, server = connected () in
+    if unread then transfer ~from:server ~into:client [ "body" ];
+    Tls_session.abort client;
+    Alcotest.(check bool)
+      "no write after abort"
+      true
+      (Tls_session.send client [ iovec "x" ] = `Closed);
+    Alcotest.(check (option string))
+      "no close_notify after abort"
+      None
+      (Tls_session.close_notify client);
+    Alcotest.(check bool) "ended" true (Tls_session.ended client);
+    let body, _, ending = read_all ~close_delimited client ~chunk:16 in
+    Alcotest.(check string)
+      "bytes before the abort"
+      (if unread then "body" else "")
+      body;
+    Alcotest.check outcome "ending" expected ending
+  in
+  List.iter
+    (fun unread ->
+       check ~unread true `Truncated;
+       check ~unread false `Eof)
+    [ false; true ]
+
 let test_not_tls () =
   let server =
     Tls_session.create (Tls.Engine.server (Ache_test_certs.server_config certs))
@@ -184,6 +211,7 @@ let () =
         ; Alcotest.test_case "response bytes" `Quick test_response_byte
         ; Alcotest.test_case "close_notify" `Quick test_close_notify
         ; Alcotest.test_case "end of TCP" `Quick test_tcp_eof
+        ; Alcotest.test_case "abort" `Quick test_abort
         ; Alcotest.test_case "unknown record type" `Quick test_not_tls
         ] )
     ]
