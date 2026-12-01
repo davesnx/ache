@@ -318,7 +318,10 @@ module R = struct
     close socket
 
   let await_record (_ : socket) = Unix.sleepf 0.2
-  let await_bytes (_ : socket) (_ : int) = Unix.sleepf 0.2
+
+  let await_bytes (socket : socket) n =
+    await_waiting_bytes (Miou_unix.to_file_descr socket.fd) n
+
   let check_client_closed (_ : socket) = ()
 
   type nonrec raw = raw
