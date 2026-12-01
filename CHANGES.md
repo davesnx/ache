@@ -199,7 +199,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - `ache-eio`, `ache-miou`: `Server.run ?minor_heap_words` sets the minor
   heap of each domain that `run` serves on. 4M words (32 MiB per domain on
   64-bit) cuts the CPU per request with several domains. Without it, `run`
-  does not change the GC settings.
+  does not change the GC settings. It raises `Invalid_argument` outside 1 to
+  2^28 words; much larger sizes make the OCaml 5 runtime abort the process
+  or wrap the size.
 
 ### Changed
 
