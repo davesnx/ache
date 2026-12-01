@@ -2,8 +2,6 @@ exception Truncated
 
 type flow = [ Eio.Flow.two_way_ty | Eio.Resource.close_ty ] Eio.Resource.t
 
-let record_size = 0x4000
-
 (* The client side: a TLS session driven by [Tls.Engine] on the TCP flow, so
    that an idle connection can read the records that wait without blocking (see
    [input_waiting]). *)
