@@ -390,9 +390,7 @@ module Server_flow = struct
         (Tls_session.close_notify t.session)
     | `All ->
       (match Tls_session.close_notify t.session with
-      | Some data
-        when (not t.broken) && (not t.writing) && Queue.is_empty t.records ->
-        send t data
+      | Some data when not t.broken -> ignore (write_at_once t data : string)
       | Some _ | None -> ())
 
   let close t = Eio.Resource.close t.tcp

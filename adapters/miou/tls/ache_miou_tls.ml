@@ -47,30 +47,31 @@ let send t data =
   Queue.push data t.output;
   drain t
 
-let send_ignoring_errors t data = try send t data with Unix.Unix_error _ -> ()
-
-let bounded t data =
-  match t.bound (fun () -> send_ignoring_errors t data) with
-  | () -> ()
-  | exception Write_timeout ->
-    t.close_notify_sent <- true;
-    Queue.clear t.output;
-    t.tcp_eof <- true
-
-(* [fd] is non-blocking, as the [single_write] of close_notify in [Io.shutdown]
-   already needs. *)
+(* The record goes into [output] before any wait, so that records go out in the
+   order the engine made them. *)
 let send_bounded t data =
+  let queue data =
+    Queue.push data t.output;
+    match t.bound (fun () -> try drain t with Unix.Unix_error _ -> ()) with
+    | () -> ()
+    | exception Write_timeout ->
+      t.close_notify_sent <- true;
+      Queue.clear t.output;
+      t.tcp_eof <- true
+  in
   if t.writing || not (Queue.is_empty t.output)
-  then bounded t data
+  then queue data
   else
     let len = String.length data in
+    (* [fd] is non-blocking, as the [single_write] of close_notify in
+       [Io.shutdown] already needs. *)
     match
       Unix.single_write_substring (Miou_unix.to_file_descr t.fd) data 0 len
     with
     | n when n = len -> ()
-    | n -> bounded t (String.sub data n (len - n))
+    | n -> queue (String.sub data n (len - n))
     | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _) ->
-      bounded t data
+      queue data
     | exception Unix.Unix_error _ -> ()
 
 let feed t raw =
