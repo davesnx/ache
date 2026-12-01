@@ -3279,6 +3279,27 @@ let test_server_run_domains minor_heap_words () =
              done;
              Alcotest.(check int) "domains that served" 2 (Hashtbl.length seen)))))
 
+let test_server_run_minor_heap_bounds () =
+  let max = 1 lsl 28 in
+  List.iter
+    (fun minor_heap_words ->
+       Alcotest.check_raises
+         (string_of_int minor_heap_words)
+         (Invalid_argument
+            (Printf.sprintf
+               "Ache_miou.Server.run: minor_heap_words must be between 1 and %d"
+               max))
+         (fun () ->
+            Miou_unix.run ~domains:0 (fun () ->
+              Ache_miou.Server.run
+                ~minor_heap_words
+                ~on_listen:(fun _ -> failwith "listened")
+                ~on_error:raise
+                ~request_handler:domain_handler
+                ~error_handler
+                (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))))
+    [ 0; max + 1; max_int ]
+
 let accepted_socket_nodelay ~server_port ~client_port =
   (* Unix.file_descr is int on Unix: otherlibs/unix/unix.ml. *)
   let fd_of_int : int -> Unix.file_descr = Obj.magic in
@@ -3357,6 +3378,46 @@ let test_server_run_tcp_nodelay ?tcp_nodelay expected () =
                   "response"
                   (nodelay_response expected)
                   (read_all socket)))))
+
+let test_server_run_clock () =
+  server_errors := [];
+  Miou_unix.run ~domains:0 (fun () ->
+    let clock, advance = manual_clock () in
+    let listening = Miou.Computation.create () in
+    let server =
+      Miou.async (fun () ->
+        Ache_miou.Server.run
+          ~clock
+          ~head_timeout:(Some 30.)
+          ~date:false
+          ~domains:1
+          ~on_listen:(resolve listening)
+          ~on_error:raise
+          ~request_handler
+          ~error_handler
+          (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))
+    in
+    Fun.protect
+      ~finally:(fun () -> Miou.cancel server)
+      (fun () ->
+         with_timeout 10.0 (fun () ->
+           let socket = connect (await listening) in
+           Fun.protect
+             ~finally:(fun () -> Miou_unix.close socket)
+             (fun () ->
+                send socket "GET /hello HTTP/1.1\r\nHo";
+                settle ();
+                Alcotest.(check bool) "open before" false (readable socket);
+                advance 30.;
+                settle ();
+                Alcotest.(check bool)
+                  "answered at the head timeout of the clock"
+                  true
+                  (readable socket);
+                Alcotest.(check string)
+                  "status line"
+                  "HTTP/1.1 408 Request Timeout"
+                  (status_line (read_all socket))))))
 
 let accept_error_server_env = "ACHE_MIOU_TEST_ACCEPT_ERROR_SERVER"
 
@@ -4361,12 +4422,16 @@ let () =
         ; ( "Server.run ~minor_heap_words sets it in each domain"
           , `Quick
           , test_server_run_domains (Some (1024 * 1024)) )
+        ; ( "Server.run ~minor_heap_words rejects 0 and more than 2^28"
+          , `Quick
+          , test_server_run_minor_heap_bounds )
         ; ( "Server.run: TCP_NODELAY off by default"
           , `Quick
           , test_server_run_tcp_nodelay false )
         ; ( "Server.run ~tcp_nodelay:true"
           , `Quick
           , test_server_run_tcp_nodelay ~tcp_nodelay:true true )
+        ; "Server.run ~clock drives the timeouts", `Quick, test_server_run_clock
         ; ( "Server.run keeps serving after EMFILE on accept"
           , `Quick
           , test_server_run_accept_error )

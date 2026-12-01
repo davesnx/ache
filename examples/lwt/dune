@@ -6,6 +6,7 @@
   lwt_post
   lwt_echo_post
   lwt_hello_server
+  lwt_multicore_server
   lwt_hello_client))
 
 (executables

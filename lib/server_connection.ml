@@ -60,8 +60,7 @@ type t =
   { config : Config.t
   ; reader : Reader.request
   ; writer : Writer.t
-  ; response_body_buffer : Bigstring.t Lazy.t
-    (* Allocated by the first response body that streams. *)
+  ; response_body_buffer : Body.Writer.buffer
   ; request_handler : request_handler
   ; error_handler : error_handler
   ; mutable current : Request_descriptor.t option
@@ -191,9 +190,7 @@ let create
       date
   in
   let writer = Writer.of_bigstring (Buffer_pool.take response_buffer_size) in
-  let response_body_buffer =
-    lazy (Bigstring.create response_body_buffer_size)
-  in
+  let response_body_buffer = Body.Writer.buffer response_body_buffer_size in
   let self = ref None in
   let handler request request_body =
     match !self with
@@ -301,13 +298,13 @@ let set_error_and_handle ?request t error =
                 because in this conditional branch we're not sending a response
                 * (is_active t == false), and are therefore not making use of
                 that * buffer. *)
-             Body.Writer.create
+             Body.Writer.of_buffer
                ~send_trailers:
                  (match encoding, request with
                  | `Chunked, Some (request : Request.t) ->
                    Message.accepts_trailers request.headers
                  | _ -> false)
-               (Lazy.force t.response_body_buffer)
+               t.response_body_buffer
                ~encoding
                ~writer:t.writer
            in

@@ -43,6 +43,7 @@ module Reader = struct
     ; mutable eof_has_been_called : bool
     ; mutable on_read : Bigstring.t -> off:int -> len:int -> unit
     ; when_ready_to_read : Optional_thunk.t
+    ; release : Bigstring.t -> unit
     ; mutable on_first_read : Optional_thunk.t
     ; mutable trailers : Headers.t
     ; mutable in_on_read : bool
@@ -52,8 +53,8 @@ module Reader = struct
   let default_on_error = Sys.opaque_identity (fun () -> ())
   let default_on_read = Sys.opaque_identity (fun _ ~off:_ ~len:_ -> ())
 
-  let create ~when_ready_to_read =
-    { buffer = Bigstring.empty
+  let create ~buffer ~release ~when_ready_to_read =
+    { buffer
     ; off = 0
     ; len = 0
     ; closed = false
@@ -65,13 +66,19 @@ module Reader = struct
     ; discarding = false
     ; on_read = default_on_read
     ; when_ready_to_read
+    ; release
     ; on_first_read = Optional_thunk.none
     ; trailers = Headers.empty
     ; in_on_read = false
     }
 
   let create_empty () =
-    let t = create ~when_ready_to_read:Optional_thunk.none in
+    let t =
+      create
+        ~buffer:Bigstring.empty
+        ~release:ignore
+        ~when_ready_to_read:Optional_thunk.none
+    in
     t.closed <- true;
     t
 
@@ -97,6 +104,18 @@ module Reader = struct
       Bigstring.blit bs ~src_off:off t.buffer ~dst_off:(t.off + t.len) ~len;
       t.len <- t.len + len)
 
+  (* A body that delivered its end gives up its buffer once no [on_read] runs:
+     [on_read] bytes are not valid after [on_read] returns (decision 0025). Up
+     to 64 KiB, as for the encoder (decision 0022). *)
+  let release_buffer t =
+    if t.eof_has_been_called && not t.in_on_read
+    then (
+      let buffer = t.buffer in
+      t.buffer <- Bigstring.empty;
+      t.off <- 0;
+      let length = Bigstring.length buffer in
+      if length > 0 && length <= 0x10000 then t.release buffer)
+
   let reset_callbacks t =
     t.read_scheduled <- false;
     if t.on_eof != default_on_eof then t.on_eof <- default_on_eof;
@@ -115,6 +134,7 @@ module Reader = struct
       t.in_on_read <- true;
       on_read t.buffer ~off ~len;
       t.in_on_read <- in_on_read;
+      release_buffer t;
       execute_read t)
     else if t.closed
     then (
@@ -122,6 +142,7 @@ module Reader = struct
       if not t.eof_has_been_called
       then (
         t.eof_has_been_called <- true;
+        release_buffer t;
         if t.failed then on_error () else on_eof ()))
 
   and execute_read t =
@@ -202,6 +223,23 @@ module Writer = struct
 
   let create ~send_trailers buffer ~encoding ~writer =
     of_encoder ~send_trailers (Encoder.of_bigstring buffer) ~encoding ~writer
+
+  type buffer =
+    { size : int
+    ; mutable last : Encoder.t option
+    }
+
+  let buffer size = { size; last = None }
+
+  let of_buffer ~send_trailers b ~encoding ~writer =
+    let bigstring =
+      match b.last with
+      | Some encoder -> Encoder.buffer encoder
+      | None -> Bigstring.create b.size
+    in
+    let t = create ~send_trailers bigstring ~encoding ~writer in
+    b.last <- Some t.encoder;
+    t
 
   let create_empty ~writer =
     let t =

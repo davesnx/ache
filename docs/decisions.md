@@ -228,6 +228,35 @@ rule (kept up to 64 KiB plus the 14-byte frame header; larger ones are
 dropped after use). Before, a message buffer stayed at its largest size, up
 to `max_message_size`. Task 67.
 
+Amended 2026-11-30: the server connection also keeps the response body
+buffer and the request body buffer. A streamed response starts with the
+buffer that the previous response body ended with, and a request body
+starts with the buffer of the previous request body once that body has
+delivered its end with no bytes left (decision 0025), up to 64 KiB. A client
+connection hands on its response body buffers by the same rule. Before,
+each streamed response started again from `response_body_buffer_size` and
+grew (4 KiB to 64 KiB is four new bigarrays), and each request body
+allocated its first buffer. These bigarrays lived as long as the request,
+so they were promoted, and their external memory paced the major GC. On
+`POST /echo` with 64 KiB (64 connections), user instructions per request
+went from 220k to 148k on ache-lwt, 241k to 119k on ache-eio and 173k to
+86k on ache-miou, and ache-lwt ran 4.9 major collections per 1k requests,
+not 30. The buffers stay with the connection until it closes, and the GC
+frees them then; they do not go to the buffer pool. Cost: 1,000 idle
+connections that each echoed 64 KiB, 50 at a time, held 22-23 MB more RSS
+on ache-lwt and ache-eio (about 22 KiB each) and 4 MB more on ache-miou;
+the bound is 64 KiB for the request body buffer and max(64 KiB,
+`response_body_buffer_size`) for the response body buffer, which starts at
+`response_body_buffer_size` as before. A request body buffer that grew past
+64 KiB, because bytes waited unread, is dropped when its body delivers its
+end. In the worst case, with the default `response_body_buffer_size`, an
+idle connection holds 124 KiB more than before (a 64 KiB request body
+buffer, and a 64 KiB response body buffer in place of a 4 KiB one, next to
+the 64 KiB write buffer): about 1.2 GB for 10,000 idle connections.
+Giving the buffers to the pool at close would not lower the memory of idle
+connections, and shrinking them after idle requests would add state for a
+cost that the write buffer already has.
+
 ## 0023 — The server lingers only when the client may still be sending (2026-11-26)
 
 A server connection that closes shuts down its send side and then reads to

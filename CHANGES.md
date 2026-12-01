@@ -130,8 +130,14 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `?tcp_nodelay:true` sets `TCP_NODELAY` on each accepted socket.
   `?on_listen` gets the bound address; with port 0, every domain listens
   on the port that the system picked.
+  `Ache_miou.Server.run` takes `?clock`, as `create_connection_handler`
+  does.
 - `Ache_lwt.Server.run`: one accept loop on a `Unix.sockaddr`, with `stop`
   and `grace`; the promise resolves when every connection has ended.
+  `?tcp_nodelay` and `?on_listen` work as on `ache-eio` and `ache-miou`.
+  `Ache_lwt.Server.linger_without_idle_timeout` (2 s), as on `ache-eio` and
+  `ache-miou`. `?reuse_port:true` sets `SO_REUSEPORT`, so that several
+  processes, forked with `Lwt_unix.fork`, serve one port.
 - `Ache_lwt.Timeout`: timeouts that share one Lwt timer for each length, so
   that cancelled timers do not pile up with the `select` and `poll` engines.
 - `Ache.Websocket`: a WebSocket server (RFC 6455) for text and binary
@@ -199,7 +205,11 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - `ache-eio`, `ache-miou`: `Server.run ?minor_heap_words` sets the minor
   heap of each domain that `run` serves on. 4M words (32 MiB per domain on
   64-bit) cuts the CPU per request with several domains. Without it, `run`
-  does not change the GC settings.
+  does not change the GC settings. It raises `Invalid_argument` outside 1 to
+  2^28 words (OCaml 4.14's `Minor_heap_max`). A smaller size can still
+  fail: the runtime reserves `minor_heap_words * 8` bytes of address space
+  for each of its max domains (128 by default) and aborts the process if it
+  cannot.
 
 ### Changed
 
@@ -271,9 +281,23 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   128 KiB `respond_with_string` body still allocates on every response.
   The buffer was replaced by one sized for that write alone and was kept
   whatever its size.
+- A server connection keeps its response body buffer and its request body
+  buffer from one request to the next, up to 64 KiB each, as it keeps its
+  write buffer; a client connection keeps its response body buffer the same
+  way. Each streamed response started again from
+  `Config.response_body_buffer_size` and grew, and each request body
+  allocated a new buffer; on a 64 KiB echo this cost 33-51 % of the
+  server's instructions. Bytes that an application keeps from `on_read`
+  after it returns, against its contract, can now be overwritten by the next
+  body on the same connection, even within one `read`.
 - The TLS runtimes join the buffers of a write into TLS records of up to
   16 KiB. ocaml-tls made one record for each buffer, so a chunked response
   of many small writes sent a record, with its overhead, for each one.
+- The `ache-eio-tls` server drives `Tls.Engine` itself, as the client does,
+  instead of tls-eio, which reads and writes TCP 4 KiB at a time. A 64 KiB
+  POST echo costs about 30 % fewer user instructions and 70 % fewer kernel
+  instructions per request. Its answer to a client's TLS key update no longer
+  goes out in the middle of a response write, which broke the TLS stream.
 - The server stops reading new requests once a response will close the
   connection.
 - After a response that is sent before the request body has arrived, the
