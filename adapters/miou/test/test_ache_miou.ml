@@ -4036,8 +4036,9 @@ let test_stop_finishes_request () =
   let clock, _ = manual_clock () in
   with_server ~clock ~stop ~grace:2.0 (fun addr ->
     let socket = connect addr in
+    let from = Unix.gettimeofday () in
     send socket (get_target "/slow");
-    let deadline = Unix.gettimeofday () +. 5.0 in
+    let deadline = from +. 5.0 in
     let rec wait_handler () =
       if !requests_seen = 0
       then
@@ -4048,7 +4049,6 @@ let test_stop_finishes_request () =
           wait_handler ())
     in
     wait_handler ();
-    let from = Unix.gettimeofday () in
     resolve stop ();
     let output =
       match
@@ -4066,9 +4066,19 @@ let test_stop_finishes_request () =
       "response with connection: close, then end of input"
       slow_response_close
       output;
-    check_elapsed "response" ~from ~min:0.2 ~max:Float.infinity;
+    check_elapsed "response" ~from ~min:0.4 ~max:Float.infinity;
     shutdown_send socket;
-    wait_connection_done ();
+    let deadline = Unix.gettimeofday () +. 5.0 in
+    let rec wait_done () =
+      if !connections_done > !connections_taken
+      then incr connections_taken
+      else if Unix.gettimeofday () > deadline
+      then Alcotest.fail "the connection did not end after the client's EOF"
+      else (
+        Miou_unix.sleep 0.001;
+        wait_done ())
+    in
+    wait_done ();
     Miou_unix.close socket)
 
 let stop_closes_idle_connection ?idle_timeout () =
