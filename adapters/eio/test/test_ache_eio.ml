@@ -3931,9 +3931,11 @@ let test_large_write_timeout () =
       !real_sleep 0.01;
       until_blocked ~polls:(if writable then 0 else polls + 1))
   in
-  with_server ~flow ~clock ~write_timeout:0.3 (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_RCVBUF 65536;
+  with_server ~flow ~clock ~write_timeout:0.3 (fun ~sw ~net:_ addr ->
+    let fd = Unix.socket ~cloexec:true PF_INET SOCK_STREAM 0 in
+    Unix.setsockopt_int fd SO_RCVBUF 65536;
+    Unix.connect fd (Eio_unix.Net.sockaddr_to_unix addr);
+    let socket = Eio_unix.Net.import_socket_stream ~sw ~close_unix:true fd in
     Eio.Flow.copy_string "GET /big HTTP/1.1\r\nhost: localhost\r\n\r\n" socket;
     until_blocked ~polls:0;
     advance clock;
