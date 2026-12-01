@@ -345,6 +345,7 @@ let with_server
       ?head_timeout
       ?body_timeout
       ?write_timeout
+      ?send_buffer
       f
   =
   server_errors := [];
@@ -352,19 +353,26 @@ let with_server
   let fds = open_fds () in
   run (fun env sw ->
     let clock = if timeouts then Some (Eio.Stdenv.clock env) else None in
+    let handler =
+      Ache_eio_tls.Server.create_connection_handler
+        ~date:false
+        ?clock
+        ~idle_timeout
+        ~head_timeout
+        ~body_timeout
+        ~write_timeout
+        ~tls:server_config
+        ~request_handler
+        ~error_handler
+    in
     with_listener
       env
       sw
-      (Ache_eio_tls.Server.create_connection_handler
-         ~date:false
-         ?clock
-         ~idle_timeout
-         ~head_timeout
-         ~body_timeout
-         ~write_timeout
-         ~tls:server_config
-         ~request_handler
-         ~error_handler)
+      (fun socket addr ->
+         Option.iter
+           (Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_SNDBUF)
+           send_buffer;
+         handler socket addr)
       (f env));
   Alcotest.(check int) "no file descriptor leaked" fds (open_fds ())
 
@@ -1480,6 +1488,38 @@ let engine_handshake socket =
   in
   loop state
 
+let test_key_update_answers_not_read () =
+  with_server ~write_timeout:0.3 ~send_buffer:4096 (fun env connect ->
+    Eio.Switch.run (fun sw ->
+      let clock = Eio.Stdenv.clock env in
+      let socket = connect sw in
+      Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_RCVBUF 4096;
+      let state = ref (engine_handshake socket) in
+      let key_updates () =
+        let buffer = Buffer.create 65536 in
+        for _ = 1 to 1000 do
+          match Tls.Engine.key_update ~request:true !state with
+          | Ok (next, data) ->
+            state := next;
+            Buffer.add_string buffer data
+          | Error failure ->
+            Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
+        done;
+        Buffer.contents buffer
+      in
+      let start = Eio.Time.now clock in
+      let rec send () =
+        match Eio.Flow.copy_string (key_updates ()) socket with
+        | () -> send ()
+        | exception (End_of_file | Eio.Io _) -> ()
+      in
+      (match Eio.Time.with_timeout clock 5.0 (fun () -> Ok (send ())) with
+      | Ok () -> ()
+      | Error `Timeout -> Alcotest.fail "still open after 5 s");
+      let elapsed = Eio.Time.now clock -. start in
+      if elapsed > 2.5 then Alcotest.failf "closed after %.3f s" elapsed));
+  check_no_handler_error ()
+
 let records data =
   let rec split off acc =
     if off + 5 > String.length data
@@ -1814,6 +1854,11 @@ let () =
         ] )
     ; ( "progress"
       , [ Alcotest.test_case
+            "a client that sends key updates and stops reading is closed after \
+             write_timeout"
+            `Quick
+            test_key_update_answers_not_read
+        ; Alcotest.test_case
             "a client that stops reading is closed after write_timeout"
             `Quick
             test_write_timeout

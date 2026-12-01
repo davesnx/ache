@@ -199,6 +199,7 @@ end
 module Server_flow = struct
   type t =
     { tcp : flow
+    ; bound : (unit -> unit) -> unit
     ; session : Tls_session.t
     ; input : Cstruct.t
     ; output : Cstruct.t
@@ -249,16 +250,26 @@ module Server_flow = struct
     Queue.push data t.records;
     flush t
 
+  let bounded t f =
+    try t.bound f with
+    | Eio.Time.Timeout ->
+      t.broken <- true;
+      Queue.clear t.records;
+      Tls_session.set_tcp_eof t.session
+
   let feed t raw =
     match Tls_session.feed t.session raw with
     | Ok response ->
-      Option.iter (fun data -> ignoring_errors (fun () -> send t data)) response
+      Option.iter
+        (fun data ->
+           ignoring_errors (fun () -> bounded t (fun () -> send t data)))
+        response
     | Error (failure, alert) ->
       if not t.broken
       then (
         Queue.push alert t.records;
         t.broken <- true;
-        ignoring_errors (fun () -> flush t));
+        ignoring_errors (fun () -> bounded t (fun () -> flush t)));
       raise
         (match failure with
         | `Alert alert -> Tls_eio.Tls_alert alert
@@ -274,9 +285,10 @@ module Server_flow = struct
      §5.2). *)
   let buffer_size = 5 + 0x4000 + 0x100
 
-  let handshake tcp config =
+  let handshake ~bound tcp config =
     let t =
       { tcp
+      ; bound
       ; session = Tls_session.create (Tls.Engine.server config)
       ; input = Cstruct.create buffer_size
       ; output = Cstruct.create buffer_size
@@ -337,7 +349,10 @@ module Server_flow = struct
   let shutdown t = function
     | `Receive -> Eio.Flow.shutdown t.tcp `Receive
     | `Send when t.broken -> ()
-    | `Send -> Option.iter (send t) (Tls_session.close_notify t.session)
+    | `Send ->
+      Option.iter
+        (fun data -> bounded t (fun () -> send t data))
+        (Tls_session.close_notify t.session)
     | `All ->
       (match Tls_session.close_notify t.session with
       | Some data
@@ -469,19 +484,26 @@ module Server = struct
         idle_timeout
         head_timeout
     in
+    let within limit f =
+      match clock, limit with
+      | Some clock, Some seconds -> Eio.Time.with_timeout_exn clock seconds f
+      | None, Some seconds ->
+        Eio.Fiber.first
+          (fun () ->
+             Eio_unix.sleep seconds;
+             raise Eio.Time.Timeout)
+          f
+      | _, None -> f ()
+    in
+    let bound =
+      within
+        (Option.value
+           write_timeout
+           ~default:Ache.Ache_private.Server_timeouts.default_write)
+    in
     fun tcp client_addr ->
-      let handshake () = Server_flow.handshake (tcp :> flow) tls in
       let handshake () =
-        match clock, limit with
-        | Some clock, Some seconds ->
-          Eio.Time.with_timeout_exn clock seconds handshake
-        | None, Some seconds ->
-          Eio.Fiber.first
-            (fun () ->
-               Eio_unix.sleep seconds;
-               raise Eio.Time.Timeout)
-            handshake
-        | _, None -> handshake ()
+        within limit (fun () -> Server_flow.handshake ~bound (tcp :> flow) tls)
       in
       let flow =
         match stop with
