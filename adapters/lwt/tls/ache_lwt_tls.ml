@@ -79,8 +79,8 @@ let send_ignoring_errors t data =
   Lwt.async (fun () ->
     Lwt.catch (fun () -> answer t data) (fun _ -> Lwt.return_unit))
 
-let bound_answers t seconds =
-  let timeout = Ache_lwt.Timeout.create seconds in
+let bound_answers ?clock t seconds =
+  let timeout = Ache_lwt.Timeout.create ?clock seconds in
   t.answer_timeout <- Some timeout;
   Lwt.async (fun () -> Ache_lwt.Timeout.expired timeout >|= fun () -> break t)
 
@@ -341,7 +341,7 @@ module Server = struct
         (fun () -> handshake)
         (fun socket ->
            Option.iter
-             (bound_answers socket)
+             (bound_answers ?clock socket)
              (Option.value
                 write_timeout
                 ~default:Ache.Ache_private.Server_timeouts.default_write);
