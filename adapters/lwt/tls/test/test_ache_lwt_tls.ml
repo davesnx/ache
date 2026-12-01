@@ -66,6 +66,7 @@ let with_listener handler f =
     !accepted
 
 let with_server
+      ?clock
       ?idle_timeout
       ?head_timeout
       ?body_timeout
@@ -80,6 +81,7 @@ let with_server
       (Ache_lwt_tls.Server.create_connection_handler_with_fd
          ~on_handshake_error
          ~date:false
+         ?clock
          ~idle_timeout
          ~head_timeout
          ~body_timeout
@@ -288,9 +290,28 @@ let stalled_handshake ?idle_timeout ?head_timeout () =
 let test_handshake_timeout () =
   check_closed_within_2s (stalled_handshake ~idle_timeout:0.2 ())
 
+let manual_clock () =
+  let now = ref 0.
+  and sleepers = ref [] in
+  let sleep seconds =
+    let p, u = Lwt.wait () in
+    sleepers := (!now +. seconds, u) :: !sleepers;
+    p
+  in
+  let advance seconds =
+    now := !now +. seconds;
+    let due, later = List.partition (fun (at, _) -> at <= !now) !sleepers in
+    sleepers := later;
+    List.iter (fun (_, u) -> Lwt.wakeup u ()) due
+  in
+  { Ache_lwt.Clock.now = (fun () -> !now); sleep }, advance
+
 let test_handshake_timeout_reported () =
-  with_server ~idle_timeout:0.2 (fun connect ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~idle_timeout:60. (fun connect ->
     connect () >>= fun fd ->
+    Lwt.pause () >>= Lwt.pause >>= Lwt.pause >>= Lwt.pause >>= fun () ->
+    advance 60.;
     Lwt_unix.read fd (Bytes.create 16) 0 16 >>= fun (_ : int) ->
     Lwt_unix.close fd);
   match !handshake_errors with

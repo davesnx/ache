@@ -92,6 +92,7 @@ module Server : sig
   val create_connection_handler_with_fd :
      ?on_handshake_error:(Unix.sockaddr -> exn -> unit)
     -> ?config:Ache.Config.t
+    -> ?clock:Ache_lwt.Clock.t
     -> ?idle_timeout:float option
     -> ?head_timeout:float option
     -> ?body_timeout:float option
@@ -110,11 +111,11 @@ module Server : sig
       takes the accepted file descriptor, then the client address. It does the
       TLS handshake on the accepted file descriptor and then serves HTTP/1.1 as
       {!Ache_lwt.Server.create_connection_handler} does, with the same
-      timeouts and defaults, [date], [stop] and [grace]. The write timeout
-      applies to TLS records. A handshake in progress when [stop] resolves
-      is closed, as an idle connection. The handshake must be complete
-      within the smaller of [idle_timeout] and [head_timeout] (30 s by
-      default); when both are [None], it has no time limit.
+      [clock], timeouts and defaults, [date], [stop] and [grace]. The write
+      timeout applies to TLS records. A handshake in progress when [stop]
+      resolves is closed, as an idle connection. The handshake must be
+      complete within the smaller of [idle_timeout] and [head_timeout] (30 s
+      by default), on [clock]; when both are [None], it has no time limit.
 
       When the handshake fails or takes too long, the file descriptor is
       closed, then [on_handshake_error client_addr exn] is called and the
