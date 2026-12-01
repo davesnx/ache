@@ -1,4 +1,5 @@
 exception Truncated
+exception Write_timeout
 
 type socket =
   { fd : Miou_unix.file_descr
@@ -12,6 +13,7 @@ type socket =
   ; output : string Queue.t
   ; mutable writing : bool
   ; mutable close_delimited : bool
+  ; mutable bound : (unit -> unit) -> unit
   }
 
 let create fd state =
@@ -26,6 +28,7 @@ let create fd state =
   ; output = Queue.create ()
   ; writing = false
   ; close_delimited = false
+  ; bound = (fun f -> f ())
   }
 
 let rec drain t =
@@ -44,7 +47,32 @@ let send t data =
   Queue.push data t.output;
   drain t
 
-let send_ignoring_errors t data = try send t data with Unix.Unix_error _ -> ()
+(* The record goes into [output] before any wait, so that records go out in the
+   order the engine made them. *)
+let send_bounded t data =
+  let queue data =
+    Queue.push data t.output;
+    match t.bound (fun () -> try drain t with Unix.Unix_error _ -> ()) with
+    | () -> ()
+    | exception Write_timeout ->
+      t.close_notify_sent <- true;
+      Queue.clear t.output;
+      t.tcp_eof <- true
+  in
+  if t.writing || not (Queue.is_empty t.output)
+  then queue data
+  else
+    let len = String.length data in
+    (* [fd] is non-blocking, as the [single_write] of close_notify in
+       [Io.shutdown] already needs. *)
+    match
+      Unix.single_write_substring (Miou_unix.to_file_descr t.fd) data 0 len
+    with
+    | n when n = len -> ()
+    | n -> queue (String.sub data n (len - n))
+    | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _) ->
+      queue data
+    | exception Unix.Unix_error _ -> ()
 
 let feed t raw =
   match Tls.Engine.handle_tls t.state raw with
@@ -58,9 +86,9 @@ let feed t raw =
            ^ data;
          t.plain_off <- 0)
       data;
-    Option.iter (send_ignoring_errors t) response
+    Option.iter (send_bounded t) response
   | Error (failure, `Response response) ->
-    send_ignoring_errors t response;
+    send_bounded t response;
     raise
       (match failure with
       | `Alert alert -> Tls_miou_unix.Tls_alert alert
@@ -224,7 +252,7 @@ module Io = struct
         t.close_notify_sent <- true;
         let state, data = Tls.Engine.send_close_notify t.state in
         t.state <- state;
-        send_ignoring_errors t data)
+        send_bounded t data)
     | SHUTDOWN_ALL ->
       (* The connection is stopped at once, maybe because a write is stuck: send
          close_notify only if it does not wait. *)
@@ -267,6 +295,17 @@ let sleep_until at =
       loop ())
   in
   loop ()
+
+let within seconds f =
+  let write = Miou.async f
+  and timer =
+    Miou.async (fun () ->
+      sleep_until (Ache.Ache_private.Clock.monotonic () +. seconds);
+      raise Write_timeout)
+  in
+  match Miou.await_first [ write; timer ] with
+  | Ok () -> ()
+  | Error exn -> raise exn
 
 module Server = struct
   include Server
@@ -333,7 +372,13 @@ module Server = struct
           ((Miou.async (fun () -> `Socket (server_of_fd tls fd)) :: timer)
           @ stopped)
       with
-      | Ok (`Socket socket) -> handler socket client_addr
+      | Ok (`Socket socket) ->
+        Option.iter
+          (fun seconds -> socket.bound <- within seconds)
+          (Option.value
+             write_timeout
+             ~default:Ache.Ache_private.Server_timeouts.default_write);
+        handler socket client_addr
       | Ok `Stopped -> ()
       | Ok `Timeout ->
         on_handshake_error client_addr (Failure "TLS handshake timeout")
