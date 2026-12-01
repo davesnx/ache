@@ -662,6 +662,9 @@ let rec advance_until_done advance seconds =
     settle ();
     advance_until_done advance seconds)
 
+(* Tests check that a connection is open this long before a deadline. *)
+let step = 1. /. 64.
+
 let readable socket =
   match Unix.select [ Miou_unix.to_file_descr socket ] [] [] 0. with
   | [], _, _ -> false
@@ -2903,11 +2906,14 @@ let respond_while_body_read_pending ?idle_timeout () =
       response
       (take socket (String.length response));
     settle ();
-    advance 0.125;
+    advance (0.25 -. step);
     settle ();
-    Alcotest.(check bool) "open at 0.125" false (readable socket);
-    advance 0.125;
-    Alcotest.(check bool) "closed at 0.25" true (at_end_of_input socket);
+    Alcotest.(check bool)
+      "open 1/64 s before body_timeout"
+      false
+      (readable socket);
+    advance step;
+    Alcotest.(check bool) "closed at body_timeout" true (at_end_of_input socket);
     advance_until_done
       advance
       (Option.value idle_timeout ~default:linger_without_idle_timeout);
@@ -2954,11 +2960,14 @@ let test_body_timeout_after_streamed_response () =
     Body.Writer.close response_body;
     Alcotest.(check string) "rest" "te" (take socket 2);
     settle ();
-    advance 0.125;
+    advance (0.25 -. step);
     settle ();
-    Alcotest.(check bool) "open at 0.125" false (readable socket);
-    advance 0.125;
-    Alcotest.(check bool) "closed at 0.25" true (at_end_of_input socket);
+    Alcotest.(check bool)
+      "open 1/64 s before body_timeout"
+      false
+      (readable socket);
+    advance step;
+    Alcotest.(check bool) "closed at body_timeout" true (at_end_of_input socket);
     advance_until_done advance linger_without_idle_timeout;
     Miou_unix.close socket);
   Alcotest.(check bool) "request body failed" true !pending_body_failed
@@ -4288,18 +4297,21 @@ let test_websocket_idle_after_backlog () =
       (take socket 10);
     Miou_unix.really_read socket (Bytes.create ws_backlog_size);
     settle ();
-    advance 0.375;
-    settle ();
-    Alcotest.(check bool) "open 0.375 after the output" false (readable socket);
-    advance 0.625;
-    settle ();
-    advance 0.375;
+    advance (0.5 -. step);
     settle ();
     Alcotest.(check bool)
-      "open 0.375 after the next look at the read"
+      "open 1/64 s before idle_timeout after the output"
       false
       (readable socket);
-    advance 0.125;
+    advance (0.5 +. step);
+    settle ();
+    advance (0.5 -. step);
+    settle ();
+    Alcotest.(check bool)
+      "open 1/64 s before idle_timeout after the next look at the read"
+      false
+      (readable socket);
+    advance step;
     Alcotest.(check (pair int string))
       "close 1001 0.5 after the next look at the read"
       (0x88, "\x03\xe9")
