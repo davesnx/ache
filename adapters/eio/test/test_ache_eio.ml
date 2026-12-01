@@ -1,75 +1,5 @@
 open Ache
-
-module Echo = struct
-  type t =
-    { mutable pending : string
-    ; on_read : t -> string -> unit
-    ; mutable closed : bool
-    ; mutable reader_k : (unit -> unit) option
-    ; mutable writer_k : (unit -> unit) option
-    }
-
-  let create ?(pending = "") on_read =
-    { pending; on_read; closed = false; reader_k = None; writer_k = None }
-
-  let wake k = match k with None -> () | Some k -> k ()
-
-  let wakeup_writer t =
-    let k = t.writer_k in
-    t.writer_k <- None;
-    wake k
-
-  let send t s =
-    t.pending <- t.pending ^ s;
-    wakeup_writer t
-
-  let shutdown t =
-    t.closed <- true;
-    let k = t.reader_k in
-    t.reader_k <- None;
-    wake k;
-    wakeup_writer t
-
-  let next_read_operation t = if t.closed then `Close else `Read
-
-  let read t bs ~off ~len =
-    if len > 0 then t.on_read t (Ache.Bigstring.substring bs ~off ~len);
-    len
-
-  let read_eof t bs ~off ~len =
-    let n = read t bs ~off ~len in
-    shutdown t;
-    n
-
-  let yield_reader t k = t.reader_k <- Some k
-
-  let next_write_operation t =
-    let len = String.length t.pending in
-    if len > 0
-    then
-      `Write
-        [ { IOVec.buffer = Ache.Bigstring.of_string t.pending ~off:0 ~len
-          ; off = 0
-          ; len
-          }
-        ]
-    else if t.closed
-    then `Close 0
-    else `Yield
-
-  let report_write_result t = function
-    | `Ok n -> t.pending <- String.sub t.pending n (String.length t.pending - n)
-    | `Closed ->
-      t.pending <- "";
-      shutdown t
-
-  let yield_writer t k = t.writer_k <- Some k
-  let report_exn t _ = shutdown t
-  let is_closed t = t.closed && t.pending = ""
-end
-
-let echo_server () =
-  Runtime.make (module Echo) (Echo.create (fun t s -> Echo.send t s))
+open Ache_test_helpers
 
 let server_errors : Server_connection.error list ref = ref []
 let partial_body_cut = ref false
@@ -81,11 +11,6 @@ let pending_response : Request_descriptor.t option ref = ref None
 let pending_body_failed = ref false
 let pending_body_bytes = Stdlib.Buffer.create 16
 let later_reqd : Request_descriptor.t option ref = ref None
-let big_size = 16 * 1024 * 1024
-let big_close_size = 8 * 1024 * 1024
-
-exception Respond_later
-
 let late_error_response : (unit -> unit) option ref = ref None
 let ws_reports : string Eio.Stream.t = Eio.Stream.create max_int
 let callbacks_ws : Ache.Websocket.t option ref = ref None
@@ -142,7 +67,6 @@ let ws_send_loop ws =
       | None -> "send raised Closed, receive None"
       | Some _ -> "a message after the reset")
 
-let ws_backlog_size = 0x1000000
 let ws_backlog_written = ref false
 
 let ws_backlog ws =
@@ -435,13 +359,6 @@ let read_body body =
   Body.Reader.schedule_read body ~on_eof ~on_error ~on_read;
   p
 
-let client_error_handler error =
-  match error with
-  | `Malformed_response msg -> Alcotest.failf "malformed response: %s" msg
-  | `Invalid_response_body_length _ -> Alcotest.fail "invalid body length"
-  | `Connection_closed -> Alcotest.fail "connection closed"
-  | `Exn exn -> raise exn
-
 let request client ?(body = "") request =
   let p, u = Eio.Promise.create () in
   let request_body =
@@ -473,54 +390,6 @@ let test_get () =
     Alcotest.(check int) "status" 200 (Status.to_code response.status);
     Alcotest.(check string) "body" "hello world" body;
     Eio.Promise.await (Ache_eio.Client.shutdown client))
-
-(* [value] is an IMF-fixdate (RFC 9110 §5.6.7) within a few seconds of now. *)
-let check_date_value value =
-  let digits from len =
-    String.for_all
-      (function '0' .. '9' -> true | _ -> false)
-      (String.sub value from len)
-  in
-  let one_of from names = List.mem (String.sub value from 3) names in
-  let format_ok =
-    String.length value = 29
-    && one_of 0 [ "Mon"; "Tue"; "Wed"; "Thu"; "Fri"; "Sat"; "Sun" ]
-    && String.sub value 3 2 = ", "
-    && digits 5 2
-    && value.[7] = ' '
-    && one_of
-         8
-         [ "Jan"
-         ; "Feb"
-         ; "Mar"
-         ; "Apr"
-         ; "May"
-         ; "Jun"
-         ; "Jul"
-         ; "Aug"
-         ; "Sep"
-         ; "Oct"
-         ; "Nov"
-         ; "Dec"
-         ]
-    && value.[11] = ' '
-    && digits 12 4
-    && value.[16] = ' '
-    && digits 17 2
-    && value.[19] = ':'
-    && digits 20 2
-    && value.[22] = ':'
-    && digits 23 2
-    && String.sub value 25 4 = " GMT"
-  in
-  if not format_ok then Alcotest.failf "Date %S is not an IMF-fixdate" value;
-  let now = int_of_float (Unix.gettimeofday ()) in
-  let near =
-    List.init 11 (fun i ->
-      Ache.Ache_private.Http_date.imf_fixdate (now - 5 + i))
-  in
-  if not (List.mem value near)
-  then Alcotest.failf "Date %S is not within 5 s of now" value
 
 let test_date_header () =
   List.iter
@@ -934,22 +803,6 @@ let test_eof_mid_body () =
       "expected one Bad_request, got %d errors"
       (List.length !server_errors)
 
-let ws_flood_request =
-  "GET /ws-flood HTTP/1.1\r\n\
-   host: localhost\r\n\
-   upgrade: websocket\r\n\
-   connection: Upgrade\r\n\
-   sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-   sec-websocket-version: 13\r\n\
-   \r\n"
-
-let ws_101 =
-  "HTTP/1.1 101 Switching Protocols\r\n\
-   upgrade: websocket\r\n\
-   connection: Upgrade\r\n\
-   sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
-   \r\n"
-
 let test_websocket_peer_reset () =
   let closed, resolve_closed = Eio.Promise.create () in
   on_ws_closed := Eio.Promise.resolve resolve_closed;
@@ -1029,16 +882,6 @@ let rec advance_to clock time =
 let read_all socket =
   Eio.Buf_read.parse_exn Eio.Buf_read.take_all ~max_size:65536 socket
 
-let get_hello = "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n"
-let hello_response = "HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\nhello world"
-
-let hello_response_close =
-  "HTTP/1.1 200 OK\r\n\
-   content-length: 11\r\n\
-   connection: close\r\n\
-   \r\n\
-   hello world"
-
 let counting_flow = Failing_flow.wrap ~fail_read:false ~fail_write:false
 
 let test_idle_timeout () =
@@ -1103,11 +946,6 @@ let head_timeout () =
   Alcotest.(check int) "request handler not called" 0 !requests_seen;
   check_shutdowns ();
   !output
-
-let status_line output =
-  match String.index_opt output '\r' with
-  | Some i -> String.sub output 0 i
-  | None -> output
 
 let test_head_timeout () =
   let output = head_timeout () in
@@ -1212,14 +1050,6 @@ let test_slow_body_not_cut () =
     Eio.Stream.take connections_done);
   Alcotest.(check int) "no error" 0 (List.length !server_errors)
 
-let unread_body_request target =
-  Printf.sprintf
-    "POST %s HTTP/1.1\r\nhost: localhost\r\ncontent-length: 100000\r\n\r\nabc"
-    target
-
-let early_413_response =
-  "HTTP/1.1 413 Content Too Large\r\ncontent-length: 2\r\n\r\nno"
-
 let test_unread_body_without_body_timeout () =
   with_server (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
@@ -1238,20 +1068,6 @@ let test_unread_body_without_body_timeout () =
       (Eio.Buf_read.take (String.length hello_response) reader);
     Eio.Flow.close socket;
     Eio.Stream.take connections_done)
-
-(* Decision 0010: the server drains at most 256 KiB of an unread body. *)
-let large_413_head =
-  "POST /early-413 HTTP/1.1\r\n\
-   host: localhost\r\n\
-   content-length: 10000000\r\n\
-   \r\n"
-
-let large_413_response =
-  "HTTP/1.1 413 Content Too Large\r\n\
-   content-length: 2\r\n\
-   connection: close\r\n\
-   \r\n\
-   no"
 
 let test_unread_body_drain_limit () =
   let clock = Eio_mock.Clock.make () in
@@ -1341,8 +1157,6 @@ let respond_when_pending () =
   in
   respond ()
 
-let late_response = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nlate"
-
 let body_on_error_raises ?clock () =
   pending_response := None;
   with_server ?clock ~body_timeout:0.1 (fun ~sw ~net addr ->
@@ -1363,10 +1177,6 @@ let test_body_on_error_raises () = body_on_error_raises ()
 
 let test_body_on_error_raises_idle_timeout () =
   body_on_error_raises ~clock:(Eio_mock.Clock.make ()) ()
-
-let live_words () =
-  Gc.full_major ();
-  (Gc.stat ()).live_words
 
 let test_body_read_stops_bounded () =
   let requests = 200 in
@@ -1947,32 +1757,6 @@ let test_failing_shutdown_all () =
          get_until_closed ~sw ~net addr;
          Eio.Stream.take connections_done))
 
-module Raising = struct
-  type t = { mutable sent : bool }
-
-  let next_read_operation _ = `Read
-  let read _ _ ~off:_ ~len:_ = failwith "read"
-  let read_eof _ _ ~off:_ ~len:_ = failwith "read_eof"
-  let yield_reader _ _ = ()
-
-  let next_write_operation t =
-    if t.sent
-    then `Yield
-    else
-      `Write
-        [ { IOVec.buffer = Ache.Bigstring.of_string "ping" ~off:0 ~len:4
-          ; off = 0
-          ; len = 4
-          }
-        ]
-
-  let report_write_result t _ = t.sent <- true
-  let yield_writer _ _ = ()
-  let report_exn _ _ = failwith "report_exn"
-  let is_closed _ = false
-  let shutdown _ = ()
-end
-
 let test_report_exn_raises () =
   with_server (fun ~sw ~net addr ->
     let client =
@@ -2224,34 +2008,6 @@ let domain_handler (_ : Eio.Net.Sockaddr.stream) reqd =
        `OK)
     body
 
-let kernel_spreads_connections =
-  match
-    In_channel.with_open_text "/proc/sys/kernel/ostype" In_channel.input_all
-  with
-  | ostype -> String.trim ostype = "Linux"
-  | exception Sys_error _ -> false
-
-let default_minor_heap_size = (Gc.get ()).minor_heap_size
-
-let check_domain_response ~minor_heap_size seen response =
-  let body =
-    match String.split_on_char '\n' response |> List.rev with
-    | body :: _ -> body
-    | [] -> ""
-  in
-  Alcotest.(check string)
-    "response"
-    (Printf.sprintf
-       "HTTP/1.1 200 OK\r\ncontent-length: %d\r\nconnection: close\r\n\r\n%s"
-       (String.length body)
-       body)
-    response;
-  Scanf.sscanf body "%d %d" (fun domain size ->
-    Alcotest.(check int) "minor heap size" minor_heap_size size;
-    Hashtbl.replace seen domain ())
-
-let get_close = "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
-
 let test_server_run_domains minor_heap_words () =
   let minor_heap_size =
     Option.value minor_heap_words ~default:default_minor_heap_size
@@ -2322,32 +2078,6 @@ let test_server_run_minor_heap_bounds () =
                 ~error_handler
                 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))))
     [ 0; max + 1; max_int ]
-
-let accepted_socket_nodelay ~server_port ~client_port =
-  (* Unix.file_descr is int on Unix: otherlibs/unix/unix.ml. *)
-  let fd_of_int : int -> Unix.file_descr = Obj.magic in
-  let port = function
-    | Unix.ADDR_INET (_, port) -> Some port
-    | ADDR_UNIX _ -> None
-  in
-  let rec find n =
-    if n = 1024
-    then Alcotest.fail "no accepted socket"
-    else
-      let fd = fd_of_int n in
-      match port (Unix.getsockname fd), port (Unix.getpeername fd) with
-      | Some local, Some peer when local = server_port && peer = client_port ->
-        Unix.getsockopt fd TCP_NODELAY
-      | _ | (exception Unix.Unix_error _) -> find (n + 1)
-  in
-  find 0
-
-let nodelay_response nodelay =
-  let body = string_of_bool nodelay in
-  Printf.sprintf
-    "HTTP/1.1 200 OK\r\ncontent-length: %d\r\nconnection: close\r\n\r\n%s"
-    (String.length body)
-    body
 
 let test_server_run_tcp_nodelay ?tcp_nodelay expected () =
   Eio_main.run (fun env ->
@@ -2643,8 +2373,6 @@ let test_server_run_accepts_nothing_before_on_listen () =
                !clients;
              Eio.Promise.resolve stopping ()))))
 
-exception On_listen_failed
-
 let test_server_run_on_listen_raises domains () =
   Eio_main.run (fun env ->
     Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 5.0 (fun () ->
@@ -2662,8 +2390,6 @@ let test_server_run_on_listen_raises domains () =
       with
       | () -> Alcotest.fail "run returned"
       | exception On_listen_failed -> ()))
-
-exception Error_handler_failed
 
 let test_server_run_error_handler_exception () =
   Eio_main.run (fun env ->
@@ -2717,28 +2443,6 @@ let test_server_run_error_handler_exception () =
              "no other error, none for the reset"
              0
              (Eio.Stream.length errors))))
-
-let ws_handshake target =
-  Printf.sprintf
-    "GET %s HTTP/1.1\r\n\
-     host: localhost\r\n\
-     upgrade: websocket\r\n\
-     connection: Upgrade\r\n\
-     sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-     sec-websocket-version: 13\r\n\
-     \r\n"
-    target
-
-let ws_frame ?(fin = true) opcode payload =
-  let mask = "\x01\x02\x03\x04" in
-  let len = String.length payload in
-  assert (len < 126);
-  String.make 1 (Char.chr ((if fin then 0x80 else 0) lor opcode))
-  ^ String.make 1 (Char.chr (0x80 lor len))
-  ^ mask
-  ^ String.mapi
-      (fun i c -> Char.chr (Char.code c lxor Char.code mask.[i land 3]))
-      payload
 
 let read_ws_frame reader =
   let head = Eio.Buf_read.take 2 reader in
@@ -3471,64 +3175,6 @@ let test_websocket_upgrade_outside_connection () =
     | `Yield -> true
     | `Write _ | `Close _ -> false)
 
-(* Client: response bytes on an idle connection (undici GHSA-35p6-xmwp-9g52).
-   The server runs in another domain with blocking sockets, so that the client
-   domain can block while the stray bytes arrive. For each of [strays], it
-   accepts a connection, answers the first request, sends the stray bytes 50 ms
-   later, and answers a second request if one comes within 1 s. The domain
-   returns the second requests. *)
-let stray_server strays =
-  let listening = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
-  Unix.setsockopt listening Unix.SO_REUSEADDR true;
-  Unix.bind listening (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
-  Unix.listen listening 1;
-  let port =
-    match Unix.getsockname listening with
-    | Unix.ADDR_INET (_, port) -> port
-    | Unix.ADDR_UNIX _ -> assert false
-  in
-  let serve stray =
-    let socket, _ = Unix.accept listening in
-    let write s =
-      try ignore (Unix.write_substring socket s 0 (String.length s) : int) with
-      | Unix.Unix_error _ -> ()
-    in
-    let buf = Bytes.create 4096 in
-    let rec read_head acc =
-      let rec has_end i =
-        i + 4 <= String.length acc
-        && (String.sub acc i 4 = "\r\n\r\n" || has_end (i + 1))
-      in
-      if has_end 0
-      then acc
-      else
-        match Unix.read socket buf 0 (Bytes.length buf) with
-        | 0 -> acc
-        | n -> read_head (acc ^ Bytes.sub_string buf 0 n)
-        | exception Unix.Unix_error _ -> acc
-    in
-    ignore (read_head "" : string);
-    write "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-    Unix.sleepf 0.05;
-    write stray;
-    Unix.setsockopt_float socket Unix.SO_RCVTIMEO 1.0;
-    let second = read_head "" in
-    if second <> ""
-    then write "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nreal";
-    Unix.close socket;
-    second
-  in
-  ( port
-  , Domain.spawn (fun () ->
-      Fun.protect
-        ~finally:(fun () -> Unix.close listening)
-        (fun () -> List.map serve strays)) )
-
-let stray_cases =
-  [ "a response", "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"
-  ; "part of a head", "HTTP/1.1 200 OK\r\n"
-  ]
-
 let stray_outcome client =
   let result, resolve = Eio.Promise.create () in
   let finish r = ignore (Eio.Promise.try_resolve resolve r : bool) in
@@ -4232,43 +3878,6 @@ let test_client_no_hint () =
     serve plain;
     Alcotest.check outcome "reused" (Ok 200) (Eio.Promise.await second);
     Eio.Promise.await (Ache_eio.Client.shutdown client))
-
-let continue_size = 2 * 1024 * 1024
-
-let continue_request =
-  Printf.sprintf
-    "POST /upload HTTP/1.1\r\n\
-     host: localhost\r\n\
-     expect: 100-continue\r\n\
-     content-length: %d\r\n\
-     \r\n"
-    continue_size
-
-let continue_100 = "HTTP/1.1 100 Continue\r\n\r\n"
-
-let continue_final =
-  Printf.sprintf "HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\n%d" continue_size
-
-let continue_handler _ reqd =
-  let body = Request_descriptor.request_body reqd in
-  let received = ref 0 in
-  let rec on_read _ ~off:_ ~len =
-    received := !received + len;
-    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
-  and on_eof () =
-    let s = string_of_int !received in
-    Request_descriptor.respond_with_string
-      reqd
-      (Response.create
-         ~headers:
-           (Headers.of_list
-              [ "content-length", string_of_int (String.length s) ])
-         `OK)
-      s
-  and on_error () = () in
-  Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
-
-let auto_continue = { Config.default with auto_continue = true }
 
 let test_auto_continue_upload () =
   Eio_main.run (fun env ->
