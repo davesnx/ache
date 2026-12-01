@@ -3900,12 +3900,15 @@ let test_write_timeout () =
   stream_flush_closed := None
 
 (* A client that stops reading a response of 1 MiB writes: one write fills the
-   socket buffers and waits. *)
+   socket buffers and waits. A buffer with a set size does not grow: Linux
+   autotuning can grow it to tcp_wmem or tcp_rmem max, which can take the whole
+   response. *)
 let test_large_write_timeout () =
   let clock = Eio_mock.Clock.make () in
   let server_socket = ref None in
   let flow socket =
     server_socket := Some socket;
+    Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_SNDBUF 65536;
     (socket :> Eio.Flow.two_way_ty Eio.Resource.t)
   in
   (* The kernel buffers are full once the server's socket stays unwritable: its
@@ -3930,6 +3933,7 @@ let test_large_write_timeout () =
   in
   with_server ~flow ~clock ~write_timeout:0.3 (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
+    Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_RCVBUF 65536;
     Eio.Flow.copy_string "GET /big HTTP/1.1\r\nhost: localhost\r\n\r\n" socket;
     until_blocked ~polls:0;
     advance clock;
