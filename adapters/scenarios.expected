@@ -88,6 +88,8 @@ a half-closed Connection: close request answered later	eio
 a half-closed HTTP/1.0 request answered later	eio
 a half-closed request gets all of a 16 MiB streamed response	eio,lwt
 a handler applied after stop reads no request	eio
+a head timeout fires while a leading client blocks in a flush callback	miou
+a head timeout fires while an aborted connection blocks in a flush callback	miou
 a head timeout fires while short connections keep ending	miou
 a head timeout fires while the leader blocks in a flush callback	miou
 a head timeout fires while the leader blocks in a pipelined handler	miou
