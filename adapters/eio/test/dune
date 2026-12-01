@@ -3,9 +3,14 @@
  (modules accept_error_server)
  (libraries ache ache-eio eio eio_main))
 
+(executable
+ (name domain_start_error_server)
+ (modules domain_start_error_server)
+ (libraries ache-eio eio eio_main unix))
+
 (test
  (name test_ache_eio)
  (package ache-eio)
  (modules test_ache_eio)
- (deps accept_error_server.exe)
+ (deps accept_error_server.exe domain_start_error_server.exe)
  (libraries ache ache-eio alcotest eio eio.mock eio.unix eio_main))
