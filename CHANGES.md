@@ -178,6 +178,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `Server.create_connection_handler_with_fd` gets the client address and the
   exception of a failed or timed-out TLS handshake, as `on_error` does on
   `ache-eio-tls`. The default does nothing.
+- `ache-lwt-tls`: `Server.create_connection_handler_with_fd` takes `?clock`
+  (`Ache_lwt.Clock`), for the TLS handshake timeout and the HTTP timeouts,
+  as `Ache_lwt.Server.create_connection_handler` does.
 - `Server_connection.create ?keep_alive_timeout` adds `Keep-Alive:
   timeout=n` (and `max=m` with `Config.max_requests_per_connection`) to
   persistent responses, and `Client_connection.reuse_timeout` reads the
