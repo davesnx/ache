@@ -1001,7 +1001,9 @@ let await_waiting_bytes fd n =
     then
       if Unix.gettimeofday () > deadline
       then Alcotest.failf "%d of %d bytes arrived" waiting n
-      else loop ()
+      else (
+        Unix.sleepf 0.001;
+        loop ())
   in
   loop ()
 
