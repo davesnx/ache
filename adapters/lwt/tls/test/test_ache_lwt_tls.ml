@@ -1008,6 +1008,33 @@ let stray_outcome client =
   Ache.Body.Writer.close writer;
   result
 
+(* Waits until [n] bytes wait on [fd], without reading them. *)
+let await_waiting_bytes fd n =
+  let buf = Bytes.create n in
+  let deadline = Unix.gettimeofday () +. 10. in
+  let rec loop () =
+    let waiting =
+      match Unix.select [ fd ] [] [] 0.05 with
+      | [], _, _ -> 0
+      | _ :: _, _, _ -> Unix.recv fd buf 0 n [ Unix.MSG_PEEK ]
+    in
+    if waiting < n
+    then
+      if Unix.gettimeofday () > deadline
+      then Alcotest.failf "%d of %d bytes arrived" waiting n
+      else (
+        Unix.sleepf 0.001;
+        loop ())
+  in
+  loop ()
+
+(* Waits until a whole TLS record waits on [fd], without reading it. *)
+let await_record fd =
+  let header = Bytes.create 5 in
+  await_waiting_bytes fd 5;
+  let (_ : int) = Unix.recv fd header 0 5 [ Unix.MSG_PEEK ] in
+  await_waiting_bytes fd (5 + Bytes.get_uint16_be header 3)
+
 (* Client: TLS records that arrive on an idle connection (undici
    GHSA-35p6-xmwp-9g52). Application data or a close_notify closes the
    connection; a key update or an empty line does not. *)
@@ -1031,7 +1058,7 @@ let test_stray_records_on_idle_connection () =
             Alcotest.(check string) (name ^ ": first") "200 ok" first;
             (* The stray records arrive while this thread does not run the read
                loop. *)
-            Unix.sleepf 0.2;
+            await_record (Lwt_unix.unix_file_descr fd);
             stray_outcome client >>= fun second ->
             Alcotest.(check string) (name ^ ": second") expected second;
             Ache_lwt_tls.Client.shutdown client)))
@@ -1115,7 +1142,7 @@ let test_idle_flood () =
        >>= fun client ->
        stray_outcome client >>= fun first ->
        Alcotest.(check string) "first" "200 ok" first;
-       Unix.sleepf 0.2;
+       await_waiting_bytes (Lwt_unix.unix_file_descr fd) (2 * 0x4020);
        stray_outcome client >>= fun second ->
        Alcotest.(check string) "second" "Connection_closed" second;
        Ache_lwt_tls.Client.shutdown client));

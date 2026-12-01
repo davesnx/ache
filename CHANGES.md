@@ -129,9 +129,19 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   between domains.
   `?tcp_nodelay:true` sets `TCP_NODELAY` on each accepted socket.
   `?on_listen` gets the bound address; with port 0, every domain listens
-  on the port that the system picked.
+  on the port that the system picked. It is called after every domain
+  listens and before any domain accepts, so a domain that cannot start or
+  listen (for example at the file descriptor limit) makes `run` raise
+  without calling `on_listen`, and an exception from `on_listen` makes
+  `run` raise it before any connection is accepted.
+  `Ache_miou.Server.run` takes `?clock`, as `create_connection_handler`
+  does.
 - `Ache_lwt.Server.run`: one accept loop on a `Unix.sockaddr`, with `stop`
   and `grace`; the promise resolves when every connection has ended.
+  `?tcp_nodelay` and `?on_listen` work as on `ache-eio` and `ache-miou`.
+  `Ache_lwt.Server.linger_without_idle_timeout` (2 s), as on `ache-eio` and
+  `ache-miou`. `?reuse_port:true` sets `SO_REUSEPORT`, so that several
+  processes, forked with `Lwt_unix.fork`, serve one port.
 - `Ache_lwt.Timeout`: timeouts that share one Lwt timer for each length, so
   that cancelled timers do not pile up with the `select` and `poll` engines.
 - `Ache.Websocket`: a WebSocket server (RFC 6455) for text and binary
@@ -278,6 +288,15 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   128 KiB `respond_with_string` body still allocates on every response.
   The buffer was replaced by one sized for that write alone and was kept
   whatever its size.
+- A server connection keeps its response body buffer and its request body
+  buffer from one request to the next, up to 64 KiB each, as it keeps its
+  write buffer; a client connection keeps its response body buffer the same
+  way. Each streamed response started again from
+  `Config.response_body_buffer_size` and grew, and each request body
+  allocated a new buffer; on a 64 KiB echo this cost 33-51 % of the
+  server's instructions. Bytes that an application keeps from `on_read`
+  after it returns, against its contract, can now be overwritten by the next
+  body on the same connection, even within one `read`.
 - The TLS runtimes join the buffers of a write into TLS records of up to
   16 KiB. ocaml-tls made one record for each buffer, so a chunked response
   of many small writes sent a record, with its overhead, for each one.

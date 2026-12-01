@@ -552,17 +552,20 @@ module Timeout = struct
         (queue.clock.sleep (float (front.at - now) /. 1e6))
         (run queue)
 
-  let set t =
+  let set_at t at =
     let queue = t.queue in
     (match t.expired with
     | Some (p, _) when not (Lwt.is_sleeping p) -> t.expired <- None
     | Some _ | None -> ());
-    t.at <- now queue + queue.span;
+    t.at <- at;
     if t.next == t then enqueue queue t;
     if not queue.sleeping
     then (
       queue.sleeping <- true;
       Lwt.on_success (queue.clock.sleep queue.seconds) (run queue))
+
+  let set t = set_at t (now t.queue + t.queue.span)
+  let set_next t = set_at t (t.at + t.queue.span)
 
   let expired t =
     match t.expired with
@@ -963,7 +966,7 @@ struct
         then (
           t.ticking <- false;
           expire c `Body)
-        else Timeout.set timer)
+        else Timeout.set_next timer)
       else t.ticking <- false
 
     and head_timer c seconds =
@@ -1579,8 +1582,11 @@ module Server = struct
         ?close_timeout
         ?date
         ?(backlog = 128)
+        ?(reuse_port = false)
+        ?(tcp_nodelay = false)
         ?stop
         ?grace
+        ?(on_listen = ignore)
         ~on_error
         ~request_handler
         ~error_handler
@@ -1615,6 +1621,14 @@ module Server = struct
         ?grace
         ~request_handler
         ~error_handler
+    in
+    let handler =
+      if tcp_nodelay
+      then (
+        fun client addr ->
+          Lwt_unix.setsockopt client TCP_NODELAY true;
+          handler client addr)
+      else handler
     in
     let stopped =
       match stop with
@@ -1689,8 +1703,10 @@ module Server = struct
     Lwt.finalize
       (fun () ->
          Lwt_unix.setsockopt listening SO_REUSEADDR true;
+         if reuse_port then Lwt_unix.setsockopt listening SO_REUSEPORT true;
          Lwt_unix.bind listening addr >>= fun () ->
          Lwt_unix.listen listening backlog;
+         on_listen (Lwt_unix.getsockname listening);
          accept ())
       (fun () -> Lwt_unix.close listening)
     >>= fun () -> Lwt.choose [ all_ended (); failed ]
