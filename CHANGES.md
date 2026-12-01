@@ -207,7 +207,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   the wall clock, on every runtime, so a step of the wall clock no longer
   ends connections early. On ache-miou, and on ache-lwt without the libev
   engine, the runtime's sleep still counts in wall-clock time, so a backward
-  step can still delay a timeout until that sleep ends. `Ache_lwt.Timeout.create` and
+  step can still delay a timeout until that sleep ends. `Ache_lwt.Timeout.create`,
+  `Ache_lwt.Server.create_connection_handler`, `Ache_lwt.Server.run` and
   `Ache_miou.Server.create_connection_handler` take `?clock`
   (`Ache_lwt.Clock`, `Ache_miou.Clock`) for tests. The `Date` header keeps
   the wall clock.
