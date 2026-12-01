@@ -229,8 +229,6 @@ module Server_flow = struct
     then
       if t.writing
       then (
-        (* A write cancelled while it waits breaks the session, as one cancelled
-           while it writes does. *)
         (try Eio.Condition.await_no_mutex t.written with
         | exn -> break t exn);
         if t.broken then raise End_of_file else flush t)
