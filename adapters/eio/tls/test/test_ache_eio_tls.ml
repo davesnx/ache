@@ -1435,6 +1435,31 @@ let stray_outcome client =
   Ache.Body.Writer.close writer;
   Eio.Promise.await result
 
+(* Waits until [n] bytes wait on [fd], without reading them. *)
+let await_waiting_bytes fd n =
+  let buf = Bytes.create n in
+  let deadline = Unix.gettimeofday () +. 10. in
+  let rec loop () =
+    let waiting =
+      match Unix.select [ fd ] [] [] 0.05 with
+      | [], _, _ -> 0
+      | _ :: _, _, _ -> Unix.recv fd buf 0 n [ Unix.MSG_PEEK ]
+    in
+    if waiting < n
+    then
+      if Unix.gettimeofday () > deadline
+      then Alcotest.failf "%d of %d bytes arrived" waiting n
+      else loop ()
+  in
+  loop ()
+
+(* Waits until a whole TLS record waits on [fd], without reading it. *)
+let await_record fd =
+  let header = Bytes.create 5 in
+  await_waiting_bytes fd 5;
+  let (_ : int) = Unix.recv fd header 0 5 [ Unix.MSG_PEEK ] in
+  await_waiting_bytes fd (5 + Bytes.get_uint16_be header 3)
+
 (* Client: TLS records that arrive on an idle connection (undici
    GHSA-35p6-xmwp-9g52). Application data or a close_notify closes the
    connection; a key update or an empty line does not. *)
@@ -1465,7 +1490,10 @@ let test_stray_records_on_idle_connection () =
              (stray_outcome client);
            (* The stray records arrive while this domain does not run the read
               loop. *)
-           Unix.sleepf 0.2;
+           Eio_unix.Fd.use_exn
+             "await_record"
+             (Option.get (Eio_unix.Resource.fd_opt socket))
+             await_record;
            Alcotest.(check string)
              (name ^ ": second")
              expected
