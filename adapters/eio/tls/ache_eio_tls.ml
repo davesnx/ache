@@ -309,6 +309,14 @@ module Server_flow = struct
       pull t;
       single_read t buf
 
+  let max_write = 4 * 0x4000
+
+  let rec take n = function
+    | [] -> []
+    | buf :: rest ->
+      let len = Cstruct.length buf in
+      if len >= n then [ Cstruct.sub buf 0 n ] else buf :: take (n - len) rest
+
   let single_write t bufs =
     match
       Tls_session.send
@@ -316,7 +324,7 @@ module Server_flow = struct
         (List.map
            (fun ({ buffer; off; len } : Cstruct.t) ->
               { Ache.IOVec.buffer; off; len })
-           bufs)
+           (take max_write bufs))
     with
     | `Closed -> raise End_of_file
     | `Not_ready -> invalid_arg "Ache_eio_tls: the TLS session is not ready"
@@ -326,8 +334,6 @@ module Server_flow = struct
 
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
 
-  (* [`All] stops the connection at once, maybe because a write is stuck: it
-     sends close_notify only if no write is in progress. *)
   let shutdown t = function
     | `Receive -> Eio.Flow.shutdown t.tcp `Receive
     | `Send when t.broken -> ()

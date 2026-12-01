@@ -1509,30 +1509,49 @@ let test_no_record_after_fatal_alert () =
              ])
       in
       (* The server reads a request body while it responds, but no request while
-         a response is in progress: the bad record must be in the body. *)
+         a response is in progress: the bad record must be in the body, and sent
+         after the response starts. *)
       Eio.Flow.copy_string request socket;
+      let rec has_data state = function
+        | [] -> false
+        | record :: rest ->
+          (match Tls.Engine.handle_tls state record with
+          | Ok (_, _, _, `Data (Some _)) -> true
+          | Ok (state, _, _, `Data None) -> has_data state rest
+          | Error _ -> false)
+      in
+      let buf = Cstruct.create 4096 in
+      let rec read_response_start prefix =
+        if has_data state (records prefix)
+        then prefix
+        else
+          let n = Eio.Flow.single_read socket buf in
+          read_response_start (prefix ^ Cstruct.to_string buf ~off:0 ~len:n)
+      in
+      let prefix = read_response_start "" in
       Eio.Flow.copy_string
         ("\x17\x03\x03\x00\x20" ^ String.make 32 '\000')
         socket;
       let received =
-        Eio.Buf_read.parse_exn
-          Eio.Buf_read.take_all
-          ~max_size:max_int
-          (socket :> Eio.Flow.source_ty Eio.Resource.t)
+        prefix
+        ^ Eio.Buf_read.parse_exn
+            Eio.Buf_read.take_all
+            ~max_size:max_int
+            (socket :> Eio.Flow.source_ty Eio.Resource.t)
       in
-      let rec after_alert state = function
+      let rec split state data = function
         | [] -> Alcotest.fail "no fatal alert"
         | record :: rest ->
           (match Tls.Engine.handle_tls state record with
-          | Ok (state, _, _, _) -> after_alert state rest
-          | Error (`Alert _, _) -> List.length rest
+          | Ok (state, _, _, `Data (Some _)) -> split state (data + 1) rest
+          | Ok (state, _, _, `Data None) -> split state data rest
+          | Error (`Alert _, _) -> data, List.length rest
           | Error (failure, _) ->
             Alcotest.failf "record: %a" Tls.Engine.pp_failure failure)
       in
-      Alcotest.(check int)
-        "records after the alert"
-        0
-        (after_alert state (records received))))
+      let before, after = split state 0 (records received) in
+      Alcotest.(check bool) "response records before the alert" true (before > 0);
+      Alcotest.(check int) "records after the alert" 0 after))
 
 let stray_outcome client =
   let result, resolve = Eio.Promise.create () in

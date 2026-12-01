@@ -272,7 +272,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - The `ache-eio-tls` server drives `Tls.Engine` itself, as the client does,
   instead of tls-eio, which reads and writes TCP 4 KiB at a time. A 64 KiB
   POST echo costs about 30 % fewer user instructions and 70 % fewer kernel
-  instructions per request.
+  instructions per request. Its answer to a client's TLS key update no longer
+  goes out in the middle of a response write, which broke the TLS stream.
 - The server stops reading new requests once a response will close the
   connection.
 - After a response that is sent before the request body has arrived, the
