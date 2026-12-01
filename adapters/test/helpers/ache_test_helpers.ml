@@ -173,7 +173,6 @@ let early_close_response =
 let early_413_response =
   "HTTP/1.1 413 Content Too Large\r\ncontent-length: 2\r\n\r\nno"
 
-(* Decision 0010: the server drains at most 256 KiB of an unread body. *)
 let large_413_head =
   "POST /early-413 HTTP/1.1\r\n\
    host: localhost\r\n\
@@ -186,6 +185,33 @@ let large_413_response =
    connection: close\r\n\
    \r\n\
    no"
+
+(* Decision 0010: after a response that keeps the connection, the server drains
+   at most 256 KiB of an unread body. No timeout is set, so only that limit can
+   close the connection. 63 chunks of 4 KiB end within it, 64 pass it. *)
+let chunked_413_head =
+  "POST /early-413 HTTP/1.1\r\n\
+   host: localhost\r\n\
+   transfer-encoding: chunked\r\n\
+   \r\n"
+
+let chunks n =
+  String.concat
+    ""
+    (List.init n (fun _ -> "1000\r\n" ^ String.make 0x1000 'x' ^ "\r\n"))
+  ^ "0\r\n\r\n"
+
+let drain_limit_cases =
+  [ ( "content-length 100 KiB"
+    , "POST /early-413 HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 102400\r\n\
+       \r\n"
+    , String.make 102400 'x'
+    , true )
+  ; "63 chunks", chunked_413_head, chunks 63, true
+  ; "64 chunks", chunked_413_head, chunks 64, false
+  ]
 
 let late_response = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nlate"
 

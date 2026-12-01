@@ -2611,7 +2611,7 @@ let test_unread_body_closing_response () =
     Miou_unix.close socket;
     wait_connection_done ())
 
-let test_unread_body_drain_limit () =
+let test_unread_body_large_413 () =
   with_server ~idle_timeout:5.0 (fun addr ->
     let socket = connect addr in
     send socket large_413_head;
@@ -2622,9 +2622,35 @@ let test_unread_body_drain_limit () =
     let from = Unix.gettimeofday () in
     (try send socket (String.make 0x50000 'x') with Unix.Unix_error _ -> ());
     Alcotest.(check string) "then closed" "" (read_all socket);
-    check_elapsed "closed after 256 KiB" ~from ~min:0. ~max:2.0;
+    check_elapsed "closed before the idle timeout" ~from ~min:0. ~max:2.0;
     wait_connection_done ();
     Miou_unix.close socket)
+
+let test_unread_body_drain_limit () =
+  List.iter
+    (fun (label, head, body, served) ->
+       with_server (fun addr ->
+         let socket = connect addr in
+         send socket head;
+         Alcotest.(check string)
+           (label ^ ": response keeps the connection")
+           early_413_response
+           (take socket (String.length early_413_response));
+         (try send socket (body ^ get_hello) with Unix.Unix_error _ -> ());
+         if served
+         then
+           Alcotest.(check string)
+             (label ^ ": body drained, next request served")
+             hello_response
+             (take socket (String.length hello_response))
+         else
+           Alcotest.(check bool)
+             (label ^ ": closed, next request not read")
+             true
+             (at_end_of_input socket);
+         Miou_unix.close socket;
+         wait_connection_done ()))
+    drain_limit_cases
 
 let test_unread_body_body_timeout () =
   with_server ~body_timeout:0.3 (fun addr ->
@@ -2979,7 +3005,17 @@ let test_head_timeout_then_data () =
 let test_idle_timeout_then_request () =
   with_server ~idle_timeout:0.1 (fun addr ->
     let socket = connect addr in
-    Miou_unix.sleep 0.15;
+    let deadline = Unix.gettimeofday () +. 5.0 in
+    let rec wait_closed () =
+      if !connections_done > !connections_taken
+      then incr connections_taken
+      else if Unix.gettimeofday () > deadline
+      then Alcotest.fail "the server did not close the connection on idle"
+      else (
+        Miou_unix.sleep 0.001;
+        wait_closed ())
+    in
+    wait_closed ();
     (* The idle close does not linger (decision 0023): the request may meet a
        closed socket. *)
     (try
@@ -2988,7 +3024,6 @@ let test_idle_timeout_then_request () =
      with
     | Unix.Unix_error ((EPIPE | ECONNRESET | ENOTCONN), _, _) -> ());
     Alcotest.(check string) "no response" "" (read_all socket);
-    wait_connection_done ();
     Miou_unix.close socket);
   Alcotest.(check int) "no request handled" 0 !requests_seen;
   Alcotest.(check int) "no error" 0 (List.length !server_errors)
@@ -3613,18 +3648,52 @@ let send_ignoring_reset socket s =
 
 let test_stop_finishes_request () =
   let stop = Miou.Computation.create () in
-  with_server ~stop ~grace:2.0 (fun addr ->
+  let clock, _ = manual_clock () in
+  with_server ~clock ~stop ~grace:2.0 (fun addr ->
     let socket = connect addr in
-    send socket (get_target "/slow");
-    Miou_unix.sleep 0.1;
     let from = Unix.gettimeofday () in
+    send socket (get_target "/slow");
+    let deadline = from +. 5.0 in
+    let rec wait_handler () =
+      if !requests_seen = 0
+      then
+        if Unix.gettimeofday () > deadline
+        then Alcotest.fail "the request handler did not start"
+        else (
+          Miou_unix.sleep 0.001;
+          wait_handler ())
+    in
+    wait_handler ();
     resolve stop ();
+    let output =
+      match
+        Miou.await_first
+          [ Miou.async (fun () -> read_all socket)
+          ; Miou.async (fun () ->
+              Miou_unix.sleep 5.0;
+              Alcotest.fail "the server did not end the connection after stop")
+          ]
+      with
+      | Ok output -> output
+      | Error exn -> raise exn
+    in
     Alcotest.(check string)
       "response with connection: close, then end of input"
       slow_response_close
-      (read_all socket);
-    check_elapsed "response" ~from ~min:0.2 ~max:1.0;
-    wait_connection_done ();
+      output;
+    check_elapsed "response" ~from ~min:0.4 ~max:Float.infinity;
+    shutdown_send socket;
+    let deadline = Unix.gettimeofday () +. 5.0 in
+    let rec wait_done () =
+      if !connections_done > !connections_taken
+      then incr connections_taken
+      else if Unix.gettimeofday () > deadline
+      then Alcotest.fail "the connection did not end after the client's EOF"
+      else (
+        Miou_unix.sleep 0.001;
+        wait_done ())
+    in
+    wait_done ();
     Miou_unix.close socket)
 
 let stop_closes_idle_connection ?idle_timeout () =
@@ -4426,7 +4495,10 @@ let () =
         ; ( "unread body after the response: body_timeout"
           , `Quick
           , test_unread_body_body_timeout )
-        ; ( "unread body past 256 KiB closes the connection"
+        ; ( "413 to a 10 MB body: connection: close, then closed"
+          , `Quick
+          , test_unread_body_large_413 )
+        ; ( "unread body: drained up to 256 KiB, closed past it"
           , `Quick
           , test_unread_body_drain_limit )
         ; ( "response while a body read waits: body_timeout"

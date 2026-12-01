@@ -1784,7 +1784,7 @@ let test_unread_body_body_timeout () =
     ; "/early-413", early_413_response, true
     ]
 
-let test_unread_body_drain_limit () =
+let test_unread_body_large_413 () =
   with_server ~idle_timeout:5.0 (fun connect ->
     connect () >>= fun socket ->
     write_all socket large_413_head >>= fun () ->
@@ -1803,7 +1803,7 @@ let test_unread_body_drain_limit () =
     >>= fun rest ->
     Alcotest.(check string) "then closed" "" rest;
     if Unix.gettimeofday () -. since > 2.0
-    then Alcotest.fail "closed by the idle timeout, not after 256 KiB";
+    then Alcotest.fail "closed by the idle timeout";
     Lwt_unix.close socket)
 
 (* [read_all], with a reset or a refused write read as the end of input. *)
@@ -1813,6 +1813,43 @@ let read_all_or_reset socket =
     (function
       | Unix.Unix_error ((ECONNRESET | EPIPE), _, _) -> Lwt.return ""
       | exn -> Lwt.fail exn)
+
+let test_unread_body_drain_limit () =
+  List.iter
+    (fun (label, head, body, served) ->
+       with_server (fun connect ->
+         connect () >>= fun socket ->
+         write_all socket head >>= fun () ->
+         read_exactly socket (String.length early_413_response)
+         >>= fun response ->
+         Alcotest.(check string)
+           (label ^ ": response keeps the connection")
+           early_413_response
+           response;
+         Lwt.catch
+           (fun () -> write_all socket (body ^ get_hello))
+           (fun _ -> Lwt.return_unit)
+         >>= fun () ->
+         (if served
+          then
+            read_exactly socket (String.length hello_response) >|= fun rest ->
+            Alcotest.(check string)
+              (label ^ ": body drained, next request served")
+              hello_response
+              rest
+          else
+            Lwt.catch
+              (fun () -> read_exactly socket 1)
+              (function
+                | Unix.Unix_error (Unix.ECONNRESET, _, _) -> Lwt.return ""
+                | exn -> Lwt.fail exn)
+            >|= fun rest ->
+            Alcotest.(check string)
+              (label ^ ": closed, next request not read")
+              ""
+              rest)
+         >>= fun () -> Lwt_unix.close socket))
+    drain_limit_cases
 
 (* [true] when [socket] is still open, with nothing to read, after [seconds]. *)
 let still_open socket seconds =
@@ -3727,7 +3764,10 @@ let () =
         ; ( "unread body after the response, no body_timeout: stays open"
           , `Quick
           , test_unread_body_without_body_timeout )
-        ; ( "unread body past 256 KiB closes the connection"
+        ; ( "413 to a 10 MB body: connection: close, then closed"
+          , `Quick
+          , test_unread_body_large_413 )
+        ; ( "unread body: drained up to 256 KiB, closed past it"
           , `Quick
           , test_unread_body_drain_limit )
         ; ( "response while a body read waits: body_timeout"
