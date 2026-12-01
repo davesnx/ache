@@ -388,6 +388,135 @@ type peer =
   | `Insecure_no_name_check
   ]
 
+(* On the macOS CI runner the client's key updates go out at about 370 per
+   second and the kernel raises the socket buffers (a 32 KiB SO_RCVBUF reads
+   back as 326640), so filling them takes longer than the test's limit. *)
+let skip_on_macos () =
+  let uname = Unix.open_process_in "uname -s" in
+  let system = try input_line uname with End_of_file -> "" in
+  ignore (Unix.close_process_in uname : Unix.process_status);
+  if system = "Darwin" then Alcotest.skip ()
+
+let set_buffers ~send ~receive fd =
+  Unix.setsockopt fd TCP_NODELAY true;
+  Unix.setsockopt_int fd SO_SNDBUF send;
+  Unix.setsockopt_int fd SO_RCVBUF receive
+
+let buffer_sizes fd =
+  Unix.getsockopt_int fd SO_SNDBUF, Unix.getsockopt_int fd SO_RCVBUF
+
+type key_updates_run =
+  { start : float
+  ; mutable phase : string
+  ; mutable sent : int
+  ; mutable received : int
+  ; mutable writing : bool
+  ; mutable last_progress : float
+  ; mutable longest_stall : float
+  ; mutable client_stalled_since : float option
+  ; mutable server_writable : bool
+  ; mutable server_blocked_since : float option
+  ; mutable server_writable_again : float option
+  ; mutable closed_at : float option
+  ; mutable timed_out : bool
+  ; mutable server_buffers : int * int
+  ; mutable client_buffers : int * int
+  }
+
+let key_updates_run () =
+  let now = Unix.gettimeofday () in
+  { start = now
+  ; phase = "connecting"
+  ; sent = 0
+  ; received = 0
+  ; writing = false
+  ; last_progress = now
+  ; longest_stall = 0.
+  ; client_stalled_since = None
+  ; server_writable = true
+  ; server_blocked_since = None
+  ; server_writable_again = None
+  ; closed_at = None
+  ; timed_out = false
+  ; server_buffers = 0, 0
+  ; client_buffers = 0, 0
+  }
+
+let wrote run n =
+  run.sent <- run.sent + n;
+  run.last_progress <- Unix.gettimeofday ()
+
+let observe run server =
+  let now = Unix.gettimeofday () in
+  if run.writing
+  then (
+    let stall = now -. run.last_progress in
+    if stall > run.longest_stall then run.longest_stall <- stall;
+    if stall >= 0.5 && Option.is_none run.client_stalled_since
+    then run.client_stalled_since <- Some run.last_progress);
+  match Unix.select [] [ server ] [] 0.0 with
+  | _, [], _ ->
+    if run.server_writable
+    then (
+      run.server_writable <- false;
+      run.server_blocked_since <- Some now)
+  | _, _ :: _, _ ->
+    if not run.server_writable
+    then (
+      run.server_writable <- true;
+      run.server_writable_again <- Some now)
+
+let diagnosis run =
+  let at = function
+    | None -> "never"
+    | Some time -> Printf.sprintf "at %.3f s" (time -. run.start)
+  in
+  Printf.sprintf
+    "phase %s at %.3f s; server socket blocked %s, writable again %s; server \
+     handler returned %s; client sent %d bytes of key updates and read %d \
+     bytes, last progress at %.3f s, longest write stall %.3f s, stalled for \
+     0.5 s %s; SO_SNDBUF/SO_RCVBUF server %d/%d, client %d/%d"
+    run.phase
+    (Unix.gettimeofday () -. run.start)
+    (at run.server_blocked_since)
+    (at run.server_writable_again)
+    (at run.closed_at)
+    run.sent
+    run.received
+    (run.last_progress -. run.start)
+    run.longest_stall
+    (at run.client_stalled_since)
+    (fst run.server_buffers)
+    (snd run.server_buffers)
+    (fst run.client_buffers)
+    (snd run.client_buffers)
+
+let report run f =
+  match f () with
+  | () -> ()
+  | exception exn ->
+    Printf.eprintf "%s\n%!" (diagnosis run);
+    raise exn
+
+let check_closed run ~write_timeout =
+  match run.closed_at with
+  | None -> Alcotest.failf "still open after 8 s: %s" (diagnosis run)
+  | Some _ when run.timed_out ->
+    Alcotest.failf "still open after 8 s: %s" (diagnosis run)
+  | Some closed ->
+    let blocked =
+      match run.server_blocked_since, run.client_stalled_since with
+      | Some time, _ | None, Some time -> time
+      | None, None ->
+        Alcotest.failf "closed but the writes never blocked: %s" (diagnosis run)
+    in
+    if closed -. blocked > write_timeout +. 0.5
+    then
+      Alcotest.failf
+        "closed %.3f s after the writes blocked: %s"
+        (closed -. blocked)
+        (diagnosis run)
+
 module Direct = struct
   type 'a io = 'a
 
