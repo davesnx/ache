@@ -19,7 +19,9 @@
 #   WebSocket 64 KiB echo     65536-byte binary messages (--ws 65536)
 #
 # A case that fails is run once more; if it fails again the script goes on
-# with the others and exits with 1.
+# with the others and exits with 1. cost.sh writes to this script's stderr,
+# so a failed case shows why: when the server gives no counters, its exit
+# status and the last lines of its stderr.
 #
 # Environment: SERVER_CPU and WRK_CPUS (required), PORT, NO_BUILD and DUNE,
 # as for cost.sh. EIO_BACKEND is linux (io_uring) here. DURATION is 20 here:

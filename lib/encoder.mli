@@ -144,6 +144,9 @@ val yield : t -> unit
     that is performing the writes on behalf of the serializer, the code might
     call [yield t] before releasing the lock. *)
 
+val unyield : t -> unit
+(** [unyield t] undoes a {!yield} that no operation has returned yet. *)
+
 module Flushed_reason : sig
   (** Indicates why a flush callback was called. *)
   type t =
