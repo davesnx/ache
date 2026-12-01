@@ -306,7 +306,9 @@ kept the bigstring. Client response bodies follow the same rule.
 ache-eio and ache-miou servers take a connection's read and write buffers
 from a per-domain pool (`Ache_private.Buffer_pool`) and give them back when
 the connection ends: at most 4 sizes of up to 64 KiB, 64 buffers and 256 KiB
-per size, so a domain holds at most about 320 KiB after a burst. The limits
+per size, so a domain holds at most 1 MiB after a burst. The default
+`Config` uses two sizes, 64 read buffers of 4 KiB and 64 write buffers of
+1 KiB, so 320 KiB. The limits
 are constants, like 0022. Per-connection bigarrays paced major collections,
 which are stop-the-world with several domains: at 8 domains a closed
 connection cost 32% less on eio and 48% less on miou (runtime-cost-2 task

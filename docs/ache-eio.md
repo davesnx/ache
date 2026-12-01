@@ -203,8 +203,9 @@ that `run` starts begin with the size from `OCAMLRUNPARAM`.
 
 Each domain keeps the read and write buffers of the connections that ended
 and gives them to its next connections. A domain keeps at most 4 buffer
-sizes of up to 64 KiB each, and at most 64 buffers and 256 KiB per size:
-about 320 KiB with the default `Config`. With these buffers and `s=4M`, a
+sizes of up to 64 KiB each, and at most 64 buffers and 256 KiB per size,
+so at most 1 MiB. The default `Config` uses two sizes, 4 KiB read buffers
+and 1 KiB write buffers, so 320 KiB. With these buffers and `s=4M`, a
 connection that closes after one request costs 6% more at 8 domains than at
 1.
 

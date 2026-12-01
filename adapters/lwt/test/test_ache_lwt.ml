@@ -1739,18 +1739,17 @@ let advance_ticks advance ~ticks ~tick =
   in
   go ticks
 
-let check_elapsed name ~since ~at_least =
-  let elapsed = Unix.gettimeofday () -. since in
-  if elapsed < at_least || elapsed > 2.0
-  then Alcotest.failf "%s: closed after %.3f s" name elapsed
-
 let test_idle_timeout () =
-  with_server ~idle_timeout:0.1 (fun connect ->
-    let since = Unix.gettimeofday () in
+  let clock, advance = manual_clock () in
+  with_server ~clock ~idle_timeout:0.25 (fun connect ->
     connect () >>= fun socket ->
+    settle () >>= fun () ->
+    advance 0.125;
+    settle () >>= fun () ->
+    Alcotest.(check bool) "open at 0.125" false (readable socket);
+    advance 0.125;
     read_all socket >>= fun output ->
-    check_elapsed "idle" ~since ~at_least:0.1;
-    Alcotest.(check string) "nothing written" "" output;
+    Alcotest.(check string) "closed at 0.25, nothing written" "" output;
     Lwt_unix.close socket);
   Alcotest.(check int) "no error" 0 (List.length !server_errors);
   check_server_sockets_closed ()
@@ -1779,12 +1778,16 @@ let test_idle_timeout_between_requests () =
 
 let head_timeout () =
   let output = ref "" in
-  with_server ~head_timeout:0.1 (fun connect ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~head_timeout:0.25 (fun connect ->
     connect () >>= fun socket ->
-    let since = Unix.gettimeofday () in
     write_all socket "GET /hello HTTP/1.1\r\nHo" >>= fun () ->
+    settle () >>= fun () ->
+    advance 0.125;
+    settle () >>= fun () ->
+    Alcotest.(check bool) "open at 0.125" false (readable socket);
+    advance 0.125;
     read_all socket >>= fun s ->
-    check_elapsed "head" ~since ~at_least:0.1;
     output := s;
     Lwt_unix.close socket);
   Alcotest.(check int) "request handler not called" 0 !requests_seen;
@@ -1886,24 +1889,29 @@ let early_413_response =
 
 (* A 413 keeps the connection: the body is read until [body_timeout], then the
    connection closes. A [Connection: close] response ends the output at once
-   (the server still reads the body, which the close does not reset). *)
+   (the server still reads the body, which the close does not reset): the clock
+   does not move for it, so the body timeout cannot end the connection. *)
 let test_unread_body_body_timeout () =
   List.iter
     (fun (target, response, closes_at_timeout) ->
-       (* A manual clock that never moves: the body timeout cannot end the
-          connection. *)
-       let clock =
-         if closes_at_timeout then None else Some (fst (manual_clock ()))
-       in
-       with_server ?clock ?idle_timeout:None ~body_timeout:0.3 (fun connect ->
+       let clock, advance = manual_clock () in
+       with_server ~clock ?idle_timeout:None ~body_timeout:1.25 (fun connect ->
          connect () >>= fun socket ->
          write_all socket (unread_body_request target) >>= fun () ->
          read_exactly socket (String.length response) >>= fun first ->
          Alcotest.(check string) (target ^ ": response") response first;
-         let since = Unix.gettimeofday () in
+         (if closes_at_timeout
+          then (
+            settle () >>= fun () ->
+            advance_ticks advance ~ticks:9 ~tick:0.125 >|= fun () ->
+            Alcotest.(check bool)
+              (target ^ ": open after 9 ticks")
+              false
+              (readable socket);
+            advance 0.125)
+          else Lwt.return_unit)
+         >>= fun () ->
          read_all socket >>= fun rest ->
-         if closes_at_timeout
-         then check_elapsed (target ^ ": body timeout") ~since ~at_least:0.25;
          Alcotest.(check string) (target ^ ": then closed") "" rest;
          Lwt_unix.close socket))
     [ "/early-close", early_close_response, false
@@ -1963,16 +1971,34 @@ let still_open socket seconds =
     ]
 
 let test_unread_body_without_body_timeout () =
-  with_server ~idle_timeout:0.2 (fun connect ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~idle_timeout:0.25 (fun connect ->
     connect () >>= fun socket ->
-    write_all socket (unread_body_request "/early-413") >>= fun () ->
+    write_all
+      socket
+      "POST /early-413 HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 10\r\n\
+       \r\n\
+       abc"
+    >>= fun () ->
     read_exactly socket (String.length early_413_response) >>= fun first ->
     Alcotest.(check string) "response" early_413_response first;
-    still_open socket 0.5 >>= fun still ->
-    Alcotest.(check bool) "idle_timeout does not apply to a body" true still;
+    settle () >>= fun () ->
+    advance 0.5;
+    settle () >>= fun () ->
+    Alcotest.(check bool)
+      "idle_timeout does not apply to a body"
+      false
+      (readable socket);
     (* The rest of the body ends the request; then the idle timeout closes the
        connection. *)
-    write_all socket (String.make (100_000 - 3) 'b') >>= fun () ->
+    write_all socket "defghij" >>= fun () ->
+    settle () >>= fun () ->
+    advance 0.125;
+    settle () >>= fun () ->
+    Alcotest.(check bool) "open 0.125 after the body" false (readable socket);
+    advance 0.125;
     read_all socket >>= fun rest ->
     Alcotest.(check string) "then closed at the idle timeout" "" rest;
     Lwt_unix.close socket)

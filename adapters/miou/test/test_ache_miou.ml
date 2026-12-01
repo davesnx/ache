@@ -3011,27 +3011,38 @@ let test_timeout_check_timing () =
     Miou_unix.close socket)
 
 let test_pipelined_head_deadline () =
-  with_server ~head_timeout:0.5 (fun addr ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~head_timeout:0.5 (fun addr ->
     let socket = connect addr in
     send socket "GET /a HTTP/1.1\r\n";
-    Miou_unix.sleep 0.3;
-    let from = Unix.gettimeofday () in
+    settle ();
+    advance 0.375;
     send socket "host: x\r\n\r\nGET /b HTTP/1.1\r\n";
     let first = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n/a" in
     Alcotest.(check string)
       "first response"
       first
       (take socket (String.length first));
-    let output = read_all socket in
-    check_elapsed
-      "second head times out 0.5 s after its own first byte"
-      ~from
-      ~min:0.45
-      ~max:0.8;
+    settle ();
+    advance 0.125;
+    settle ();
+    Alcotest.(check bool)
+      "open at 0.5, the first head's deadline"
+      false
+      (readable socket);
+    advance 0.25;
+    settle ();
+    Alcotest.(check bool) "open at 0.75" false (readable socket);
+    advance 0.125;
+    settle ();
+    Alcotest.(check bool)
+      "answered at 0.875, 0.5 s after the second head's first byte"
+      true
+      (readable socket);
     Alcotest.(check string)
       "second response"
       "HTTP/1.1 408 Request Timeout"
-      (status_line output);
+      (status_line (read_all socket));
     Miou_unix.close socket;
     wait_connection_done ())
 
