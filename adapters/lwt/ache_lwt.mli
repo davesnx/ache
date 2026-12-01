@@ -77,7 +77,7 @@ module type Client = Ache_lwt_intf.Client
 
 (** The time source of {!Timeout}. *)
 module Clock : sig
-  type t =
+  type t = Ache_lwt_intf.Clock.t =
     { now : unit -> float  (** seconds from any fixed start *)
     ; sleep : float -> unit Lwt.t
       (** [sleep seconds] resolves when [now] has moved by at least
@@ -86,8 +86,9 @@ module Clock : sig
 
   val monotonic : t
   (** [CLOCK_MONOTONIC] and [Lwt_unix.sleep]: it does not step when the
-      wall clock is set. The servers and clients of [ache-lwt] and
-      [ache-lwt-tls] use it. *)
+      wall clock is set. It is the default of [create_connection_handler]
+      and [Server.run], and the clients of [ache-lwt] and [ache-lwt-tls]
+      use it. *)
 end
 
 (** Timeouts that share one Lwt timer for each length.
@@ -267,7 +268,9 @@ end
     order: wrap it as [(fun addr fd -> handler fd addr)].
 
     Timeouts of [create_connection_handler] are in seconds. Each is on by
-    default; [~idle_timeout:None] (and so on) turns one off.
+    default; [~idle_timeout:None] (and so on) turns one off. They and [grace]
+    read [clock] (default {!Clock.monotonic}), for example a manual clock in
+    tests.
     - [idle_timeout] (default [Some 60.]): when no request is in progress and
       no byte arrives for [idle_timeout], the connection closes without a
       response. On a connection upgraded with {!Websocket.upgrade}: when no
@@ -367,6 +370,7 @@ module Server : sig
 
   val run :
      ?config:Ache.Config.t
+    -> ?clock:Clock.t
     -> ?idle_timeout:float option
     -> ?head_timeout:float option
     -> ?body_timeout:float option
@@ -383,8 +387,8 @@ module Server : sig
     -> unit Lwt.t
   (** [run ~on_error ~request_handler ~error_handler addr] listens on [addr]
       with [SO_REUSEADDR] and serves HTTP/1.1 on each accepted socket with the
-      handler from {!create_connection_handler}, which takes [config], the
-      five timeouts (on by default), [date], [stop], [grace],
+      handler from {!create_connection_handler}, which takes [config],
+      [clock], the five timeouts (on by default), [date], [stop], [grace],
       [request_handler] and [error_handler]. [backlog] defaults to 128.
 
       When the handler of a connection fails, [on_error] is called with the
