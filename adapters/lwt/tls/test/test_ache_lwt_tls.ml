@@ -1020,7 +1020,9 @@ let buffer_sizes fd =
 
 type key_updates_run =
   { start : float
+  ; mutable phase : string
   ; mutable sent : int
+  ; mutable received : int
   ; mutable writing : bool
   ; mutable last_progress : float
   ; mutable longest_stall : float
@@ -1037,7 +1039,9 @@ type key_updates_run =
 let key_updates_run () =
   let now = Unix.gettimeofday () in
   { start = now
+  ; phase = "connecting"
   ; sent = 0
+  ; received = 0
   ; writing = false
   ; last_progress = now
   ; longest_stall = 0.
@@ -1081,14 +1085,17 @@ let diagnosis run =
     | Some time -> Printf.sprintf "at %.3f s" (time -. run.start)
   in
   Printf.sprintf
-    "server socket blocked %s, writable again %s; server handler returned %s; \
-     client sent %d bytes of key updates, last progress at %.3f s, longest \
-     write stall %.3f s, stalled for 0.5 s %s; SO_SNDBUF/SO_RCVBUF server \
-     %d/%d, client %d/%d"
+    "phase %s at %.3f s; server socket blocked %s, writable again %s; server \
+     handler returned %s; client sent %d bytes of key updates and read %d \
+     bytes, last progress at %.3f s, longest write stall %.3f s, stalled for \
+     0.5 s %s; SO_SNDBUF/SO_RCVBUF server %d/%d, client %d/%d"
+    run.phase
+    (Unix.gettimeofday () -. run.start)
     (at run.server_blocked_since)
     (at run.server_writable_again)
     (at run.closed_at)
     run.sent
+    run.received
     (run.last_progress -. run.start)
     run.longest_stall
     (at run.client_stalled_since)
@@ -1096,6 +1103,13 @@ let diagnosis run =
     (snd run.server_buffers)
     (fst run.client_buffers)
     (snd run.client_buffers)
+
+let report run f =
+  match f () with
+  | () -> ()
+  | exception exn ->
+    Printf.eprintf "%s\n%!" (diagnosis run);
+    raise exn
 
 let check_closed run ~write_timeout =
   match run.closed_at with
@@ -1131,112 +1145,140 @@ let test_key_update_answers_not_read () =
          run.closed_at <- Some (Unix.gettimeofday ());
          Lwt.return_unit)
   in
-  with_server
-    ~write_timeout
-    ~wrap
-    ~listening:(set_buffers ~send:32768 ~receive:(1 lsl 20))
-    ~connecting:(set_buffers ~send:(1 lsl 20) ~receive:32768)
-    (fun connect ->
-       connect () >>= fun fd ->
-       run.client_buffers <- buffer_sizes (Lwt_unix.unix_file_descr fd);
-       engine_handshake fd >>= fun state ->
-       let state = ref state in
-       let server = Option.get !server in
-       let key_updates () =
-         let buffer = Buffer.create 32768 in
-         for _ = 1 to 1000 do
-           match Tls.Engine.key_update ~request:true !state with
-           | Ok (next, data) ->
-             state := next;
-             Buffer.add_string buffer data
-           | Error failure ->
-             Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
-         done;
-         Buffer.contents buffer
-       in
-       let rec write data off =
-         if off = String.length data
-         then Lwt.return_unit
-         else (
-           run.writing <- true;
-           Lwt_unix.write_string fd data off (String.length data - off)
-           >>= fun n ->
-           run.writing <- false;
-           wrote run n;
-           write data (off + n))
-       in
-       let rec send () =
-         Lwt.catch
-           (fun () -> write (key_updates ()) 0 >>= Lwt.pause >>= send)
-           (function
-             | Unix.Unix_error ((EPIPE | ECONNRESET), _, _) ->
-               run.writing <- false;
-               fst (Lwt.wait ())
-             | exn -> Lwt.fail exn)
-       in
-       let rec watch () =
-         if
-           Option.is_some run.closed_at
-           || Lwt_unix.state server <> Lwt_unix.Opened
-         then Lwt.return_unit
-         else (
-           observe run (Lwt_unix.unix_file_descr server);
-           Lwt_unix.sleep 0.01 >>= watch)
-       in
-       Lwt.pick
-         [ send ()
-         ; watch ()
-         ; (Lwt_unix.sleep 8.0 >|= fun () -> run.timed_out <- true)
-         ]
-       >>= fun () -> Lwt_unix.close fd);
-  check_closed run ~write_timeout
+  report run (fun () ->
+    with_server
+      ~write_timeout
+      ~wrap
+      ~listening:(set_buffers ~send:32768 ~receive:(1 lsl 20))
+      ~connecting:(set_buffers ~send:(1 lsl 20) ~receive:32768)
+      (fun connect ->
+         connect () >>= fun fd ->
+         run.phase <- "connected";
+         run.client_buffers <- buffer_sizes (Lwt_unix.unix_file_descr fd);
+         engine_handshake fd >>= fun state ->
+         run.phase <- "handshake done";
+         let state = ref state in
+         let server = Option.get !server in
+         let key_updates () =
+           let buffer = Buffer.create 32768 in
+           for _ = 1 to 1000 do
+             match Tls.Engine.key_update ~request:true !state with
+             | Ok (next, data) ->
+               state := next;
+               Buffer.add_string buffer data
+             | Error failure ->
+               Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
+           done;
+           Buffer.contents buffer
+         in
+         let rec write data off =
+           if off = String.length data
+           then Lwt.return_unit
+           else (
+             run.writing <- true;
+             Lwt_unix.write_string fd data off (String.length data - off)
+             >>= fun n ->
+             run.writing <- false;
+             wrote run n;
+             write data (off + n))
+         in
+         let rec send () =
+           Lwt.catch
+             (fun () -> write (key_updates ()) 0 >>= Lwt.pause >>= send)
+             (function
+               | Unix.Unix_error ((EPIPE | ECONNRESET), _, _) ->
+                 run.writing <- false;
+                 fst (Lwt.wait ())
+               | exn -> Lwt.fail exn)
+         in
+         let rec watch () =
+           if
+             Option.is_some run.closed_at
+             || Lwt_unix.state server <> Lwt_unix.Opened
+           then Lwt.return_unit
+           else (
+             observe run (Lwt_unix.unix_file_descr server);
+             Lwt_unix.sleep 0.01 >>= watch)
+         in
+         run.phase <- "sending";
+         Lwt.pick
+           [ send ()
+           ; watch ()
+           ; (Lwt_unix.sleep 8.0 >|= fun () -> run.timed_out <- true)
+           ]
+         >>= fun () ->
+         run.phase <- "closing";
+         Lwt_unix.close fd);
+    check_closed run ~write_timeout)
 
 let test_key_update_answers_read_slowly () =
+  let run = key_updates_run () in
   let wrap handler fd addr =
-    set_buffers ~send:32768 ~receive:32768 (Lwt_unix.unix_file_descr fd);
-    handler fd addr
+    let unix_fd = Lwt_unix.unix_file_descr fd in
+    set_buffers ~send:32768 ~receive:32768 unix_fd;
+    run.server_buffers <- buffer_sizes unix_fd;
+    Lwt.finalize
+      (fun () -> handler fd addr)
+      (fun () ->
+         run.closed_at <- Some (Unix.gettimeofday ());
+         Lwt.return_unit)
   in
-  with_server ~write_timeout:1.0 ~wrap (fun connect ->
-    connect () >>= fun fd ->
-    set_buffers ~send:32768 ~receive:32768 (Lwt_unix.unix_file_descr fd);
-    engine_handshake fd >>= fun state ->
-    let state = ref state in
-    let key_updates () =
-      let buffer = Buffer.create 32768 in
-      for _ = 1 to 1000 do
-        match Tls.Engine.key_update ~request:true !state with
-        | Ok (next, data) ->
-          state := next;
-          Buffer.add_string buffer data
-        | Error failure ->
-          Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
-      done;
-      Buffer.contents buffer
-    in
-    let rec send () = write_all fd (key_updates ()) 0 >>= Lwt.pause >>= send in
-    let buf = Bytes.create 16384 in
-    let rec read () =
-      Lwt_unix.sleep 0.01 >>= fun () ->
-      Lwt_unix.read fd buf 0 (Bytes.length buf) >>= function
-      | 0 -> Lwt.return `Closed
-      | _ -> read ()
-    in
-    let live_words () =
-      Gc.full_major ();
-      (Gc.stat ()).live_words
-    in
-    let growth () =
-      Lwt_unix.sleep 0.5 >>= fun () ->
-      let before = live_words () in
-      Lwt_unix.sleep 2.0 >|= fun () -> `Grew (live_words () - before)
-    in
-    Lwt.pick [ send (); read (); growth () ] >>= fun outcome ->
-    (match outcome with
-    | `Closed -> Alcotest.fail "closed while the client read"
-    | `Grew words ->
-      if words > 65536
-      then Alcotest.failf "the live heap grew by %d words in 2 s" words);
-    Lwt_unix.close fd)
+  report run (fun () ->
+    with_server ~write_timeout:1.0 ~wrap (fun connect ->
+      connect () >>= fun fd ->
+      run.phase <- "connected";
+      let unix_fd = Lwt_unix.unix_file_descr fd in
+      set_buffers ~send:32768 ~receive:32768 unix_fd;
+      run.client_buffers <- buffer_sizes unix_fd;
+      engine_handshake fd >>= fun state ->
+      run.phase <- "handshake done";
+      let state = ref state in
+      let key_updates () =
+        let buffer = Buffer.create 32768 in
+        for _ = 1 to 1000 do
+          match Tls.Engine.key_update ~request:true !state with
+          | Ok (next, data) ->
+            state := next;
+            Buffer.add_string buffer data
+          | Error failure ->
+            Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
+        done;
+        Buffer.contents buffer
+      in
+      let rec send () =
+        let data = key_updates () in
+        write_all fd data 0 >>= fun () ->
+        wrote run (String.length data);
+        Lwt.pause () >>= send
+      in
+      let buf = Bytes.create 16384 in
+      let rec read () =
+        Lwt_unix.sleep 0.01 >>= fun () ->
+        Lwt_unix.read fd buf 0 (Bytes.length buf) >>= function
+        | 0 -> Lwt.return `Closed
+        | n ->
+          run.received <- run.received + n;
+          read ()
+      in
+      let live_words () =
+        Gc.full_major ();
+        (Gc.stat ()).live_words
+      in
+      let growth () =
+        Lwt_unix.sleep 0.5 >>= fun () ->
+        run.phase <- "measuring";
+        let before = live_words () in
+        Lwt_unix.sleep 2.0 >|= fun () -> `Grew (live_words () - before)
+      in
+      run.phase <- "sending";
+      Lwt.pick [ send (); read (); growth () ] >>= fun outcome ->
+      run.phase <- "closing";
+      (match outcome with
+      | `Closed -> Alcotest.fail "closed while the client read"
+      | `Grew words ->
+        if words > 65536
+        then Alcotest.failf "the live heap grew by %d words in 2 s" words);
+      Lwt_unix.close fd))
 
 let stray_outcome client =
   let result, resolve = Lwt.wait () in

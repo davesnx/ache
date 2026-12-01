@@ -254,6 +254,34 @@ module Server_flow = struct
     Queue.push data t.records;
     flush t
 
+  external send_dontwait :
+     Unix.file_descr
+    -> string
+    -> int
+    -> int
+    -> int
+    = "ache_eio_tls_send_dontwait"
+
+  (* A socket of eio_linux is in blocking mode: MSG_DONTWAIT keeps this write
+     from waiting. *)
+  let write_at_once t data =
+    if t.writing || not (Queue.is_empty t.records)
+    then data
+    else
+      match Eio_unix.Resource.fd_opt t.tcp with
+      | None -> data
+      | Some fd ->
+        let len = String.length data in
+        (match
+           Eio_unix.Fd.use
+             fd
+             ~if_closed:(fun () -> -1)
+             (fun fd -> send_dontwait fd data 0 len)
+         with
+        | -1 -> data
+        | n -> String.sub data n (len - n)
+        | exception Unix.Unix_error _ -> data)
+
   let bounded t f =
     try t.bound f with
     | Eio.Time.Timeout ->
@@ -355,7 +383,10 @@ module Server_flow = struct
     | `Send when t.broken -> ()
     | `Send ->
       Option.iter
-        (fun data -> bounded t (fun () -> send t data))
+        (fun data ->
+           match write_at_once t data with
+           | "" -> ()
+           | rest -> bounded t (fun () -> send t rest))
         (Tls_session.close_notify t.session)
     | `All ->
       (match Tls_session.close_notify t.session with

@@ -1397,7 +1397,9 @@ let buffer_sizes fd =
 
 type key_updates_run =
   { start : float
+  ; mutable phase : string
   ; mutable sent : int
+  ; mutable received : int
   ; mutable writing : bool
   ; mutable last_progress : float
   ; mutable longest_stall : float
@@ -1414,7 +1416,9 @@ type key_updates_run =
 let key_updates_run () =
   let now = Unix.gettimeofday () in
   { start = now
+  ; phase = "connecting"
   ; sent = 0
+  ; received = 0
   ; writing = false
   ; last_progress = now
   ; longest_stall = 0.
@@ -1458,14 +1462,17 @@ let diagnosis run =
     | Some time -> Printf.sprintf "at %.3f s" (time -. run.start)
   in
   Printf.sprintf
-    "server socket blocked %s, writable again %s; server handler returned %s; \
-     client sent %d bytes of key updates, last progress at %.3f s, longest \
-     write stall %.3f s, stalled for 0.5 s %s; SO_SNDBUF/SO_RCVBUF server \
-     %d/%d, client %d/%d"
+    "phase %s at %.3f s; server socket blocked %s, writable again %s; server \
+     handler returned %s; client sent %d bytes of key updates and read %d \
+     bytes, last progress at %.3f s, longest write stall %.3f s, stalled for \
+     0.5 s %s; SO_SNDBUF/SO_RCVBUF server %d/%d, client %d/%d"
+    run.phase
+    (Unix.gettimeofday () -. run.start)
     (at run.server_blocked_since)
     (at run.server_writable_again)
     (at run.closed_at)
     run.sent
+    run.received
     (run.last_progress -. run.start)
     run.longest_stall
     (at run.client_stalled_since)
@@ -1473,6 +1480,13 @@ let diagnosis run =
     (snd run.server_buffers)
     (fst run.client_buffers)
     (snd run.client_buffers)
+
+let report run f =
+  match f () with
+  | () -> ()
+  | exception exn ->
+    Printf.eprintf "%s\n%!" (diagnosis run);
+    raise exn
 
 let check_closed run ~write_timeout =
   match run.closed_at with
@@ -1506,130 +1520,152 @@ let test_key_update_answers_not_read () =
       ~finally:(fun () -> run.closed_at <- Some (Unix.gettimeofday ()))
       (fun () -> handler fd addr)
   in
-  with_server
-    ~write_timeout
-    ~wrap
-    ~listening:(set_buffers ~send:32768 ~receive:(1 lsl 20))
-    ~connecting:(set_buffers ~send:(1 lsl 20) ~receive:32768)
-    (fun connect ->
-       with_raw_client connect (fun fd ->
-         let unix_fd = Miou_unix.to_file_descr fd in
-         run.client_buffers <- buffer_sizes unix_fd;
-         let raw = raw_client fd in
-         let server = Option.get !server in
-         let key_updates () =
-           let buffer = Buffer.create 32768 in
-           for _ = 1 to 1000 do
-             match Tls.Engine.key_update ~request:true raw.state with
-             | Ok (next, data) ->
-               raw.state <- next;
-               Buffer.add_string buffer data
-             | Error failure ->
-               Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
-           done;
-           Buffer.contents buffer
-         in
-         let rec write data off =
-           if off < String.length data
-           then (
-             run.writing <- true;
-             match
-               Unix.single_write_substring
-                 unix_fd
-                 data
-                 off
-                 (String.length data - off)
-             with
-             | n ->
-               run.writing <- false;
-               wrote run n;
-               write data (off + n)
-             | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)
-               ->
-               Miou_unix.blocking_write unix_fd;
-               write data off)
-         in
-         let rec send () =
-           match write (key_updates ()) 0 with
-           | () ->
-             Miou.yield ();
-             send ()
-           | exception Unix.Unix_error ((EPIPE | ECONNRESET), _, _) ->
-             run.writing <- false
-         in
-         let rec watch () =
-           if Option.is_none run.closed_at
-           then (
-             observe run server;
-             Miou_unix.sleep 0.01;
-             watch ())
-         in
-         let sender = Miou.async send in
-         let deadline =
-           Miou.async (fun () ->
-             Miou_unix.sleep 8.0;
-             run.timed_out <- true)
-         in
-         let outcome = Miou.await_first [ Miou.async watch; deadline ] in
-         Miou.cancel sender;
-         match outcome with Ok () -> () | Error exn -> raise exn));
-  check_closed run ~write_timeout;
-  check_no_handler_error ()
+  report run (fun () ->
+    with_server
+      ~write_timeout
+      ~wrap
+      ~listening:(set_buffers ~send:32768 ~receive:(1 lsl 20))
+      ~connecting:(set_buffers ~send:(1 lsl 20) ~receive:32768)
+      (fun connect ->
+         with_raw_client connect (fun fd ->
+           let unix_fd = Miou_unix.to_file_descr fd in
+           run.phase <- "connected";
+           run.client_buffers <- buffer_sizes unix_fd;
+           let raw = raw_client fd in
+           run.phase <- "handshake done";
+           let server = Option.get !server in
+           let key_updates () =
+             let buffer = Buffer.create 32768 in
+             for _ = 1 to 1000 do
+               match Tls.Engine.key_update ~request:true raw.state with
+               | Ok (next, data) ->
+                 raw.state <- next;
+                 Buffer.add_string buffer data
+               | Error failure ->
+                 Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
+             done;
+             Buffer.contents buffer
+           in
+           let rec write data off =
+             if off < String.length data
+             then (
+               run.writing <- true;
+               match
+                 Unix.single_write_substring
+                   unix_fd
+                   data
+                   off
+                   (String.length data - off)
+               with
+               | n ->
+                 run.writing <- false;
+                 wrote run n;
+                 write data (off + n)
+               | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)
+                 ->
+                 Miou_unix.blocking_write unix_fd;
+                 write data off)
+           in
+           let rec send () =
+             match write (key_updates ()) 0 with
+             | () ->
+               Miou.yield ();
+               send ()
+             | exception Unix.Unix_error ((EPIPE | ECONNRESET), _, _) ->
+               run.writing <- false
+           in
+           let rec watch () =
+             if Option.is_none run.closed_at
+             then (
+               observe run server;
+               Miou_unix.sleep 0.01;
+               watch ())
+           in
+           run.phase <- "sending";
+           let sender = Miou.async send in
+           let deadline =
+             Miou.async (fun () ->
+               Miou_unix.sleep 8.0;
+               run.timed_out <- true)
+           in
+           let outcome = Miou.await_first [ Miou.async watch; deadline ] in
+           Miou.cancel sender;
+           run.phase <- "closing";
+           match outcome with Ok () -> () | Error exn -> raise exn));
+    check_closed run ~write_timeout;
+    check_no_handler_error ())
 
 let test_key_update_answers_read_slowly () =
+  let run = key_updates_run () in
   let wrap handler fd addr =
-    set_buffers ~send:32768 ~receive:32768 (Miou_unix.to_file_descr fd);
-    handler fd addr
+    let unix_fd = Miou_unix.to_file_descr fd in
+    set_buffers ~send:32768 ~receive:32768 unix_fd;
+    run.server_buffers <- buffer_sizes unix_fd;
+    Fun.protect
+      ~finally:(fun () -> run.closed_at <- Some (Unix.gettimeofday ()))
+      (fun () -> handler fd addr)
   in
-  with_server ~write_timeout:1.0 ~wrap (fun connect ->
-    with_raw_client connect (fun fd ->
-      set_buffers ~send:32768 ~receive:32768 (Miou_unix.to_file_descr fd);
-      let raw = raw_client fd in
-      let key_updates () =
-        let buffer = Buffer.create 32768 in
-        for _ = 1 to 1000 do
-          match Tls.Engine.key_update ~request:true raw.state with
-          | Ok (next, data) ->
-            raw.state <- next;
-            Buffer.add_string buffer data
-          | Error failure ->
-            Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
-        done;
-        Buffer.contents buffer
-      in
-      let closed () = Alcotest.fail "closed while the client read" in
-      let rec send () =
-        match Miou_unix.write fd (key_updates ()) with
-        | () ->
-          Miou.yield ();
-          send ()
-        | exception Unix.Unix_error ((EPIPE | ECONNRESET), _, _) -> closed ()
-      in
-      let buf = Bytes.create 16384 in
-      let rec read () =
-        Miou_unix.sleep 0.01;
-        match Miou_unix.read fd buf with
-        | 0 | (exception Unix.Unix_error (ECONNRESET, _, _)) -> closed ()
-        | _ -> read ()
-      in
-      let live_words () =
-        Gc.full_major ();
-        (Gc.stat ()).live_words
-      in
-      let growth () =
-        Miou_unix.sleep 0.5;
-        let before = live_words () in
-        Miou_unix.sleep 2.0;
-        live_words () - before
-      in
-      match
-        Miou.await_first [ Miou.async send; Miou.async read; Miou.async growth ]
-      with
-      | Error exn -> raise exn
-      | Ok words ->
-        if words > 65536
-        then Alcotest.failf "the live heap grew by %d words in 2 s" words));
-  check_no_handler_error ()
+  report run (fun () ->
+    with_server ~write_timeout:1.0 ~wrap (fun connect ->
+      with_raw_client connect (fun fd ->
+        run.phase <- "connected";
+        let unix_fd = Miou_unix.to_file_descr fd in
+        set_buffers ~send:32768 ~receive:32768 unix_fd;
+        run.client_buffers <- buffer_sizes unix_fd;
+        let raw = raw_client fd in
+        run.phase <- "handshake done";
+        let key_updates () =
+          let buffer = Buffer.create 32768 in
+          for _ = 1 to 1000 do
+            match Tls.Engine.key_update ~request:true raw.state with
+            | Ok (next, data) ->
+              raw.state <- next;
+              Buffer.add_string buffer data
+            | Error failure ->
+              Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
+          done;
+          Buffer.contents buffer
+        in
+        let closed () = Alcotest.fail "closed while the client read" in
+        let rec send () =
+          let data = key_updates () in
+          match Miou_unix.write fd data with
+          | () ->
+            wrote run (String.length data);
+            Miou.yield ();
+            send ()
+          | exception Unix.Unix_error ((EPIPE | ECONNRESET), _, _) -> closed ()
+        in
+        let buf = Bytes.create 16384 in
+        let rec read () =
+          Miou_unix.sleep 0.01;
+          match Miou_unix.read fd buf with
+          | 0 | (exception Unix.Unix_error (ECONNRESET, _, _)) -> closed ()
+          | n ->
+            run.received <- run.received + n;
+            read ()
+        in
+        let live_words () =
+          Gc.full_major ();
+          (Gc.stat ()).live_words
+        in
+        let growth () =
+          Miou_unix.sleep 0.5;
+          run.phase <- "measuring";
+          let before = live_words () in
+          Miou_unix.sleep 2.0;
+          live_words () - before
+        in
+        run.phase <- "sending";
+        match
+          Miou.await_first
+            [ Miou.async send; Miou.async read; Miou.async growth ]
+        with
+        | Error exn -> raise exn
+        | Ok words ->
+          if words > 65536
+          then Alcotest.failf "the live heap grew by %d words in 2 s" words));
+    check_no_handler_error ())
 
 let test_keep_alive_hint () =
   with_server ~idle_timeout:3.5 (fun connect ->
