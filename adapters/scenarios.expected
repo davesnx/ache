@@ -113,6 +113,7 @@ an idle connection closes at once, no clock	eio
 an idle connection closes at once: idle_timeout	miou
 body bytes that arrive at the body timeout are not delivered	eio
 body read stops end with their read	eio
+body_timeout with late ticks: a tenth late at most	lwt
 bytes sent before a delayed 101 reach the new protocol	eio,miou
 cancelled receive loses no message	eio
 cancelled receive, then close	eio
