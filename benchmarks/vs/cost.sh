@@ -17,7 +17,7 @@
 #   --method M         request method (GET, or POST with --body)
 #   --chunked N        send the body with chunked coding, in chunks of N bytes
 #   --pipeline N       write N requests at once on each connection
-#   --tls              serve HTTPS (server_ache_SERVER_tls.exe, eio and miou)
+#   --tls              serve HTTPS (server_ache_SERVER_tls.exe)
 #   --ws N             WebSocket echo of N-byte binary messages, with
 #                      ws_load.exe instead of wrk (PATH /ws, CONN keep-alive);
 #                      a request is then one echoed message
@@ -166,7 +166,6 @@ case $profile in host | curl | browser) ;; *) usage ;; esac
 [ -z "$method" ] && method=${body:+POST}
 [ -n "$chunk" ] && [ -z "$body" ] && usage
 [ "$pipeline" -ge 1 ] || usage
-[ -n "$tls" ] && [ "$server" = lwt ] && usage
 if [ -n "$ws" ] && { [ "$conn" != keep-alive ] || [ -n "$tls" ]; }; then
   usage
 fi

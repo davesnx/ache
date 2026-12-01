@@ -1565,6 +1565,14 @@ module Server = struct
 
   let accept_pause = 0.1
 
+  (* OCaml 5's Gc.set checks no upper bound. The runtime aborts when the
+     reservation for all minor heaps, size * 8 * max_domains bytes, does not fit
+     in the address space, and wraps sizes from 2^61 words (runtime/domain.c:
+     caml_norm_minor_heap_size,
+     reserve_minor_heaps_reservation_from_stw_single). OCaml 4.14's
+     Minor_heap_max, 2^28, fits even at OCAMLRUNPARAM's 4096 domains. *)
+  let max_minor_heap_words = 1 lsl 28
+
   let run
         ?config
         ?(clock = Clock.monotonic)
@@ -1601,8 +1609,11 @@ module Server = struct
            "Ache_miou.Server.run: domains must be between 1 and %d"
            available);
     (match minor_heap_words with
-    | Some n when n <= 0 ->
-      invalid_arg "Ache_miou.Server.run: minor_heap_words must be positive"
+    | Some n when n < 1 || n > max_minor_heap_words ->
+      invalid_arg
+        (Printf.sprintf
+           "Ache_miou.Server.run: minor_heap_words must be between 1 and %d"
+           max_minor_heap_words)
     | Some _ | None -> ());
     let socket =
       match addr with

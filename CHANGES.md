@@ -205,7 +205,11 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - `ache-eio`, `ache-miou`: `Server.run ?minor_heap_words` sets the minor
   heap of each domain that `run` serves on. 4M words (32 MiB per domain on
   64-bit) cuts the CPU per request with several domains. Without it, `run`
-  does not change the GC settings.
+  does not change the GC settings. It raises `Invalid_argument` outside 1 to
+  2^28 words (OCaml 4.14's `Minor_heap_max`). A smaller size can still
+  fail: the runtime reserves `minor_heap_words * 8` bytes of address space
+  for each of its max domains (128 by default) and aborts the process if it
+  cannot.
 
 ### Changed
 
@@ -280,6 +284,11 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - The TLS runtimes join the buffers of a write into TLS records of up to
   16 KiB. ocaml-tls made one record for each buffer, so a chunked response
   of many small writes sent a record, with its overhead, for each one.
+- The `ache-eio-tls` server drives `Tls.Engine` itself, as the client does,
+  instead of tls-eio, which reads and writes TCP 4 KiB at a time. A 64 KiB
+  POST echo costs about 30 % fewer user instructions and 70 % fewer kernel
+  instructions per request. Its answer to a client's TLS key update no longer
+  goes out in the middle of a response write, which broke the TLS stream.
 - The server stops reading new requests once a response will close the
   connection.
 - After a response that is sent before the request body has arrived, the
