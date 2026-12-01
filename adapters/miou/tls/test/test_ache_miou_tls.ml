@@ -1790,6 +1790,26 @@ let test_stray_records_on_idle_connection () =
 
 let flood_size = 4 * 1024 * 1024
 
+(* Waits until [n] bytes wait on [fd], without reading them. *)
+let await_waiting_bytes fd n =
+  let buf = Bytes.create n in
+  let deadline = Unix.gettimeofday () +. 10. in
+  let rec loop () =
+    let waiting =
+      match Unix.select [ fd ] [] [] 0.05 with
+      | [], _, _ -> 0
+      | _ :: _, _, _ -> Unix.recv fd buf 0 n [ Unix.MSG_PEEK ]
+    in
+    if waiting < n
+    then
+      if Unix.gettimeofday () > deadline
+      then Alcotest.failf "%d of %d bytes arrived" waiting n
+      else (
+        Unix.sleepf 0.001;
+        loop ())
+  in
+  loop ()
+
 (* Small socket buffers keep the kernel from taking the flood for the client. *)
 let start_flood_server () =
   let listening = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
@@ -1860,7 +1880,7 @@ let test_idle_flood () =
         socket
     in
     Alcotest.(check string) "first" "200 ok" (stray_outcome client);
-    Unix.sleepf 0.2;
+    await_waiting_bytes (Miou_unix.to_file_descr socket) (2 * 0x4020);
     Alcotest.(check string) "second" "Connection_closed" (stray_outcome client);
     Ache_miou_tls.Client.shutdown client;
     Miou_unix.close socket);
