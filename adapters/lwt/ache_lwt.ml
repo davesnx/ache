@@ -1579,8 +1579,11 @@ module Server = struct
         ?close_timeout
         ?date
         ?(backlog = 128)
+        ?(reuse_port = false)
+        ?(tcp_nodelay = false)
         ?stop
         ?grace
+        ?(on_listen = ignore)
         ~on_error
         ~request_handler
         ~error_handler
@@ -1615,6 +1618,14 @@ module Server = struct
         ?grace
         ~request_handler
         ~error_handler
+    in
+    let handler =
+      if tcp_nodelay
+      then (
+        fun client addr ->
+          Lwt_unix.setsockopt client TCP_NODELAY true;
+          handler client addr)
+      else handler
     in
     let stopped =
       match stop with
@@ -1689,8 +1700,10 @@ module Server = struct
     Lwt.finalize
       (fun () ->
          Lwt_unix.setsockopt listening SO_REUSEADDR true;
+         if reuse_port then Lwt_unix.setsockopt listening SO_REUSEPORT true;
          Lwt_unix.bind listening addr >>= fun () ->
          Lwt_unix.listen listening backlog;
+         on_listen (Lwt_unix.getsockname listening);
          accept ())
       (fun () -> Lwt_unix.close listening)
     >>= fun () -> Lwt.choose [ all_ended (); failed ]
