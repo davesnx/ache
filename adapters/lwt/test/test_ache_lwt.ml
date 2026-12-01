@@ -1723,7 +1723,10 @@ let hello_with_hint seconds =
     seconds
 
 (* Waits until the server has accepted every connection the test made and has
-   read what the test sent, then turns the event loop for it to act on it. Some
+   read what the test sent, then turns the event loop for it to act on it. The
+   10 ms sleep is a margin for bytes still on their way to the server socket: on
+   macOS CI the server socket had nothing to read yet after the write returned,
+   and the Unix module cannot see bytes in flight (SIOCOUTQ, SO_NWRITE). Some
    tests leave bytes unread on purpose, so the wait for the read gives up after
    50 ms of real time. *)
 let settle () =
@@ -1755,6 +1758,7 @@ let settle () =
     else Lwt_unix.sleep 0.001 >>= Lwt.pause >>= fun () -> wait_read until
   in
   wait_accepted (Unix.gettimeofday () +. 5.) >>= fun () ->
+  Lwt_unix.sleep 0.01 >>= fun () ->
   wait_read (Unix.gettimeofday () +. 0.05) >>= fun () ->
   Lwt.pause () >>= Lwt.pause >>= Lwt.pause >>= Lwt.pause
 
