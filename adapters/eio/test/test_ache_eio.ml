@@ -3902,14 +3902,51 @@ let test_write_timeout () =
 (* A client that stops reading a response of 1 MiB writes: one write fills the
    socket buffers and waits. *)
 let test_large_write_timeout () =
-  with_server ~write_timeout:0.3 (fun ~sw ~net addr ->
-    let clock = !real_clock in
+  let clock = Eio_mock.Clock.make () in
+  let server_socket = ref None in
+  let flow socket =
+    server_socket := Some socket;
+    (socket :> Eio.Flow.two_way_ty Eio.Resource.t)
+  in
+  (* The kernel buffers are full once the server's socket stays unwritable: its
+     write waits for the client from then on. *)
+  let rec until_blocked ~polls =
+    let writable =
+      match !server_socket with
+      | None -> true
+      | Some socket ->
+        (match Eio_unix.Resource.fd_opt socket with
+        | None -> Alcotest.fail "no fd"
+        | Some fd ->
+          Eio_unix.Fd.use_exn "select" fd (fun fd ->
+            match Unix.select [] [ fd ] [] 0. with
+            | _, [], _ -> false
+            | _ -> true))
+    in
+    if polls < 5
+    then (
+      !real_sleep 0.01;
+      until_blocked ~polls:(if writable then 0 else polls + 1))
+  in
+  with_server ~flow ~clock ~write_timeout:0.3 (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
-    let start = Eio.Time.now clock in
     Eio.Flow.copy_string "GET /big HTTP/1.1\r\nhost: localhost\r\n\r\n" socket;
-    Eio.Stream.take connections_done;
-    let elapsed = elapsed_since clock start in
-    if elapsed > 1.5 then Alcotest.failf "closed after %.3f s" elapsed;
+    until_blocked ~polls:0;
+    advance clock;
+    Alcotest.(check (float 0.))
+      "fired at the write timeout"
+      0.3
+      (Eio.Time.now clock);
+    (* Late kernel work can still move bytes after the probe: each move restarts
+       the write clock. *)
+    Eio.Fiber.first
+      (fun () -> Eio.Stream.take connections_done)
+      (fun () ->
+         while true do
+           advance clock
+         done);
+    if Eio.Time.now clock > 1.5
+    then Alcotest.failf "closed at %.3f s" (Eio.Time.now clock);
     Eio.Flow.close socket)
 
 let test_slow_handler_not_timed_out () =
@@ -4064,8 +4101,8 @@ let test_keep_alive_hint () =
        3)
 
 let test_keep_alive_idle_one_second_longer () =
-  with_server ~idle_timeout:1. (fun ~sw ~net addr ->
-    let clock = !real_clock in
+  let clock = Eio_mock.Clock.make () in
+  with_server ~clock ~idle_timeout:1. (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
     let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
     Eio.Flow.copy_string get_hello socket;
@@ -4080,21 +4117,12 @@ let test_keep_alive_idle_one_second_longer () =
       "response"
       response
       (Eio.Buf_read.take (String.length response) reader);
-    let start = Eio.Time.now clock in
-    let open_at_1_4 =
-      Eio.Fiber.first
-        (fun () ->
-           ignore (Eio.Buf_read.at_end_of_input reader : bool);
-           false)
-        (fun () ->
-           Eio.Time.sleep clock 1.4;
-           true)
-    in
-    Alcotest.(check bool) "open 1.4 s after the response" true open_at_1_4;
+    advance clock;
+    Alcotest.(check (float 0.))
+      "fired 2 s after the response"
+      2.
+      (Eio.Time.now clock);
     Alcotest.(check bool) "closed" true (Eio.Buf_read.at_end_of_input reader);
-    let elapsed = Eio.Time.now clock -. start in
-    if elapsed < 1.9 || elapsed > 2.3
-    then Alcotest.failf "closed after %.3f s" elapsed;
     Eio.Flow.close socket;
     Eio.Stream.take connections_done)
 

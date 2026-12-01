@@ -160,6 +160,7 @@ let ws_hold ws =
 
 let ws_backlog_size = 0x1000000
 let ws_backlog_written = ref false
+let ws_backlog_sending = ref false
 
 let ws_backlog ws =
   let rec loop () =
@@ -167,6 +168,7 @@ let ws_backlog ws =
     | Some (Text "block") ->
       Miou_unix.sleep 0.05;
       ws_backlog_written := false;
+      ws_backlog_sending := true;
       Ws.send_text ws (String.make ws_backlog_size 'x');
       ws_backlog_written := true;
       loop ()
@@ -649,6 +651,19 @@ let manual_clock () =
 (* Real time for the server's tasks to take what the test sent or the time it
    set: the domain polls its sockets while the test sleeps. *)
 let settle () = Miou_unix.sleep 0.05
+
+(* [seconds] at a time until the connection ends: the server may set its linger
+   deadline after the test's last [advance]. *)
+let rec advance_until_done advance seconds =
+  if !connections_done > !connections_taken
+  then incr connections_taken
+  else (
+    advance seconds;
+    settle ();
+    advance_until_done advance seconds)
+
+(* Tests check that a connection is open this long before a deadline. *)
+let step = 1. /. 64.
 
 let readable socket =
   match Unix.select [ Miou_unix.to_file_descr socket ] [] [] 0. with
@@ -2866,10 +2881,14 @@ let test_unread_body_body_timeout () =
     wait_connection_done ();
     Miou_unix.close socket)
 
-let respond_while_body_read_pending ?idle_timeout ~min ~max () =
+let linger_without_idle_timeout =
+  Ache.Ache_private.Server_timeouts.linger_without_idle_timeout
+
+let respond_while_body_read_pending ?idle_timeout () =
   pending_response := None;
   pending_body_failed := false;
-  with_server ?idle_timeout ~body_timeout:0.3 (fun addr ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ?idle_timeout ~body_timeout:0.25 (fun addr ->
     let socket = connect addr in
     send socket (unread_body_request "/respond-later");
     let rec respond () =
@@ -2886,23 +2905,31 @@ let respond_while_body_read_pending ?idle_timeout ~min ~max () =
       "response"
       response
       (take socket (String.length response));
-    let from = Unix.gettimeofday () in
-    Alcotest.(check bool) "closed" true (at_end_of_input socket);
-    check_elapsed "closed" ~from ~min ~max;
-    wait_connection_done ();
+    settle ();
+    advance (0.25 -. step);
+    settle ();
+    Alcotest.(check bool)
+      "open 1/64 s before body_timeout"
+      false
+      (readable socket);
+    advance step;
+    Alcotest.(check bool) "closed at body_timeout" true (at_end_of_input socket);
+    advance_until_done
+      advance
+      (Option.value idle_timeout ~default:linger_without_idle_timeout);
     Miou_unix.close socket);
   Alcotest.(check bool) "request body failed" true !pending_body_failed
 
-let test_respond_while_body_read_pending () =
-  respond_while_body_read_pending ~min:0.15 ~max:1.0 ()
+let test_respond_while_body_read_pending () = respond_while_body_read_pending ()
 
 let test_respond_while_body_read_pending_idle_timeout () =
-  respond_while_body_read_pending ~idle_timeout:0.3 ~min:0.15 ~max:1.0 ()
+  respond_while_body_read_pending ~idle_timeout:0.25 ()
 
 let test_body_timeout_after_streamed_response () =
   pending_response := None;
   pending_body_failed := false;
-  with_server ~body_timeout:0.3 (fun addr ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~body_timeout:0.25 (fun addr ->
     let socket = connect addr in
     send
       socket
@@ -2932,10 +2959,16 @@ let test_body_timeout_after_streamed_response () =
     Body.Writer.write_string response_body "te";
     Body.Writer.close response_body;
     Alcotest.(check string) "rest" "te" (take socket 2);
-    let from = Unix.gettimeofday () in
-    Alcotest.(check bool) "closed" true (at_end_of_input socket);
-    check_elapsed "closed" ~from ~min:0.15 ~max:1.0;
-    wait_connection_done ();
+    settle ();
+    advance (0.25 -. step);
+    settle ();
+    Alcotest.(check bool)
+      "open 1/64 s before body_timeout"
+      false
+      (readable socket);
+    advance step;
+    Alcotest.(check bool) "closed at body_timeout" true (at_end_of_input socket);
+    advance_until_done advance linger_without_idle_timeout;
     Miou_unix.close socket);
   Alcotest.(check bool) "request body failed" true !pending_body_failed
 
@@ -4235,10 +4268,21 @@ let test_websocket_idle_timeout () =
     Miou_unix.close socket)
 
 let test_websocket_idle_after_backlog () =
-  with_server ~idle_timeout:0.5 (fun addr ->
+  let clock, advance = manual_clock () in
+  ws_backlog_sending := false;
+  with_server ~clock ~idle_timeout:0.5 (fun addr ->
     let socket = ws_connect addr "/ws-backlog" in
     send socket (ws_frame 0x1 "block");
-    Miou_unix.sleep 1.0;
+    let rec until_sending () =
+      if not !ws_backlog_sending
+      then (
+        Miou_unix.sleep 0.01;
+        until_sending ())
+    in
+    until_sending ();
+    settle ();
+    advance 0.5;
+    settle ();
     Alcotest.(check bool)
       "the output is still unwritten past the idle deadline"
       false
@@ -4252,19 +4296,28 @@ let test_websocket_idle_after_backlog () =
       (Bytes.to_string head)
       (take socket 10);
     Miou_unix.really_read socket (Bytes.create ws_backlog_size);
-    let from = Unix.gettimeofday () in
+    settle ();
+    advance (0.5 -. step);
+    settle ();
+    Alcotest.(check bool)
+      "open 1/64 s before idle_timeout after the output"
+      false
+      (readable socket);
+    advance (0.5 +. step);
+    settle ();
+    advance (0.5 -. step);
+    settle ();
+    Alcotest.(check bool)
+      "open 1/64 s before idle_timeout after the next look at the read"
+      false
+      (readable socket);
+    advance step;
     Alcotest.(check (pair int string))
-      "close 1001"
+      "close 1001 0.5 after the next look at the read"
       (0x88, "\x03\xe9")
-      (first_of
-         [ (fun () -> read_ws_frame socket)
-         ; (fun () ->
-             Miou_unix.sleep 2.0;
-             Alcotest.fail "no close frame 2 s after the output")
-         ]);
-    check_elapsed "idle close after the output" ~from ~min:0.35 ~max:2.0;
+      (read_ws_frame socket);
     Alcotest.(check string) "then end of input" "" (read_all socket);
-    wait_connection_done ();
+    advance_until_done advance 0.5;
     Miou_unix.close socket)
 
 let test_idle_timeout_none () =
