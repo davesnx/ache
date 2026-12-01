@@ -129,7 +129,11 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   between domains.
   `?tcp_nodelay:true` sets `TCP_NODELAY` on each accepted socket.
   `?on_listen` gets the bound address; with port 0, every domain listens
-  on the port that the system picked.
+  on the port that the system picked. It is called after every domain
+  listens and before any domain accepts, so a domain that cannot start or
+  listen (for example at the file descriptor limit) makes `run` raise
+  without calling `on_listen`, and an exception from `on_listen` makes
+  `run` raise it before any connection is accepted.
   `Ache_miou.Server.run` takes `?clock`, as `create_connection_handler`
   does.
 - `Ache_lwt.Server.run`: one accept loop on a `Unix.sockaddr`, with `stop`
