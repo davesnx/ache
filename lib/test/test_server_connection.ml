@@ -5336,6 +5336,43 @@ let test_grown_response_body_buffer_kept () =
     0
     (custom_blocks_after_first t request)
 
+let test_large_request_body_buffer_dropped () =
+  let size = 0x30000 in
+  let read_buffer = Weak.create 1 in
+  let pending = ref None in
+  let t = create (fun reqd -> pending := Some reqd) in
+  let request =
+    Printf.sprintf
+      "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n\r\n%s"
+      size
+      (String.make size 'x')
+  in
+  read_string t request;
+  let reqd = Option.get !pending in
+  pending := None;
+  let body = Request_descriptor.request_body reqd in
+  let received = ref 0 in
+  let rec on_read bs ~off:_ ~len =
+    Weak.set read_buffer 0 (Some bs);
+    received := !received + len;
+    Body.Reader.schedule_read body ~on_eof ~on_error:ignore ~on_read
+  and on_eof () =
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create ~headers:(Headers.encoding_fixed 0) `OK)
+      ""
+  in
+  Body.Reader.schedule_read body ~on_eof ~on_error:ignore ~on_read;
+  Alcotest.(check int) "body received" size !received;
+  write_response t (Response.create ~headers:(Headers.encoding_fixed 0) `OK);
+  reader_ready t;
+  Gc.full_major ();
+  Alcotest.(check bool)
+    "a body buffer over 64 KiB is not kept"
+    false
+    (Weak.check read_buffer 0);
+  reader_ready t
+
 (* A connection gives its write buffer back once its writer is closed, and only
    once. A handler that responds after that writes nothing into the buffer,
    which the next connection took. Sizes no other test uses, so that the pool of
@@ -5417,6 +5454,9 @@ let tests =
   ; ( "a request body buffer serves the next requests"
     , `Quick
     , test_request_body_buffer_kept )
+  ; ( "a request body buffer over 64 KiB is not kept"
+    , `Quick
+    , test_large_request_body_buffer_dropped )
   ; ( "a pooled read buffer starts empty"
     , `Quick
     , test_buffer_acquire_after_release )
