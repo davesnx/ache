@@ -2227,7 +2227,12 @@ let test_upgrade_with_read_pending () =
     Eio.Flow.close socket)
 
 let domain_handler (_ : Eio.Net.Sockaddr.stream) reqd =
-  let body = string_of_int (Stdlib.Domain.self () :> int) in
+  let body =
+    Printf.sprintf
+      "%d %d"
+      (Stdlib.Domain.self () :> int)
+      (Gc.get ()).minor_heap_size
+  in
   Request_descriptor.respond_with_string
     reqd
     (Response.create
@@ -2244,7 +2249,9 @@ let kernel_spreads_connections =
   | ostype -> String.trim ostype = "Linux"
   | exception Sys_error _ -> false
 
-let check_domain_response seen response =
+let default_minor_heap_size = (Gc.get ()).minor_heap_size
+
+let check_domain_response ~minor_heap_size seen response =
   let body =
     match String.split_on_char '\n' response |> List.rev with
     | body :: _ -> body
@@ -2257,11 +2264,19 @@ let check_domain_response seen response =
        (String.length body)
        body)
     response;
-  Hashtbl.replace seen (int_of_string body) ()
+  Scanf.sscanf body "%d %d" (fun domain size ->
+    Alcotest.(check int) "minor heap size" minor_heap_size size;
+    Hashtbl.replace seen domain ())
 
 let get_close = "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
 
-let test_server_run_domains () =
+let test_server_run_domains minor_heap_words () =
+  let minor_heap_size =
+    Option.value minor_heap_words ~default:default_minor_heap_size
+  in
+  Fun.protect ~finally:(fun () ->
+    Gc.set { (Gc.get ()) with minor_heap_size = default_minor_heap_size })
+  @@ fun () ->
   Eio_main.run (fun env ->
     let net = Eio.Stdenv.net env in
     let listening, on_listen = Eio.Promise.create () in
@@ -2271,6 +2286,7 @@ let test_server_run_domains () =
            Ache_eio.Server.run
              ~date:false
              ~domains:2
+             ?minor_heap_words
              ~on_listen:(Eio.Promise.resolve on_listen)
              ~on_error:raise
              ~net
@@ -2291,7 +2307,7 @@ let test_server_run_domains () =
            in
            let batch () =
              Eio.Fiber.List.iter
-               (fun () -> check_domain_response seen (get ()))
+               (fun () -> check_domain_response ~minor_heap_size seen (get ()))
                (List.init 16 (fun _ -> ()))
            in
            batch ();
@@ -4222,7 +4238,10 @@ let () =
           , test_run_server )
         ; ( "Server.run with 2 domains serves, from both on Linux"
           , `Quick
-          , test_server_run_domains )
+          , test_server_run_domains None )
+        ; ( "Server.run ~minor_heap_words sets it in each domain"
+          , `Quick
+          , test_server_run_domains (Some (1024 * 1024)) )
         ; ( "Server.run keeps serving after accept errors"
           , `Quick
           , test_server_run_survives_accept_errors )

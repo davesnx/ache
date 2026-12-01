@@ -3183,7 +3183,12 @@ let test_client_shutdown_with_blocked_write () =
       Miou_unix.close server_end))
 
 let domain_handler (_ : Unix.sockaddr) reqd =
-  let body = string_of_int (Stdlib.Domain.self () :> int) in
+  let body =
+    Printf.sprintf
+      "%d %d"
+      (Stdlib.Domain.self () :> int)
+      (Gc.get ()).minor_heap_size
+  in
   Request_descriptor.respond_with_string
     reqd
     (Response.create
@@ -3200,7 +3205,9 @@ let kernel_spreads_connections =
   | ostype -> String.trim ostype = "Linux"
   | exception Sys_error _ -> false
 
-let check_domain_response seen response =
+let default_minor_heap_size = (Gc.get ()).minor_heap_size
+
+let check_domain_response ~minor_heap_size seen response =
   let body =
     match String.split_on_char '\n' response |> List.rev with
     | body :: _ -> body
@@ -3213,11 +3220,19 @@ let check_domain_response seen response =
        (String.length body)
        body)
     response;
-  Hashtbl.replace seen (int_of_string body) ()
+  Scanf.sscanf body "%d %d" (fun domain size ->
+    Alcotest.(check int) "minor heap size" minor_heap_size size;
+    Hashtbl.replace seen domain ())
 
 let get_close = "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
 
-let test_server_run_domains () =
+let test_server_run_domains minor_heap_words () =
+  let minor_heap_size =
+    Option.value minor_heap_words ~default:default_minor_heap_size
+  in
+  Fun.protect ~finally:(fun () ->
+    Gc.set { (Gc.get ()) with minor_heap_size = default_minor_heap_size })
+  @@ fun () ->
   server_errors := [];
   Miou_unix.run ~domains:1 (fun () ->
     let listening = Miou.Computation.create () in
@@ -3226,6 +3241,7 @@ let test_server_run_domains () =
         Ache_miou.Server.run
           ~date:false
           ~domains:2
+          ?minor_heap_words
           ~on_listen:(resolve listening)
           ~on_error:raise
           ~request_handler:domain_handler
@@ -3249,7 +3265,10 @@ let test_server_run_domains () =
            let batch () =
              List.iter
                (fun response ->
-                  check_domain_response seen (Result.get_ok response))
+                  check_domain_response
+                    ~minor_heap_size
+                    seen
+                    (Result.get_ok response))
                (Miou.await_all (List.init 16 (fun _ -> Miou.async get)))
            in
            batch ();
@@ -4338,7 +4357,10 @@ let () =
           , test_report_exn_raises )
         ; ( "Server.run with 2 domains serves, from both on Linux"
           , `Quick
-          , test_server_run_domains )
+          , test_server_run_domains None )
+        ; ( "Server.run ~minor_heap_words sets it in each domain"
+          , `Quick
+          , test_server_run_domains (Some (1024 * 1024)) )
         ; ( "Server.run: TCP_NODELAY off by default"
           , `Quick
           , test_server_run_tcp_nodelay false )
