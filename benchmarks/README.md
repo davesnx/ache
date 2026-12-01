@@ -220,6 +220,8 @@ SERVER_CPU=386 WRK_CPUS=404,407,431,496 \
   timeout off (`None`), `on` (the default) keeps the defaults.
 - `PATH` is a route above; `CONN` is `keep-alive` or `close` (each request
   sends `Connection: close`).
+- `--tls` serves HTTPS with ocaml-tls (`server_ache_SERVER_tls.exe`, for
+  `lwt`, `eio` and `miou`).
 - It builds the server with `--profile=release`, pins it to `SERVER_CPU`,
   warms up with wrk for 2 s, then runs `wrk -t4 -c64` for `DURATION` (10 s)
   pinned to `WRK_CPUS`. Over `DURATION - 2` seconds of that run it reads
