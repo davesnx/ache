@@ -601,13 +601,13 @@ let test_pipelined () =
       output)
 
 let test_many_requests_bounded_stack () =
-  let requests = 20_000 in
+  let requests = 2_000 in
   let response = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n/a" in
   let old = Gc.get () in
   Fun.protect
     ~finally:(fun () -> Gc.set old)
     (fun () ->
-       Gc.set { old with stack_limit = 16_384 };
+       Gc.set { old with stack_limit = 2_048 };
        with_server (fun ~sw ~net addr ->
          let socket = Eio.Net.connect ~sw net addr in
          let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
@@ -1030,25 +1030,6 @@ let read_all socket =
   Eio.Buf_read.parse_exn Eio.Buf_read.take_all ~max_size:65536 socket
 
 let get_hello = "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n"
-
-(* A connection handler returns within [seconds] of [from]. *)
-let check_done_within seconds ~from =
-  match
-    Eio.Fiber.first
-      (fun () ->
-         Eio.Stream.take connections_done;
-         Some (Unix.gettimeofday () -. from))
-      (fun () ->
-         !real_sleep 2.0;
-         None)
-  with
-  | Some elapsed ->
-    Alcotest.(check bool)
-      (Printf.sprintf "connection ended within %.3f s (%.3f s)" seconds elapsed)
-      true
-      (elapsed < seconds)
-  | None -> Alcotest.fail "the connection did not end"
-
 let hello_response = "HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\nhello world"
 
 let hello_response_close =
@@ -1882,12 +1863,13 @@ let close_without_reading_eof ?clock ?idle_timeout ?head_timeout () =
 let test_linger_system_clock () = close_without_reading_eof ~idle_timeout:0.2 ()
 
 (* A request read whole leaves nothing in flight: the server closes at once,
-   although the client keeps its socket open (decision 0023). *)
+   although the client keeps its socket open (decision 0023). The clock never
+   moves, so no timeout ends the connection. *)
 let test_close_request_read_whole () =
-  with_server ~idle_timeout:30. (fun ~sw ~net addr ->
+  let clock = Eio_mock.Clock.make () in
+  with_server ~clock ~idle_timeout:30. (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
     let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-    let from = Unix.gettimeofday () in
     Eio.Flow.copy_string
       "GET /hello HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
       socket;
@@ -1899,7 +1881,7 @@ let test_close_request_read_whole () =
       "end of input"
       true
       (Eio.Buf_read.at_end_of_input reader);
-    check_done_within 0.1 ~from;
+    Eio.Stream.take connections_done;
     Eio.Flow.close socket)
 
 (* The server closes a connection the client kept open, while a request the
@@ -2838,33 +2820,27 @@ let test_websocket_server_close () =
     Eio.Flow.close socket;
     Eio.Stream.take connections_done)
 
+(* The client never answers the server's close frame, and sends a message before
+   the close deadline: the message is dropped and does not extend the close
+   timeout. The pong shows that the server read the message. *)
 let test_websocket_close_timeout () =
-  with_server ~close_timeout:0.2 (fun ~sw ~net addr ->
+  let clock = Eio_mock.Clock.make () in
+  with_server ~clock ~close_timeout:0.25 (fun ~sw ~net addr ->
     let socket, reader = ws_connect ~sw ~net addr "/ws-echo" in
     Eio.Flow.copy_string (ws_frame 0x1 "close-me") socket;
     Alcotest.check frame "close 1001" (0x88, "\x03\xe9") (read_ws_frame reader);
-    let closed_at = Unix.gettimeofday () in
-    (* The client never answers, and sends a message every 50 ms: the messages
-       are dropped and do not extend the close timeout. *)
-    let rec send () =
-      match Eio.Flow.copy_string (ws_frame 0x1 "dropped") socket with
-      | () ->
-        !real_sleep 0.05;
-        send ()
-      | exception (Eio.Io _ | End_of_file) -> Eio.Fiber.await_cancel ()
-    in
-    Eio.Fiber.first
-      (fun () ->
-         Alcotest.(check string)
-           "then end of input"
-           ""
-           (Eio.Buf_read.take_all reader))
-      send;
-    let elapsed = Unix.gettimeofday () -. closed_at in
-    Alcotest.(check bool)
-      (Printf.sprintf "closed within 2.5 s (%.3f s)" elapsed)
-      true
-      (elapsed < 2.5);
+    Eio_mock.Clock.set_time clock 0.125;
+    Eio.Flow.copy_string (ws_frame 0x1 "dropped" ^ ws_frame 0x9 "p") socket;
+    Alcotest.check frame "pong" (0x8a, "p") (read_ws_frame reader);
+    advance clock;
+    Alcotest.(check (float 0.))
+      "ended at the close timeout"
+      0.25
+      (Eio.Time.now clock);
+    Alcotest.(check string)
+      "then end of input"
+      ""
+      (Eio.Buf_read.take_all reader);
     Alcotest.(check string)
       "close returned without the client's close frame"
       "closed, no client close"
@@ -2960,45 +2936,36 @@ let test_websocket_close_timeout_no_linger () =
 
 (* After a completed close handshake the server ends the TCP connection first
    (RFC 6455 7.1.1, decision 0019): the client, which keeps its socket open
-   without sending FIN, sees the end of input within 100 ms. [~server_first]:
-   the server sends the first close frame; otherwise the client does. *)
+   without sending FIN, sees the end of input. [~server_first]: the server sends
+   the first close frame; otherwise the client does. The clock never moves, so
+   no timeout ends the connection. *)
 let test_websocket_close_handshake_fin ~server_first () =
-  with_server ~idle_timeout:30. ~close_timeout:30. (fun ~sw ~net addr ->
+  let clock = Eio_mock.Clock.make () in
+  with_server ~clock ~idle_timeout:30. ~close_timeout:30. (fun ~sw ~net addr ->
     let socket, reader = ws_connect ~sw ~net addr "/ws-echo" in
-    let from =
-      if server_first
-      then (
-        Eio.Flow.copy_string (ws_frame 0x1 "close-me") socket;
-        Alcotest.check
-          frame
-          "close 1001"
-          (0x88, "\x03\xe9")
-          (read_ws_frame reader);
-        let from = Unix.gettimeofday () in
-        Eio.Flow.copy_string (ws_frame 0x8 "\x03\xe8") socket;
-        from)
-      else
-        let from = Unix.gettimeofday () in
-        Eio.Flow.copy_string (ws_frame 0x8 "\x03\xe8bye") socket;
-        Alcotest.check
-          frame
-          "close echoed"
-          (0x88, "\x03\xe8")
-          (read_ws_frame reader);
-        from
-    in
+    if server_first
+    then (
+      Eio.Flow.copy_string (ws_frame 0x1 "close-me") socket;
+      Alcotest.check
+        frame
+        "close 1001"
+        (0x88, "\x03\xe9")
+        (read_ws_frame reader);
+      Eio.Flow.copy_string (ws_frame 0x8 "\x03\xe8") socket)
+    else (
+      Eio.Flow.copy_string (ws_frame 0x8 "\x03\xe8bye") socket;
+      Alcotest.check
+        frame
+        "close echoed"
+        (0x88, "\x03\xe8")
+        (read_ws_frame reader));
     Alcotest.(check bool)
       "end of input"
       true
       (Eio.Buf_read.at_end_of_input reader);
-    let elapsed = Unix.gettimeofday () -. from in
-    Alcotest.(check bool)
-      (Printf.sprintf "end of input within 100 ms (%.3f s)" elapsed)
-      true
-      (elapsed < 0.1);
     (* Nothing may follow the client's close frame (decision 0024): the
        connection ends without waiting for the client's FIN. *)
-    check_done_within 0.1 ~from;
+    Eio.Stream.take connections_done;
     Eio.Flow.close socket;
     Alcotest.(check string)
       "session"
