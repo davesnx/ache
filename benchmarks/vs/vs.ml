@@ -9,6 +9,7 @@ module type HTTP = sig
   type flushed
 
   val target : reqd -> string
+  val header : reqd -> string -> string option
   val request_body : reqd -> reader
 
   val schedule_read :
@@ -173,6 +174,7 @@ let gc_json () =
 module Make (Http : HTTP) = struct
   type action =
     | Fixed of Http.response * bigstring
+    | Read3 of Http.response * bigstring
     | Copied of Http.response * string
     | Stream of Http.response * bigstring * int
     | Sink
@@ -199,6 +201,10 @@ module Make (Http : HTTP) = struct
     | [ ""; "fixed"; n ] ->
       (match int_of_string_opt n with
       | Some n when n >= 0 -> Fixed (with_length n, bigstring n)
+      | _ -> Missing)
+    | [ ""; "read3"; n ] ->
+      (match int_of_string_opt n with
+      | Some n when n >= 0 -> Read3 (with_length n, bigstring n)
       | _ -> Missing)
     | [ ""; "string"; n ] ->
       (match int_of_string_opt n with
@@ -282,6 +288,14 @@ module Make (Http : HTTP) = struct
     incr local.requests;
     match action local.actions (Http.target reqd) with
     | Fixed (response, body) -> Http.respond_with_bigstring reqd response body
+    | Read3 (response, body) ->
+      let length name =
+        match Http.header reqd name with Some v -> String.length v | None -> 0
+      in
+      ignore
+        (Sys.opaque_identity
+           (length "host" + length "user-agent" + length "accept"));
+      Http.respond_with_bigstring reqd response body
     | Copied (response, body) -> Http.respond_with_string reqd response body
     | Stream (response, chunk, count) ->
       stream (Http.respond_with_streaming reqd response) chunk count
