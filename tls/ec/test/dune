@@ -1,8 +1,13 @@
+(library
+ (name ec_path)
+ (modules ec_path)
+ (libraries tls_ec))
+
 (test
  (name test_ec)
  (package ache-tls)
  (modules test_ec)
- (libraries tls_ec alcotest mirage-crypto-rng mirage-crypto-rng.unix))
+ (libraries ec_path tls_ec alcotest mirage-crypto-rng mirage-crypto-rng.unix))
 
 (test
  (name test_ec_wycheproof)
@@ -19,13 +24,14 @@
   ecdsa_secp521r1_sha512_test.json
   x25519_test.json
   eddsa_test.json)
- (libraries tls_ec alcotest digestif asn1-combinators))
+ (libraries ec_path tls_ec alcotest digestif asn1-combinators))
 
 (test
  (name test_ec_diff)
  (package ache-tls)
  (modules test_ec_diff)
  (libraries
+  ec_path
   tls_ec
   mirage-crypto-ec
   mirage-crypto-rng
@@ -33,3 +39,41 @@
   digestif
   ohex
   alcotest))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_EC
+   generic
+   (run %{exe:test_ec.exe}))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (deps
+  ecdh_secp256r1_test.json
+  ecdsa_secp256r1_sha256_test.json
+  ecdsa_secp256r1_sha512_test.json
+  ecdh_secp384r1_test.json
+  ecdsa_secp384r1_sha384_test.json
+  ecdsa_secp384r1_sha512_test.json
+  ecdh_secp521r1_test.json
+  ecdsa_secp521r1_sha512_test.json
+  x25519_test.json
+  eddsa_test.json)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_EC
+   generic
+   (run %{exe:test_ec_wycheproof.exe}))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_EC
+   generic
+   (run %{exe:test_ec_diff.exe}))))

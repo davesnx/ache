@@ -82,6 +82,14 @@ environment variable `ACHE_TLS_CRYPTO_SHA256=generic`, read once at
 start-up, selects the portable code; `ACHE_TLS_CRYPTO_GCM` does not change
 this choice. Other values have no effect.
 
+Elliptic-curve arithmetic has faster paths on x86-64, chosen at start-up:
+P-256 (ECDSA signatures, P-256 key exchange) on CPUs with BMI2 (the MULX
+instruction), and the X25519 shared secret on CPUs with BMI2 and ADX
+(assembly from fiat-crypto, through BoringSSL). Other CPUs and architectures
+use the code of mirage-crypto. The environment variable `ACHE_TLS_CRYPTO_EC`,
+read at start-up, can choose the slower paths, never the faster ones:
+`generic` (the code of mirage-crypto for both). Other values have no effect.
+
 The examples load a certificate from PEM files. To make a test CA and a
 certificate for `localhost` and `127.0.0.1` (the repository has no key
 material):

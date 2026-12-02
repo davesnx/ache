@@ -2,6 +2,7 @@
  (name tls_ec)
  (public_name ache-tls.ec)
  (libraries eqaf mirage-crypto-rng digestif)
+ (extra_objects fiat_curve25519_adx_mul fiat_curve25519_adx_square)
  (foreign_stubs
   (language c)
   (names
@@ -29,3 +30,15 @@
  (targets cflags.sexp cflags_optimized.sexp cflags_warn.sexp)
  (action
   (run ../../crypto/config/cfg.exe)))
+
+(rule
+ (targets fiat_curve25519_adx_mul.o)
+ (deps native/fiat_curve25519_adx_mul.S)
+ (action
+  (run %{cc} -c %{deps} -o %{targets})))
+
+(rule
+ (targets fiat_curve25519_adx_square.o)
+ (deps native/fiat_curve25519_adx_square.S)
+ (action
+  (run %{cc} -c %{deps} -o %{targets})))
