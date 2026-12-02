@@ -439,3 +439,21 @@ servers of benchmarks/vs that run httpun-lwt-unix and httpcats. A separate
 dune project for tls/ or benchmarks/vs also avoids the conflict, but tls/
 tests and benchmarks/vs use the private library `ache_test_certs`, and a
 nested project does not read the root `.ocamlformat`.
+
+## 0033 — Server.run grows the minor heap to 4M words with several domains (2026-12-02)
+
+With more than one domain and no `?minor_heap_words`, `Ache_eio.Server.run`
+and `Ache_miou.Server.run` set each serving domain's minor heap to the
+larger of 4M words and the calling domain's size. They never shrink a minor
+heap set with `OCAMLRUNPARAM` or `Gc.set`. With one domain the GC settings
+are unchanged, and an explicit `?minor_heap_words` still sets that size.
+
+Reason: in OCaml 5 every minor collection stops all domains. With the
+runtime's 256k words, user instructions per keep-alive request grow with
+the domain count: eio +23 % at 8 domains and +141 % at 64, miou +15 % and
++457 %, TLS +439 % (eio) and +579 % (miou) at 64. With 4M words they stay
+within 2 % from 1 to 64 domains, and no measured row costs more (task 116,
+.workplace/docs/scaling-64 and minor-heap). Cost: about 31 MiB more
+resident memory per domain under load (245 MiB at 8 domains, 1.9 GiB at
+64). One domain stays unchanged: the gain there is 2 to 17 % for the same
+memory.
