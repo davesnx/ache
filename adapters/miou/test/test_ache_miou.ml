@@ -3334,6 +3334,7 @@ let accept_error_server () =
 
 let test_server_run_accept_error () =
   let out_r, out_w = Unix.pipe ~cloexec:true () in
+  let err_r, err_w = Unix.pipe ~cloexec:true () in
   let child =
     Unix.create_process_env
       "/bin/sh"
@@ -3341,45 +3342,83 @@ let test_server_run_accept_error () =
       (Array.append (Unix.environment ()) [| accept_error_server_env ^ "=1" |])
       Unix.stdin
       out_w
-      Unix.stderr
+      err_w
   in
   Unix.close out_w;
-  let output = Unix.in_channel_of_descr out_r in
+  Unix.close err_w;
+  let output = Unix.in_channel_of_descr out_r
+  and errors = Unix.in_channel_of_descr err_r in
+  let step = ref "read the listening line" in
+  let kill () =
+    Unix.kill child Sys.sigkill;
+    snd (Unix.waitpid [] child)
+  in
+  let rec exited polls =
+    match Unix.waitpid [ WNOHANG ] child with
+    | 0, _ when polls > 0 ->
+      Unix.sleepf 0.01;
+      exited (polls - 1)
+    | 0, _ -> None
+    | _, status -> Some status
+  in
   Fun.protect
     ~finally:(fun () ->
-      Unix.kill child Sys.sigkill;
-      ignore (Unix.waitpid [] child : int * Unix.process_status);
-      close_in output)
+      close_in output;
+      close_in errors)
     (fun () ->
-       let port = Scanf.sscanf (input_line output) "listening %d" Fun.id in
-       Miou_unix.run ~domains:0 (fun () ->
-         with_timeout 20.0 (fun () ->
-           let addr = Unix.ADDR_INET (Unix.inet_addr_loopback, port) in
-           let response body =
-             keep_alive
-               ~idle_timeout:60.
-               ("HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n" ^ body)
-           in
-           let get socket =
-             send socket get_hello;
-             take socket (String.length (response "0"))
-           in
-           let first = connect addr in
-           Alcotest.(check string) "before" (response "0") (get first);
-           let held = List.init 100 (fun _ -> connect addr) in
-           Miou_unix.sleep 1.0;
-           Alcotest.(check string)
-             "a live connection is served after EMFILE"
-             (response "1")
-             (get first);
-           List.iter Miou_unix.close held;
-           let fresh = connect addr in
-           Alcotest.(check string)
-             "accepts again when descriptors are free"
-             (response "1")
-             (get fresh);
-           Miou_unix.close fresh;
-           Miou_unix.close first)))
+       match
+         let port = Scanf.sscanf (input_line output) "listening %d" Fun.id in
+         Miou_unix.run ~domains:0 (fun () ->
+           with_timeout 20.0 (fun () ->
+             let addr = Unix.ADDR_INET (Unix.inet_addr_loopback, port) in
+             let response body =
+               keep_alive
+                 ~idle_timeout:60.
+                 ("HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n" ^ body)
+             in
+             let get socket =
+               send socket get_hello;
+               take socket (String.length (response "0"))
+             in
+             step := "first request";
+             let first = connect addr in
+             Alcotest.(check string) "before" (response "0") (get first);
+             step := "flood";
+             let held = List.init 100 (fun _ -> connect addr) in
+             Miou_unix.sleep 1.0;
+             step := "second request on the live connection";
+             Alcotest.(check string)
+               "a live connection is served after EMFILE"
+               (response "1")
+               (get first);
+             List.iter Miou_unix.close held;
+             step := "new connection";
+             let fresh = connect addr in
+             Alcotest.(check string)
+               "accepts again when descriptors are free"
+               (response "1")
+               (get fresh);
+             Miou_unix.close fresh;
+             Miou_unix.close first))
+       with
+       | () -> ignore (kill () : Unix.process_status)
+       | exception exn ->
+         let bt = Printexc.get_raw_backtrace () in
+         let status =
+           match exited 100 with
+           | Some (WEXITED n) -> Printf.sprintf "exited %d" n
+           | Some (WSIGNALED n) -> Printf.sprintf "killed by signal %d" n
+           | Some (WSTOPPED n) -> Printf.sprintf "stopped by signal %d" n
+           | None ->
+             ignore (kill () : Unix.process_status);
+             "still running"
+         in
+         Printf.eprintf
+           "failed at %s; child %s; child stderr:\n%s%!"
+           !step
+           status
+           (In_channel.input_all errors);
+         Printexc.raise_with_backtrace exn bt)
 
 let domain_start_error_server_env = "ACHE_MIOU_TEST_DOMAIN_START_ERROR_SERVER"
 
