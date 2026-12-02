@@ -1,3 +1,5 @@
+(copy_files ../common/common.ml)
+
 (library
  (name ache_eio)
  (public_name ache-eio)
