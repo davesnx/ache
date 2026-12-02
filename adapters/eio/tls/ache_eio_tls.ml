@@ -250,7 +250,7 @@ module Server_flow = struct
     try t.bound f with
     | Eio.Time.Timeout ->
       mark_broken t;
-      Tls_session.set_tcp_eof t.session
+      Tls_session.abort t.session
 
   let feed t raw =
     match Tls_session.feed t.session raw with

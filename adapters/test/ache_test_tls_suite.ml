@@ -1,0 +1,1198 @@
+open Ache
+
+let certs = Ache_test_certs.generate ()
+let server_config = Ache_test_certs.server_config certs
+let client_config = Ache_test_certs.client_config certs
+let localhost = Domain_name.(host_exn (of_string_exn "localhost"))
+let server_errors : Server_connection.error list ref = ref []
+let handshake_errors : exn list ref = ref []
+let partial_body_cut = ref false
+let pending_upgrade : Request_descriptor.t option ref = ref None
+let pending_body : Request_descriptor.t option ref = ref None
+let pending_body_failed = ref false
+
+let reset () =
+  server_errors := [];
+  handshake_errors := [];
+  partial_body_cut := false
+
+let on_handshake_error _ exn = handshake_errors := exn :: !handshake_errors
+let handler_errors : exn list ref = ref []
+
+let check_no_handler_error () =
+  Alcotest.(check (list string))
+    "no exception from the connection handler"
+    []
+    (List.map Printexc.to_string !handler_errors)
+
+let open_fds () = Array.length (Sys.readdir "/dev/fd")
+
+module Echo = struct
+  type t =
+    { mutable pending : string
+    ; on_read : t -> string -> unit
+    ; mutable closed : bool
+    ; mutable reader_k : (unit -> unit) option
+    ; mutable writer_k : (unit -> unit) option
+    }
+
+  let create ?(pending = "") on_read =
+    { pending; on_read; closed = false; reader_k = None; writer_k = None }
+
+  let wake k = match k with None -> () | Some k -> k ()
+
+  let wakeup_writer t =
+    let k = t.writer_k in
+    t.writer_k <- None;
+    wake k
+
+  let send t s =
+    t.pending <- t.pending ^ s;
+    wakeup_writer t
+
+  let shutdown t =
+    t.closed <- true;
+    let k = t.reader_k in
+    t.reader_k <- None;
+    wake k;
+    wakeup_writer t
+
+  let next_read_operation t = if t.closed then `Close else `Read
+
+  let read t bs ~off ~len =
+    if len > 0 then t.on_read t (Ache.Bigstring.substring bs ~off ~len);
+    len
+
+  let read_eof t bs ~off ~len =
+    let n = read t bs ~off ~len in
+    shutdown t;
+    n
+
+  let yield_reader t k = t.reader_k <- Some k
+
+  let next_write_operation t =
+    let len = String.length t.pending in
+    if len > 0
+    then
+      `Write
+        [ { IOVec.buffer = Ache.Bigstring.of_string t.pending ~off:0 ~len
+          ; off = 0
+          ; len
+          }
+        ]
+    else if t.closed
+    then `Close 0
+    else `Yield
+
+  let report_write_result t = function
+    | `Ok n -> t.pending <- String.sub t.pending n (String.length t.pending - n)
+    | `Closed ->
+      t.pending <- "";
+      shutdown t
+
+  let yield_writer t k = t.writer_k <- Some k
+  let report_exn t _ = shutdown t
+  let is_closed t = t.closed && t.pending = ""
+end
+
+let echo_upgrade () =
+  Runtime.make (module Echo) (Echo.create (fun t s -> Echo.send t s))
+
+(* A chunked response of many small buffers, each its own iovec. *)
+let stream_piece = String.make 64 'x'
+let stream_pieces = 1024
+
+let request_handler _ reqd =
+  let request = Request_descriptor.request reqd in
+  let body = Request_descriptor.request_body reqd in
+  match request.meth, request.target with
+  | `POST, "/echo" ->
+    let headers =
+      Headers.of_list
+        [ ( "content-length"
+          , Option.get (Headers.get request.headers "content-length") )
+        ]
+    in
+    let response_body =
+      Request_descriptor.respond_with_streaming
+        reqd
+        (Response.create ~headers `OK)
+    in
+    let rec on_read buffer ~off ~len =
+      Body.Writer.write_string
+        response_body
+        (Ache.Bigstring.substring buffer ~off ~len);
+      Body.Writer.flush response_body (fun _ ->
+        Body.Reader.schedule_read body ~on_eof ~on_error ~on_read)
+    and on_eof () = Body.Writer.close response_body
+    and on_error () = Body.Writer.close response_body in
+    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
+  | `POST, "/partial" ->
+    let rec on_read _ ~off:_ ~len:_ =
+      Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
+    and on_eof () = Alcotest.fail "a cut body completed"
+    and on_error () = partial_body_cut := true in
+    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
+  | `GET, "/upgrade" ->
+    Body.Reader.close body;
+    Request_descriptor.respond_with_upgrade
+      reqd
+      (Headers.of_list [ "connection", "upgrade"; "upgrade", "echo" ])
+      (echo_upgrade ())
+  | `GET, "/upgrade-later" -> pending_upgrade := Some reqd
+  | `POST, "/respond-later" ->
+    pending_body := Some reqd;
+    let rec on_read _ ~off:_ ~len:_ =
+      Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
+    and on_eof () = ()
+    and on_error () = pending_body_failed := true in
+    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
+  | `GET, "/raise" -> failwith "handler failed"
+  | `GET, "/stream" ->
+    Body.Reader.close body;
+    let response_body =
+      Request_descriptor.respond_with_streaming
+        reqd
+        (Response.create
+           ~headers:(Headers.of_list [ "transfer-encoding", "chunked" ])
+           `OK)
+    in
+    let piece =
+      Ache.Bigstring.of_string
+        ~off:0
+        ~len:(String.length stream_piece)
+        stream_piece
+    in
+    for _ = 1 to stream_pieces do
+      Body.Writer.schedule_bigstring response_body piece
+    done;
+    Body.Writer.close response_body
+  | _, target ->
+    Body.Reader.close body;
+    Request_descriptor.respond_with_string reqd (Response.create `OK) target
+
+let error_handler _ ?request:_ error start_response =
+  server_errors := error :: !server_errors;
+  Body.Writer.close (start_response Headers.empty)
+
+(* A TLS client that decrypts the bytes from the server one record at a time, to
+   count the records that carry response bytes. *)
+module Records = struct
+  type t =
+    { mutable state : Tls.Engine.state
+    ; mutable pending : string
+    ; plain : Stdlib.Buffer.t
+    ; mutable data_records : int
+    ; mutable closed : bool
+    }
+
+  let create state =
+    { state
+    ; pending = ""
+    ; plain = Stdlib.Buffer.create 4096
+    ; data_records = 0
+    ; closed = false
+    }
+
+  let rec take t replies =
+    let available = String.length t.pending in
+    let size =
+      if available < 5
+      then max_int
+      else 5 + ((Char.code t.pending.[3] lsl 8) lor Char.code t.pending.[4])
+    in
+    if available < size
+    then List.rev replies
+    else
+      let record = String.sub t.pending 0 size in
+      t.pending <- String.sub t.pending size (available - size);
+      match Tls.Engine.handle_tls t.state record with
+      | Ok (state, eof, `Response reply, `Data data) ->
+        t.state <- state;
+        if Option.is_some eof then t.closed <- true;
+        (match data with
+        | Some data when data <> "" ->
+          t.data_records <- t.data_records + 1;
+          Stdlib.Buffer.add_string t.plain data
+        | _ -> ());
+        take t (Option.fold ~none:replies ~some:(fun r -> r :: replies) reply)
+      | Error (failure, _) ->
+        Alcotest.failf "TLS client: %s" (Tls.Engine.string_of_failure failure)
+
+  (* The replies to send back. *)
+  let feed t bytes =
+    t.pending <- t.pending ^ bytes;
+    take t []
+
+  let send t s =
+    match Tls.Engine.send_application_data t.state [ s ] with
+    | Some (state, data) ->
+      t.state <- state;
+      data
+    | None -> Alcotest.fail "TLS client not ready"
+end
+
+let stream_request =
+  "GET /stream HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+
+let check_stream_records (records : Records.t) =
+  let plain = Stdlib.Buffer.contents records.plain in
+  let body =
+    String.concat "" (List.init stream_pieces (fun _ -> stream_piece))
+  in
+  Alcotest.(check bool)
+    "chunked body"
+    true
+    (String.ends_with
+       ~suffix:
+         (Printf.sprintf "%x\r\n%s\r\n0\r\n\r\n" (String.length body) body)
+       plain);
+  (* One record for each 16 KiB, and one more in case the head goes in a write
+     of its own. Without coalescing it is one for each iovec. *)
+  let limit = ((String.length plain + 0x3fff) / 0x4000) + 1 in
+  if records.data_records > limit
+  then
+    Alcotest.failf
+      "%d application-data records for %d bytes, expected at most %d"
+      records.data_records
+      (String.length plain)
+      limit
+
+let body_result = Alcotest.(result string string)
+
+let get target =
+  Request.create ~headers:(Headers.of_list [ "host", "localhost" ]) `GET target
+
+let upgrade_headers =
+  Headers.of_list
+    [ "host", "localhost"
+    ; "connection", "upgrade"
+    ; "upgrade", "echo"
+    ; "content-length", "0"
+    ]
+
+let upgrade_response =
+  "HTTP/1.1 101 Switching Protocols\r\n\
+   connection: upgrade\r\n\
+   upgrade: echo\r\n\
+   \r\n\
+   ping"
+
+let close_delimited = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\npartial"
+
+let check_bounded name ~max since =
+  let elapsed = Unix.gettimeofday () -. since in
+  if elapsed > max then Alcotest.failf "%s: closed after %.3f s" name elapsed
+
+let check_handshake_errors expected =
+  Alcotest.(check int)
+    "handshake errors reported"
+    expected
+    (List.length !handshake_errors)
+
+let live_words () =
+  Gc.full_major ();
+  (Gc.stat ()).live_words
+
+let case name f = Alcotest.test_case name `Quick f
+
+(* Waits until [n] bytes wait on [fd], without reading them. *)
+let await_waiting_bytes fd n =
+  let buf = Bytes.create n in
+  let deadline = Unix.gettimeofday () +. 10. in
+  let rec loop () =
+    let waiting =
+      match Unix.select [ fd ] [] [] 0.05 with
+      | [], _, _ -> 0
+      | _ :: _, _, _ -> Unix.recv fd buf 0 n [ Unix.MSG_PEEK ]
+    in
+    if waiting < n
+    then
+      if Unix.gettimeofday () > deadline
+      then Alcotest.failf "%d of %d bytes arrived" waiting n
+      else (
+        Unix.sleepf 0.001;
+        loop ())
+  in
+  loop ()
+
+(* Waits until a whole TLS record waits on [fd], without reading it. *)
+let await_record fd =
+  let header = Bytes.create 5 in
+  await_waiting_bytes fd 5;
+  let (_ : int) = Unix.recv fd header 0 5 [ Unix.MSG_PEEK ] in
+  await_waiting_bytes fd (5 + Bytes.get_uint16_be header 3)
+
+let flood_size = 4 * 1024 * 1024
+
+(* Small socket buffers keep the kernel from taking the flood for the client. *)
+let start_flood_server () =
+  let listening = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.setsockopt_int listening Unix.SO_SNDBUF 0x10000;
+  Unix.bind listening (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+  Unix.listen listening 1;
+  let port =
+    match Unix.getsockname listening with
+    | Unix.ADDR_INET (_, port) -> port
+    | Unix.ADDR_UNIX _ -> assert false
+  in
+  ( port
+  , Domain.spawn (fun () ->
+      let socket, _ = Unix.accept listening in
+      Unix.close listening;
+      Fun.protect
+        ~finally:(fun () -> Unix.close socket)
+        (fun () ->
+           let state, _ =
+             Ache_test_tls_stray.read_head
+               socket
+               (Tls.Engine.server server_config)
+           in
+           let state =
+             Ache_test_tls_stray.send
+               socket
+               state
+               "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+           in
+           let records =
+             match
+               Tls.Engine.send_application_data
+                 state
+                 (List.init (flood_size / 0x4000) (fun _ ->
+                    String.make 0x4000 'x'))
+             with
+             | Some (_, records) -> records
+             | None -> failwith "the session is not ready"
+           in
+           Unix.sleepf 0.05;
+           Unix.setsockopt_float socket Unix.SO_SNDTIMEO 2.0;
+           let rec write off =
+             if off = String.length records
+             then off
+             else
+               match
+                 Unix.write_substring
+                   socket
+                   records
+                   off
+                   (min 0x10000 (String.length records - off))
+               with
+               | n -> write (off + n)
+               | exception Unix.Unix_error _ -> off
+           in
+           write 0, String.length records)) )
+
+type peer =
+  [ `Host of [ `host ] Domain_name.t
+  | `Ip of Ipaddr.t
+  | `Insecure_no_name_check
+  ]
+
+(* On the macOS CI runner the client's key updates go out at about 370 per
+   second and the kernel raises the socket buffers (a 32 KiB SO_RCVBUF reads
+   back as 326640), so filling them takes longer than the test's limit. *)
+let skip_on_macos () =
+  let uname = Unix.open_process_in "uname -s" in
+  let system = try input_line uname with End_of_file -> "" in
+  ignore (Unix.close_process_in uname : Unix.process_status);
+  if system = "Darwin" then Alcotest.skip ()
+
+let set_buffers ~send ~receive fd =
+  Unix.setsockopt fd TCP_NODELAY true;
+  Unix.setsockopt_int fd SO_SNDBUF send;
+  Unix.setsockopt_int fd SO_RCVBUF receive
+
+let buffer_sizes fd =
+  Unix.getsockopt_int fd SO_SNDBUF, Unix.getsockopt_int fd SO_RCVBUF
+
+type key_updates_run =
+  { start : float
+  ; mutable phase : string
+  ; mutable sent : int
+  ; mutable received : int
+  ; mutable writing : bool
+  ; mutable last_progress : float
+  ; mutable longest_stall : float
+  ; mutable client_stalled_since : float option
+  ; mutable server_writable : bool
+  ; mutable server_blocked_since : float option
+  ; mutable server_writable_again : float option
+  ; mutable closed_at : float option
+  ; mutable timed_out : bool
+  ; mutable server_buffers : int * int
+  ; mutable client_buffers : int * int
+  }
+
+let key_updates_run () =
+  let now = Unix.gettimeofday () in
+  { start = now
+  ; phase = "connecting"
+  ; sent = 0
+  ; received = 0
+  ; writing = false
+  ; last_progress = now
+  ; longest_stall = 0.
+  ; client_stalled_since = None
+  ; server_writable = true
+  ; server_blocked_since = None
+  ; server_writable_again = None
+  ; closed_at = None
+  ; timed_out = false
+  ; server_buffers = 0, 0
+  ; client_buffers = 0, 0
+  }
+
+let wrote run n =
+  run.sent <- run.sent + n;
+  run.last_progress <- Unix.gettimeofday ()
+
+let observe run server =
+  let now = Unix.gettimeofday () in
+  if run.writing
+  then (
+    let stall = now -. run.last_progress in
+    if stall > run.longest_stall then run.longest_stall <- stall;
+    if stall >= 0.5 && Option.is_none run.client_stalled_since
+    then run.client_stalled_since <- Some run.last_progress);
+  match Unix.select [] [ server ] [] 0.0 with
+  | _, [], _ ->
+    if run.server_writable
+    then (
+      run.server_writable <- false;
+      run.server_blocked_since <- Some now)
+  | _, _ :: _, _ ->
+    if not run.server_writable
+    then (
+      run.server_writable <- true;
+      run.server_writable_again <- Some now)
+
+let diagnosis run =
+  let at = function
+    | None -> "never"
+    | Some time -> Printf.sprintf "at %.3f s" (time -. run.start)
+  in
+  Printf.sprintf
+    "phase %s at %.3f s; server socket blocked %s, writable again %s; server \
+     handler returned %s; client sent %d bytes of key updates and read %d \
+     bytes, last progress at %.3f s, longest write stall %.3f s, stalled for \
+     0.5 s %s; SO_SNDBUF/SO_RCVBUF server %d/%d, client %d/%d"
+    run.phase
+    (Unix.gettimeofday () -. run.start)
+    (at run.server_blocked_since)
+    (at run.server_writable_again)
+    (at run.closed_at)
+    run.sent
+    run.received
+    (run.last_progress -. run.start)
+    run.longest_stall
+    (at run.client_stalled_since)
+    (fst run.server_buffers)
+    (snd run.server_buffers)
+    (fst run.client_buffers)
+    (snd run.client_buffers)
+
+let report run f =
+  match f () with
+  | () -> ()
+  | exception exn ->
+    Printf.eprintf "%s\n%!" (diagnosis run);
+    raise exn
+
+let check_closed run ~write_timeout =
+  match run.closed_at with
+  | None -> Alcotest.failf "still open after 8 s: %s" (diagnosis run)
+  | Some _ when run.timed_out ->
+    Alcotest.failf "still open after 8 s: %s" (diagnosis run)
+  | Some closed ->
+    let blocked =
+      match run.server_blocked_since, run.client_stalled_since with
+      | Some time, _ | None, Some time -> time
+      | None, None ->
+        Alcotest.failf "closed but the writes never blocked: %s" (diagnosis run)
+    in
+    if closed -. blocked > write_timeout +. 0.5
+    then
+      Alcotest.failf
+        "closed %.3f s after the writes blocked: %s"
+        (closed -. blocked)
+        (diagnosis run)
+
+module Direct = struct
+  type 'a io = 'a
+
+  let return x = x
+  let bind x f = f x
+  let try_bind f ok error = match f () with x -> ok x | exception e -> error e
+end
+
+module type RUNTIME = sig
+  type 'a io
+
+  val return : 'a -> 'a io
+  val bind : 'a io -> ('a -> 'b io) -> 'b io
+  val try_bind : (unit -> 'a io) -> ('a -> 'b io) -> (exn -> 'b io) -> 'b io
+  val both : (unit -> 'a io) -> (unit -> 'b io) -> ('a * 'b) io
+  val first : (unit -> 'a io) -> (unit -> 'a io) -> 'a io
+  val sleep : float -> unit io
+
+  type 'a promise
+
+  val promise : unit -> 'a promise * ('a -> unit)
+  val await : 'a promise -> 'a io
+
+  type socket
+
+  val with_server :
+     ?idle_timeout:float
+    -> ?head_timeout:float
+    -> ?body_timeout:float
+    -> ?write_timeout:float
+    -> ((unit -> socket io) -> unit io)
+    -> unit
+
+  val with_listener :
+     (socket -> unit io)
+    -> ((unit -> socket io) -> unit io)
+    -> unit
+
+  val run : ?rcvbuf:int -> int -> (socket -> unit io) -> unit
+  val write : socket -> string -> unit io
+  val read : socket -> bytes -> int io
+  val hang_up : socket -> unit io
+  val close : socket -> unit io
+  val reset : socket -> unit io
+  val await_record : socket -> unit
+  val await_bytes : socket -> int -> unit
+  val check_client_closed : socket -> unit
+
+  type raw
+
+  val raw_client : socket -> raw io
+  val raw_server : socket -> raw io
+  val raw_write : raw -> string -> unit io
+  val raw_take : raw -> int -> string io
+  val raw_read_head : raw -> unit io
+  val raw_read_until_eof : raw -> (string * [ `Tcp_eof | `Close_notify ]) io
+  val raw_close : raw -> unit io
+  val raw_drop : raw -> unit io
+  val raw_end : raw -> unit io
+
+  type client
+
+  val client : tls:Tls.Config.client -> peer:peer -> socket -> client io
+
+  val request :
+     client
+    -> Request.t
+    -> error_handler:Client_connection.error_handler
+    -> response_handler:Client_connection.response_handler
+    -> Body.Writer.t
+
+  val upgrade : client -> Runtime.impl -> unit
+  val shutdown : client -> unit io
+  val truncated : exn
+  val is_auth_failure : exn -> bool
+  val is_reset : exn -> bool
+end
+
+module Make (R : RUNTIME) = struct
+  open R
+
+  let ( let* ) = bind
+
+  let rec iter_s f = function
+    | [] -> return ()
+    | x :: rest ->
+      let* () = f x in
+      iter_s f rest
+
+  let client ?(tls = client_config) ?(peer = `Host localhost) socket =
+    R.client ~tls ~peer socket
+
+  let with_client f =
+    with_server (fun connect ->
+      let* socket = connect () in
+      let* client = client socket in
+      let* () = f client in
+      shutdown client)
+
+  let read_body body =
+    let buf = Stdlib.Buffer.create 1024 in
+    let result, resolve = promise () in
+    let rec on_read bs ~off ~len =
+      Stdlib.Buffer.add_string buf (Ache.Bigstring.substring bs ~off ~len);
+      Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
+    and on_eof () = resolve (Ok (Stdlib.Buffer.contents buf))
+    and on_error () = resolve (Error (Stdlib.Buffer.contents buf)) in
+    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read;
+    result
+
+  let request ?(errors = ref []) client ?(body = "") request =
+    let result, resolve = promise () in
+    let request_body =
+      R.request
+        client
+        request
+        ~error_handler:(fun error -> errors := error :: !errors)
+        ~response_handler:(fun response response_body ->
+          resolve (response, read_body response_body))
+    in
+    Body.Writer.write_string request_body body;
+    Body.Writer.close request_body;
+    let* response, body = await result in
+    let* body = await body in
+    return (response, body)
+
+  let test_stream_records () =
+    with_server (fun connect ->
+      let* socket = connect () in
+      let state, init =
+        Tls.Engine.client (Tls.Config.peer client_config localhost)
+      in
+      let records = Records.create state in
+      let buf = Bytes.create 0x4000 in
+      let rec pump ~reply until =
+        if until ()
+        then return ()
+        else
+          let* n = read socket buf in
+          if n = 0
+          then return ()
+          else
+            let replies = Records.feed records (Bytes.sub_string buf 0 n) in
+            let* () =
+              if reply then iter_s (write socket) replies else return ()
+            in
+            pump ~reply until
+      in
+      let* () = write socket init in
+      let* () =
+        pump ~reply:true (fun () ->
+          not (Tls.Engine.handshake_in_progress records.state))
+      in
+      let* () = write socket (Records.send records stream_request) in
+      let* () = pump ~reply:false (fun () -> records.closed) in
+      check_stream_records records;
+      close socket);
+    check_no_handler_error ()
+
+  let test_get () =
+    with_client (fun client ->
+      let* response, body = request client (get "/hello") in
+      Alcotest.(check int) "status" 200 (Status.to_code response.status);
+      Alcotest.check body_result "body" (Ok "/hello") body;
+      return ());
+    check_no_handler_error ()
+
+  let test_post_echo () =
+    with_client (fun client ->
+      let payload = String.init 200_000 (fun i -> Char.chr (97 + (i mod 26))) in
+      let headers =
+        Headers.of_list
+          [ "host", "localhost"
+          ; "content-length", string_of_int (String.length payload)
+          ]
+      in
+      let* response, body =
+        request client ~body:payload (Request.create ~headers `POST "/echo")
+      in
+      Alcotest.(check int) "status" 200 (Status.to_code response.status);
+      Alcotest.check body_result "body" (Ok payload) body;
+      return ())
+
+  let test_client_pipelined () =
+    with_client (fun client ->
+      let* (_, a), (_, b) =
+        both
+          (fun () -> request client (get "/a"))
+          (fun () -> request client (get "/b"))
+      in
+      Alcotest.check body_result "first" (Ok "/a") a;
+      Alcotest.check body_result "second" (Ok "/b") b;
+      return ())
+
+  let test_handler_exception () =
+    with_client (fun client ->
+      let* response, _ = request client (get "/raise") in
+      Alcotest.(check int) "status" 500 (Status.to_code response.status);
+      return ());
+    check_no_handler_error ()
+
+  let with_raw ?idle_timeout ?head_timeout f =
+    with_server ?idle_timeout ?head_timeout (fun connect ->
+      let* socket = connect () in
+      let* raw = raw_client socket in
+      f socket raw)
+
+  let test_pipelined_connection_close () =
+    with_raw (fun _ raw ->
+      let* () =
+        raw_write
+          raw
+          "GET /a HTTP/1.1\r\n\
+           host: localhost\r\n\
+           \r\n\
+           GET /b HTTP/1.1\r\n\
+           host: localhost\r\n\
+           connection: close\r\n\
+           \r\n"
+      in
+      let* output, ending = raw_read_until_eof raw in
+      Alcotest.(check string)
+        "responses"
+        "HTTP/1.1 200 OK\r\n\
+         content-length: 2\r\n\
+         \r\n\
+         /aHTTP/1.1 200 OK\r\n\
+         content-length: 2\r\n\
+         connection: close\r\n\
+         \r\n\
+         /b"
+        output;
+      Alcotest.(check bool)
+        "server sent close_notify"
+        true
+        (ending = `Close_notify);
+      raw_close raw);
+    check_no_handler_error ()
+
+  let with_raw_server ~response f client_side =
+    with_listener
+      (fun socket ->
+         let* raw = raw_server socket in
+         let* () = raw_read_head raw in
+         let* () = raw_write raw response in
+         f raw)
+      client_side
+
+  let test_client_sends_close_notify () =
+    let server_saw = ref None in
+    with_raw_server
+      ~response:"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+      (fun raw ->
+         let* saw = raw_read_until_eof raw in
+         server_saw := Some saw;
+         raw_end raw)
+      (fun connect ->
+         let* socket = connect () in
+         let* client = client socket in
+         let* _, body = request client (get "/") in
+         Alcotest.check body_result "body" (Ok "ok") body;
+         shutdown client);
+    Alcotest.(check bool)
+      "client sent close_notify and nothing else"
+      true
+      (!server_saw = Some ("", `Close_notify))
+
+  let test_client_shutdown_with_pending_read () =
+    let server_saw = ref None in
+    let errors = ref [] in
+    with_raw_server
+      ~response:"HTTP/1.1 200 OK\r\ncontent-le"
+      (fun raw ->
+         let* saw = raw_read_until_eof raw in
+         server_saw := Some saw;
+         raw_end raw)
+      (fun connect ->
+         let* socket = connect () in
+         let* client = client socket in
+         let request_body =
+           R.request
+             client
+             (get "/")
+             ~error_handler:(fun error -> errors := error :: !errors)
+             ~response_handler:(fun _ _ -> Alcotest.fail "unexpected response")
+         in
+         Body.Writer.close request_body;
+         let* () = sleep 0.1 in
+         shutdown client);
+    Alcotest.(check bool)
+      "client sent close_notify"
+      true
+      (!server_saw = Some ("", `Close_notify));
+    Alcotest.(check int) "one error" 1 (List.length !errors);
+    check_no_handler_error ()
+
+  let test_cut_request_body () =
+    with_raw (fun socket raw ->
+      let* () =
+        raw_write
+          raw
+          "POST /partial HTTP/1.1\r\n\
+           host: localhost\r\n\
+           content-length: 1000\r\n\
+           \r\n\
+           0123456789"
+      in
+      let* () = sleep 0.05 in
+      hang_up socket);
+    Alcotest.(check bool) "body reported cut" true !partial_body_cut;
+    check_no_handler_error ()
+
+  let response_then_close ~response ~close_notify () =
+    let errors = ref [] in
+    let result = ref (Error "no response") in
+    with_raw_server
+      ~response
+      (fun raw ->
+         let* () = if close_notify then raw_close raw else return () in
+         raw_drop raw)
+      (fun connect ->
+         let* socket = connect () in
+         let* client = client socket in
+         let responded = ref false in
+         let outcome, finish = promise () in
+         let request_body =
+           R.request
+             client
+             (get "/")
+             ~error_handler:(fun error ->
+               errors := error :: !errors;
+               if not !responded then finish None)
+             ~response_handler:(fun _ body ->
+               responded := true;
+               finish (Some (read_body body)))
+         in
+         Body.Writer.close request_body;
+         let* outcome = await outcome in
+         let* () =
+           match outcome with
+           | None -> return ()
+           | Some body ->
+             let* body = await body in
+             result := body;
+             return ()
+         in
+         shutdown client);
+    !result, !errors
+
+  let test_truncated_response via () =
+    let body, errors = via ~response:close_delimited ~close_notify:false () in
+    Alcotest.check body_result "body cut" (Error "partial") body;
+    Alcotest.(check bool)
+      "error handler got Truncated"
+      true
+      (match errors with [ `Exn exn ] -> exn == truncated | _ -> false)
+
+  let test_close_notify_response via () =
+    let body, errors = via ~response:close_delimited ~close_notify:true () in
+    Alcotest.check body_result "body complete" (Ok "partial") body;
+    Alcotest.(check int) "no error" 0 (List.length errors)
+
+  let test_fixed_length_without_close_notify via () =
+    let body, errors =
+      via
+        ~response:"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\ncomplete"
+        ~close_notify:false
+        ()
+    in
+    Alcotest.check body_result "body complete" (Ok "complete") body;
+    Alcotest.(check int) "no error" 0 (List.length errors)
+
+  let test_chunked_without_close_notify via () =
+    let body, errors =
+      via
+        ~response:
+          "HTTP/1.1 200 OK\r\n\
+           transfer-encoding: chunked\r\n\
+           \r\n\
+           8\r\n\
+           complete\r\n\
+           0\r\n\
+           \r\n"
+        ~close_notify:false
+        ()
+    in
+    Alcotest.check body_result "body complete" (Ok "complete") body;
+    Alcotest.(check int) "no error" 0 (List.length errors)
+
+  let test_no_response_without_close_notify via () =
+    let body, errors = via ~response:"" ~close_notify:false () in
+    Alcotest.check body_result "no response" (Error "no response") body;
+    Alcotest.(check bool)
+      "Connection_closed"
+      true
+      (match errors with [ `Connection_closed ] -> true | _ -> false)
+
+  let test_untrusted_certificate () =
+    let other_ca = Ache_test_certs.generate () in
+    with_server (fun connect ->
+      let* socket = connect () in
+      try_bind
+        (fun () -> client ~tls:(Ache_test_certs.client_config other_ca) socket)
+        (fun _ -> Alcotest.fail "handshake succeeded")
+        (fun exn ->
+           if not (is_auth_failure exn)
+           then Alcotest.failf "unexpected %s" (Printexc.to_string exn);
+           check_client_closed socket;
+           return ()))
+
+  let send_plain_request connect =
+    let* socket = connect () in
+    let* () = write socket "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n" in
+    return socket
+
+  let test_plain_text_client_closes () =
+    with_server (fun connect ->
+      let* socket = send_plain_request connect in
+      hang_up socket)
+
+  let test_handshake_no_timeout () =
+    with_server (fun connect ->
+      let* socket = connect () in
+      let* state =
+        first
+          (fun () ->
+             let* (_ : int) = read socket (Bytes.create 16) in
+             return `Closed)
+          (fun () ->
+             let* () = sleep 0.5 in
+             return `Open)
+      in
+      Alcotest.(check bool) "still open after 0.5 s" true (state = `Open);
+      hang_up socket)
+
+  let handshake_with peer =
+    let result = ref None in
+    with_server (fun connect ->
+      let* socket = connect () in
+      try_bind
+        (fun () -> client ~peer socket)
+        (fun client ->
+           result := Some (Ok ());
+           shutdown client)
+        (fun exn ->
+           result := Some (Error exn);
+           check_client_closed socket;
+           return ()));
+    Option.get !result
+
+  let check_accepted name peer =
+    match handshake_with peer with
+    | Ok () -> ()
+    | Error exn ->
+      Alcotest.failf "%s: rejected with %s" name (Printexc.to_string exn)
+
+  let check_rejected name peer =
+    match handshake_with peer with
+    | Error exn when is_auth_failure exn -> ()
+    | Error exn ->
+      Alcotest.failf "%s: unexpected %s" name (Printexc.to_string exn)
+    | Ok () -> Alcotest.failf "%s: handshake accepted" name
+
+  let test_peer_host () =
+    check_accepted "localhost" (`Host localhost);
+    check_rejected
+      "example.com"
+      (`Host Domain_name.(host_exn (of_string_exn "example.com")))
+
+  let test_peer_ip () =
+    check_accepted "127.0.0.1" (`Ip (Ipaddr.of_string_exn "127.0.0.1"));
+    check_rejected "127.0.0.2" (`Ip (Ipaddr.of_string_exn "127.0.0.2"))
+
+  let test_peer_insecure () = check_accepted "no name" `Insecure_no_name_check
+
+  let test_idle_timeout () =
+    with_raw ~idle_timeout:0.2 (fun _ raw ->
+      let* output, ending = raw_read_until_eof raw in
+      Alcotest.(check string) "no response" "" output;
+      Alcotest.(check bool) "close_notify" true (ending = `Close_notify);
+      raw_close raw);
+    check_no_handler_error ()
+
+  let test_head_timeout () =
+    with_raw ~head_timeout:0.2 (fun _ raw ->
+      let* () = raw_write raw "GET /a HTTP/1.1\r\n" in
+      let* output, ending = raw_read_until_eof raw in
+      Alcotest.(check bool)
+        "408"
+        true
+        (String.starts_with ~prefix:"HTTP/1.1 408 Request Timeout\r\n" output);
+      Alcotest.(check bool) "close_notify" true (ending = `Close_notify);
+      raw_close raw);
+    Alcotest.(check int) "one error" 1 (List.length !server_errors);
+    check_no_handler_error ()
+
+  let test_idle_timeout_then_request () =
+    with_raw ~idle_timeout:0.2 (fun _ raw ->
+      let* () = sleep 0.3 in
+      let* () = raw_write raw "GET /a HTTP/1.1\r\nhost: localhost\r\n\r\n" in
+      let* output, ending = raw_read_until_eof raw in
+      Alcotest.(check string) "no response" "" output;
+      Alcotest.(check bool) "close_notify" true (ending = `Close_notify);
+      (* The idle close does not linger (decision 0023): the socket may be
+         closed, and our request reset it. *)
+      try_bind
+        (fun () -> raw_close raw)
+        return
+        (fun exn -> if is_reset exn then return () else raise exn));
+    Alcotest.(check int) "no error" 0 (List.length !server_errors);
+    check_no_handler_error ()
+
+  let test_reset_mid_head () =
+    with_raw (fun socket raw ->
+      let* () = raw_write raw "GET /a HTTP/1.1\r\nHo" in
+      reset socket);
+    check_no_handler_error ()
+
+  let test_upgrade () =
+    with_client (fun client ->
+      let upgraded, resolve_upgraded = promise () in
+      let request_body =
+        R.request
+          client
+          (Request.create ~headers:upgrade_headers `GET "/upgrade")
+          ~error_handler:(fun _ -> Alcotest.fail "request failed")
+          ~response_handler:(fun response _body -> resolve_upgraded response)
+      in
+      Body.Writer.close request_body;
+      let* response = await upgraded in
+      Alcotest.(check int) "status" 101 (Status.to_code response.status);
+      let message = "hello over echo" in
+      let echoed, resolve_echoed = promise () in
+      let received = Stdlib.Buffer.create 16 in
+      let echo_client =
+        Echo.create ~pending:message (fun t s ->
+          Stdlib.Buffer.add_string received s;
+          if Stdlib.Buffer.length received >= String.length message
+          then (
+            Echo.shutdown t;
+            resolve_echoed (Stdlib.Buffer.contents received)))
+      in
+      upgrade client (Runtime.make (module Echo) echo_client);
+      let* echoed = await echoed in
+      Alcotest.(check string) "echoed" message echoed;
+      return ());
+    check_no_handler_error ()
+
+  let test_upgrade_bytes_after_head () =
+    with_raw (fun _ raw ->
+      let* () =
+        raw_write
+          raw
+          "GET /upgrade HTTP/1.1\r\n\
+           host: localhost\r\n\
+           connection: upgrade\r\n\
+           upgrade: echo\r\n\
+           \r\n\
+           ping"
+      in
+      let* head = raw_take raw (String.length upgrade_response) in
+      Alcotest.(check string) "101 then echoed bytes" upgrade_response head;
+      let* () = raw_write raw "pong" in
+      let* later = raw_take raw 4 in
+      Alcotest.(check string) "later bytes echoed" "pong" later;
+      raw_close raw)
+
+  let test_upgrade_with_read_pending () =
+    with_raw (fun _ raw ->
+      let* () =
+        raw_write
+          raw
+          "GET /upgrade-later HTTP/1.1\r\n\
+           host: localhost\r\n\
+           connection: upgrade\r\n\
+           upgrade: echo\r\n\
+           \r\n"
+      in
+      let* () = sleep 0.05 in
+      let* () = raw_write raw "ping" in
+      let* () = sleep 0.05 in
+      Request_descriptor.respond_with_upgrade
+        (Option.get !pending_upgrade)
+        (Headers.of_list [ "connection", "upgrade"; "upgrade", "echo" ])
+        (echo_upgrade ());
+      let* head = raw_take raw (String.length upgrade_response) in
+      Alcotest.(check string)
+        "101 then the bytes sent before it"
+        upgrade_response
+        head;
+      raw_close raw);
+    check_no_handler_error ()
+
+  let stray_outcome client =
+    let result, resolve = promise () in
+    let finished = ref false in
+    let finish r =
+      if not !finished
+      then (
+        finished := true;
+        resolve r)
+    in
+    let writer =
+      R.request
+        client
+        (get "/")
+        ~error_handler:(function
+          | `Connection_closed -> finish "Connection_closed"
+          | `Malformed_response _ -> finish "Malformed_response"
+          | `Invalid_response_body_length _ ->
+            finish "Invalid_response_body_length"
+          | `Exn exn -> finish (Printexc.to_string exn))
+        ~response_handler:(fun response reader ->
+          let body = Stdlib.Buffer.create 16 in
+          let rec loop () =
+            Body.Reader.schedule_read
+              reader
+              ~on_error:(fun () -> finish "body error")
+              ~on_eof:(fun () ->
+                finish
+                  (Printf.sprintf
+                     "%d %s"
+                     (Status.to_code response.status)
+                     (Stdlib.Buffer.contents body)))
+              ~on_read:(fun bs ~off ~len ->
+                Stdlib.Buffer.add_string
+                  body
+                  (Ache.Bigstring.substring bs ~off ~len);
+                loop ())
+          in
+          loop ())
+    in
+    Body.Writer.close writer;
+    await result
+
+  (* Client: TLS records that arrive on an idle connection (undici
+     GHSA-35p6-xmwp-9g52). Application data or a close_notify closes the
+     connection; a key update or an empty line does not. *)
+  let test_stray_records_on_idle_connection () =
+    let port, server =
+      Ache_test_tls_stray.start server_config Ache_test_tls_stray.strays
+    in
+    List.iter
+      (fun (name, _, expected) ->
+         run port (fun socket ->
+           let* client = client socket in
+           let* first = stray_outcome client in
+           Alcotest.(check string) (name ^ ": first") "200 ok" first;
+           (* The stray records arrive while this thread does not run the read
+              loop. *)
+           await_record socket;
+           let* second = stray_outcome client in
+           Alcotest.(check string) (name ^ ": second") expected second;
+           shutdown client))
+      Ache_test_tls_stray.cases;
+    Alcotest.(check (list bool))
+      "second requests sent"
+      Ache_test_tls_stray.second_requests_sent
+      (List.map (fun second -> second <> "") (Domain.join server))
+
+  let test_idle_flood () =
+    let port, server = start_flood_server () in
+    run ~rcvbuf:0x10000 port (fun socket ->
+      let* client = client socket in
+      let* first = stray_outcome client in
+      Alcotest.(check string) "first" "200 ok" first;
+      await_bytes socket (2 * 0x4020);
+      let* second = stray_outcome client in
+      Alcotest.(check string) "second" "Connection_closed" second;
+      shutdown client);
+    let written, total = Domain.join server in
+    Alcotest.(check bool)
+      (Printf.sprintf
+         "%d of %d bytes written, 1 MiB or more unread"
+         written
+         total)
+      true
+      (written <= total - (1024 * 1024))
+end
