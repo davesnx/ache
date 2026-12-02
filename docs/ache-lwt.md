@@ -248,11 +248,13 @@ and starts the two loops:
   shared limit has passed since its last pause. Without it, a client that
   always has data ready keeps the read and write loops in one chain of
   callbacks that does not return to `Lwt_main`, and no other connection or
-  timer runs. A read of a request body (the core's
-  read phase is `` `Body ``) uses a limit of 1 ms: a large upload then
-  pauses once for many reads, which makes it much cheaper. Every other
-  read, and the linger drain, uses 0.1 ms: pipelined requests and floods
-  of small reads keep the wait of other connections short. Each limit is
+  timer runs. A read of a request body (the core's read phase is
+  `` `Body ``) uses a limit of 0.5 ms: a pause on each body read makes an
+  upload of 64 KiB to 1 MiB cost 50% to 75% more instructions, and from
+  0.5 ms up the cost no longer falls. Every other read, and the linger drain, uses
+  0.025 ms: a read of pipelined requests carries many requests, so a pause
+  costs nothing measurable there, and the short limit keeps the wait of
+  other connections close to that of a pause on each read. Each limit is
   shared by all connections, so busy connections take turns of about the
   same length, and a timer or a waiting connection waits about one turn
   for each busy connection. The limits are counted on `CLOCK_MONOTONIC`.

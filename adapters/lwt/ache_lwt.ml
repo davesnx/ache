@@ -63,8 +63,8 @@ module IO_loop = struct
         Lwt.pause ())
       else Lwt.return_unit
 
-  let pause = auto_pause 100
-  let body_pause = auto_pause 1000
+  let pause = auto_pause 25
+  let body_pause = auto_pause 500
 
   let reader () =
     { reading = Lwt.return 0; resolver = snd (Lwt.wait ()); left = None }
@@ -272,9 +272,14 @@ module IO_loop = struct
                     then (
                       timing.waits ();
                       reading)
-                    else
-                      reading >>= fun n ->
-                      timing.pause () >|= fun () -> n)
+                    else (
+                      match Lwt.state reading with
+                      | Lwt.Return (_ : int) ->
+                        let paused = timing.pause () in
+                        if Lwt.is_sleeping paused
+                        then paused >>= fun () -> reading
+                        else reading
+                      | Lwt.Fail (_ : exn) | Lwt.Sleep -> reading))
                >|= fun n ->
                timing.returned n;
                let (_ : int) = Buffer.get read_buffer ~f:(Runtime.read t) in
