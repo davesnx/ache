@@ -1073,12 +1073,8 @@ struct
         || Option.is_some close_timeout
       in
       let serve socket client_addr =
-        let head_deadline = ref None
-        and close_deadline = ref None
+        let timeouts = Common.Read_timeouts.create ()
         and read_closed = Read_closed.create ()
-        and body_spent = ref 0.
-        and body_received = ref 0
-        and body_start = ref 0.
         and error_handler_failure = ref None
         and sessions = Sessions.create () in
         let with_sessions = Sessions.with_current sessions in
@@ -1098,50 +1094,22 @@ struct
             ?date:(if date then Some current_date else None)
             ?keep_alive_timeout
             (fun reqd ->
-               head_deadline := None;
-               body_spent := 0.;
-               body_received := 0;
+               Common.Read_timeouts.start_request timeouts;
                with_sessions (fun () -> request_handler client_addr reqd))
         in
-        (* [`Idle] after an upgrade is the idle timeout of a WebSocket or
-           another protocol, which announces nothing. *)
-        let upgraded () =
-          match Ache.Server_connection.upgrade_state connection with
-          | `Websocket | `Other -> true
-          | `None -> false
-        (* Only a WebSocket ([Ache.Websocket.upgrade]) reaches [`Close]. *)
-        and is_websocket () =
-          match Ache.Server_connection.upgrade_state connection with
-          | `Websocket -> true
-          | `None | `Other -> false
-        in
         let interrupt = ref ignore in
-        (* The close deadline is set the first time the connection is seen
-           waiting for the client's close frame, and never moves after. A read
-           that waits takes it at once. *)
-        let start_close now =
-          match close_timeout, !close_deadline with
-          | Some seconds, None ->
-            close_deadline := Some (now +. seconds);
-            !interrupt ()
-          | Some _, Some _ | None, _ -> ()
-        in
-        (* The close clock starts when the server's close frame is queued,
-           whatever queued it ({!Ache.Websocket.close} from the session, or the
-           close at the end of the session). The read task may wait with the
-           idle limit then, so the write task, which the frame wakes, sets the
-           deadline. Drain and the idle timeout close through the core's [fail],
-           which stops reading: the connection ends at once, without a close
-           deadline. *)
-        let observe_write () =
-          if
-            Option.is_some close_timeout
-            && Option.is_none !close_deadline
-            && is_websocket ()
-          then
-            match Ache.Server_connection.read_timeout connection with
-            | Some (`Close, _) -> start_close (Clock.now clock)
-            | Some ((`Idle | `Head | `Body), _) | None -> ()
+        let deadline, ended, expire, observe_write =
+          Common.Read_timeouts.make
+            timeouts
+            ~current:(fun () -> Clock.now clock)
+            ~reset_body_on_expire:true
+            ~idle_timeout
+            ~head_timeout
+            ~body_timeout
+            ~close_timeout
+            ~keep_alive_timeout
+            ~interrupt
+            connection
         in
         let module Observed = struct
           include Ache.Server_connection
@@ -1151,86 +1119,6 @@ struct
             observe_write ();
             operation
         end
-        in
-        (* The phase whose deadline the read in progress has. Its action depends
-           on the state when the deadline passes. *)
-        let armed : [ `None | `Idle | `Head | `Body | `Close ] ref =
-          ref `None
-        in
-        let deadline now = function
-          | `Linger ->
-            now
-            +. Option.value idle_timeout ~default:linger_without_idle_timeout
-          | `Read ->
-            let phase = Ache.Server_connection.read_timeout connection in
-            armed := `None;
-            (* The head clock starts when a read starts in the [`Head] phase,
-               right after the read that brought the first bytes of a head. *)
-            (match head_timeout, phase with
-            | Some seconds, Some (`Head, _) ->
-              if Option.is_none !head_deadline
-              then head_deadline := Some (now +. seconds)
-            | Some _, Some ((`Idle | `Body | `Close), _) | Some _, None ->
-              head_deadline := None
-            | None, _ -> ());
-            (match phase with
-            | Some (`Idle, _) ->
-              (match idle_timeout with
-              | Some seconds ->
-                armed := `Idle;
-                (* The idle timeout of a WebSocket announces nothing. *)
-                if Option.is_some keep_alive_timeout && not (upgraded ())
-                then now +. seconds +. 1.
-                else now +. seconds
-              | None -> Float.infinity)
-            | Some (`Head, _) ->
-              (match !head_deadline with
-              | Some deadline ->
-                armed := `Head;
-                deadline
-              | None -> Float.infinity)
-            | Some (`Body, _) ->
-              (* The body clock counts only the time spent waiting for body
-                 bytes, and restarts after [progress_bytes] bytes. *)
-              (match body_timeout with
-              | Some limit ->
-                armed := `Body;
-                body_start := now;
-                now +. limit -. !body_spent
-              | None -> Float.infinity)
-            | Some (`Close, _) ->
-              start_close now;
-              (match !close_deadline with
-              | Some deadline ->
-                armed := `Close;
-                deadline
-              | None -> Float.infinity)
-            | None -> Float.infinity)
-        in
-        let ended n =
-          match !armed with
-          | `Body ->
-            body_spent := !body_spent +. (Clock.now clock -. !body_start);
-            body_received := !body_received + n;
-            if !body_received >= IO_loop.progress_bytes
-            then (
-              body_spent := 0.;
-              body_received := 0)
-          | `Idle | `Head | `Close | `None -> ()
-        in
-        let expire () =
-          match Ache.Server_connection.read_timeout connection with
-          | Some (phase, action)
-            when (phase :> [ `None | `Idle | `Head | `Body | `Close ]) == !armed
-            ->
-            (match phase with
-            | `Body ->
-              body_spent := 0.;
-              body_received := 0
-            | `Idle | `Head | `Close -> ());
-            action ();
-            true
-          | Some _ | None -> false
         in
         let read_buffer = Buffer.acquire config.read_buffer_size in
         IO_loop.start
