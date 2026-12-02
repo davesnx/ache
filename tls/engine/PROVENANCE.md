@@ -34,3 +34,9 @@ Changes made in ache:
   that export. Tests: `test/ktls.ml`, `test/ktls_layout.ml` (Linux: checks
   the bytes against `linux/tls.h`), and `test/transcript.ml`, whose
   expected digests come from the engine before this change.
+- Fewer instructions per record (task 115): `Tracing` (core.ml) and the
+  record path of engine.ml make a debug message only when the `tls.tracing`
+  source is at level Debug; `handle_raw_record`, `handle_tls`,
+  `separate_records` and the TLS 1.3 `decrypt` match on results instead of
+  `let*`; `Crypto.aead_nonce` makes the nonce with one copy, without
+  `Uncommon.xor`.
