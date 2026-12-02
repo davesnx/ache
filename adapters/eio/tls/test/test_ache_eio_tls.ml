@@ -1082,80 +1082,6 @@ let test_key_update_answers_read_slowly () =
         then Alcotest.failf "the live heap grew by %d words in 2 s" words));
     check_no_handler_error ())
 
-let records data =
-  let rec split off acc =
-    if off + 5 > String.length data
-    then List.rev acc
-    else
-      let len = 5 + String.get_uint16_be data (off + 3) in
-      if off + len > String.length data
-      then List.rev acc
-      else split (off + len) (String.sub data off len :: acc)
-  in
-  split 0 []
-
-let test_no_record_after_fatal_alert () =
-  with_server (fun _env connect ->
-    Eio.Switch.run (fun sw ->
-      let socket = connect sw in
-      let state = engine_handshake socket in
-      let state, request =
-        Option.get
-          (Tls.Engine.send_application_data
-             state
-             [ "POST /big HTTP/1.1\r\n\
-                host: localhost\r\n\
-                content-length: 65536\r\n\
-                \r\n"
-             ; String.make 4096 'y'
-             ])
-      in
-      (* The server reads a request body while it responds, but no request while
-         a response is in progress: the bad record must be in the body, and sent
-         after the response starts. *)
-      Eio.Flow.copy_string request socket;
-      let rec has_data state = function
-        | [] -> false
-        | record :: rest ->
-          (match Tls.Engine.handle_tls state record with
-          | Ok (_, _, _, `Data (Some _)) -> true
-          | Ok (state, _, _, `Data None) -> has_data state rest
-          | Error (failure, _) ->
-            Alcotest.failf "response record: %a" Tls.Engine.pp_failure failure)
-      in
-      let buf = Cstruct.create 4096 in
-      let rec read_response_start prefix =
-        if has_data state (records prefix)
-        then prefix
-        else
-          let n = Eio.Flow.single_read socket buf in
-          read_response_start (prefix ^ Cstruct.to_string buf ~off:0 ~len:n)
-      in
-      let prefix = read_response_start "" in
-      Eio.Flow.copy_string
-        ("\x17\x03\x03\x00\x20" ^ String.make 32 '\000')
-        socket;
-      let received =
-        prefix
-        ^ Eio.Buf_read.parse_exn
-            Eio.Buf_read.take_all
-            ~max_size:max_int
-            (socket :> Eio.Flow.source_ty Eio.Resource.t)
-      in
-      let rec split state data = function
-        | [] -> Alcotest.fail "no fatal alert"
-        | record :: rest ->
-          (match Tls.Engine.handle_tls state record with
-          | Ok (state, _, _, `Data (Some _)) -> split state (data + 1) rest
-          | Ok (state, _, _, `Data None) -> split state data rest
-          | Error (`Alert _, _) -> data, List.length rest
-          | Error (failure, _) ->
-            Alcotest.failf "record: %a" Tls.Engine.pp_failure failure)
-      in
-      let before, after = split state 0 (records received) in
-      Alcotest.(check bool) "response records before the alert" true (before > 0);
-      Alcotest.(check int) "records after the alert" 0 after))
-
 let with_fd flow f =
   Option.iter
     (fun fd -> Eio_unix.Fd.use_exn "setsockopt" fd f)
@@ -1441,6 +1367,14 @@ let () =
             "no record after a fatal alert"
             `Quick
             test_no_record_after_fatal_alert
+        ; Alcotest.test_case
+            "client: no record after a fatal alert"
+            `Quick
+            test_client_no_record_after_fatal_alert
+        ; Alcotest.test_case
+            "no record after a fatal alert in a request head"
+            `Quick
+            test_no_record_after_fatal_alert_in_head
         ] )
     ; ( "progress"
       , [ Alcotest.test_case

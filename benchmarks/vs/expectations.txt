@@ -4,6 +4,7 @@ get_32_fields 0.35
 get_small_split_head 0.89
 get_small_pipelined_8 0.64
 get_browser_head 0.43
+get_browser_head_read3 0.43
 get_browser_head_pipelined_8 0.37
 post_1k_content_length 0.73
 post_64k_content_length 0.65
