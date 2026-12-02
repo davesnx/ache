@@ -609,6 +609,11 @@ let answer_client_hello state (ch : client_hello) raw =
       && version = epoch.protocol_version
       && ((not state.config.use_reneg)
          || (List.mem `ExtendedMasterSecret extensions && epoch.extended_ms))
+      &&
+      match hostname ch, epoch.own_name with
+      | None, None -> true
+      | Some x, Some y -> Domain_name.equal x y
+      | _ -> false
     in
 
     match Option.bind ch.sessionid state.config.session_cache with
