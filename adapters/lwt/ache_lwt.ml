@@ -52,7 +52,8 @@ module IO_loop = struct
       mutable left : (int Lwt.t * int Lwt.u) option
     }
 
-  let pause = Lwt_unix.auto_pause 0.001
+  let pause = Lwt_unix.auto_pause 0.0001
+  let body_pause = Lwt_unix.auto_pause 0.001
 
   let reader () =
     { reading = Lwt.return 0; resolver = snd (Lwt.wait ()); left = None }
@@ -66,10 +67,17 @@ module IO_loop = struct
       waits : unit -> unit
     ; (* The read returned this many bytes. *)
       returned : int -> unit
+    ; (* The read returned without a wait. *)
+      pause : unit -> unit Lwt.t
     }
 
   let untimed () =
-    { reader = reader (); starts = ignore; waits = ignore; returned = ignore }
+    { reader = reader ()
+    ; starts = ignore
+    ; waits = ignore
+    ; returned = ignore
+    ; pause
+    }
 
   let waiting r = Lwt.is_sleeping r.reading
 
@@ -255,7 +263,7 @@ module IO_loop = struct
                       reading)
                     else
                       reading >>= fun n ->
-                      pause () >|= fun () -> n)
+                      timing.pause () >|= fun () -> n)
                >|= fun n ->
                timing.returned n;
                let (_ : int) = Buffer.get read_buffer ~f:(Runtime.read t) in
@@ -1109,6 +1117,11 @@ struct
               t.body_progress <- t.body_progress + n;
               if t.body_progress >= progress_bytes then restart_body_clock t
             | (`Idle | `Head | `Body | `Close | `None), _ -> ())
+      ; pause =
+          (fun () ->
+            match c.timers.phase with
+            | `Body -> IO_loop.body_pause ()
+            | `Idle | `Head | `Close | `None -> IO_loop.pause ())
       }
 
     module Observed = struct
