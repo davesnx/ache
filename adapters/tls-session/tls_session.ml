@@ -95,7 +95,12 @@ let poll t ~ready ~feed fd =
    joined into strings of up to 16 KiB, the largest record. *)
 let record_size = 0x4000
 
-let coalesce iovecs =
+(* [Atomic.exchange] empties the domain's slot, so a systhread that runs [send]
+   at the same time makes its own buffers. *)
+let pooled = 4
+let pool = Domain.DLS.new_key (fun () -> Atomic.make [])
+
+let coalesce free length iovecs =
   let rec fill chunk pos iovecs src_off =
     let size = Bytes.length chunk in
     match iovecs with
@@ -113,27 +118,52 @@ let coalesce iovecs =
       then fill chunk (pos + n) rest 0
       else iovecs, src_off + n
   in
-  let rec chunks acc remaining iovecs src_off =
+  let rec chunks acc kept free remaining iovecs src_off =
     if remaining = 0
-    then List.rev acc
+    then List.rev acc, kept
     else
-      let chunk = Bytes.create (min record_size remaining) in
+      let chunk, kept, free =
+        match free with
+        | _ when remaining < record_size -> Bytes.create remaining, kept, free
+        | chunk :: free -> chunk, kept, free
+        | [] when List.length kept < pooled ->
+          let chunk = Bytes.create record_size in
+          chunk, chunk :: kept, []
+        | [] -> Bytes.create record_size, kept, []
+      in
       let iovecs, src_off = fill chunk 0 iovecs src_off in
       chunks
         (Bytes.unsafe_to_string chunk :: acc)
+        kept
+        free
         (remaining - Bytes.length chunk)
         iovecs
         src_off
   in
-  let length = Ache.IOVec.lengthv iovecs in
-  length, chunks [] length iovecs 0
+  chunks [] free free length iovecs 0
+
+(* The pooled strings are written again after [send_application_data] returns:
+   tls 2.1.5+copies (davesnx/ocaml-tls 5383176, engine.ml [encrypt_records_13],
+   [encrypt_records], [encrypt]) copies each string with [Bytes.blit_string] or
+   [String.sub] and keeps no reference to it. *)
+let send_application_data t length iovecs =
+  if length < record_size
+  then
+    let strings, _ = coalesce [] length iovecs in
+    Tls.Engine.send_application_data t.state strings
+  else
+    let pool = Domain.DLS.get pool in
+    let strings, kept = coalesce (Atomic.exchange pool []) length iovecs in
+    let sent = Tls.Engine.send_application_data t.state strings in
+    Atomic.set pool kept;
+    sent
 
 let send t iovecs =
   if t.close_notify_sent
   then `Closed
   else
-    let length, strings = coalesce iovecs in
-    match Tls.Engine.send_application_data t.state strings with
+    let length = Ache.IOVec.lengthv iovecs in
+    match send_application_data t length iovecs with
     | None -> `Not_ready
     | Some (state, data) ->
       t.state <- state;

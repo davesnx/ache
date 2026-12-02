@@ -108,6 +108,61 @@ let test_large_write () =
   let data, _, _ = read_all client ~chunk:0x10000 in
   Alcotest.(check string) "bytes" (String.concat "" parts) data
 
+let test_writes_one_after_another () =
+  let a_client, a_server = connected ()
+  and b_client, b_server = connected ()
+  and _, c_server = connected () in
+  let text seed n = String.init n (fun i -> Char.chr ((seed + i) mod 251)) in
+  let send from strings =
+    let length, data =
+      records (Tls_session.send from (List.map iovec strings))
+    in
+    let total = List.fold_left (fun n s -> n + String.length s) 0 strings in
+    Alcotest.(check int) "length sent" total length;
+    let rec count off n =
+      if off = String.length data
+      then n
+      else count (off + 5 + String.get_uint16_be data (off + 3)) (n + 1)
+    in
+    Alcotest.(check int)
+      "one record for each 16 KiB"
+      ((total + 0x3fff) / 0x4000)
+      (count 0 0);
+    data
+  in
+  let first =
+    [ text 1 0x4000; text 2 1; text 3 0x8000; text 4 0x10000; text 5 7 ]
+  and second = [ text 6 0x14000 ]
+  and third = [ text 7 3; text 8 0x4000 ] in
+  let overwrite () =
+    ignore (send c_server [ String.make 0x10000 'X'; "X" ] : string)
+  in
+  let a1 = send a_server first in
+  overwrite ();
+  let b = send b_server second in
+  overwrite ();
+  let a2 = send a_server third in
+  overwrite ();
+  List.iter
+    (fun (into, data) ->
+       Alcotest.(check (option string))
+         "no reply"
+         None
+         (ok (Tls_session.feed into data)))
+    [ a_client, a1; b_client, b; a_client, a2 ];
+  let read session =
+    let data, _, _ = read_all session ~chunk:0x10000 in
+    data
+  in
+  Alcotest.(check string)
+    "first connection"
+    (String.concat "" (first @ third))
+    (read a_client);
+  Alcotest.(check string)
+    "second connection"
+    (String.concat "" second)
+    (read b_client)
+
 let test_response_byte () =
   let client, server = connected () in
   Alcotest.(check bool) "nothing" false (Tls_session.has_response_byte client);
@@ -224,6 +279,10 @@ let () =
             `Quick
             test_record_after_partial_read
         ; Alcotest.test_case "a write over 16 KiB" `Quick test_large_write
+        ; Alcotest.test_case
+            "sent records decrypt after later sends reuse the chunks"
+            `Quick
+            test_writes_one_after_another
         ; Alcotest.test_case "response bytes" `Quick test_response_byte
         ; Alcotest.test_case "close_notify" `Quick test_close_notify
         ; Alcotest.test_case "end of TCP" `Quick test_tcp_eof
