@@ -12,6 +12,10 @@ module Http = struct
     ]
 
   let target reqd = (Request_descriptor.request reqd).Request.target
+
+  let header reqd name =
+    Headers.get (Request_descriptor.request reqd).Request.headers name
+
   let request_body = Request_descriptor.request_body
 
   let schedule_read reader ~on_eof ~on_read =

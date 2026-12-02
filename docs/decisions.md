@@ -360,3 +360,23 @@ of a write that an abort cancelled (`report_write_result t `Closed`); it
 leaves the timers and stops its ticker before that, so a callback that
 waits there does not hold them (it delayed a 0.3 s head timeout to 2.8 s
 when the aborted connection was elected leader).
+
+## 0030 — The TLS packages pin tls to a fork that copies records fewer times (2026-12-02)
+
+ache-eio-tls, ache-lwt-tls and ache-miou-tls pin `tls` and its runtime
+package to davesnx/ocaml-tls 538317676b (version `2.1.5+copies`): ocaml-tls
+2.1.5 plus the series open upstream as mirleft/ocaml-tls#542 to #549, which
+removes copies of each TLS record. Reason: 64 KiB TLS echo costs 36 to 42 %
+fewer user instructions per request, and 64 KiB TLS responses 34 to 36 %
+fewer, with 2.3 to 3 times fewer major collections (PR #66).
+
+Rules that follow from it:
+- The fork keeps a reference to the string given to `Tls.Engine.handle_tls`
+  for a partial record (`lib/engine.ml`, `handle_tls`). Every caller passes
+  a string that it never writes again: a fresh copy of the bytes read, not a
+  reused read buffer. The TLS suites check this on every runtime ("one
+  request record in two TCP reads"; empty records across two 16 KiB reads).
+- The pin is temporary and stays in the published `.opam` files as it is.
+  opam-repository does not accept `pin-depends`, so no ache release is
+  published while it is there: first upstream ocaml-tls releases the series
+  and the packages depend on that release, or ache vendors the changes.

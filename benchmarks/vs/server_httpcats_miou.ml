@@ -8,6 +8,7 @@ module Http = struct
   type flushed = unit
 
   let target reqd = (Reqd.request reqd).Request.target
+  let header reqd name = Headers.get (Reqd.request reqd).Request.headers name
   let request_body = Reqd.request_body
   let schedule_read = Body.Reader.schedule_read
 

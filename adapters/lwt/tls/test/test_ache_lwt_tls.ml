@@ -204,6 +204,7 @@ module R = struct
 
   let await_record fd = await_record (Lwt_unix.unix_file_descr fd)
   let await_bytes fd n = await_waiting_bytes (Lwt_unix.unix_file_descr fd) n
+  let ports fd = ports (Lwt_unix.unix_file_descr fd)
 
   let check_client_closed fd =
     Alcotest.(check bool)
@@ -786,12 +787,20 @@ let () =
         ; case
             "a streamed response: one TLS record for each 16 KiB"
             test_stream_records
+        ; case "one request record in two TCP reads" test_record_in_two_reads
         ; case "POST echo of 200 kB" test_post_echo
         ; case "client pipelines" test_client_pipelined
         ; case
             "pipelined requests and connection: close"
             test_pipelined_connection_close
         ; case "client sends close_notify" test_client_sends_close_notify
+        ; case "no record after a fatal alert" test_no_record_after_fatal_alert
+        ; case
+            "no record after a fatal alert in a request head"
+            test_no_record_after_fatal_alert_in_head
+        ; case
+            "client: no record after a fatal alert"
+            test_client_no_record_after_fatal_alert
         ; case "request body cut without close_notify" test_cut_request_body
         ; case
             "close-delimited response cut without close_notify"
