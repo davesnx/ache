@@ -6,6 +6,8 @@ type stray =
   | Data of string  (** Application data: bytes that look like a response. *)
   | Key_update  (** A TLS 1.3 KeyUpdate that asks for the client's: no data. *)
   | Close_notify  (** A close_notify alert, with the TCP connection open. *)
+  | Empty_records of int
+  (** That many empty application-data records, in one write. *)
 
 let write socket s =
   try ignore (Unix.write_substring socket s 0 (String.length s) : int) with
@@ -56,6 +58,17 @@ let send_stray socket state = function
     | Error _ -> failwith "Ache_test_tls_stray: key update needs TLS 1.3")
   | Close_notify ->
     let state, data = Tls.Engine.send_close_notify state in
+    write socket data;
+    state
+  | Empty_records n ->
+    let rec records state acc = function
+      | 0 -> state, String.concat "" (List.rev acc)
+      | n ->
+        (match Tls.Engine.send_application_data state [ "" ] with
+        | Some (state, data) -> records state (data :: acc) (n - 1)
+        | None -> failwith "Ache_test_tls_stray: the session is not ready")
+    in
+    let state, data = records state [] n in
     write socket data;
     state
 
@@ -121,6 +134,9 @@ let cases =
   ; "close_notify", Close_notify, "Connection_closed"
   ; "a key update", Key_update, "200 real"
   ; "an empty line", Data "\r\n", "200 real"
+  ; ( "32 KiB of empty records: records across two 16 KiB reads"
+    , Empty_records 1500
+    , "200 real" )
   ]
 
 let strays = List.map (fun (_, stray, _) -> stray) cases

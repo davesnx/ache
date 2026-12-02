@@ -22,6 +22,8 @@ let abort t =
   t.close_notify_sent <- true;
   t.tcp_eof <- true
 
+(* Decisions 0030 and 0031: Tls keeps a reference to [raw] for a partial record,
+   so callers must not write it again. *)
 let feed t raw =
   match Tls.Engine.handle_tls t.state raw with
   | Ok (state, eof, `Response response, `Data data) ->

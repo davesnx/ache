@@ -5,6 +5,15 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 
 ### Breaking
 
+- TLS: the new package `ache-tls` holds ocaml-tls (module `Tls`) and the
+  symmetric ciphers of mirage-crypto (module `Tls_crypto`) as ache code.
+  `ache-eio-tls`, `ache-lwt-tls` and `ache-miou-tls` depend on it, no longer
+  on `tls`, `tls-eio`, `tls-lwt` or `tls-miou-unix`, and install `Tls_eio`
+  and `X509_eio` (`ache-eio-tls.tls-eio`), `Tls_lwt` and `X509_lwt`
+  (`ache-lwt-tls.tls-lwt`), or `Tls_miou_unix`
+  (`ache-miou-tls.tls-miou-unix`). Replace `tls`, `tls-eio`, `tls-lwt` and
+  `tls-miou-unix` in dune `libraries` with these names. A program cannot
+  link them with the `tls` packages of opam.
 - `ache-lwt` and `ache-lwt-tls`: the connection handler takes the socket,
   then the client address, as on Eio and Miou. Pass it to
   `Lwt_io.establish_server_with_client_socket` as

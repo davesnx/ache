@@ -12,6 +12,6 @@
   ipaddr
   lwt
   lwt.unix
-  tls
-  tls-lwt
+  ache-tls
+  ache-lwt-tls.tls-lwt
   unix))
