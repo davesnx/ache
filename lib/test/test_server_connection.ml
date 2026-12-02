@@ -1299,7 +1299,7 @@ let test_malformed_request_double_report_exn () =
   writer_closed t ~unread:47;
   connection_is_closed t
 
-let read_get_closing_empty_body ~flush_headers_immediately =
+let read_get_with_empty_streamed_body ~flush_headers_immediately =
   let response = Response.create ~headers:(Headers.encoding_fixed 0) `OK in
   let request_handler reqd =
     let resp_body =
@@ -1318,13 +1318,13 @@ let read_get_closing_empty_body ~flush_headers_immediately =
 
 let test_immediate_flush_empty_body () =
   let t, response =
-    read_get_closing_empty_body ~flush_headers_immediately:true
+    read_get_with_empty_streamed_body ~flush_headers_immediately:true
   in
   write_response t response
 
 let test_empty_body_no_immediate_flush () =
   let t, response =
-    read_get_closing_empty_body ~flush_headers_immediately:false
+    read_get_with_empty_streamed_body ~flush_headers_immediately:false
   in
   write_response t ~body:"" response;
   writer_yielded t
