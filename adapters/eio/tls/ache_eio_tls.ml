@@ -151,8 +151,11 @@ module Server_flow = struct
     ; mutable bound : (unit -> unit) -> unit
     ; session : Tls_session.t
     ; input : Cstruct.t
+    ; mutable filled : int
+    ; mutable spare : Bytes.t
     ; output : Cstruct.t
     ; records : string Queue.t
+    ; mutable ktls : Eio_unix.Fd.t option
     ; mutable writing : bool
     ; written : Eio.Condition.t
     ; mutable broken : bool
@@ -168,7 +171,7 @@ module Server_flow = struct
 
   let write_records t data =
     let rec write off =
-      let n = min (Cstruct.length t.output) (String.length data - off) in
+      let n = Int.min (Cstruct.length t.output) (String.length data - off) in
       if n > 0
       then (
         Cstruct.blit_from_string data off t.output 0 n;
@@ -177,23 +180,113 @@ module Server_flow = struct
     in
     try write 0 with exn -> break t exn
 
+  external ktls_set :
+     Unix.file_descr
+    -> ulp:bool
+    -> rx:bool
+    -> string
+    -> unit
+    = "ache_eio_tls_ktls_set"
+
+  external ktls_send :
+     Unix.file_descr
+    -> int
+    -> string
+    -> int
+    -> int
+    -> int
+    = "ache_eio_tls_ktls_send"
+
+  let offload_tx session fd =
+    match Tls.Engine.Ktls.offload Tx (Tls_session.state session) with
+    | Error _ -> false
+    | Ok (state, keys) ->
+      (match
+         Eio_unix.Fd.use_exn "setsockopt" fd (fun fd ->
+           ktls_set fd ~ulp:true ~rx:false (Tls.Engine.Ktls.crypto_info keys))
+       with
+      | () ->
+        session.Tls_session.state <- state;
+        true
+      | exception Unix.Unix_error _ -> false)
+
+  let send_record fd typ data off len =
+    Eio_unix.Fd.use_exn "sendmsg" fd (fun fd ->
+      let rec send off len =
+        if len > 0
+        then
+          match ktls_send fd typ data off len with
+          | -1 ->
+            Eio_unix.await_writable fd;
+            send off len
+          | n when n = len -> ()
+          | n when typ = 23 -> send (off + n) (len - n)
+          | _ -> raise End_of_file
+      in
+      send off len)
+
+  (* Linux 6.12 cannot change the keys of a kTLS socket: a second setsockopt
+     TLS_TX fails with EBUSY. *)
+  let write_ktls_records t fd data =
+    let close () =
+      (try Eio.Flow.shutdown t.tcp `All with _ -> ());
+      raise End_of_file
+    in
+    let rec write off =
+      if off < String.length data
+      then (
+        let typ = Char.code data.[off] in
+        let len = String.get_uint16_be data (off + 3) in
+        if typ = 20 || (typ = 22 && len > 0 && Char.code data.[off + 5] = 24)
+        then close ();
+        send_record fd typ data (off + 5) len;
+        write (off + 5 + len))
+    in
+    write 0;
+    if Tls.Engine.Ktls.rekey_needed Tx (Tls_session.state t.session)
+    then close ()
+
+  let write_output t data =
+    match t.ktls with
+    | None -> write_records t data
+    | Some fd -> (try write_ktls_records t fd data with exn -> break t exn)
+
+  let drain t =
+    while not (Queue.is_empty t.records) do
+      write_output t (Queue.pop t.records)
+    done
+
+  let exclusive t f =
+    t.writing <- true;
+    Fun.protect
+      ~finally:(fun () ->
+        t.writing <- false;
+        Eio.Condition.broadcast t.written)
+      f
+
+  let await_writer t =
+    try Eio.Condition.await_no_mutex t.written with exn -> break t exn
+
   let rec flush t =
     if not (Queue.is_empty t.records)
     then
       if t.writing
       then (
-        (try Eio.Condition.await_no_mutex t.written with exn -> break t exn);
+        await_writer t;
         if t.broken then raise End_of_file else flush t)
-      else (
-        t.writing <- true;
-        Fun.protect
-          ~finally:(fun () ->
-            t.writing <- false;
-            Eio.Condition.broadcast t.written)
-          (fun () ->
-             while not (Queue.is_empty t.records) do
-               write_records t (Queue.pop t.records)
-             done))
+      else exclusive t (fun () -> drain t)
+
+  let rec send_plain t bufs =
+    if t.broken then raise End_of_file;
+    if t.writing
+    then (
+      await_writer t;
+      send_plain t bufs)
+    else
+      exclusive t (fun () ->
+        drain t;
+        (try Eio.Flow.write t.tcp bufs with exn -> break t exn);
+        drain t)
 
   let ignoring_errors f =
     try f () with Eio.Cancel.Cancelled _ as exn -> raise exn | _ -> ()
@@ -217,9 +310,23 @@ module Server_flow = struct
     if t.writing || not (Queue.is_empty t.records)
     then data
     else
-      match Eio_unix.Resource.fd_opt t.tcp with
-      | None -> data
-      | Some fd ->
+      match t.ktls, Eio_unix.Resource.fd_opt t.tcp with
+      | _, None -> data
+      | Some _, Some fd ->
+        let len = String.get_uint16_be data 3 in
+        (match
+           Eio_unix.Fd.use
+             fd
+             ~if_closed:(fun () -> -1)
+             (fun fd -> ktls_send fd (Char.code data.[0]) data 5 len)
+         with
+        | -1 -> data
+        | n when n = len -> ""
+        | _ ->
+          mark_broken t;
+          ""
+        | exception Unix.Unix_error _ -> data)
+      | None, Some fd ->
         let len = String.length data in
         (match
            Eio_unix.Fd.use
@@ -255,24 +362,70 @@ module Server_flow = struct
         | `Alert alert -> Tls_eio.Tls_alert alert
         | failure -> Tls_eio.Tls_failure failure)
 
+  (* Tls.Engine.handle_tls keeps the string it is given only when it ends inside
+     a record (engine.ml, [fragment]); every record it handles is copied out
+     (decrypt, [String.sub]). Complete records can then share one buffer, where
+     a fresh string per read would be allocated in the major heap. *)
+  let record t off len =
+    if len <= 0x800
+    then Cstruct.to_string t.input ~off ~len
+    else (
+      if Bytes.length t.spare <> len then t.spare <- Bytes.create len;
+      Cstruct.blit_to_bytes t.input off t.spare 0 len;
+      Bytes.unsafe_to_string t.spare)
+
+  let rec feed_records t off =
+    let left = t.filled - off in
+    if left < 5
+    then off
+    else
+      let len = 5 + Cstruct.BE.get_uint16 t.input (off + 3) in
+      if len > Cstruct.length t.input
+      then (
+        feed t (Cstruct.to_string t.input ~off ~len:left);
+        t.filled)
+      else if left < len
+      then off
+      else (
+        feed t (record t off len);
+        feed_records t (off + len))
+
   let pull t =
-    match Eio.Flow.single_read t.tcp t.input with
-    | n -> feed t (Cstruct.to_string t.input ~off:0 ~len:n)
+    match
+      Eio.Flow.single_read
+        t.tcp
+        (if t.filled = 0
+         then t.input
+         else Cstruct.sub t.input t.filled (Cstruct.length t.input - t.filled))
+    with
+    | n ->
+      t.filled <- t.filled + n;
+      let off = feed_records t 0 in
+      let rest = t.filled - off in
+      if rest > 0 && off > 0 then Cstruct.blit t.input off t.input 0 rest;
+      t.filled <- rest
     | exception (End_of_file | Eio.Io (Eio.Net.E (Connection_reset _), _)) ->
       Tls_session.set_tcp_eof t.session
+
+  (* The largest TLS 1.2 record: a 5-byte header and up to 2^14 + 2048 bytes
+     (RFC 5246 §6.2.3). *)
+  let input_size = 5 + 0x4000 + 0x800
 
   (* A TLS 1.3 record: a 5-byte header and up to 2^14 + 256 bytes (RFC 8446
      §5.2). *)
   let buffer_size = 5 + 0x4000 + 0x100
 
-  let handshake ~bound tcp config =
+  let handshake ~bound ~ktls tcp config =
     let t =
       { tcp
       ; bound = (fun f -> f ())
       ; session = Tls_session.create (Tls.Engine.server config)
-      ; input = Cstruct.create buffer_size
+      ; input = Cstruct.create input_size
+      ; filled = 0
+      ; spare = Bytes.empty
       ; output = Cstruct.create buffer_size
       ; records = Queue.create ()
+      ; ktls = None
       ; writing = false
       ; written = Eio.Condition.create ()
       ; broken = false
@@ -282,6 +435,11 @@ module Server_flow = struct
       if Tls_session.ended t.session then raise End_of_file;
       pull t
     done;
+    if ktls && Queue.is_empty t.records && not t.writing
+    then
+      Option.iter
+        (fun fd -> if offload_tx t.session fd then t.ktls <- Some fd)
+        (Eio_unix.Resource.fd_opt tcp);
     t.bound <- bound;
     t
 
@@ -304,19 +462,25 @@ module Server_flow = struct
       if len >= n then [ Cstruct.sub buf 0 n ] else buf :: take (n - len) rest
 
   let single_write t bufs =
-    match
-      Tls_session.send
-        t.session
-        (List.map
-           (fun ({ buffer; off; len } : Cstruct.t) ->
-              { Ache.IOVec.buffer; off; len })
-           (take max_write bufs))
-    with
-    | `Closed -> raise End_of_file
-    | `Not_ready -> invalid_arg "Ache_eio_tls: the TLS session is not ready"
-    | `Records (length, data) ->
-      send t data;
-      length
+    match t.ktls with
+    | Some _ ->
+      if t.session.close_notify_sent then raise End_of_file;
+      send_plain t bufs;
+      Cstruct.lenv bufs
+    | None ->
+      (match
+         Tls_session.send
+           t.session
+           (List.map
+              (fun ({ buffer; off; len } : Cstruct.t) ->
+                 { Ache.IOVec.buffer; off; len })
+              (take max_write bufs))
+       with
+      | `Closed -> raise End_of_file
+      | `Not_ready -> invalid_arg "Ache_eio_tls: the TLS session is not ready"
+      | `Records (length, data) ->
+        send t data;
+        length)
 
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
 
@@ -416,6 +580,7 @@ module Server = struct
         ?date
         ?stop
         ?grace
+        ?(ktls = false)
         ~tls
         ~request_handler
         ~error_handler
@@ -459,7 +624,8 @@ module Server = struct
     in
     fun tcp client_addr ->
       let handshake () =
-        within limit (fun () -> Server_flow.handshake ~bound (tcp :> flow) tls)
+        within limit (fun () ->
+          Server_flow.handshake ~bound ~ktls (tcp :> flow) tls)
       in
       let flow =
         match stop with
