@@ -1366,6 +1366,10 @@ let () =
             "client: no record after a fatal alert"
             `Quick
             test_client_no_record_after_fatal_alert
+        ; Alcotest.test_case
+            "no record after a fatal alert in a request head"
+            `Quick
+            test_no_record_after_fatal_alert_in_head
         ] )
     ; ( "progress"
       , [ Alcotest.test_case

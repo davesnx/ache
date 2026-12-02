@@ -1243,6 +1243,33 @@ module Make (R : RUNTIME) = struct
          shutdown client);
     check_nothing_after_alert (Option.get !after)
 
+  let test_no_record_after_fatal_alert_in_head () =
+    with_server (fun connect ->
+      let* socket = connect () in
+      let buf = Bytes.create 0x4000 in
+      let state, init =
+        Tls.Engine.client (Tls.Config.peer client_config localhost)
+      in
+      let* () = write socket init in
+      let* state, _ = pump socket buf state "" handshake_done in
+      (* The response to /a shows that the server decrypted the record, so the
+         bad record comes in a later read, while the server reads a head. *)
+      let state, request =
+        Option.get
+          (Tls.Engine.send_application_data
+             state
+             [ "GET /a HTTP/1.1\r\nhost: localhost\r\n\r\nGET / HTTP/1.1\r\n" ])
+      in
+      let* () = write socket request in
+      let* state, _ =
+        pump socket buf state "" (fun _ data ->
+          String.ends_with ~suffix:"\r\n\r\n/a" data)
+      in
+      let* () = write socket bad_record in
+      let* rest = read_all socket in
+      check_nothing_after_alert (snd (split_at_alert state rest));
+      close socket)
+
   (* Client: TLS records that arrive on an idle connection (undici
      GHSA-35p6-xmwp-9g52). Application data or a close_notify closes the
      connection; a key update or an empty line does not. *)

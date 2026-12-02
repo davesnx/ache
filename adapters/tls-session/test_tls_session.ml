@@ -183,6 +183,22 @@ let test_abort () =
        check ~unread false `Eof)
     [ false; true ]
 
+let test_fatal_alert () =
+  let client, _ = connected () in
+  (match
+     Tls_session.feed client ("\x17\x03\x03\x00\x20" ^ String.make 32 '\000')
+   with
+  | Ok _ -> Alcotest.fail "bad record accepted"
+  | Error _ -> ());
+  Alcotest.(check bool)
+    "no write after a fatal alert"
+    true
+    (Tls_session.send client [ iovec "x" ] = `Closed);
+  Alcotest.(check (option string))
+    "no close_notify after a fatal alert"
+    None
+    (Tls_session.close_notify client)
+
 let test_not_tls () =
   let server =
     Tls_session.create (Tls.Engine.server (Ache_test_certs.server_config certs))
@@ -212,6 +228,7 @@ let () =
         ; Alcotest.test_case "close_notify" `Quick test_close_notify
         ; Alcotest.test_case "end of TCP" `Quick test_tcp_eof
         ; Alcotest.test_case "abort" `Quick test_abort
+        ; Alcotest.test_case "fatal alert" `Quick test_fatal_alert
         ; Alcotest.test_case "unknown record type" `Quick test_not_tls
         ] )
     ]
