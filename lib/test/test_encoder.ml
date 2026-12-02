@@ -206,6 +206,7 @@ let test_range () =
     ; "off past the end", Some 4, None
     ; "negative len", None, Some (-1)
     ; "len past the end", Some 2, Some 2
+    ; "len overflows off + len", Some 1, Some max_int
     ]
 
 let tests =
