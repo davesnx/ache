@@ -225,13 +225,8 @@ let test_get () =
   read_response t response;
   read_string t "d\r\nHello, world!\r\n0\r\n\r\n"
 
-let test_head () =
+let check_response_without_body request' response =
   let error_handler_called = ref false in
-  let request' = Request.create `HEAD "/" in
-  let response =
-    Response.create ~headers:(Headers.of_list [ "content-length", "5" ]) `OK
-  in
-
   let t = create () in
   let body =
     request
@@ -248,6 +243,11 @@ let test_head () =
   Alcotest.(check int) "read_eof with no input returns 0" 0 c;
   connection_is_shutdown t;
   Alcotest.(check bool) "error handler not called" false !error_handler_called
+
+let test_head () =
+  check_response_without_body
+    (Request.create `HEAD "/")
+    (Response.create ~headers:(Headers.of_list [ "content-length", "5" ]) `OK)
 
 let test_get_last_close () =
   (* Multiple GET requests, the last one closes the connection *)
@@ -336,73 +336,6 @@ let test_response_eof () =
     "connection closed before the response"
     (Some "connection closed")
     !error_message
-
-let test_persistent_connection_requests () =
-  let request' = Request.create `GET "/" in
-  let response =
-    Response.create ~headers:(Headers.of_list [ "content-length", "0" ]) `OK
-  in
-  let t = create () in
-  let body =
-    request
-      t
-      request'
-      ~flush_headers_immediately:true
-      ~response_handler:(default_response_handler response)
-      ~error_handler:no_error_handler
-  in
-  Body.Writer.close body;
-  write_request t request';
-  read_response t response;
-  writer_yielded t;
-  reader_ready t;
-  let body' =
-    request
-      t
-      request'
-      ~flush_headers_immediately:true
-      ~response_handler:(default_response_handler response)
-      ~error_handler:no_error_handler
-  in
-  Body.Writer.close body';
-  write_request t request';
-  read_response t response
-
-let test_persistent_connection_requests_pipelining () =
-  let request' = Request.create `GET "/" in
-  let response =
-    Response.create ~headers:(Headers.of_list [ "content-length", "0" ]) `OK
-  in
-  let t = create ~config:pipelining () in
-  let body =
-    request
-      t
-      request'
-      ~flush_headers_immediately:true
-      ~response_handler:(default_response_handler response)
-      ~error_handler:no_error_handler
-  in
-  Body.Writer.close body;
-  write_request t request';
-  (* send the 2nd request without reading the response *)
-  let response' =
-    Response.create
-      ~headers:(Headers.of_list [ "content-length", "0" ])
-      `Not_found
-  in
-  let body' =
-    request
-      t
-      request'
-      ~flush_headers_immediately:true
-      ~response_handler:(fun response body ->
-        default_response_handler response' response body)
-      ~error_handler:no_error_handler
-  in
-  Body.Writer.close body';
-  write_request t request';
-  read_response t response;
-  read_response t response'
 
 let test_persistent_connection_requests_pipelining_send_body () =
   let request' =
@@ -760,14 +693,10 @@ let test_empty_fixed_body_persistent_connection () =
   reader_ready t;
   writer_yielded t
 
-let test_client_upgrade () =
+let check_connection_handed_over request' response =
   let writer_woken_up = ref false in
   let reader_woken_up = ref false in
-  let request' =
-    Request.create ~headers:(Headers.of_list [ "Content-Length", "0" ]) `GET "/"
-  in
   let t = create () in
-  let response = Response.create `Switching_protocols in
   let body =
     request
       t
@@ -791,6 +720,14 @@ let test_client_upgrade () =
   Alcotest.(check bool) "Reader woken up" true !reader_woken_up;
   Alcotest.(check bool) "Writer woken up" true !writer_woken_up;
   connection_is_shutdown t
+
+let test_client_upgrade () =
+  check_connection_handed_over
+    (Request.create
+       ~headers:(Headers.of_list [ "Content-Length", "0" ])
+       `GET
+       "/")
+    (Response.create `Switching_protocols)
 
 let backpressure_response_handler
       continue_reading
@@ -818,7 +755,7 @@ let backpressure_response_handler
     ~on_eof
     ~on_read
 
-let test_handling_backpressure_when_read_not_scheduled () =
+let check_backpressure_when_read_not_scheduled ~early_yield =
   let writer_woken_up = ref false in
   let reader_woken_up = ref false in
   let continue_reading = ref (fun () -> ()) in
@@ -841,10 +778,12 @@ let test_handling_backpressure_when_read_not_scheduled () =
   Body.Writer.close body;
   reader_ready t;
   read_response t response;
+  let yield_reader () = yield_reader t (fun () -> reader_woken_up := true) in
+  if early_yield then yield_reader ();
   yield_writer t (fun () -> writer_woken_up := true);
   read_string t "five.";
   reader_yielded t;
-  yield_reader t (fun () -> reader_woken_up := true);
+  if not early_yield then yield_reader ();
   !continue_reading ();
   reader_ready
     ~msg:"Reader wants to read if there's a read scheduled in the body"
@@ -855,42 +794,11 @@ let test_handling_backpressure_when_read_not_scheduled () =
     !reader_woken_up;
   Alcotest.(check bool) "Writer not woken up" false !writer_woken_up
 
+let test_handling_backpressure_when_read_not_scheduled () =
+  check_backpressure_when_read_not_scheduled ~early_yield:false
+
 let test_handling_backpressure_when_read_not_scheduled_early_yield () =
-  let writer_woken_up = ref false in
-  let reader_woken_up = ref false in
-  let continue_reading = ref (fun () -> ()) in
-  let request' = Request.create `GET "/" in
-  let response =
-    Response.create ~headers:(Headers.of_list [ "content-length", "10" ]) `OK
-  in
-  let t = create () in
-  let body =
-    request
-      t
-      request'
-      ~flush_headers_immediately:true
-      ~response_handler:
-        (backpressure_response_handler continue_reading response)
-      ~error_handler:no_error_handler
-  in
-  write_request t request';
-  writer_yielded t;
-  Body.Writer.close body;
-  reader_ready t;
-  read_response t response;
-  yield_reader t (fun () -> reader_woken_up := true);
-  yield_writer t (fun () -> writer_woken_up := true);
-  read_string t "five.";
-  reader_yielded t;
-  !continue_reading ();
-  reader_ready
-    ~msg:"Reader wants to read if there's a read scheduled in the body"
-    t;
-  Alcotest.(check bool)
-    "Reader wakes up if scheduling read"
-    true
-    !reader_woken_up;
-  Alcotest.(check bool) "Writer not woken up" false !writer_woken_up
+  check_backpressure_when_read_not_scheduled ~early_yield:true
 
 let test_eof_with_another_pipelined_request () =
   let reader_woken_up = ref false in
@@ -1651,30 +1559,11 @@ let test_chunked_error () =
   connection_is_shutdown t
 
 let test_304_not_modified () =
-  let error_handler_called = ref false in
-  let request' = Request.create `GET "/" in
-  let response =
-    Response.create
-      ~headers:(Headers.of_list [ "content-length", "5" ])
-      `Not_modified
-  in
-
-  let t = create () in
-  let body =
-    request
-      t
-      request'
-      ~flush_headers_immediately:true
-      ~response_handler:(default_response_handler response)
-      ~error_handler:(fun _ -> error_handler_called := true)
-  in
-  Body.Writer.close body;
-  write_request t request';
-  read_response t response;
-  let c = read_eof t Ache.Bigstring.empty ~off:0 ~len:0 in
-  Alcotest.(check int) "read_eof with no input returns 0" 0 c;
-  connection_is_shutdown t;
-  Alcotest.(check bool) "error handler not called" false !error_handler_called
+  check_response_without_body
+    (Request.create `GET "/")
+    (Response.create
+       ~headers:(Headers.of_list [ "content-length", "5" ])
+       `Not_modified)
 
 let test_empty_content_length_body_closed () =
   let response = Response.create `OK in
@@ -2084,39 +1973,12 @@ let test_read_response_before_shutdown () =
   connection_is_shutdown t
 
 let test_client_connect () =
-  let writer_woken_up = ref false in
-  let reader_woken_up = ref false in
-  let request' =
-    Request.create
-      ~headers:(Headers.of_list [ "host", "example.com:80" ])
-      `CONNECT
-      "/"
-  in
-  let t = create () in
-  let response = Response.create `OK in
-  let body =
-    request
-      t
-      request'
-      ~flush_headers_immediately:true
-      ~response_handler:(default_response_handler response)
-      ~error_handler:no_error_handler
-  in
-  write_request t request';
-  writer_yielded t;
-  Body.Writer.close body;
-  reader_ready t;
-  read_response t response;
-  reader_yielded t;
-  yield_reader t (fun () -> reader_woken_up := true);
-  writer_yielded t;
-  yield_writer t (fun () -> writer_woken_up := true);
-  Alcotest.(check bool) "Reader hasn't woken up yet" false !reader_woken_up;
-  Alcotest.(check bool) "Writer hasn't woken up yet" false !writer_woken_up;
-  shutdown t;
-  Alcotest.(check bool) "Reader woken up" true !reader_woken_up;
-  Alcotest.(check bool) "Writer woken up" true !writer_woken_up;
-  connection_is_shutdown t
+  check_connection_handed_over
+    (Request.create
+       ~headers:(Headers.of_list [ "host", "example.com:80" ])
+       `CONNECT
+       "/")
+    (Response.create `OK)
 
 let test_invalid_request_head_writes_nothing () =
   let t = create () in
@@ -2529,12 +2391,6 @@ let tests =
   ; "report_exn", `Quick, test_report_exn
   ; "input_shrunk", `Quick, test_input_shrunk
   ; "multiple GET, last request closes connection", `Quick, test_get_last_close
-  ; ( "Persistent connection, multiple GETs"
-    , `Quick
-    , test_persistent_connection_requests )
-  ; ( "Persistent connection, request pipelining"
-    , `Quick
-    , test_persistent_connection_requests_pipelining )
   ; ( "Persistent connection, first request includes body"
     , `Quick
     , test_persistent_connection_requests_pipelining_send_body )

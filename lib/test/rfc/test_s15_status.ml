@@ -70,12 +70,6 @@ let check_registered codes =
          (first_line written))
     codes
 
-let no_content_after_head s =
-  match Wire.split_head (Server.output s) with
-  | None -> Alcotest.failf "no response head in %S" (Server.output s)
-  | Some (_, _, rest) ->
-    Alcotest.(check string) "no bytes after the response head" "" rest
-
 let tests =
   [ test
       "§15 both DEF: codes 100..599 are classed by their first digit"

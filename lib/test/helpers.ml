@@ -68,6 +68,17 @@ end
 let write_operation = Alcotest.of_pp Write_operation.pp_hum
 let read_operation = Alcotest.of_pp Read_operation.pp_hum
 
+let upgrade_state =
+  Alcotest.testable
+    (fun fmt (state : [ `None | `Websocket | `Other ]) ->
+       Format.pp_print_string
+         fmt
+         (match state with
+         | `None -> "`None"
+         | `Websocket -> "`Websocket"
+         | `Other -> "`Other"))
+    ( = )
+
 module Headers = struct
   include Headers
 

@@ -1,15 +1,8 @@
 open Ache
 open Rfc
 
-let strings = Alcotest.(list string)
 let ok ex = Server.respond `OK ex
 let serve ?config input = Server.run ?config ~handler:ok input
-
-let only_request s =
-  match Server.requests s with
-  | [ r ] -> r
-  | rs -> Alcotest.failf "expected one request, got %d" (List.length rs)
-
 let values s name = Headers.get_multi (only_request s).headers name
 
 let meth =
@@ -72,12 +65,6 @@ let check_malformed raw =
     ex.errors;
   Alcotest.(check int) "no response delivered" 0 (List.length ex.responses);
   Alcotest.(check bool) "client connection closed" true (Client.is_closed c)
-
-let only_response (ex : Client.exchange) =
-  Alcotest.check strings "no client error" [] ex.errors;
-  match ex.responses with
-  | [ r ] -> r
-  | rs -> Alcotest.failf "expected one response, got %d" (List.length rs)
 
 let server_writes headers ?(reason = "OK") () =
   let raised = ref false in

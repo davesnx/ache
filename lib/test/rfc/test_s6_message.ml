@@ -79,8 +79,6 @@ let check_client_ex msg ~status ~body ex =
   Alcotest.(check string) (msg ^ ": body") body ex.body;
   Alcotest.(check bool) (msg ^ ": body complete") true ex.body_eof
 
-let next_ok = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
-
 let client_no_body_test ~first_request ~first_response ~status =
   let c, exs = pipelined_client [ first_request; client_get "/b" ] in
   Client.feed c (first_response ^ next_ok);

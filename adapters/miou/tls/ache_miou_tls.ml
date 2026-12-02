@@ -92,20 +92,10 @@ let handshake fd state ~init =
 
 let server_of_fd config fd = handshake fd (Tls.Engine.server config) ~init:None
 
-type peer =
-  [ `Host of [ `host ] Domain_name.t
-  | `Ip of Ipaddr.t
-  | `Insecure_no_name_check
-  ]
+type peer = Tls_session.peer
 
 let client_of_fd config ~(peer : peer) fd =
-  let config =
-    match peer with
-    | `Host host -> Tls.Config.peer config host
-    | `Ip ip -> Tls.Config.ip config ip
-    | `Insecure_no_name_check -> config
-  in
-  let state, init = Tls.Engine.client config in
+  let state, init = Tls.Engine.client (Tls_session.client_config config peer) in
   handshake fd state ~init:(Some init)
 
 let epoch t = Tls.Engine.epoch (Tls_session.state t.session)
@@ -117,24 +107,15 @@ let epoch t = Tls.Engine.epoch (Tls_session.state t.session)
    session ticket or a key update is not input. Reading stops at the first
    response byte. *)
 let input_waiting t =
-  let waiting () = ended t || Tls_session.has_response_byte t.session in
   let fd = Miou_unix.to_file_descr t.fd in
-  let buf = Bytes.create 0x4000 in
-  let rec poll () =
-    if not (waiting ())
-    then
-      match Unix.select [ fd ] [] [] 0. with
-      | [], _, _ -> ()
-      | _ :: _, _, _ ->
-        (match Unix.read fd buf 0 (Bytes.length buf) with
-        | 0 -> Tls_session.set_tcp_eof t.session
-        | n ->
-          feed t (Bytes.sub_string buf 0 n);
-          poll ())
+  let ready () =
+    match Unix.select [ fd ] [] [] 0. with
+    | [], _, _ -> false
+    | _ :: _, _, _ -> true
   in
-  match poll () with
+  match Tls_session.poll t.session ~ready ~feed:(feed t) fd with
   | () | (exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) ->
-    waiting ()
+    Tls_session.waiting t.session
   | exception
       ( Unix.Unix_error _ | Tls_miou_unix.Tls_alert _
       | Tls_miou_unix.Tls_failure _ ) ->
