@@ -509,6 +509,9 @@ and handle_handshake = function
 
 let non_empty cs = if String.length cs = 0 then None else Some cs
 
+(* Go crypto/tls maxHandshakeCertificateMsg (src/crypto/tls/common.go). *)
+let max_handshake_length = 262144
+
 let handle_packet hs buf = function
   (* RFC 5246 -- 6.2.1.: Implementations MUST NOT send zero-length fragments of
      Handshake, Alert, or ChangeCipherSpec content types. Zero-length fragments
@@ -530,6 +533,12 @@ let handle_packet hs buf = function
     Ok (hs, items, None, false)
   | Packet.HANDSHAKE ->
     let hss, hs_fragment = separate_handshakes (hs.hs_fragment ^ buf) in
+    let* () =
+      guard
+        (String.length hs_fragment < 4
+        || Packet.get_uint24_len ~off:1 hs_fragment <= max_handshake_length)
+        (`Fatal (`Handshake (`Message "handshake message too large")))
+    in
     let hs = { hs with hs_fragment } in
     let* hs, items =
       List.fold_left

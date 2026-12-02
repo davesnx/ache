@@ -20,6 +20,13 @@ let duplicate_supported_versions =
   let ext = "\x00\x2b\x00\x03\x02\x03\x04" in
   client_hello_record [ ext; ext ]
 
+let handshake_record declared_length =
+  let hs = "\x01" ^ u24 declared_length ^ String.make 16380 '\x00' in
+  "\x16\x03\x01"
+  ^ String.init 2 (fun i ->
+    Char.chr ((String.length hs lsr ((1 - i) * 8)) land 0xff))
+  ^ hs
+
 let string_of_file file =
   let ic = open_in_bin file in
   Fun.protect
@@ -53,6 +60,37 @@ let tests =
          | Ok _ ->
            Alcotest.fail
              "accepted ClientHello with duplicate supported_versions extensions"
+         | exception exn ->
+           Alcotest.fail
+             ("exception escaped handle_tls: " ^ Printexc.to_string exn))
+  ; Alcotest.test_case
+      "client hello declaring a 16 MiB length fails on its first record"
+      `Quick
+      (fun () ->
+         let certificates = load_server_certificate () in
+         let cfg = Result.get_ok (Tls.Config.server ~certificates ()) in
+         let st = Tls.Engine.server cfg in
+         match Tls.Engine.handle_tls st (handshake_record 0xFFFFFF) with
+         | Error (`Fatal (`Handshake (`Message _)), _) -> ()
+         | Error (f, _) ->
+           Alcotest.fail
+             ("unexpected failure: " ^ Tls.Engine.string_of_failure f)
+         | Ok _ -> Alcotest.fail "buffered a 16 MiB handshake message"
+         | exception exn ->
+           Alcotest.fail
+             ("exception escaped handle_tls: " ^ Printexc.to_string exn))
+  ; Alcotest.test_case
+      "client hello declaring a 256 KiB length is buffered"
+      `Quick
+      (fun () ->
+         let certificates = load_server_certificate () in
+         let cfg = Result.get_ok (Tls.Config.server ~certificates ()) in
+         let st = Tls.Engine.server cfg in
+         match Tls.Engine.handle_tls st (handshake_record 0x40000) with
+         | Ok _ -> ()
+         | Error (f, _) ->
+           Alcotest.fail
+             ("unexpected failure: " ^ Tls.Engine.string_of_failure f)
          | exception exn ->
            Alcotest.fail
              ("exception escaped handle_tls: " ^ Printexc.to_string exn))
