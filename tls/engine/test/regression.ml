@@ -27,6 +27,27 @@ let handshake_record declared_length =
     Char.chr ((String.length hs lsr ((1 - i) * 8)) land 0xff))
   ^ hs
 
+let record_of_handshake_fragment fragment =
+  "\x16\x03\x03"
+  ^ String.init 2 (fun i ->
+    Char.chr ((String.length fragment lsr ((1 - i) * 8)) land 0xff))
+  ^ fragment
+
+let one_byte_records hs =
+  String.concat
+    ""
+    (List.init (String.length hs) (fun i ->
+       record_of_handshake_fragment (String.sub hs i 1)))
+
+let rec handshake_bytes records =
+  if String.length records = 0
+  then ""
+  else
+    let len = String.get_uint16_be records 3 in
+    String.sub records 5 len
+    ^ handshake_bytes
+        (String.sub records (5 + len) (String.length records - 5 - len))
+
 let string_of_file file =
   let ic = open_in_bin file in
   Fun.protect
@@ -94,4 +115,48 @@ let tests =
          | exception exn ->
            Alcotest.fail
              ("exception escaped handle_tls: " ^ Printexc.to_string exn))
+  ; Alcotest.test_case
+      "client hello split into one-byte records is accepted"
+      `Quick
+      (fun () ->
+         let certificates = load_server_certificate () in
+         let cfg = Result.get_ok (Tls.Config.server ~certificates ()) in
+         let authenticator ?ip:_ ~host:_ _ = Ok None in
+         let _, client_hello =
+           Tls.Engine.client
+             (Result.get_ok (Tls.Config.client ~authenticator ()))
+         in
+         let response input =
+           match Tls.Engine.handle_tls (Tls.Engine.server cfg) input with
+           | Ok (_, None, `Response (Some out), `Data None) -> String.length out
+           | Ok _ -> Alcotest.fail "no server response"
+           | Error (f, _) ->
+             Alcotest.fail
+               ("unexpected failure: " ^ Tls.Engine.string_of_failure f)
+         in
+         Alcotest.(check int)
+           "response length"
+           (response client_hello)
+           (response (one_byte_records (handshake_bytes client_hello))))
+  ; Alcotest.test_case
+      "256 KiB handshake message in one-byte records is buffered in linear time"
+      `Quick
+      (fun () ->
+         let certificates = load_server_certificate () in
+         let cfg = Result.get_ok (Tls.Config.server ~certificates ()) in
+         let st = Tls.Engine.server cfg in
+         let input =
+           record_of_handshake_fragment ("\x01" ^ u24 0x40000)
+           ^ one_byte_records (String.make (0x40000 - 4) '\x00')
+         in
+         let start = Sys.time () in
+         (match Tls.Engine.handle_tls st input with
+         | Ok _ -> ()
+         | Error (f, _) ->
+           Alcotest.fail
+             ("unexpected failure: " ^ Tls.Engine.string_of_failure f));
+         let elapsed = Sys.time () -. start in
+         Printf.printf "handle_tls CPU time: %.3f s\n" elapsed;
+         if elapsed >= 2.0
+         then Alcotest.failf "handle_tls took %.3f s of CPU time" elapsed)
   ]

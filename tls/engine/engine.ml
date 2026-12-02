@@ -61,6 +61,8 @@ let new_state config role =
     ; machina = handshake_state
     ; config
     ; hs_fragment = ""
+    ; hs_pending = []
+    ; hs_pending_length = 0
     }
   in
   { handshake
@@ -531,15 +533,32 @@ let handle_packet hs buf = function
   | Packet.CHANGE_CIPHER_SPEC ->
     let* hs, items = handle_change_cipher_spec hs.machina hs buf in
     Ok (hs, items, None, false)
+  | Packet.HANDSHAKE
+    when String.length hs.hs_fragment >= 4
+         && String.length hs.hs_fragment
+            + hs.hs_pending_length
+            + String.length buf
+            < 4 + Packet.get_uint24_len ~off:1 hs.hs_fragment ->
+    Ok
+      ( { hs with
+          hs_pending = buf :: hs.hs_pending
+        ; hs_pending_length = hs.hs_pending_length + String.length buf
+        }
+      , []
+      , None
+      , false )
   | Packet.HANDSHAKE ->
-    let hss, hs_fragment = separate_handshakes (hs.hs_fragment ^ buf) in
+    let hss, hs_fragment =
+      separate_handshakes
+        (String.concat "" (hs.hs_fragment :: List.rev (buf :: hs.hs_pending)))
+    in
     let* () =
       guard
         (String.length hs_fragment < 4
         || Packet.get_uint24_len ~off:1 hs_fragment <= max_handshake_length)
         (`Fatal (`Handshake (`Message "handshake message too large")))
     in
-    let hs = { hs with hs_fragment } in
+    let hs = { hs with hs_fragment; hs_pending = []; hs_pending_length = 0 } in
     let* hs, items =
       List.fold_left
         (fun acc raw ->
