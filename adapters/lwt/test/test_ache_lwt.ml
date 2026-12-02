@@ -2854,6 +2854,22 @@ let test_server_run_error_handler_exception () =
     Lwt.wakeup stop_now ();
     server)
 
+let test_connection_handler_resolves_after_error_handler_exception () =
+  let server, client = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  let error_handler (_ : Unix.sockaddr) ?request:_ _ _ = failwith "boom" in
+  run (fun () ->
+    let handler =
+      Ache_lwt.Server.create_connection_handler
+        ~date:false
+        ~request_handler
+        ~error_handler
+        server
+        (Unix.ADDR_UNIX "")
+    in
+    write_all client "BAD\r\n\r\n" >>= fun () ->
+    Lwt_unix.shutdown client Unix.SHUTDOWN_SEND;
+    handler >>= fun () -> Lwt_unix.close client)
+
 let inet_port = function
   | Unix.ADDR_INET (_, port) -> port
   | ADDR_UNIX _ -> Alcotest.fail "not an Internet address"
@@ -3859,6 +3875,9 @@ let () =
         ; ( "Server.run gives an error_handler exception to on_error"
           , `Quick
           , test_server_run_error_handler_exception )
+        ; ( "the connection handler resolves when error_handler raises"
+          , `Quick
+          , test_connection_handler_resolves_after_error_handler_exception )
         ; ( "Server.run on_listen gives the port that port 0 got"
           , `Quick
           , test_server_run_on_listen )

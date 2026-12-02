@@ -1269,7 +1269,7 @@ struct
              Timeout.stop timer;
              if Lwt.is_sleeping ended then cancel c)
 
-    let create_connection_handler
+    let create_reporting_connection_handler
           ?(config = Ache.Config.default)
           ?(clock = Clock.monotonic)
           ?(idle_timeout = Ache.Ache_private.Server_timeouts.default_idle)
@@ -1387,6 +1387,41 @@ struct
                (fun () -> if Lwt.is_sleeping ended then drain c ~grace ~ended))
           stop;
         ended
+
+    let create_connection_handler
+          ?config
+          ?clock
+          ?idle_timeout
+          ?head_timeout
+          ?body_timeout
+          ?write_timeout
+          ?close_timeout
+          ?date
+          ?stop
+          ?grace
+          ~request_handler
+          ~error_handler
+          socket
+          client_addr
+      =
+      let ended =
+        create_reporting_connection_handler
+          ?config
+          ?clock
+          ?idle_timeout
+          ?head_timeout
+          ?body_timeout
+          ?write_timeout
+          ?close_timeout
+          ?date
+          ?stop
+          ?grace
+          ~request_handler
+          ~error_handler
+          socket
+          client_addr
+      in
+      Lwt.catch (fun () -> ended) (fun (_ : exn) -> Lwt.return_unit)
   end
 
   module Client = struct
@@ -1646,7 +1681,7 @@ module Server = struct
       ];
     positive "grace" grace;
     let handler =
-      create_connection_handler
+      create_reporting_connection_handler
         ?config
         ?clock
         ?idle_timeout

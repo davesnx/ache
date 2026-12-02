@@ -182,6 +182,7 @@ stop keeps it from expiring	lwt
 the body clock restarts for each request	miou
 the client closes a connection past its reuse deadline	lwt
 the client closes the connection at the reuse deadline	eio
+the connection handler resolves when error_handler raises	lwt
 the head timer ends with the connection	lwt
 the linger ends at idle_timeout though the client sends	lwt
 the linger ends at the client's end of input	lwt
