@@ -1602,6 +1602,7 @@ module Server = struct
     Common.check_minor_heap_words
       ~caller:"Ache_miou.Server.run"
       minor_heap_words;
+    let set_minor_heap = Common.minor_heap_setter ~domains minor_heap_words in
     let socket =
       match addr with
       | Unix.ADDR_UNIX _ ->
@@ -1663,9 +1664,7 @@ module Server = struct
         raise exn
     in
     let serve listen ~ready =
-      Option.iter
-        (fun n -> Gc.set { (Gc.get ()) with minor_heap_size = n })
-        minor_heap_words;
+      set_minor_heap ();
       let listening, close = listen () in
       Fun.protect ~finally:close @@ fun () ->
       ready ();
