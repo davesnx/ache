@@ -574,3 +574,29 @@ let check_not_dispatched target s =
       "%s reached the request handler; targets: [%s]"
       target
       (String.concat "; " (targets s))
+
+let strings = Alcotest.(list string)
+let next_ok = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+
+let only_request s =
+  match Server.requests s with
+  | [ r ] -> r
+  | rs -> Alcotest.failf "expected one request, got %d" (List.length rs)
+
+let only_response (ex : Client.exchange) =
+  Alcotest.check strings "no client error" [] ex.errors;
+  match ex.responses with
+  | [ r ] -> r
+  | rs -> Alcotest.failf "expected one response, got %d" (List.length rs)
+
+let head_of s =
+  match Wire.split_head s with
+  | Some (start_line, headers, rest) ->
+    { Wire.start_line; headers; body = rest }
+  | None -> Alcotest.failf "no complete head in %S" s
+
+let no_content_after_head s =
+  match Wire.split_head (Server.output s) with
+  | None -> Alcotest.failf "no response head in %S" (Server.output s)
+  | Some (_, _, rest) ->
+    Alcotest.(check string) "no bytes after the response head" "" rest

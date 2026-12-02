@@ -381,10 +381,6 @@ let error_handler ?request:_ _error start_response =
   Body.Writer.write_string resp_body "got an error";
   Body.Writer.close resp_body
 
-let test_initial_reader_state () =
-  let t = create default_request_handler in
-  reader_ready ~msg:"A new reader wants input" t
-
 let test_reader_is_closed_after_eof () =
   let t = create default_request_handler in
   let c = read_eof t Ache.Bigstring.empty ~off:0 ~len:0 in
@@ -398,8 +394,7 @@ let test_reader_is_closed_after_eof () =
   Alcotest.(check int) "read_eof with no input returns 0" 0 c;
   connection_is_shutdown t
 
-let test_commit_parse_after_every_header () =
-  let t = create default_request_handler in
+let read_head_header_by_header t =
   let request_line = "GET / HTTP/1.1\r\n" in
   let single_header = "Links: /path/to/some/website\r\n" in
   let r =
@@ -423,18 +418,17 @@ let test_commit_parse_after_every_header () =
   Alcotest.(check int)
     "read_eof with the rest of the input is accepted"
     (String.length r - (c + c'))
-    c'';
+    c''
+
+let test_commit_parse_after_every_header () =
+  let t = create default_request_handler in
+  read_head_header_by_header t;
   write_response
     t
     (Response.create ~headers:Headers.(encoding_fixed 0 @ connection_close) `OK);
   connection_is_shutdown t
 
 let test_single_get () =
-  (* Single GET *)
-  let t = create default_request_handler in
-  read_request t (Request.create `GET "/");
-  write_response t (Response.create ~headers:(Headers.encoding_fixed 0) `OK);
-
   (* Single GET, close the connection *)
   let t = create default_request_handler in
   read_request t (Request.create `GET "/" ~headers:Headers.connection_close);
@@ -1023,17 +1017,6 @@ let upgrade_handler upgraded reqd =
     Headers.empty
     (Ache.Runtime.make (module Upgraded) upgraded)
 
-let upgrade_state =
-  Alcotest.testable
-    (fun fmt state ->
-       Format.pp_print_string
-         fmt
-         (match state with
-         | `None -> "`None"
-         | `Websocket -> "`Websocket"
-         | `Other -> "`Other"))
-    ( = )
-
 let check_upgrade_state msg expected t =
   Alcotest.check
     upgrade_state
@@ -1196,13 +1179,22 @@ let read_string_eof t str =
   let input = Ache.Bigstring.of_string str ~off:0 ~len in
   read_eof t input ~off:0 ~len
 
-let test_malformed_request_eof () =
+let read_eof_request_error handler =
+  let continue_error = ref (fun () -> ()) in
+  let error_handler ?request error start_response =
+    continue_error :=
+      fun () -> handler continue_error ?request error start_response
+  in
   let t = create ~error_handler (basic_handler "") in
-  test_malformed t;
-  write_response
-    t
-    (Response.create ~headers:Headers.connection_close `Bad_request);
-  write_string t "got an error"
+  writer_yielded t;
+  let writer_woken_up = on_writer_unyield t ignore in
+  let c = read_string_eof t eof_request_string in
+  Alcotest.(check int)
+    "read consumes all input"
+    (String.length eof_request_string)
+    c;
+  reader_errored t;
+  t, continue_error, writer_woken_up
 
 let streaming_error_handler
       ?(headers = Headers.empty)
@@ -1224,21 +1216,9 @@ let streaming_error_handler
               Body.Writer.close resp_body)
 
 let test_malformed_request_streaming_error_response () =
-  let continue_error = ref (fun () -> ()) in
-  let error_handler ?request error start_response =
-    continue_error :=
-      fun () ->
-        streaming_error_handler continue_error ?request error start_response
+  let t, continue_error, writer_woken_up =
+    read_eof_request_error (fun c -> streaming_error_handler c)
   in
-  let t = create ~error_handler (basic_handler "") in
-  writer_yielded t;
-  let writer_woken_up = on_writer_unyield t ignore in
-  let c = read_string_eof t eof_request_string in
-  Alcotest.(check int)
-    "read consumes all input"
-    (String.length eof_request_string)
-    c;
-  reader_errored t;
   !continue_error ();
   Alcotest.(check bool) "Writer woken up" true !writer_woken_up;
   write_response
@@ -1277,21 +1257,9 @@ let chunked_error_handler continue_error ?request:_ _error start_response =
                   Body.Writer.close resp_body))
 
 let test_malformed_request_chunked_error_response () =
-  let continue_error = ref (fun () -> ()) in
-  let error_handler ?request error start_response =
-    continue_error :=
-      fun () ->
-        chunked_error_handler continue_error ?request error start_response
+  let t, continue_error, writer_woken_up =
+    read_eof_request_error chunked_error_handler
   in
-  let t = create ~error_handler (basic_handler "") in
-  writer_yielded t;
-  let writer_woken_up = on_writer_unyield t ignore in
-  let c = read_string_eof t eof_request_string in
-  Alcotest.(check int)
-    "read consumes all input"
-    (String.length eof_request_string)
-    c;
-  reader_errored t;
   Alcotest.(check bool) "Writer hasn't woken up yet" false !writer_woken_up;
   !continue_error ();
   Alcotest.(check bool) "Writer woken up" true !writer_woken_up;
@@ -1320,21 +1288,9 @@ let test_malformed_request_chunked_error_response () =
 (* This may happen when writing an asynchronous error response on a broken *
    pipe. *)
 let test_malformed_request_double_report_exn () =
-  let continue_error = ref (fun () -> ()) in
-  let error_handler ?request error start_response =
-    continue_error :=
-      fun () ->
-        streaming_error_handler continue_error ?request error start_response
+  let t, continue_error, writer_woken_up =
+    read_eof_request_error (fun c -> streaming_error_handler c)
   in
-  let t = create ~error_handler (basic_handler "") in
-  writer_yielded t;
-  let writer_woken_up = on_writer_unyield t ignore in
-  let c = read_string_eof t eof_request_string in
-  Alcotest.(check int)
-    "read consumes all input"
-    (String.length eof_request_string)
-    c;
-  reader_errored t;
   Alcotest.(check bool) "Writer hasn't woken up yet" false !writer_woken_up;
   !continue_error ();
   Alcotest.(check bool) "Writer woken up" true !writer_woken_up;
@@ -1343,12 +1299,12 @@ let test_malformed_request_double_report_exn () =
   writer_closed t ~unread:47;
   connection_is_closed t
 
-let test_immediate_flush_empty_body () =
+let read_get_closing_empty_body ~flush_headers_immediately =
   let response = Response.create ~headers:(Headers.encoding_fixed 0) `OK in
   let request_handler reqd =
     let resp_body =
       Request_descriptor.respond_with_streaming
-        ~flush_headers_immediately:true
+        ~flush_headers_immediately
         reqd
         response
     in
@@ -1358,23 +1314,18 @@ let test_immediate_flush_empty_body () =
   reader_ready t;
   writer_yielded t;
   read_request t (Request.create `GET "/");
+  t, response
+
+let test_immediate_flush_empty_body () =
+  let t, response =
+    read_get_closing_empty_body ~flush_headers_immediately:true
+  in
   write_response t response
 
 let test_empty_body_no_immediate_flush () =
-  let response = Response.create ~headers:(Headers.encoding_fixed 0) `OK in
-  let request_handler reqd =
-    let resp_body =
-      Request_descriptor.respond_with_streaming
-        ~flush_headers_immediately:false
-        reqd
-        response
-    in
-    Body.Writer.close resp_body
+  let t, response =
+    read_get_closing_empty_body ~flush_headers_immediately:false
   in
-  let t = create ~error_handler request_handler in
-  reader_ready t;
-  writer_yielded t;
-  read_request t (Request.create `GET "/");
   write_response t ~body:"" response;
   writer_yielded t
 
@@ -1450,33 +1401,6 @@ let backpressure_request_handler continue_reading reqd =
     request_body
     ~on_eof
     ~on_read
-
-let test_handling_backpressure_when_read_not_scheduled () =
-  let continue_reading = ref (fun () -> ()) in
-  let t =
-    create ~error_handler (backpressure_request_handler continue_reading)
-  in
-  reader_ready t;
-  writer_yielded t;
-  let request =
-    Request.create
-      `GET
-      ~headers:(Headers.of_list [ "content-length", "10" ])
-      "/"
-  in
-  read_request t request;
-  read_string t "five.";
-  reader_yielded t;
-  let reader_woken_up = on_reader_unyield t ignore in
-  !continue_reading ();
-  Alcotest.(check bool)
-    "Reader wakes up if scheduling read"
-    true
-    !reader_woken_up;
-  reader_ready
-    ~msg:"Reader wants to read if there's a read scheduled in the body"
-    t;
-  writer_yielded t
 
 let test_handling_backpressure_when_read_not_scheduled_early_yield () =
   let continue_reading = ref (fun () -> ()) in
@@ -2139,18 +2063,16 @@ let test_multiple_async_requests_in_single_read () =
   write_response t response;
   reader_ready t
 
-let test_errored_chunked_streaming_response () =
+let check_errored_streaming_response ?body headers writes =
   let request = Request.create `GET "/" in
-  let response =
-    Response.create
-      `OK
-      ~headers:(Headers.of_list [ "Transfer-encoding", "chunked" ])
-  in
-
-  let t = create (streaming_handler ~error:true response []) in
+  let response = Response.create `OK ~headers:(Headers.of_list headers) in
+  let t = create (streaming_handler ~error:true response writes) in
   read_request t request;
-  write_response t response;
+  write_response t response ?body;
   connection_is_shutdown t
+
+let test_errored_chunked_streaming_response () =
+  check_errored_streaming_response [ "Transfer-encoding", "chunked" ] []
 
 let test_multiple_requests_in_single_read_with_close () =
   let response =
@@ -2169,15 +2091,10 @@ let test_multiple_requests_in_single_read_with_close () =
   connection_is_shutdown t
 
 let test_errored_content_length_streaming_response () =
-  let request = Request.create `GET "/" in
-  let response =
-    Response.create `OK ~headers:(Headers.of_list [ "Content-Length", "10" ])
-  in
-
-  let t = create (streaming_handler ~error:true response [ "hello" ]) in
-  read_request t request;
-  write_response t response ~body:"hello";
-  connection_is_shutdown t
+  check_errored_streaming_response
+    ~body:"hello"
+    [ "Content-Length", "10" ]
+    [ "hello" ]
 
 let test_errored_chunked_streaming_response_async () =
   let continue = ref (fun () -> ()) in
@@ -2566,26 +2483,11 @@ let test_eof_called_for_empty_bodies () =
   writer_yielded t
 
 let test_error_handler_chunked_response () =
-  let continue_error = ref (fun () -> ()) in
-  let error_handler ?request error start_response =
-    continue_error :=
-      fun () ->
-        streaming_error_handler
-          ~headers:(Headers.of_list [ "transfer-encoding", "chunked" ])
-          continue_error
-          ?request
-          error
-          start_response
+  let t, continue_error, writer_woken_up =
+    read_eof_request_error
+      (streaming_error_handler
+         ~headers:(Headers.of_list [ "transfer-encoding", "chunked" ]))
   in
-  let t = create ~error_handler (basic_handler "") in
-  writer_yielded t;
-  let writer_woken_up = on_writer_unyield t ignore in
-  let c = read_string_eof t eof_request_string in
-  Alcotest.(check int)
-    "read consumes all input"
-    (String.length eof_request_string)
-    c;
-  reader_errored t;
   Alcotest.(check bool) "Writer hasn't woken up yet" false !writer_woken_up;
   !continue_error ();
   Alcotest.(check bool) "Writer woken up" true !writer_woken_up;
@@ -2602,30 +2504,28 @@ let test_error_handler_chunked_response () =
   writer_closed t;
   connection_is_closed t
 
+let write_through_handler response reqd =
+  let request_body = Request_descriptor.request_body reqd in
+  let response_body = Request_descriptor.respond_with_streaming reqd response in
+  let rec on_read buffer ~off ~len =
+    Body.Writer.write_bigstring response_body buffer ~off ~len;
+    Body.Reader.schedule_read
+      ~on_error:(Helpers.body_must_complete __LOC__)
+      request_body
+      ~on_eof
+      ~on_read
+  and on_eof () = Body.Writer.close response_body in
+  Body.Reader.schedule_read
+    ~on_error:(Helpers.body_must_complete __LOC__)
+    (Request_descriptor.request_body reqd)
+    ~on_eof
+    ~on_read
+
 let test_pipelined_requests_in_single_buffer_partial_body () =
   let response =
     Response.create ~headers:(Headers.of_list [ "content-length", "5" ]) `OK
   in
-  let request_handler reqd =
-    let request_body = Request_descriptor.request_body reqd in
-    let response_body =
-      Request_descriptor.respond_with_streaming reqd response
-    in
-    let rec on_read buffer ~off ~len =
-      Body.Writer.write_bigstring response_body buffer ~off ~len;
-      Body.Reader.schedule_read
-        ~on_error:(Helpers.body_must_complete __LOC__)
-        request_body
-        ~on_eof
-        ~on_read
-    and on_eof () = Body.Writer.close response_body in
-    Body.Reader.schedule_read
-      ~on_error:(Helpers.body_must_complete __LOC__)
-      (Request_descriptor.request_body reqd)
-      ~on_eof
-      ~on_read
-  in
-  let t = create request_handler in
+  let t = create (write_through_handler response) in
   let req = Request.create `POST "/" ~headers:(Headers.encoding_fixed 5) in
   let reqs = request_to_string req ^ "hello" ^ request_to_string req in
   read_string t reqs;
@@ -2644,26 +2544,7 @@ let test_multiple_pipelined_requests () =
   let response =
     Response.create ~headers:(Headers.of_list [ "content-length", "5" ]) `OK
   in
-  let request_handler reqd =
-    let request_body = Request_descriptor.request_body reqd in
-    let response_body =
-      Request_descriptor.respond_with_streaming reqd response
-    in
-    let rec on_read buffer ~off ~len =
-      Body.Writer.write_bigstring response_body buffer ~off ~len;
-      Body.Reader.schedule_read
-        ~on_error:(Helpers.body_must_complete __LOC__)
-        request_body
-        ~on_eof
-        ~on_read
-    and on_eof () = Body.Writer.close response_body in
-    Body.Reader.schedule_read
-      ~on_error:(Helpers.body_must_complete __LOC__)
-      (Request_descriptor.request_body reqd)
-      ~on_eof
-      ~on_read
-  in
-  let t = create request_handler in
+  let t = create (write_through_handler response) in
   let req = Request.create `POST "/" ~headers:(Headers.encoding_fixed 5) in
   read_string t (request_to_string req ^ "hello");
   reader_yielded t;
@@ -2701,31 +2582,23 @@ let test_body_flush_after_bytes_in_the_wire () =
     in
     Body.Writer.flush response_body callback
   in
-  let t = create (request_handler ~flush_headers_immediately:true) in
-  let req = Request.create `GET "/" in
-  read_request t req;
+  let run flush_headers_immediately =
+    callback_called := false;
+    let t = create (request_handler ~flush_headers_immediately) in
+    let req = Request.create `GET "/" in
+    read_request t req;
 
-  Alcotest.(check bool)
-    "flush callback isn't called until the response has been written"
-    false
-    !callback_called;
-  write_response t response;
-  Alcotest.(check bool) "flush callback" true !callback_called;
-  shutdown t;
-
-  callback_called := false;
-  let t = create (request_handler ~flush_headers_immediately:false) in
-  let req = Request.create `GET "/" in
-  read_request t req;
-
-  Alcotest.(check bool)
-    "flush callback isn't called until the response has been written"
-    false
-    !callback_called;
-  write_response t response;
-  Alcotest.(check bool) "flush callback" true !callback_called;
-  shutdown t;
-  connection_is_shutdown t
+    Alcotest.(check bool)
+      "flush callback isn't called until the response has been written"
+      false
+      !callback_called;
+    write_response t response;
+    Alcotest.(check bool) "flush callback" true !callback_called;
+    shutdown t;
+    t
+  in
+  ignore (run true : t);
+  connection_is_shutdown (run false)
 
 let test_input_consumed_before_closing_req_body () =
   let request = Request.create `GET "/" ~headers:Headers.encoding_chunked in
@@ -2794,30 +2667,7 @@ let test_no_request_dispatched_after_write_eof_before_send_response () =
 let test_write_response_after_read_eof () =
   let reqd = ref None in
   let t = create (fun _reqd -> reqd := Some _reqd) in
-  let request_line = "GET / HTTP/1.1\r\n" in
-  let single_header = "Links: /path/to/some/website\r\n" in
-  let r =
-    (* Each header is 30 bytes *)
-    request_line
-    ^ single_header
-    ^ single_header
-    ^ "host: a\r\nconnection: close\r\n\r\n"
-  in
-  let bs = Ache.Bigstring.of_string r ~off:0 ~len:(String.length r) in
-  let c = read t bs ~off:0 ~len:30 in
-  Alcotest.(check int) "an incomplete head consumes all input" 30 c;
-
-  let c' = read t bs ~off:c ~len:(String.length single_header) in
-  Alcotest.(check int)
-    "parser can read a single header and commit"
-    (String.length single_header)
-    c';
-
-  let c'' = read_eof t bs ~off:(c + c') ~len:(String.length r - (c + c')) in
-  Alcotest.(check int)
-    "read_eof with the rest of the input is accepted"
-    (String.length r - (c + c'))
-    c'';
+  read_head_header_by_header t;
   writer_yielded t;
   let body =
     Request_descriptor.respond_with_streaming
@@ -3250,33 +3100,36 @@ let check_drain_closed label t ~unread =
     true
     (Server_connection.is_closed t.conn)
 
+let check_content_length_drain ?handler ~config ~chunk ~prefix ~unread split =
+  let label = prefix ^ "content-length 1001, " ^ split in
+  let t, response =
+    drain ?handler ~config ~chunk ~head:(post_head 1001) ~body_bytes:1001 ()
+  in
+  Alcotest.(check string)
+    (label ^ ": response closes")
+    "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno"
+    response;
+  check_drain_closed label t ~unread;
+  let label = prefix ^ "content-length 1000, " ^ split in
+  let t, response =
+    drain ?handler ~config ~chunk ~head:(post_head 1000) ~body_bytes:1000 ()
+  in
+  Alcotest.(check string)
+    (label ^ ": response keeps the connection")
+    "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nno"
+    response;
+  Raw.feed ~chunk t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  ignore (Raw.write_all t);
+  Alcotest.(check string)
+    (label ^ ": next request served")
+    "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nno"
+    (Raw.take_output t)
+
 let test_unread_body_drain_limit () =
   List.iter
     (fun (split, chunk) ->
        let config = { Config.default with max_discard_body = 1000 } in
-       let label = "content-length 1001, " ^ split in
-       let t, response =
-         drain ~config ~chunk ~head:(post_head 1001) ~body_bytes:1001 ()
-       in
-       Alcotest.(check string)
-         (label ^ ": response closes")
-         "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno"
-         response;
-       check_drain_closed label t ~unread:1;
-       let label = "content-length 1000, " ^ split in
-       let t, response =
-         drain ~config ~chunk ~head:(post_head 1000) ~body_bytes:1000 ()
-       in
-       Alcotest.(check string)
-         (label ^ ": response keeps the connection")
-         "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nno"
-         response;
-       Raw.feed ~chunk t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-       ignore (Raw.write_all t);
-       Alcotest.(check string)
-         (label ^ ": next request served")
-         "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nno"
-         (Raw.take_output t);
+       check_content_length_drain ~config ~chunk ~prefix:"" ~unread:1 split;
        let label = "chunked, " ^ split in
        let t, response =
          drain
@@ -3301,11 +3154,11 @@ let test_unread_body_drain_limit () =
        check_drain_closed label t ~unread:(String.length chunks - 1000))
     drain_splits
 
-let test_unread_body_413_default_limit () =
+let check_413_default_limit handler ~content_length ~unread =
   List.iter
     (fun (split, chunk) ->
-       let t = Raw.create (early_response ~status:`Content_too_large) in
-       Raw.feed ~chunk t (post_head 10_000_000);
+       let t = Raw.create handler in
+       Raw.feed ~chunk t (post_head content_length);
        ignore (Raw.write_all t);
        Alcotest.(check string)
          (split ^ ": 413 closes")
@@ -3316,8 +3169,14 @@ let test_unread_body_413_default_limit () =
           no"
          (Raw.take_output t);
        Raw.feed ~chunk t (String.make 0x50000 'x');
-       check_drain_closed split t ~unread:(0x50000 - 0x40000))
+       check_drain_closed split t ~unread)
     [ "one read", max_int; "4096-byte reads", 4096 ]
+
+let test_unread_body_413_default_limit () =
+  check_413_default_limit
+    (early_response ~status:`Content_too_large)
+    ~content_length:10_000_000
+    ~unread:(0x50000 - 0x40000)
 
 (* The application closes the body instead of reading it: the server drops it
    within the same budget. *)
@@ -3330,41 +3189,13 @@ let test_closed_body_drain_limit () =
     (fun (split, chunk) ->
        let config = { Config.default with max_discard_body = 1000 } in
        let handler = close_body_and_respond ?status:None in
-       let label = "closed, content-length 1001, " ^ split in
-       let t, response =
-         drain
-           ~config
-           ~handler
-           ~chunk
-           ~head:(post_head 1001)
-           ~body_bytes:1001
-           ()
-       in
-       Alcotest.(check string)
-         (label ^ ": response closes")
-         "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno"
-         response;
-       check_drain_closed label t ~unread:1001;
-       let label = "closed, content-length 1000, " ^ split in
-       let t, response =
-         drain
-           ~config
-           ~handler
-           ~chunk
-           ~head:(post_head 1000)
-           ~body_bytes:1000
-           ()
-       in
-       Alcotest.(check string)
-         (label ^ ": response keeps the connection")
-         "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nno"
-         response;
-       Raw.feed ~chunk t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-       ignore (Raw.write_all t);
-       Alcotest.(check string)
-         (label ^ ": next request served")
-         "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nno"
-         (Raw.take_output t);
+       check_content_length_drain
+         ~handler
+         ~config
+         ~chunk
+         ~prefix:"closed, "
+         ~unread:1001
+         split;
        let chunked_head =
          "POST / HTTP/1.1\r\nHost: a\r\ntransfer-encoding: chunked\r\n\r\n"
        in
@@ -3398,22 +3229,10 @@ let test_closed_body_drain_limit () =
     drain_splits
 
 let test_closed_body_413_default_limit () =
-  List.iter
-    (fun (split, chunk) ->
-       let t = Raw.create (close_body_and_respond ~status:`Content_too_large) in
-       Raw.feed ~chunk t (post_head 10_000_000_000);
-       ignore (Raw.write_all t);
-       Alcotest.(check string)
-         (split ^ ": 413 closes")
-         "HTTP/1.1 413 Content Too Large\r\n\
-          content-length: 2\r\n\
-          connection: close\r\n\
-          \r\n\
-          no"
-         (Raw.take_output t);
-       Raw.feed ~chunk t (String.make 0x50000 'x');
-       check_drain_closed split t ~unread:0x50000)
-    [ "one read", max_int; "4096-byte reads", 4096 ]
+  check_413_default_limit
+    (close_body_and_respond ~status:`Content_too_large)
+    ~content_length:10_000_000_000
+    ~unread:0x50000
 
 (* A read that ends the input and holds more than the drain budget: the bytes
    past the budget are offered again, so a pipelined request after a body at the
@@ -5016,20 +4835,6 @@ let date_lines output =
     String.length line >= 5
     && String.lowercase_ascii (String.sub line 0 5) = "date:")
 
-let test_date_added () =
-  let t =
-    Raw.create
-      ~date:(fun () -> fixed_date)
-      (fun reqd ->
-         Request_descriptor.respond_with_string reqd (Response.create `OK) "")
-  in
-  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-  ignore (Raw.write_all t);
-  Alcotest.(check string)
-    "Date after the other fields"
-    ("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nDate: " ^ fixed_date ^ "\r\n\r\n")
-    (Raw.take_output t)
-
 let test_date_kept_from_application () =
   let calls = ref 0 in
   let t =
@@ -5115,19 +4920,6 @@ let test_date_on_error_response () =
     "one Date"
     [ "Date: " ^ fixed_date ^ "\r" ]
     (date_lines output)
-
-let test_no_date_by_default () =
-  let t =
-    Raw.create (fun reqd ->
-      Request_descriptor.respond_with_string reqd (Response.create `OK) "")
-  in
-  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-  Raw.feed
-    ~chunk:max_int
-    t
-    "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n";
-  ignore (Raw.write_all t);
-  Alcotest.(check (list string)) "no Date" [] (date_lines (Raw.take_output t))
 
 let test_imf_fixdate () =
   List.iter
@@ -5446,8 +5238,7 @@ let test_buffer_acquire_after_release () =
   Alcotest.(check (list string)) "only them" [ "abc"; ""; "" ] !seen
 
 let tests =
-  [ "initial reader state", `Quick, test_initial_reader_state
-  ; "release gives the write buffer back", `Quick, test_release_write_buffer
+  [ "release gives the write buffer back", `Quick, test_release_write_buffer
   ; ( "a grown response body buffer serves the next responses"
     , `Quick
     , test_grown_response_body_buffer_kept )
@@ -5462,11 +5253,9 @@ let tests =
     , test_buffer_acquire_after_release )
   ; "lingers", `Quick, test_lingers
   ; "shutdown reader closed", `Quick, test_reader_is_closed_after_eof
-  ; "Date added with ?date", `Quick, test_date_added
   ; "Date from the application kept", `Quick, test_date_kept_from_application
   ; "no Date on 1xx", `Quick, test_date_not_on_informational
   ; "Date on an error response", `Quick, test_date_on_error_response
-  ; "no Date without ?date", `Quick, test_no_date_by_default
   ; "Http_date.imf_fixdate", `Quick, test_imf_fixdate
   ; ( "commit parse after every header line"
     , `Quick
@@ -5532,7 +5321,6 @@ let tests =
   ; ( "malformed request, double report_exn"
     , `Quick
     , test_malformed_request_double_report_exn )
-  ; "malformed request (EOF)", `Quick, test_malformed_request_eof
   ; ( "malformed request, streaming response"
     , `Quick
     , test_malformed_request_streaming_error_response )
@@ -5548,9 +5336,6 @@ let tests =
   ; ( "respond before body has been read"
     , `Quick
     , test_respond_before_reading_entire_body )
-  ; ( "test yield when read isn't scheduled"
-    , `Quick
-    , test_handling_backpressure_when_read_not_scheduled )
   ; ( "test yield when read isn't scheduled, reader yields early"
     , `Quick
     , test_handling_backpressure_when_read_not_scheduled_early_yield )

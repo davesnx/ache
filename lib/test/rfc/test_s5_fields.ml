@@ -6,14 +6,7 @@ let head fields = "GET / HTTP/1.1\r\nHost: example.com\r\n" ^ fields ^ "\r\n"
 let ok_response fields =
   "HTTP/1.1 200 OK\r\n" ^ fields ^ "Content-Length: 0\r\n\r\n"
 
-let strings = Alcotest.(list string)
 let serve fields = Server.run ~handler:(Server.respond `OK) (head fields)
-
-let only_request s =
-  match Server.requests s with
-  | [ r ] -> r
-  | rs -> Alcotest.failf "expected one request, got %d" (List.length rs)
-
 let server_values s name = Headers.get_multi (only_request s).headers name
 
 let client_get () =
@@ -32,12 +25,6 @@ let client_receive raw =
   let c, ex = client_get () in
   Client.feed c raw;
   ex
-
-let only_response (ex : Client.exchange) =
-  Alcotest.check strings "no client error" [] ex.errors;
-  match ex.responses with
-  | [ r ] -> r
-  | rs -> Alcotest.failf "expected one response, got %d" (List.length rs)
 
 let client_values ex name = Headers.get_multi (only_response ex).headers name
 

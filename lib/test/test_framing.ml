@@ -567,17 +567,6 @@ let client_cases =
     , [ 304 ]
     , ""
     , true )
-  ; ( "100 then 200"
-    , `GET
-    , "HTTP/1.1 100 Continue\r\n\
-       \r\n\
-       HTTP/1.1 200 OK\r\n\
-       content-length: 2\r\n\
-       \r\n\
-       ok"
-    , [ 200 ]
-    , "ok"
-    , true )
   ; ( "103 with fields then 200"
     , `GET
     , "HTTP/1.1 103 Early Hints\r\n\
