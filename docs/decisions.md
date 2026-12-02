@@ -376,6 +376,7 @@ Rules that follow from it:
   a string that it never writes again: a fresh copy of the bytes read, not a
   reused read buffer. The TLS suites check this on every runtime ("one
   request record in two TCP reads"; key updates across two 16 KiB reads).
-- opam-repository does not accept `pin-depends`. Before the next release of
-  the TLS packages, either upstream has merged the series and the pin moves
-  to that release, or the pin goes away and the cost returns.
+- The pin is temporary and stays in the published `.opam` files as it is.
+  opam-repository does not accept `pin-depends`, so no ache release is
+  published while it is there: first upstream ocaml-tls releases the series
+  and the packages depend on that release, or ache vendors the changes.
