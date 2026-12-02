@@ -972,6 +972,13 @@ let () =
             "pipelined requests and connection: close"
             test_pipelined_connection_close
         ; case "client sends close_notify" test_client_sends_close_notify
+        ; case "no record after a fatal alert" test_no_record_after_fatal_alert
+        ; case
+            "no record after a fatal alert in a request head"
+            test_no_record_after_fatal_alert_in_head
+        ; case
+            "client: no record after a fatal alert"
+            test_client_no_record_after_fatal_alert
         ; case "request body cut without close_notify" test_cut_request_body
         ; case
             "close-delimited response cut without close_notify"

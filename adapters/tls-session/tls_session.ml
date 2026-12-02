@@ -18,6 +18,10 @@ let create state =
 
 let state t = t.state
 
+let abort t =
+  t.close_notify_sent <- true;
+  t.tcp_eof <- true
+
 let feed t raw =
   match Tls.Engine.handle_tls t.state raw with
   | Ok (state, eof, `Response response, `Data data) ->
@@ -27,14 +31,11 @@ let feed t raw =
     | Some data when data <> "" -> Queue.push data t.plain
     | Some _ | None -> ());
     Ok response
-  | Error (failure, `Response response) -> Error (failure, response)
+  | Error (failure, `Response response) ->
+    abort t;
+    Error (failure, response)
 
 let set_tcp_eof t = t.tcp_eof <- true
-
-let abort t =
-  t.close_notify_sent <- true;
-  t.tcp_eof <- true
-
 let ended t = t.close_notify_received || t.tcp_eof
 
 let status t ~close_delimited =
