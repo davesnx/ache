@@ -70,12 +70,6 @@ let check_large_client value =
   let ex = client_response (cl_response [ value ]) in
   Alcotest.(check bool) (value ^ ": body not complete") false ex.Client.body_eof
 
-let head_of s =
-  match Wire.split_head s with
-  | Some (start_line, headers, rest) ->
-    { Wire.start_line; headers; body = rest }
-  | None -> Alcotest.failf "no complete head in %S" s
-
 let check_no_cl msg s =
   let m = head_of (Server.output s) in
   Alcotest.(check (option string)) msg None (Wire.header m "content-length")

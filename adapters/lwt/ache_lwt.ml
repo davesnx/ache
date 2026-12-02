@@ -749,20 +749,6 @@ module Idle_input = struct
     match Ache.Bigstring.unsafe_get buf i with
     | '\r' | '\n' -> has_response_byte buf (i + 1) stop
     | _ -> true
-
-  (* Bytes other than empty lines, or the end of input, that wait on the
-     non-blocking [fd]. [fd] must not be read by another thread. *)
-  let waiting fd =
-    let buf = Bytes.create 64 in
-    match Unix.recv fd buf 0 (Bytes.length buf) [ Unix.MSG_PEEK ] with
-    | n ->
-      n = 0
-      || Bytes.exists
-           (function '\r' | '\n' -> false | _ -> true)
-           (Bytes.sub buf 0 n)
-    | exception Unix.Unix_error ((ECONNRESET | ECONNABORTED | EPIPE), _, _) ->
-      true
-    | exception Unix.Unix_error _ -> false
 end
 
 module Make_with_idle_check
@@ -1562,7 +1548,7 @@ module Unix_runtime =
         && (match Lwt.state (Lwt_unix.blocking socket) with
           | Lwt.Return false -> true
           | Lwt.Return true | Lwt.Fail _ | Lwt.Sleep -> false)
-        && Idle_input.waiting (Lwt_unix.unix_file_descr socket)
+        && Common.input_waiting (Lwt_unix.unix_file_descr socket)
     end)
 
 module Client = Unix_runtime.Client
@@ -1680,17 +1666,10 @@ module Server = struct
         | Lwt.Sleep ->
           Lwt.cancel next;
           Lwt.return_unit
-        | Lwt.Fail
-            (Unix.Unix_error ((EMFILE | ENFILE | ENOBUFS | ENOMEM), _, _) as exn)
-          ->
+        | Lwt.Fail exn when Common.accept_pauses exn ->
           on_error exn;
           Lwt_unix.sleep accept_pause >>= accept
-        | Lwt.Fail
-            (Unix.Unix_error
-               ( ( ECONNABORTED | EPERM | ENETDOWN | ENETUNREACH | EHOSTDOWN
-                 | EHOSTUNREACH | ENOPROTOOPT )
-               , _
-               , _ ) as exn) ->
+        | Lwt.Fail exn when Common.accept_retries exn ->
           on_error exn;
           accept ()
         | Lwt.Fail exn -> Lwt.fail exn

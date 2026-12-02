@@ -1108,14 +1108,6 @@ module Server = struct
 
   let accept_retry_delay = 0.05
 
-  (* OCaml 5's Gc.set checks no upper bound. The runtime aborts when the
-     reservation for all minor heaps, size * 8 * max_domains bytes, does not fit
-     in the address space, and wraps sizes from 2^61 words (runtime/domain.c:
-     caml_norm_minor_heap_size,
-     reserve_minor_heaps_reservation_from_stw_single). OCaml 4.14's
-     Minor_heap_max, 2^28, fits even at OCAMLRUNPARAM's 4096 domains. *)
-  let max_minor_heap_words = 1 lsl 28
-
   let lasting_accept_error = function
     | Eio.Io
         ( Eio.Exn.X
@@ -1150,13 +1142,7 @@ module Server = struct
     =
     if domains < 1
     then invalid_arg "Ache_eio.Server.run: domains must be at least 1";
-    (match minor_heap_words with
-    | Some n when n < 1 || n > max_minor_heap_words ->
-      invalid_arg
-        (Printf.sprintf
-           "Ache_eio.Server.run: minor_heap_words must be between 1 and %d"
-           max_minor_heap_words)
-    | Some _ | None -> ());
+    Common.check_minor_heap_words ~caller:"Ache_eio.Server.run" minor_heap_words;
     let handler =
       create_connection_handler
         ?config
@@ -1255,24 +1241,8 @@ module Client = struct
     | '\r' | '\n' -> has_response_byte buf (i + 1) stop
     | _ -> true
 
-  (* Bytes other than empty lines, or the end of input, that wait on [fd]. Only
-     for a non-blocking [fd], so that [recv] does not wait. *)
   let socket_input_waiting fd =
-    Eio_unix.Fd.use
-      fd
-      ~if_closed:(fun () -> false)
-      (fun fd ->
-         let buf = Bytes.create 64 in
-         match Unix.recv fd buf 0 (Bytes.length buf) [ Unix.MSG_PEEK ] with
-         | n ->
-           n = 0
-           || Bytes.exists
-                (function '\r' | '\n' -> false | _ -> true)
-                (Bytes.sub buf 0 n)
-         | exception Unix.Unix_error ((ECONNRESET | ECONNABORTED | EPIPE), _, _)
-           ->
-           true
-         | exception Unix.Unix_error _ -> false)
+    Eio_unix.Fd.use fd ~if_closed:(fun () -> false) Common.input_waiting
 
   let non_blocking fd =
     match Eio_unix.Fd.is_blocking fd with

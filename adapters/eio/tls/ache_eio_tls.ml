@@ -89,22 +89,14 @@ module Client_flow = struct
      byte. Without a non-blocking descriptor ([eio_linux]) only the records that
      reads returned are looked at. *)
   let input_waiting t () =
-    let waiting () = ended t || Tls_session.has_response_byte t.session in
-    let buf = Bytes.create 0x4000 in
-    let rec poll fd =
-      if not (waiting ())
-      then
-        match Unix.read fd buf 0 (Bytes.length buf) with
-        | 0 -> Tls_session.set_tcp_eof t.session
-        | n ->
-          feed t (Bytes.sub_string buf 0 n);
-          poll fd
+    let poll =
+      Tls_session.poll t.session ~ready:(fun () -> true) ~feed:(feed t)
     in
     match
       Option.iter (fun fd -> Eio_unix.Fd.use fd ~if_closed:ignore poll) t.fd
     with
     | () | (exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) ->
-      waiting ()
+      Tls_session.waiting t.session
     | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
     | exception _ -> true
 
@@ -358,11 +350,7 @@ let two_way
 let client_handler = two_way (module Client_flow) Client_flow.close
 let server_handler = two_way (module Server_flow) Server_flow.close
 
-type peer =
-  [ `Host of [ `host ] Domain_name.t
-  | `Ip of Ipaddr.t
-  | `Insecure_no_name_check
-  ]
+type peer = Tls_session.peer
 
 module Client = struct
   type t =
@@ -376,12 +364,7 @@ module Client = struct
     | exception _ -> false
 
   let create_connection ?config ~sw ~tls ~(peer : peer) flow =
-    let config_tls =
-      match peer with
-      | `Host host -> Tls.Config.peer tls host
-      | `Ip ip -> Tls.Config.ip tls ip
-      | `Insecure_no_name_check -> tls
-    in
+    let config_tls = Tls_session.client_config tls peer in
     let fd =
       match Eio_unix.Resource.fd_opt flow with
       | Some fd when non_blocking fd -> Some fd

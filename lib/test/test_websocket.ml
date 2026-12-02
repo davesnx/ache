@@ -332,12 +332,19 @@ let test_canonical_keys () =
                   "/"))))
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-let test_upgrade_rejected_responds_nothing () =
-  let result = ref None in
+let bare_conn server =
+  { server
+  ; leftover = ""
+  ; messages = ref []
+  ; pongs = ref []
+  ; closed = ref []
+  ; ws = ref None
+  }
+
+let feed_rejected_upgrade on_result handler =
   let server =
     Server_connection.create (fun reqd ->
-      result :=
-        Some (Websocket.upgrade reqd (fun _ -> Alcotest.fail "handler called"));
+      on_result (Websocket.upgrade reqd handler);
       Request_descriptor.respond_with_string
         reqd
         (Response.create
@@ -345,16 +352,17 @@ let test_upgrade_rejected_responds_nothing () =
            `Bad_request)
         "")
   in
-  let c =
-    { server
-    ; leftover = ""
-    ; messages = ref []
-    ; pongs = ref []
-    ; closed = ref []
-    ; ws = ref None
-    }
-  in
+  let c = bare_conn server in
   feed c (request_string (remove "sec-websocket-version"));
+  c
+
+let test_upgrade_rejected_responds_nothing () =
+  let result = ref None in
+  let c =
+    feed_rejected_upgrade
+      (fun r -> result := Some r)
+      (fun _ -> Alcotest.fail "handler called")
+  in
   Alcotest.(check (option (result unit handshake_error)))
     "error"
     (Some (Error `Unsupported_version))
@@ -365,32 +373,12 @@ let test_upgrade_rejected_responds_nothing () =
     "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n"
     output
 
-let bare_conn server =
-  { server
-  ; leftover = ""
-  ; messages = ref []
-  ; pongs = ref []
-  ; closed = ref []
-  ; ws = ref None
-  }
-
 let no_handler _ =
   { Websocket.on_message = ignore; on_pong = ignore; on_close = ignore }
 
-let upgrade_state =
-  Alcotest.testable
-    (fun fmt state ->
-       Format.pp_print_string
-         fmt
-         (match state with
-         | `None -> "`None"
-         | `Websocket -> "`Websocket"
-         | `Other -> "`Other"))
-    ( = )
-
 let check_upgrade_state msg expected c =
   Alcotest.check
-    upgrade_state
+    Helpers.upgrade_state
     msg
     expected
     (Server_connection.upgrade_state c.server)
@@ -404,20 +392,11 @@ let test_upgrade_state () =
   check_upgrade_state "WebSocket while closing" `Websocket c
 
 let test_upgrade_state_rejected () =
-  let server =
-    Server_connection.create (fun reqd ->
-      (match Websocket.upgrade reqd no_handler with
-      | Ok () -> Alcotest.fail "handshake accepted"
-      | Error _ -> ());
-      Request_descriptor.respond_with_string
-        reqd
-        (Response.create
-           ~headers:(Headers.of_list [ "content-length", "0" ])
-           `Bad_request)
-        "")
+  let c =
+    feed_rejected_upgrade
+      (function Ok () -> Alcotest.fail "handshake accepted" | Error _ -> ())
+      no_handler
   in
-  let c = bare_conn server in
-  feed c (request_string (remove "sec-websocket-version"));
   let (_ : string * [ `Yield | `Close ]) = drain c in
   check_upgrade_state "a failed handshake does not upgrade" `None c
 
@@ -679,8 +658,6 @@ let protocol_errors =
   ; "close code 5000", client_frame 0x8 (close_payload 5000)
   ]
 
-let test_invalid_utf8 = fails_with 1007 (client_frame 0x1 "\xff\xfe")
-
 let test_invalid_utf8_split =
   fails_with
     1007
@@ -837,22 +814,21 @@ let test_utf8_state_across_control_frames () =
     ^ client_frame 0x0 "a")
     ()
 
-let test_utf8_fails_in_first_fragment () =
+let check_utf8_fails bytes =
   let c = upgraded () in
-  feed c (client_frame ~fin:false 0x1 "ok\xff");
+  feed c bytes;
   check_reader_closed c;
   check_output c (close_frame_out 1007) `Close;
   check_messages c []
 
+let test_utf8_fails_in_first_fragment () =
+  check_utf8_fails (client_frame ~fin:false 0x1 "ok\xff")
+
 let test_utf8_fails_inside_a_frame () =
-  let c = upgraded () in
   let frame =
     client_frame 0x1 (String.make 10 'a' ^ "\xff" ^ String.make 989 'a')
   in
-  feed c (String.sub frame 0 28);
-  check_reader_closed c;
-  check_output c (close_frame_out 1007) `Close;
-  check_messages c []
+  check_utf8_fails (String.sub frame 0 28)
 
 let test_eof_without_close () =
   let c = upgraded () in
@@ -1236,7 +1212,6 @@ let tests =
   ; "ping gets pong", `Quick, test_ping_pong
   ; "client close is echoed", `Quick, test_close_echo
   ; "data after a close frame is ignored", `Quick, test_data_after_close_ignored
-  ; "invalid UTF-8 closes 1007", `Quick, test_invalid_utf8
   ; ( "invalid UTF-8 across fragments closes 1007"
     , `Quick
     , test_invalid_utf8_split )

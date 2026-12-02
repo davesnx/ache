@@ -6,7 +6,6 @@ let chunk data = Printf.sprintf "%x\r\n%s\r\n" (String.length data) data
 let last_chunk = "0\r\n\r\n"
 let len s = string_of_int (String.length s)
 let post ?version headers body = req ?version ~headers ~body "POST" "/"
-let strings = Alcotest.(list string)
 
 let check_targets msg expected s =
   Alcotest.check strings msg expected (targets s)

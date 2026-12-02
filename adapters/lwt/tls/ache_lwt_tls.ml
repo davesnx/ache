@@ -154,20 +154,10 @@ let server_of_fd config fd =
   Lwt.wrap (fun () -> Tls.Engine.server config) >>= fun state ->
   handshake fd state ~init:None
 
-type peer =
-  [ `Host of [ `host ] Domain_name.t
-  | `Ip of Ipaddr.t
-  | `Insecure_no_name_check
-  ]
+type peer = Tls_session.peer
 
 let client_of_fd config ~(peer : peer) fd =
-  let config =
-    match peer with
-    | `Host host -> Tls.Config.peer config host
-    | `Ip ip -> Tls.Config.ip config ip
-    | `Insecure_no_name_check -> config
-  in
-  let state, init = Tls.Engine.client config in
+  let state, init = Tls.Engine.client (Tls_session.client_config config peer) in
   handshake fd state ~init:(Some init)
 
 (* An idle client connection: without blocking, read the TCP bytes that wait and
@@ -178,18 +168,8 @@ let client_of_fd config ~(peer : peer) fd =
    response byte. A blocking descriptor may be read by a Lwt thread at the same
    time: only the bytes that reads returned are looked at then. *)
 let input_waiting t =
-  let waiting () = ended t || Tls_session.has_response_byte t.session in
   let fd = Lwt_unix.unix_file_descr t.fd in
-  let buf = Bytes.create 0x4000 in
-  let rec poll () =
-    if not (waiting () || Lwt.is_sleeping t.answering)
-    then
-      match Unix.read fd buf 0 (Bytes.length buf) with
-      | 0 -> Tls_session.set_tcp_eof t.session
-      | n ->
-        feed t (Bytes.sub_string buf 0 n);
-        poll ()
-  in
+  let ready () = not (Lwt.is_sleeping t.answering) in
   match
     if
       Lwt_unix.state t.fd = Lwt_unix.Opened
@@ -197,10 +177,10 @@ let input_waiting t =
       match Lwt.state (Lwt_unix.blocking t.fd) with
       | Lwt.Return false -> true
       | Lwt.Return true | Lwt.Fail _ | Lwt.Sleep -> false
-    then poll ()
+    then Tls_session.poll t.session ~ready ~feed:(feed t) fd
   with
   | () | (exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) ->
-    waiting ()
+    Tls_session.waiting t.session
   | exception (Unix.Unix_error _ | Tls_lwt.Tls_alert _ | Tls_lwt.Tls_failure _)
     ->
     true

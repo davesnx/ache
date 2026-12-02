@@ -85,7 +85,6 @@ let client_response ?(meth = `GET) raw =
   c, ex
 
 let chunked_head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
-let next_ok = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
 
 let check_client_ok msg ~body ex =
   Alcotest.(check (list string)) (msg ^ ": no error") [] ex.Client.errors;
@@ -119,12 +118,6 @@ let pipelined requests raw =
   let exs = List.map (fun r -> Client.request c r) requests in
   Client.feed c raw;
   c, exs
-
-let head_of s =
-  match Wire.split_head s with
-  | Some (start_line, headers, rest) ->
-    { Wire.start_line; headers; body = rest }
-  | None -> Alcotest.failf "no complete head in %S" s
 
 let stream ?(headers = []) ?(writes = []) status ex =
   let w =

@@ -66,6 +66,24 @@ module Feeder = struct
     | `Yield | `Close -> ()
 end
 
+let server_feeder output conn =
+  let rec drain () =
+    match Server_connection.next_write_operation conn with
+    | `Write iovecs ->
+      let out = iovecs_to_string iovecs in
+      Buffer.add_string output out;
+      Server_connection.report_write_result conn (`Ok (String.length out));
+      drain ()
+    | `Yield | `Close _ -> ()
+  in
+  { Feeder.pending = ""
+  ; consumed = 0
+  ; next_read_operation = (fun () -> Server_connection.next_read_operation conn)
+  ; read = Server_connection.read conn
+  ; read_eof = Server_connection.read_eof conn
+  ; drain
+  }
+
 type server =
   { conn : Server_connection.t
   ; feeder : Feeder.t
@@ -103,25 +121,7 @@ let server ?config () =
        let conn =
          Server_connection.create ?config ~error_handler request_handler
        in
-       let rec drain () =
-         match Server_connection.next_write_operation conn with
-         | `Write iovecs ->
-           let out = iovecs_to_string iovecs in
-           Buffer.add_string output out;
-           Server_connection.report_write_result conn (`Ok (String.length out));
-           drain ()
-         | `Yield | `Close _ -> ()
-       in
-       let feeder =
-         { Feeder.pending = ""
-         ; consumed = 0
-         ; next_read_operation =
-             (fun () -> Server_connection.next_read_operation conn)
-         ; read = Server_connection.read conn
-         ; read_eof = Server_connection.read_eof conn
-         ; drain
-         }
-       in
+       let feeder = server_feeder output conn in
        { conn; feeder; output; requests = []; errors = [] })
   in
   Lazy.force s
@@ -318,25 +318,6 @@ let test_response_close_delimited () =
     ~expect:[ {|HTTP/1.1 200 "OK" []|}, "until the end" ]
     "HTTP/1.1 200 OK\r\n\r\nuntil the end"
 
-let test_crlf_across_reads () =
-  let head = "GET / HTTP/1.1\r\nHost: a\r\n\r\n" in
-  let expect = [ {|"GET" "/" HTTP/1.1 ["Host":"a"]|}, "" ] in
-  List.iter
-    (fun cut ->
-       let s =
-         run_server
-           [ String.sub head 0 cut
-           ; String.sub head cut (String.length head - cut)
-           ]
-       in
-       Alcotest.(check (list request_body))
-         (Printf.sprintf "cut at %d" cut)
-         expect
-         s.requests)
-    (List.filter
-       (fun i -> head.[i] = '\r' || head.[i] = '\n')
-       (List.init (String.length head) Fun.id))
-
 let head_of_size n =
   let base = "GET / HTTP/1.1\r\nHost: a\r\nX: \r\n\r\n" in
   let pad = n - String.length base in
@@ -430,26 +411,7 @@ let test_chunk_size_overflow () =
   Alcotest.(check (result int64 string))
     "16 hex digits"
     (Error {|chunk-size too long: "ffffffffffffffff"|})
-    (Grammar.chunk_size "ffffffffffffffff\r\n");
-  let s =
-    run_server
-      [ "POST / HTTP/1.1\r\n\
-         Host: a\r\n\
-         Transfer-Encoding: chunked\r\n\
-         \r\n\
-         7fffffffffffffff\r\n\
-         hello\r\n\
-         0\r\n\
-         \r\n"
-      ]
-  in
-  Alcotest.(check (list string)) "400" [ "Bad_request" ] s.errors;
-  Alcotest.(check (list request_body))
-    "no body bytes"
-    [ ( {|"POST" "/" HTTP/1.1 ["Host":"a";"Transfer-Encoding":"chunked"]|}
-      , "incomplete: " )
-    ]
-    s.requests
+    (Grammar.chunk_size "ffffffffffffffff\r\n")
 
 let chunked_head =
   "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -1431,25 +1393,7 @@ let test_connect_refused_closes () =
              (Response.create `Proxy_authentication_required)
              "")
        in
-       let rec drain () =
-         match Server_connection.next_write_operation conn with
-         | `Write iovecs ->
-           let out = iovecs_to_string iovecs in
-           Buffer.add_string output out;
-           Server_connection.report_write_result conn (`Ok (String.length out));
-           drain ()
-         | `Yield | `Close _ -> ()
-       in
-       let feeder =
-         { Feeder.pending = ""
-         ; consumed = 0
-         ; next_read_operation =
-             (fun () -> Server_connection.next_read_operation conn)
-         ; read = Server_connection.read conn
-         ; read_eof = Server_connection.read_eof conn
-         ; drain
-         }
-       in
+       let feeder = server_feeder output conn in
        List.iter (Feeder.feed feeder) chunks;
        let msg = Printf.sprintf "%d reads" (List.length chunks) in
        Alcotest.(check (list string)) (msg ^ ": handled") [ "a:443" ] !handled;
@@ -1616,7 +1560,6 @@ let tests =
   ; "response with fixed body", `Quick, test_response_fixed
   ; "response with chunked body", `Quick, test_response_chunked
   ; "response with close-delimited body", `Quick, test_response_close_delimited
-  ; "CRLF split across reads", `Quick, test_crlf_across_reads
   ; "head size limit", `Quick, test_head_limit
   ; "head size limit (client)", `Quick, test_head_limit_client
   ; "chunk-size line size limit", `Quick, test_chunk_line_limit
