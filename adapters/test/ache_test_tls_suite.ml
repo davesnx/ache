@@ -165,6 +165,46 @@ module Records = struct
     | None -> Alcotest.fail "TLS client not ready"
 end
 
+let records data =
+  let rec split off acc =
+    if off + 5 > String.length data
+    then List.rev acc
+    else
+      let len = 5 + String.get_uint16_be data (off + 3) in
+      if off + len > String.length data
+      then List.rev acc
+      else split (off + len) (String.sub data off len :: acc)
+  in
+  split 0 []
+
+let bad_record = "\x17\x03\x03\x00\x20" ^ String.make 32 '\000'
+
+(* A record after the alert that decrypts in the state before the alert reuses
+   the alert's sequence number. *)
+let describe_reuse state record =
+  match Tls.Engine.handle_tls state record with
+  | Ok (_, Some `Eof, _, _) -> "close_notify"
+  | Ok (_, None, _, `Data (Some data)) ->
+    Printf.sprintf "%d bytes of data" (String.length data)
+  | Ok (_, None, _, `Data None) -> "a record without data"
+  | Error (failure, _) -> Tls.Engine.string_of_failure failure
+
+let split_at_alert state received =
+  let rec split state data = function
+    | [] -> Alcotest.fail "no fatal alert"
+    | record :: rest ->
+      (match Tls.Engine.handle_tls state record with
+      | Ok (state, _, _, `Data (Some _)) -> split state (data + 1) rest
+      | Ok (state, _, _, `Data None) -> split state data rest
+      | Error (`Alert _, _) -> data, List.map (describe_reuse state) rest
+      | Error (failure, _) ->
+        Alcotest.failf "record: %s" (Tls.Engine.string_of_failure failure))
+  in
+  split state 0 (records received)
+
+let check_nothing_after_alert after =
+  Alcotest.(check (list string)) "records after the fatal alert" [] after
+
 let stream_request =
   "GET /stream HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
 
@@ -1084,6 +1124,124 @@ module Make (R : RUNTIME) = struct
     in
     Body.Writer.close writer;
     await result
+
+  let read_all socket =
+    let buf = Bytes.create 0x4000 in
+    let received = Stdlib.Buffer.create 0x4000 in
+    let rec loop () =
+      let* n = read socket buf in
+      if n = 0
+      then return (Stdlib.Buffer.contents received)
+      else (
+        Stdlib.Buffer.add_subbytes received buf 0 n;
+        loop ())
+    in
+    loop ()
+
+  let rec pump socket buf state data until =
+    if until state data
+    then return (state, data)
+    else
+      let* n = read socket buf in
+      if n = 0 then Alcotest.fail "end of input";
+      match Tls.Engine.handle_tls state (Bytes.sub_string buf 0 n) with
+      | Ok (state, _, `Response response, `Data more) ->
+        let* () = Option.fold ~none:(return ()) ~some:(write socket) response in
+        pump socket buf state (data ^ Option.value more ~default:"") until
+      | Error (failure, _) ->
+        Alcotest.failf "TLS: %s" (Tls.Engine.string_of_failure failure)
+
+  let handshake_done state _ = not (Tls.Engine.handshake_in_progress state)
+
+  let test_no_record_after_fatal_alert () =
+    with_server (fun connect ->
+      let* socket = connect () in
+      let buf = Bytes.create 0x4000 in
+      let state, init =
+        Tls.Engine.client (Tls.Config.peer client_config localhost)
+      in
+      let* () = write socket init in
+      let* state, _ = pump socket buf state "" handshake_done in
+      let state, request =
+        Option.get
+          (Tls.Engine.send_application_data
+             state
+             [ "POST /echo HTTP/1.1\r\n\
+                host: localhost\r\n\
+                content-length: 65536\r\n\
+                \r\n"
+             ; String.make 4096 'y'
+             ])
+      in
+      let* () = write socket request in
+      (* The server reads the request body while it responds: the bad record
+         comes in the body, after the response starts. *)
+      let rec has_data state = function
+        | [] -> false
+        | record :: rest ->
+          (match Tls.Engine.handle_tls state record with
+          | Ok (_, _, _, `Data (Some _)) -> true
+          | Ok (state, _, _, `Data None) -> has_data state rest
+          | Error (failure, _) ->
+            Alcotest.failf
+              "response record: %s"
+              (Tls.Engine.string_of_failure failure))
+      in
+      let rec response_start prefix =
+        if has_data state (records prefix)
+        then return prefix
+        else
+          let* n = read socket buf in
+          if n = 0 then Alcotest.fail "no response";
+          response_start (prefix ^ Bytes.sub_string buf 0 n)
+      in
+      let* prefix = response_start "" in
+      let* () = write socket bad_record in
+      let* rest = read_all socket in
+      let before, after = split_at_alert state (prefix ^ rest) in
+      Alcotest.(check bool) "response records before the alert" true (before > 0);
+      check_nothing_after_alert after;
+      close socket)
+
+  let test_client_no_record_after_fatal_alert () =
+    let after = ref None in
+    with_listener
+      (fun socket ->
+         let buf = Bytes.create 0x4000 in
+         let* state, _ =
+           pump
+             socket
+             buf
+             (Tls.Engine.server server_config)
+             ""
+             (fun state data ->
+                handshake_done state data
+                && String.ends_with ~suffix:"\r\n\r\n" data)
+         in
+         let* () = write socket bad_record in
+         let* rest = read_all socket in
+         after := Some (snd (split_at_alert state rest));
+         hang_up socket)
+      (fun connect ->
+         let* socket = connect () in
+         let* client = client socket in
+         let failed, fail = promise () in
+         let reported = ref false in
+         let request_body =
+           R.request
+             client
+             (get "/")
+             ~error_handler:(fun (_ : Client_connection.error) ->
+               if not !reported
+               then (
+                 reported := true;
+                 fail ()))
+             ~response_handler:(fun _ _ -> Alcotest.fail "unexpected response")
+         in
+         Body.Writer.close request_body;
+         let* () = await failed in
+         shutdown client);
+    check_nothing_after_alert (Option.get !after)
 
   (* Client: TLS records that arrive on an idle connection (undici
      GHSA-35p6-xmwp-9g52). Application data or a close_notify closes the
