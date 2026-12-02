@@ -13,7 +13,7 @@
   unittests
   unittestrunner
   regression)
- (libraries ache-tls alcotest testlib x509 domain-name)
+ (libraries ache-tls alcotest testlib x509 domain-name ptime)
  (deps server.key server.pem))
 
 (test
