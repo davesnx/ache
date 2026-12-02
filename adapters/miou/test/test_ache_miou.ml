@@ -3346,8 +3346,7 @@ let test_server_run_accept_error () =
   in
   Unix.close out_w;
   Unix.close err_w;
-  let output = Unix.in_channel_of_descr out_r
-  and errors = Unix.in_channel_of_descr err_r in
+  let errors = Unix.in_channel_of_descr err_r in
   let step = ref "read the listening line" in
   let kill () =
     Unix.kill child Sys.sigkill;
@@ -3363,13 +3362,21 @@ let test_server_run_accept_error () =
   in
   Fun.protect
     ~finally:(fun () ->
-      close_in output;
+      Unix.close out_r;
       close_in errors)
     (fun () ->
        match
-         let port = Scanf.sscanf (input_line output) "listening %d" Fun.id in
          Miou_unix.run ~domains:0 (fun () ->
            with_timeout 20.0 (fun () ->
+             let output = Miou_unix.of_file_descr out_r in
+             let rec line acc =
+               let byte = Bytes.create 1 in
+               match Miou_unix.read output byte with
+               | 0 -> raise End_of_file
+               | _ when Bytes.get byte 0 = '\n' -> acc
+               | _ -> line (acc ^ Bytes.to_string byte)
+             in
+             let port = Scanf.sscanf (line "") "listening %d" Fun.id in
              let addr = Unix.ADDR_INET (Unix.inet_addr_loopback, port) in
              let response body =
                keep_alive
