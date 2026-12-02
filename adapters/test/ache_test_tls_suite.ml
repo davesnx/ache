@@ -301,8 +301,9 @@ let ports fd =
   | Unix.ADDR_INET (_, local), Unix.ADDR_INET (_, peer) -> local, peer
   | _ -> invalid_arg "ports: not a TCP socket"
 
-(* From the rows of /proc/net/tcp (proc_net_tcp(5), Linux only): the bytes that
-   the [local] socket sent and that its [peer] socket did not read. *)
+(* From one read of /proc/net/tcp (proc_net_tcp(5), Linux only): the bytes that
+   the [local] socket sent and its peer did not acknowledge, and the bytes that
+   its [peer] socket did not read. *)
 let unread_bytes ~local ~peer =
   match In_channel.with_open_text "/proc/net/tcp" In_channel.input_all with
   | exception Sys_error _ -> `No_proc
@@ -328,7 +329,7 @@ let unread_bytes ~local ~peer =
               if l = peer && p = local then Some rx else None)
            rows )
      with
-    | Some sent, Some unread -> `Unread (sent + unread)
+    | Some sent, Some unread -> `Sample (sent, unread)
     | _ -> `No_rows)
 
 let flood_size = 4 * 1024 * 1024
@@ -695,15 +696,19 @@ module Make (R : RUNTIME) = struct
   let await_peer_read socket =
     let local, peer = ports socket in
     let deadline = Unix.gettimeofday () +. 10. in
-    let rec loop () =
+    (* The rows of one read are not taken at one instant. A sample whose
+       unacknowledged bytes are 0 is complete before the next read starts, so a
+       later 0 unread bytes counts every byte sent. *)
+    let rec loop ~acknowledged =
       match unread_bytes ~local ~peer with
       | `No_proc -> sleep 0.05
-      | `Unread 0 -> return ()
-      | (`Unread _ | `No_rows) as unread ->
+      | `Sample (_, 0) when acknowledged -> return ()
+      | (`Sample _ | `No_rows) as sample ->
         if Unix.gettimeofday () > deadline
         then
-          match unread with
-          | `Unread n -> Alcotest.failf "the server did not read %d bytes" n
+          match sample with
+          | `Sample (sent, unread) ->
+            Alcotest.failf "the server did not read %d bytes" (sent + unread)
           | `No_rows ->
             Alcotest.failf
               "no /proc/net/tcp rows for ports %d and %d"
@@ -711,9 +716,13 @@ module Make (R : RUNTIME) = struct
               peer
         else
           let* () = sleep 0.001 in
-          loop ()
+          loop
+            ~acknowledged:
+              (match sample with
+              | `Sample (0, _) -> true
+              | `Sample _ | `No_rows -> false)
     in
-    loop ()
+    loop ~acknowledged:false
 
   (* One request record in two TCP reads of the same length: the TLS engine
      keeps the first part while the server reads the second. *)
