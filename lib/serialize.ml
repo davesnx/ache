@@ -121,7 +121,8 @@ let rec check_fields len = function
     if not (is_token name) then invalid_argf "ache: invalid field name %S" name;
     if has_non_field_char value 0
     then invalid_argf "ache: invalid value for field %S" name;
-    check_fields (len + String.length name + String.length value + 4) rest
+    let next = len + String.length name + String.length value + 4 in
+    check_fields (if len < 0 || next < 0 then min_int else next) rest
 
 let check_headers headers =
   ignore (check_fields 0 (Headers.to_rev_list headers) : int)

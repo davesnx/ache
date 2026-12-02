@@ -240,6 +240,17 @@ let test_serialize_head_at_any_room () =
     (Failure "cannot write to closed writer")
     (fun () -> Ache_private.Serialize.write_response f (Response.create `OK))
 
+let test_reserve_rejects_negative_length () =
+  let f = Encoder.create 0x100 in
+  List.iter
+    (fun len ->
+       Alcotest.(check int)
+         (Printf.sprintf "reserve %d" len)
+         (-1)
+         (Encoder.reserve f len))
+    [ -1; min_int; 0x101 ];
+  Alcotest.(check int) "reserve 0x100" 0 (Encoder.reserve f 0x100)
+
 let tests =
   [ "parse valid", `Quick, test_parse_valid
   ; "parse invalid error", `Quick, test_parse_invalid_error
@@ -253,4 +264,7 @@ let tests =
   ; ( "serialize writes a head at any buffer room"
     , `Quick
     , test_serialize_head_at_any_room )
+  ; ( "reserve gives no space for a negative length"
+    , `Quick
+    , test_reserve_rejects_negative_length )
   ]
