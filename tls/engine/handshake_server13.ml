@@ -171,11 +171,11 @@ let answer_client_hello ~hrr state ch raw =
         H.digest_size
       in
 
-      let early_secret, epoch, exts, can_use_early_data =
+      let* early_secret, epoch, exts, can_use_early_data =
         let secret ?(psk = String.make hlen '\x00') () =
           Handshake_crypto13.(derive (empty cipher) psk)
         in
-        let no_resume = secret (), None, [], false in
+        let no_resume = Ok (secret (), None, [], false) in
         match
           ( config.Config.ticket_cache
           , Utils.map_find
@@ -194,25 +194,19 @@ let answer_client_hello ~hrr state ch raw =
           else
             let idx_ids = List.mapi (fun i id -> i, id) ids in
             (match
-               List.filter
-                 (fun (_, ((id, _), _)) ->
-                    match cache.Config.lookup id with
-                    | None -> false
-                    | Some _ -> true)
+               List.find_map
+                 (fun (idx, ((id, obf_age), binder)) ->
+                    Option.map
+                      (fun found -> idx, obf_age, binder, found)
+                      (cache.Config.lookup id))
                  idx_ids
              with
-            | [] ->
+            | None ->
               Log.info (fun m -> m "found no id in psk cache");
               no_resume
-            | (idx, ((id, obf_age), binder)) :: _ ->
+            | Some (idx, obf_age, binder, (psk, old_epoch)) ->
               (* need to verify binder, do the obf_age computations + checking,
-                 figure out whether the id is in our psk cache, and use the
-                 resumption secret as input and Ok the idx *)
-              let psk, old_epoch =
-                match cache.Config.lookup id with
-                | None -> assert false (* see above *)
-                | Some x -> x
-              in
+                 and use the resumption secret as input and Ok the idx *)
               (match
                  Ciphersuite.(
                    any_ciphersuite_to_ciphersuite13
@@ -299,12 +293,15 @@ let answer_client_hello ~hrr state ch raw =
                             && (not hrr)
                             && List.mem `EarlyDataIndication ch.extensions
                           in
-                          ( early_secret
-                          , Some old_epoch
-                          , [ `PreSharedKey idx ]
-                          , zero )
+                          Ok
+                            ( early_secret
+                            , Some old_epoch
+                            , [ `PreSharedKey idx ]
+                            , zero )
                         end
-                        else no_resume
+                        else
+                          Error
+                            (`Fatal (`Handshake (`Message "invalid PSK binder")))
                       else no_resume
                 else no_resume))
       in
