@@ -46,3 +46,7 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
 - `test/test_gcm_diff.ml` compares AES-GCM with opam's mirage-crypto on
   random input, once for each path; `bench/bench_gcm.ml` runs AES-GCM in a
   loop for `perf stat`.
+- The ChaCha20 block function (`chacha.c`, `chacha_generic.c`) and
+  `xor_into` (`misc.c`, `misc_sse.c`) write to `dst` through `memcpy`, not
+  through a `uint32_t *` or `uint64_t *` cast: TLS records are encrypted at
+  an odd offset, and an unaligned store is undefined behavior in C.
