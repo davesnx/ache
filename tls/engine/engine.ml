@@ -63,6 +63,7 @@ let new_state config role =
     ; hs_fragment = ""
     ; hs_pending = []
     ; hs_pending_length = 0
+    ; hs_pending_unjoined = 0
     }
   in
   { handshake
@@ -513,6 +514,11 @@ let non_empty cs = if String.length cs = 0 then None else Some cs
 
 (* Go crypto/tls maxHandshakeCertificateMsg (src/crypto/tls/common.go). *)
 let max_handshake_length = 262144
+let pending_join_count = 256
+
+let rec join_newest n acc = function
+  | fragment :: rest when n > 0 -> join_newest (n - 1) (fragment :: acc) rest
+  | rest -> String.concat "" acc :: rest
 
 let handle_packet hs buf = function
   (* RFC 5246 -- 6.2.1.: Implementations MUST NOT send zero-length fragments of
@@ -539,10 +545,16 @@ let handle_packet hs buf = function
             + hs.hs_pending_length
             + String.length buf
             < 4 + Packet.get_uint24_len ~off:1 hs.hs_fragment ->
+    let hs_pending, hs_pending_unjoined =
+      if hs.hs_pending_unjoined + 1 < pending_join_count
+      then buf :: hs.hs_pending, hs.hs_pending_unjoined + 1
+      else join_newest (pending_join_count - 1) [ buf ] hs.hs_pending, 0
+    in
     Ok
       ( { hs with
-          hs_pending = buf :: hs.hs_pending
+          hs_pending
         ; hs_pending_length = hs.hs_pending_length + String.length buf
+        ; hs_pending_unjoined
         }
       , []
       , None
@@ -558,7 +570,14 @@ let handle_packet hs buf = function
         || Packet.get_uint24_len ~off:1 hs_fragment <= max_handshake_length)
         (`Fatal (`Handshake (`Message "handshake message too large")))
     in
-    let hs = { hs with hs_fragment; hs_pending = []; hs_pending_length = 0 } in
+    let hs =
+      { hs with
+        hs_fragment
+      ; hs_pending = []
+      ; hs_pending_length = 0
+      ; hs_pending_unjoined = 0
+      }
+    in
     let* hs, items =
       List.fold_left
         (fun acc raw ->

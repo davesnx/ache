@@ -150,13 +150,19 @@ let tests =
            ^ one_byte_records (String.make (0x40000 - 4) '\x00')
          in
          let start = Sys.time () in
-         (match Tls.Engine.handle_tls st input with
-         | Ok _ -> ()
-         | Error (f, _) ->
-           Alcotest.fail
-             ("unexpected failure: " ^ Tls.Engine.string_of_failure f));
+         let st =
+           match Tls.Engine.handle_tls st input with
+           | Ok (st, _, _, _) -> st
+           | Error (f, _) ->
+             Alcotest.fail
+               ("unexpected failure: " ^ Tls.Engine.string_of_failure f)
+         in
          let elapsed = Sys.time () -. start in
          Printf.printf "handle_tls CPU time: %.3f s\n" elapsed;
          if elapsed >= 2.0
-         then Alcotest.failf "handle_tls took %.3f s of CPU time" elapsed)
+         then Alcotest.failf "handle_tls took %.3f s of CPU time" elapsed;
+         let words = Obj.reachable_words (Obj.repr st) in
+         Printf.printf "state reachable words: %d\n" words;
+         if words * (Sys.word_size / 8) >= 1 lsl 20
+         then Alcotest.failf "state holds %d words for a 256 KiB message" words)
   ]
