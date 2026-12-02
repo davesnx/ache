@@ -66,6 +66,16 @@ opam, and random numbers from `mirage-crypto-rng`. `ache-tls` keeps the
 licenses of ocaml-tls (BSD-2-Clause) and mirage-crypto (ISC, and the notices
 of its C files) and installs them with its documentation.
 
+AES-GCM, the cipher of most TLS connections, has two faster paths in
+`ache-tls` on x86-64: VAES with AVX-512, and AES-NI with PCLMULQDQ. The
+program chooses one at start-up from what the CPU and the operating system
+support, and otherwise uses the code of mirage-crypto. Other architectures
+use the code of mirage-crypto. The environment variable
+`ACHE_TLS_CRYPTO_GCM`, read once at start-up, can choose a slower path, never
+a faster one: `avx512`, `clmul` (AES-NI with PCLMULQDQ), `aesni`
+(mirage-crypto's AES-NI code) or `generic` (no CPU extension for any cipher
+of `ache-tls`). Other values have no effect.
+
 The examples load a certificate from PEM files. To make a test CA and a
 certificate for `localhost` and `127.0.0.1` (the repository has no key
 material):

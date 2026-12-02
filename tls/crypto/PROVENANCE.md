@@ -27,3 +27,22 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   `Test_common.numbered`, a test function takes `()`, and the expected
   messages start with `Tls_crypto:`.
 - Formatted with ache's `.ocamlformat`.
+- AES-GCM has a faster path, written for ache (not from mirage-crypto):
+  `src/native/gcm_fast.c` computes the counter blocks, the keystream, GHASH
+  and the tag in one call, with AES-NI and PCLMULQDQ (8 blocks at a time) or
+  with VAES and VPCLMULQDQ on AVX-512 (16 blocks at a time).
+  `detect_cpu_features.c` sets `gcm` (0, 1 or 2) from CPUID and XGETBV.
+  `Modes.GCM_of` takes a second argument, `Block.GCM_accel`, and uses it when
+  the key was made with a fast path; `AES.Core` shows its key types inside
+  `cipher_block.ml`. The other paths stay as fallbacks. On other
+  architectures, and without `-DACCELERATE`, `gcm_fast.c` compiles to stubs
+  that report path 0. The environment variable `ACHE_TLS_CRYPTO_GCM` is read
+  once, by `ache_mc_detect_cpu_features` at start-up, and can only lower the
+  path: `avx512` (the best path the CPU has), `clmul` (AES-NI with
+  PCLMULQDQ), `aesni` (mirage-crypto's AES-NI and PCLMULQDQ code) or
+  `generic` (no CPU extension, for every cipher of this library). Other values
+  are ignored. The C function `ache_mc_gcm_impl` returns the active GCM path
+  (0, 1 or 2); it is not in `tls_crypto.mli`, and only the tests use it.
+- `test/test_gcm_diff.ml` compares AES-GCM with opam's mirage-crypto on
+  random input, once for each path; `bench/bench_gcm.ml` runs AES-GCM in a
+  loop for `perf stat`.

@@ -110,6 +110,44 @@ module GHASH = struct
   external mode : unit -> int = "ache_mc_ghash_mode" [@@noalloc]
 end
 
+module GCM = struct
+  external impl : unit -> int = "ache_mc_gcm_impl" [@@noalloc]
+  external tab_size : unit -> int = "ache_mc_gcm_tab_size" [@@noalloc]
+  external init : string -> bytes -> unit = "ache_mc_gcm_init" [@@noalloc]
+
+  external enc :
+     string
+    -> int
+    -> string
+    -> string
+    -> string
+    -> string
+    -> int
+    -> bytes
+    -> int
+    -> int
+    -> int
+    -> unit
+    = "ache_mc_gcm_enc_bc" "ache_mc_gcm_enc"
+  [@@noalloc]
+
+  external dec :
+     string
+    -> int
+    -> string
+    -> string
+    -> string
+    -> string
+    -> int
+    -> int
+    -> bytes
+    -> int
+    -> int
+    -> bool
+    = "ache_mc_gcm_dec_bc" "ache_mc_gcm_dec"
+  [@@noalloc]
+end
+
 (* XXX TODO
  * Unsolved: bounds-checked XORs are slowing things down considerably... *)
 external xor_into_bytes :

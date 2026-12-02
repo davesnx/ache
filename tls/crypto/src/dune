@@ -22,6 +22,7 @@
    ghash_generic
    ghash_pclmul
    ghash_ctmul
+   gcm_fast
    des_generic
    chacha
    poly1305-donna)
