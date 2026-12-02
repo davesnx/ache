@@ -490,6 +490,15 @@ let validate_certificate_chain = function
   | _ -> Error (`Msg "certificate chain")
 
 let validate_client config =
+  let ( let* ) = Result.bind in
+  let* () =
+    match config.cached_ticket with
+    | Some (_, epoch)
+      when Option.is_none
+             (Ciphersuite.ciphersuite_to_ciphersuite13 epoch.ciphersuite) ->
+      Error (`Msg "cached ticket is not from a TLS 1.3 session")
+    | _ -> Ok ()
+  in
   match config.own_certificates with
   | `None -> Ok ()
   | `Single c -> validate_certificate_chain c
