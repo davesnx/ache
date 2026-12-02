@@ -49,3 +49,7 @@ build: [
 ]
 dev-repo: "git+https://github.com/davesnx/ache.git"
 x-maintenance-intent: ["(latest)"]
+pin-depends: [
+  ["tls.2.1.5+copies" "git+https://github.com/davesnx/ocaml-tls.git#538317676b40052e0044a2fc8d60602d2b7ad7b5"]
+  ["tls-eio.2.1.5+copies" "git+https://github.com/davesnx/ocaml-tls.git#538317676b40052e0044a2fc8d60602d2b7ad7b5"]
+]
