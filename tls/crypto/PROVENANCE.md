@@ -46,6 +46,15 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
 - `test/test_gcm_diff.ml` compares AES-GCM with opam's mirage-crypto on
   random input, once for each path; `bench/bench_gcm.ml` runs AES-GCM in a
   loop for `perf stat`.
+- `Chacha20.crypt` raises `Invalid_argument` when the block counter would
+  wrap (`ctr` plus the block count is more than 2^32 in IETF mode or 2^64
+  with an 8-byte nonce), where mirage-crypto wraps to 0 and repeats the key
+  stream. The upstream test "Chacha20 counter rollover", which expected the
+  wrap, now expects the exception.
+- The ChaCha20 block function (`chacha.c`, `chacha_generic.c`) and
+  `xor_into` (`misc.c`, `misc_sse.c`) write to `dst` through `memcpy`, not
+  through a `uint32_t *` or `uint64_t *` cast: TLS records are encrypted at
+  an odd offset, and an unaligned store is undefined behavior in C.
 - SHA-256, written for ache (not from mirage-crypto, task 134):
   `src/sha256.ml` (`Tls_crypto.SHA256`: a persistent running hash, HMAC,
   HKDF) on the block function of `src/native/sha256.c`, portable C or the

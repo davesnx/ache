@@ -26,26 +26,31 @@ let init ctr ~key ~nonce ~blocks =
   and set_ctr64 b v = Bytes.set_int64_le b ctr_off v in
   let inc32 b = set_ctr32 b (Int32.add (Bytes.get_int32_le b ctr_off) 1l)
   and inc64 b = set_ctr64 b (Int64.add (Bytes.get_int64_le b ctr_off) 1L) in
-  let check_blocks max =
-    if Int64.unsigned_compare (Int64.of_int blocks) max > 0
-    then invalid_arg "Chacha20: too many blocks"
+  let wraps () =
+    invalid_arg "Chacha20: counter %Lu + %u blocks wraps around" ctr blocks
+  in
+  let check_counter64 () =
+    if
+      blocks > 0
+      && Int64.unsigned_compare ctr (Int64.neg (Int64.of_int blocks)) > 0
+    then wraps ()
   in
   let s, key, init_ctr, nonce_off, inc =
     match
       String.length key, String.length nonce, Int64.shift_right ctr 32 = 0L
     with
     | 32, 12, true ->
-      check_blocks 0x100000000L;
+      if Int64.add ctr (Int64.of_int blocks) > 0x100000000L then wraps ();
       let ctr = Int64.to_int32 ctr in
       "expand 32-byte k", key, (fun b -> set_ctr32 b ctr), 52, inc32
     | 32, 12, false ->
       invalid_arg "Counter too big for IETF mode (32 bit counter)"
     | 32, 8, _ ->
-      check_blocks Int64.minus_one;
+      check_counter64 ();
       "expand 32-byte k", key, (fun b -> set_ctr64 b ctr), 56, inc64
     | 16, 8, _ ->
       let k = key ^ key in
-      check_blocks Int64.minus_one;
+      check_counter64 ();
       "expand 16-byte k", k, (fun b -> set_ctr64 b ctr), 56, inc64
     | _ ->
       invalid_arg
