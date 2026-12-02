@@ -11,7 +11,7 @@
   miou
   miou.unix
   ptime.clock.os
-  tls
+  ache-tls
   unix
   x509)
  (names miou_tls_hello_server miou_tls_hello_client))

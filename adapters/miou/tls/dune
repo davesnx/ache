@@ -1,5 +1,3 @@
-(copy_files ../../tls-session/tls_session.ml)
-
 (library
  (name ache_miou_tls)
  (public_name ache-miou-tls)
@@ -10,6 +8,7 @@
   ipaddr
   miou
   miou.unix
-  tls
-  tls-miou-unix
+  ache-tls
+  ache-miou-tls.tls-miou-unix
+  ache-tls.session
   unix))

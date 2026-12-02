@@ -1,5 +1,3 @@
-(copy_files ../../tls-session/tls_session.ml)
-
 (library
  (name ache_eio_tls)
  (public_name ache-eio-tls)
@@ -14,5 +12,6 @@
   eio
   eio.unix
   ipaddr
-  tls
-  tls-eio))
+  ache-tls
+  ache-eio-tls.tls-eio
+  ache-tls.session))

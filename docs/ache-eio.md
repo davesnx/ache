@@ -492,7 +492,7 @@ own fiber:
 The client reads through a reader fiber, which reads the socket when the
 read loop asks it to, and keeps the result until the read loop takes it.
 `Client.shutdown` can then stop the wait without cancelling the read:
-tls-eio treats a cancelled read as a permanent error, and every later
+`Tls_eio` treats a cancelled read as a permanent error, and every later
 operation on that connection fails. The server has no reader fiber: its
 read loop calls `single_read` itself, with a timeout or without.
 
@@ -524,7 +524,7 @@ keep-alive connection it wakes about once per `idle_timeout`.
   gets the deadline of the phase that applies now. While none applies, for
   example to a WebSocket that waits for its output to drain, the watchdog
   looks again every second.
-- **The read is not cancelled.** tls-eio would keep a cancelled read as an
+- **The read is not cancelled.** `Tls_eio` would keep a cancelled read as an
   error. The read becomes the first read of the linger: the input it gets
   is dropped. At the linger deadline the watchdog shuts down the receive
   side (``Eio.Flow.shutdown flow `Receive``), and the read ends with the end
@@ -556,7 +556,7 @@ On one core, a hello-world server with the default timeouts serves about
 18 more words per request. Part of the difference is the `Keep-Alive`
 header that the idle timeout adds to each response.
 
-A write that tls-eio was in the middle of leaves the TLS session in an
+A write that `Tls_eio` was in the middle of leaves the TLS session in an
 error state. The connection then sends no `close_notify`, and later reads
 end as the end of input.
 

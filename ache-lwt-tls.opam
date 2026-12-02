@@ -2,14 +2,16 @@
 opam-version: "2.0"
 synopsis: "TLS for the Lwt runtime of ache"
 description:
-  "Runs ache HTTP/1.1 servers and clients over TLS on Lwt_unix sockets, with ocaml-tls (tls-lwt). A client reports a response that ends at the close of the connection without a TLS close_notify as an error."
+  "Runs ache HTTP/1.1 servers and clients over TLS on Lwt_unix sockets, with the ocaml-tls of ache-tls (module Tls_lwt, installed as ache-lwt-tls.tls-lwt). A client reports a response that ends at the close of the connection without a TLS close_notify as an error."
 maintainer: ["David Sancho <dsnxmoreno@gmail.com>"]
 authors: [
   "David Sancho <dsnxmoreno@gmail.com>"
   "Spiros Eliopoulos"
   "Antonio Nuno Monteiro"
+  "Hannes Mehnert"
+  "David Kaloper Meršinjak"
 ]
-license: "BSD-3-Clause"
+license: "BSD-3-Clause AND BSD-2-Clause"
 tags: ["http" "http-server" "http-client" "web" "lwt" "tls"]
 homepage: "https://github.com/davesnx/ache"
 doc: "https://ocaml.org/p/ache-lwt-tls/latest/doc/index.html"
@@ -19,14 +21,13 @@ depends: [
   "ocaml" {>= "5.3"}
   "ache" {= version}
   "ache-lwt" {= version}
+  "ache-tls" {= version}
   "domain-name"
   "ipaddr"
   "lwt" {>= "5.7.0"}
-  "tls" {>= "2.1.5"}
-  "tls-lwt" {>= "2.1.5"}
-  "x509" {with-test}
-  "ptime" {with-test}
-  "mirage-crypto-rng" {with-test}
+  "x509" {>= "1.2.0"}
+  "ptime" {>= "1.2.0"}
+  "mirage-crypto-rng" {>= "1.2.0"}
   "alcotest" {with-test}
   "odoc" {with-doc}
 ]
@@ -46,7 +47,3 @@ build: [
 ]
 dev-repo: "git+https://github.com/davesnx/ache.git"
 x-maintenance-intent: ["(latest)"]
-pin-depends: [
-  ["tls.2.1.5+copies" "git+https://github.com/davesnx/ocaml-tls.git#538317676b40052e0044a2fc8d60602d2b7ad7b5"]
-  ["tls-lwt.2.1.5+copies" "git+https://github.com/davesnx/ocaml-tls.git#538317676b40052e0044a2fc8d60602d2b7ad7b5"]
-]

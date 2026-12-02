@@ -1,0 +1,23 @@
+(library
+ (name tls)
+ (public_name ache-tls)
+ (libraries
+  logs
+  kdf.hkdf
+  ohex
+  digestif
+  tls_crypto
+  mirage-crypto-rng
+  mirage-crypto-pk
+  x509
+  domain-name
+  fmt
+  mirage-crypto-ec
+  ipaddr))
+
+(install
+ (files
+  (LICENSE.md as LICENSE.ocaml-tls.md)
+  (PROVENANCE.md as PROVENANCE.ocaml-tls.md))
+ (section doc)
+ (package ache-tls))
