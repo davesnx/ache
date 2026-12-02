@@ -42,7 +42,6 @@ let rec drain t =
       release t;
       raise exn)
 
-(* Returns when [output] is written, also when another task was writing it. *)
 let rec flush t =
   drain t;
   if t.writing
@@ -177,7 +176,9 @@ module Io = struct
   let shutdown t command =
     (match command with
     | Unix.SHUTDOWN_SEND ->
-      Option.iter (send_bounded t) (Tls_session.close_notify t.session);
+      Option.iter
+        (fun data -> Queue.push data t.output)
+        (Tls_session.close_notify t.session);
       (match t.bound (fun () -> try flush t with Unix.Unix_error _ -> ()) with
       | () -> ()
       | exception Write_timeout ->
