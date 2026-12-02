@@ -52,8 +52,19 @@ module IO_loop = struct
       mutable left : (int Lwt.t * int Lwt.u) option
     }
 
-  let pause = Lwt_unix.auto_pause 0.0001
-  let body_pause = Lwt_unix.auto_pause 0.001
+  let auto_pause us =
+    let now () = int_of_float (Ache.Ache_private.Clock.monotonic () *. 1e6) in
+    let limit = ref (now () + us) in
+    fun () ->
+      let now = now () in
+      if now >= !limit
+      then (
+        limit := now + us;
+        Lwt.pause ())
+      else Lwt.return_unit
+
+  let pause = auto_pause 100
+  let body_pause = auto_pause 1000
 
   let reader () =
     { reading = Lwt.return 0; resolver = snd (Lwt.wait ()); left = None }
