@@ -6,11 +6,13 @@
   ache-eio
   ache-eio-tls
   ache_test_certs
+  ache_test_tls_suite
   ache_test_tls_stray
   alcotest
   domain-name
   ipaddr
   eio
   eio_main
+  eio_posix
   tls
   tls-eio))

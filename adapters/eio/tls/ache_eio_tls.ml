@@ -2,8 +2,6 @@ exception Truncated
 
 type flow = [ Eio.Flow.two_way_ty | Eio.Resource.close_ty ] Eio.Resource.t
 
-let record_size = 0x4000
-
 (* The client side: a TLS session driven by [Tls.Engine] on the TCP flow, so
    that an idle connection can read the records that wait without blocking (see
    [input_waiting]). *)
@@ -11,13 +9,8 @@ module Client_flow = struct
   type t =
     { tcp : flow
     ; fd : Eio_unix.Fd.t option (* non-blocking *)
-    ; mutable state : Tls.Engine.state
+    ; session : Tls_session.t
     ; input : Cstruct.t
-    ; mutable plain : string
-    ; mutable plain_off : int
-    ; mutable close_notify_received : bool
-    ; mutable tcp_eof : bool
-    ; mutable close_notify_sent : bool
     ; output : string Queue.t
     ; mutable writing : bool
     ; written : Eio.Condition.t
@@ -52,19 +45,9 @@ module Client_flow = struct
     try send t data with Eio.Cancel.Cancelled _ as exn -> raise exn | _ -> ()
 
   let feed t raw =
-    match Tls.Engine.handle_tls t.state raw with
-    | Ok (state, eof, `Response response, `Data data) ->
-      t.state <- state;
-      if Option.is_some eof then t.close_notify_received <- true;
-      Option.iter
-        (fun data ->
-           t.plain <-
-             String.sub t.plain t.plain_off (String.length t.plain - t.plain_off)
-             ^ data;
-           t.plain_off <- 0)
-        data;
-      Option.iter (send_ignoring_errors t) response
-    | Error (failure, `Response response) ->
+    match Tls_session.feed t.session raw with
+    | Ok response -> Option.iter (send_ignoring_errors t) response
+    | Error (failure, response) ->
       send_ignoring_errors t response;
       raise
         (match failure with
@@ -75,21 +58,16 @@ module Client_flow = struct
     match Eio.Flow.single_read t.tcp t.input with
     | n -> feed t (Cstruct.to_string t.input ~off:0 ~len:n)
     | exception (End_of_file | Eio.Io (Eio.Net.E (Connection_reset _), _)) ->
-      t.tcp_eof <- true
+      Tls_session.set_tcp_eof t.session
 
-  let ended t = t.close_notify_received || t.tcp_eof
+  let ended t = Tls_session.ended t.session
 
   let handshake ~fd tcp state ~init =
     let t =
       { tcp
       ; fd
-      ; state
+      ; session = Tls_session.create state
       ; input = Cstruct.create 0x4000
-      ; plain = ""
-      ; plain_off = 0
-      ; close_notify_received = false
-      ; tcp_eof = false
-      ; close_notify_sent = false
       ; output = Queue.create ()
       ; writing = false
       ; written = Eio.Condition.create ()
@@ -97,7 +75,7 @@ module Client_flow = struct
       }
     in
     send t init;
-    while Tls.Engine.handshake_in_progress t.state do
+    while Tls.Engine.handshake_in_progress (Tls_session.state t.session) do
       if ended t then raise End_of_file;
       pull t
     done;
@@ -107,22 +85,17 @@ module Client_flow = struct
      them to the TLS engine. Response bytes other than CR and LF, a close_notify
      or the end of TCP mean that the connection must not be reused (undici
      GHSA-35p6-xmwp-9g52). Decrypted bytes stay for the next read; a session
-     ticket or a key update is not input. Without a non-blocking descriptor
-     ([eio_linux]) only the records that reads returned are looked at. *)
+     ticket or a key update is not input. Reading stops at the first response
+     byte. Without a non-blocking descriptor ([eio_linux]) only the records that
+     reads returned are looked at. *)
   let input_waiting t () =
-    let rec response_byte i =
-      i < String.length t.plain
-      &&
-      match t.plain.[i] with
-      | '\r' | '\n' -> response_byte (i + 1)
-      | _ -> true
-    in
+    let waiting () = ended t || Tls_session.has_response_byte t.session in
     let buf = Bytes.create 0x4000 in
     let rec poll fd =
-      if not (ended t)
+      if not (waiting ())
       then
         match Unix.read fd buf 0 (Bytes.length buf) with
-        | 0 -> t.tcp_eof <- true
+        | 0 -> Tls_session.set_tcp_eof t.session
         | n ->
           feed t (Bytes.sub_string buf 0 n);
           poll fd
@@ -131,48 +104,42 @@ module Client_flow = struct
       Option.iter (fun fd -> Eio_unix.Fd.use fd ~if_closed:ignore poll) t.fd
     with
     | () | (exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) ->
-      ended t || response_byte t.plain_off
+      waiting ()
     | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
     | exception _ -> true
 
   let read_methods = []
 
-  let rec single_read t buf =
-    let available = String.length t.plain - t.plain_off in
-    if available > 0
-    then (
-      let n = min (Cstruct.length buf) available in
-      Cstruct.blit_from_string t.plain t.plain_off buf 0 n;
-      t.plain_off <- t.plain_off + n;
-      n)
-    else if t.close_notify_received
-    then raise End_of_file
-    else if t.tcp_eof
-    then raise (if t.close_delimited then Truncated else End_of_file)
-    else (
-      pull t;
-      single_read t buf)
-
-  (* One record of up to 16 KiB from the leading buffers. *)
-  let single_write t bufs =
-    if t.close_notify_sent then raise End_of_file;
-    let record = Buffer.create (min record_size (Cstruct.lenv bufs)) in
-    let rec fill = function
-      | [] -> ()
-      | buf :: rest ->
-        let n = min (Cstruct.length buf) (record_size - Buffer.length record) in
-        Buffer.add_string record (Cstruct.to_string buf ~off:0 ~len:n);
-        if Buffer.length record < record_size then fill rest
-    in
-    fill bufs;
+  let rec single_read t (buf : Cstruct.t) =
     match
-      Tls.Engine.send_application_data t.state [ Buffer.contents record ]
+      Tls_session.read
+        t.session
+        buf.buffer
+        ~off:buf.off
+        ~len:buf.len
+        ~close_delimited:t.close_delimited
     with
-    | None -> invalid_arg "Ache_eio_tls: the TLS session is not ready"
-    | Some (state, data) ->
-      t.state <- state;
+    | `Data n -> n
+    | `Eof -> raise End_of_file
+    | `Truncated -> raise Truncated
+    | `Need_input ->
+      pull t;
+      single_read t buf
+
+  let single_write t bufs =
+    match
+      Tls_session.send
+        t.session
+        (List.map
+           (fun ({ buffer; off; len } : Cstruct.t) ->
+              { Ache.IOVec.buffer; off; len })
+           bufs)
+    with
+    | `Closed -> raise End_of_file
+    | `Not_ready -> invalid_arg "Ache_eio_tls: the TLS session is not ready"
+    | `Records (length, data) ->
       send t data;
-      Buffer.length record
+      length
 
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
 
@@ -181,14 +148,11 @@ module Client_flow = struct
   let shutdown t command =
     match command with
     | `Receive -> ()
-    | (`Send | `All) when t.close_notify_sent -> ()
-    | `All when t.writing || not (Queue.is_empty t.output) ->
-      t.close_notify_sent <- true
-    | `Send | `All ->
-      t.close_notify_sent <- true;
-      let state, data = Tls.Engine.send_close_notify t.state in
-      t.state <- state;
-      send t data
+    | `Send -> Option.iter (send t) (Tls_session.close_notify t.session)
+    | `All ->
+      (match Tls_session.close_notify t.session with
+      | Some data when (not t.writing) && Queue.is_empty t.output -> send t data
+      | Some _ | None -> ())
 
   let close t = Eio.Resource.close t.tcp
 end
@@ -199,6 +163,7 @@ end
 module Server_flow = struct
   type t =
     { tcp : flow
+    ; mutable bound : (unit -> unit) -> unit
     ; session : Tls_session.t
     ; input : Cstruct.t
     ; output : Cstruct.t
@@ -208,9 +173,12 @@ module Server_flow = struct
     ; mutable broken : bool
     }
 
-  let break t exn =
+  let mark_broken t =
     t.broken <- true;
-    Queue.clear t.records;
+    Queue.clear t.records
+
+  let break t exn =
+    mark_broken t;
     raise exn
 
   let write_records t data =
@@ -250,16 +218,53 @@ module Server_flow = struct
     Queue.push data t.records;
     flush t
 
+  external send_dontwait :
+     Unix.file_descr
+    -> string
+    -> int
+    -> int
+    -> int
+    = "ache_eio_tls_send_dontwait"
+
+  (* A socket of eio_linux is in blocking mode: MSG_DONTWAIT keeps this write
+     from waiting. *)
+  let write_at_once t data =
+    if t.writing || not (Queue.is_empty t.records)
+    then data
+    else
+      match Eio_unix.Resource.fd_opt t.tcp with
+      | None -> data
+      | Some fd ->
+        let len = String.length data in
+        (match
+           Eio_unix.Fd.use
+             fd
+             ~if_closed:(fun () -> -1)
+             (fun fd -> send_dontwait fd data 0 len)
+         with
+        | -1 -> data
+        | n -> String.sub data n (len - n)
+        | exception Unix.Unix_error _ -> data)
+
+  let bounded t f =
+    try t.bound f with
+    | Eio.Time.Timeout ->
+      mark_broken t;
+      Tls_session.abort t.session
+
   let feed t raw =
     match Tls_session.feed t.session raw with
     | Ok response ->
-      Option.iter (fun data -> ignoring_errors (fun () -> send t data)) response
+      Option.iter
+        (fun data ->
+           ignoring_errors (fun () -> bounded t (fun () -> send t data)))
+        response
     | Error (failure, alert) ->
       if not t.broken
       then (
         Queue.push alert t.records;
         t.broken <- true;
-        ignoring_errors (fun () -> flush t));
+        ignoring_errors (fun () -> bounded t (fun () -> flush t)));
       raise
         (match failure with
         | `Alert alert -> Tls_eio.Tls_alert alert
@@ -275,9 +280,10 @@ module Server_flow = struct
      §5.2). *)
   let buffer_size = 5 + 0x4000 + 0x100
 
-  let handshake tcp config =
+  let handshake ~bound tcp config =
     let t =
       { tcp
+      ; bound = (fun f -> f ())
       ; session = Tls_session.create (Tls.Engine.server config)
       ; input = Cstruct.create buffer_size
       ; output = Cstruct.create buffer_size
@@ -291,6 +297,7 @@ module Server_flow = struct
       if Tls_session.ended t.session then raise End_of_file;
       pull t
     done;
+    t.bound <- bound;
     t
 
   let read_methods = []
@@ -338,12 +345,16 @@ module Server_flow = struct
   let shutdown t = function
     | `Receive -> Eio.Flow.shutdown t.tcp `Receive
     | `Send when t.broken -> ()
-    | `Send -> Option.iter (send t) (Tls_session.close_notify t.session)
+    | `Send ->
+      Option.iter
+        (fun data ->
+           match write_at_once t data with
+           | "" -> ()
+           | rest -> bounded t (fun () -> send t rest))
+        (Tls_session.close_notify t.session)
     | `All ->
       (match Tls_session.close_notify t.session with
-      | Some data
-        when (not t.broken) && (not t.writing) && Queue.is_empty t.records ->
-        send t data
+      | Some data when not t.broken -> ignore (write_at_once t data : string)
       | Some _ | None -> ())
 
   let close t = Eio.Resource.close t.tcp
@@ -360,17 +371,6 @@ let two_way
 
 let client_handler = two_way (module Client_flow) Client_flow.close
 let server_handler = two_way (module Server_flow) Server_flow.close
-
-let close_delimited (request : Ache.Request.t) (response : Ache.Response.t) =
-  let request_method =
-    match request.meth with
-    | #Ache.Method.standard as meth -> meth
-    | `Other _ -> `GET
-  in
-  match response.status, request_method with
-  | `Switching_protocols, _ -> false
-  | status, `CONNECT when Ache.Status.is_successful status -> false
-  | _ -> Ache.Response.body_length ~request_method response = `Close_delimited
 
 type peer =
   [ `Host of [ `host ] Domain_name.t
@@ -426,7 +426,8 @@ module Client = struct
       request
       ~error_handler
       ~response_handler:(fun response body ->
-        if close_delimited request response then t.flow.close_delimited <- true;
+        if Tls_session.close_delimited request response
+        then t.flow.close_delimited <- true;
         response_handler response body)
 
   let shutdown t = Ache_eio.Client.shutdown t.client
@@ -470,19 +471,26 @@ module Server = struct
         idle_timeout
         head_timeout
     in
+    let within limit f =
+      match clock, limit with
+      | Some clock, Some seconds -> Eio.Time.with_timeout_exn clock seconds f
+      | None, Some seconds ->
+        Eio.Fiber.first
+          (fun () ->
+             Eio_unix.sleep seconds;
+             raise Eio.Time.Timeout)
+          f
+      | _, None -> f ()
+    in
+    let bound =
+      within
+        (Option.value
+           write_timeout
+           ~default:Ache.Ache_private.Server_timeouts.default_write)
+    in
     fun tcp client_addr ->
-      let handshake () = Server_flow.handshake (tcp :> flow) tls in
       let handshake () =
-        match clock, limit with
-        | Some clock, Some seconds ->
-          Eio.Time.with_timeout_exn clock seconds handshake
-        | None, Some seconds ->
-          Eio.Fiber.first
-            (fun () ->
-               Eio_unix.sleep seconds;
-               raise Eio.Time.Timeout)
-            handshake
-        | _, None -> handshake ()
+        within limit (fun () -> Server_flow.handshake ~bound (tcp :> flow) tls)
       in
       let flow =
         match stop with

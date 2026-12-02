@@ -81,6 +81,7 @@
   (tls-eio
    (>= 2.1.5))
   (eio_main :with-test)
+  (eio_posix :with-test)
   (x509 :with-test)
   (ptime :with-test)
   (mirage-crypto-rng :with-test)

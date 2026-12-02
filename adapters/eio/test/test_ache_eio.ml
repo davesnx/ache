@@ -1239,7 +1239,6 @@ let test_unread_body_without_body_timeout () =
     Eio.Flow.close socket;
     Eio.Stream.take connections_done)
 
-(* Decision 0010: the server drains at most 256 KiB of an unread body. *)
 let large_413_head =
   "POST /early-413 HTTP/1.1\r\n\
    host: localhost\r\n\
@@ -1253,7 +1252,7 @@ let large_413_response =
    \r\n\
    no"
 
-let test_unread_body_drain_limit () =
+let test_unread_body_large_413 () =
   let clock = Eio_mock.Clock.make () in
   with_server ~clock ~idle_timeout:0.1 (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
@@ -1272,6 +1271,61 @@ let test_unread_body_drain_limit () =
     Alcotest.(check (float 0.)) "no time passed" 0. (Eio.Time.now clock);
     Eio.Flow.close socket;
     Eio.Stream.take connections_done)
+
+(* Decision 0010: after a response that keeps the connection, the server drains
+   at most 256 KiB of an unread body. No timeout is set, so only that limit can
+   close the connection. 63 chunks of 4 KiB end within it, 64 pass it. *)
+let chunked_413_head =
+  "POST /early-413 HTTP/1.1\r\n\
+   host: localhost\r\n\
+   transfer-encoding: chunked\r\n\
+   \r\n"
+
+let chunks n =
+  String.concat
+    ""
+    (List.init n (fun _ -> "1000\r\n" ^ String.make 0x1000 'x' ^ "\r\n"))
+  ^ "0\r\n\r\n"
+
+let drain_limit_cases =
+  [ ( "content-length 100 KiB"
+    , "POST /early-413 HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 102400\r\n\
+       \r\n"
+    , String.make 102400 'x'
+    , true )
+  ; "63 chunks", chunked_413_head, chunks 63, true
+  ; "64 chunks", chunked_413_head, chunks 64, false
+  ]
+
+let test_unread_body_drain_limit () =
+  List.iter
+    (fun (label, head, body, served) ->
+       with_server (fun ~sw ~net addr ->
+         let socket = Eio.Net.connect ~sw net addr in
+         let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
+         Eio.Flow.copy_string head socket;
+         Alcotest.(check string)
+           (label ^ ": response keeps the connection")
+           early_413_response
+           (Eio.Buf_read.take (String.length early_413_response) reader);
+         (try Eio.Flow.copy_string (body ^ get_hello) socket with
+         | Eio.Io _ -> ());
+         if served
+         then
+           Alcotest.(check string)
+             (label ^ ": body drained, next request served")
+             hello_response
+             (Eio.Buf_read.take (String.length hello_response) reader)
+         else
+           Alcotest.(check bool)
+             (label ^ ": closed, next request not read")
+             true
+             (try Eio.Buf_read.at_end_of_input reader with Eio.Io _ -> true);
+         Eio.Flow.close socket;
+         Eio.Stream.take connections_done))
+    drain_limit_cases
 
 let test_unread_body_timeout () =
   let clock = Eio_mock.Clock.make () in
@@ -2117,11 +2171,25 @@ let test_idle_timeout_then_request () =
     (fun ~sw ~net addr ->
        let socket = Eio.Net.connect ~sw net addr in
        advance clock;
-       !real_sleep 0.05;
-       Eio.Flow.copy_string get_hello socket;
-       Eio.Flow.shutdown socket `Send;
-       Alcotest.(check string) "no response" "" (read_all socket);
-       Eio.Stream.take connections_done;
+       (match
+          Eio.Time.with_timeout !real_clock 5.0 (fun () ->
+            Ok (Eio.Stream.take connections_done))
+        with
+       | Ok () -> ()
+       | Error `Timeout ->
+         Alcotest.fail "the server did not close the connection on idle");
+       (match
+          Eio.Flow.copy_string get_hello socket;
+          Eio.Flow.shutdown socket `Send
+        with
+       | () -> ()
+       | exception Eio.Io (Eio.Net.E (Connection_reset _), _) -> ());
+       let output =
+         match read_all socket with
+         | output -> output
+         | exception Eio.Io (Eio.Net.E (Connection_reset _), _) -> ""
+       in
+       Alcotest.(check string) "no response" "" output;
        Eio.Flow.close socket);
   Alcotest.(check int) "no request handled" 0 !requests_seen;
   Alcotest.(check int) "no error" 0 (List.length !server_errors);
@@ -3900,16 +3968,59 @@ let test_write_timeout () =
   stream_flush_closed := None
 
 (* A client that stops reading a response of 1 MiB writes: one write fills the
-   socket buffers and waits. *)
+   socket buffers and waits. A buffer with a set size does not grow: Linux
+   autotuning can grow it to tcp_wmem or tcp_rmem max, which can take the whole
+   response. *)
 let test_large_write_timeout () =
-  with_server ~write_timeout:0.3 (fun ~sw ~net addr ->
-    let clock = !real_clock in
-    let socket = Eio.Net.connect ~sw net addr in
-    let start = Eio.Time.now clock in
+  let clock = Eio_mock.Clock.make () in
+  let server_socket = ref None in
+  let flow socket =
+    server_socket := Some socket;
+    Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_SNDBUF 65536;
+    (socket :> Eio.Flow.two_way_ty Eio.Resource.t)
+  in
+  (* The kernel buffers are full once the server's socket stays unwritable: its
+     write waits for the client from then on. *)
+  let rec until_blocked ~polls =
+    let writable =
+      match !server_socket with
+      | None -> true
+      | Some socket ->
+        (match Eio_unix.Resource.fd_opt socket with
+        | None -> Alcotest.fail "no fd"
+        | Some fd ->
+          Eio_unix.Fd.use_exn "select" fd (fun fd ->
+            match Unix.select [] [ fd ] [] 0. with
+            | _, [], _ -> false
+            | _ -> true))
+    in
+    if polls < 5
+    then (
+      !real_sleep 0.01;
+      until_blocked ~polls:(if writable then 0 else polls + 1))
+  in
+  with_server ~flow ~clock ~write_timeout:0.3 (fun ~sw ~net:_ addr ->
+    let fd = Unix.socket ~cloexec:true PF_INET SOCK_STREAM 0 in
+    Unix.setsockopt_int fd SO_RCVBUF 65536;
+    Unix.connect fd (Eio_unix.Net.sockaddr_to_unix addr);
+    let socket = Eio_unix.Net.import_socket_stream ~sw ~close_unix:true fd in
     Eio.Flow.copy_string "GET /big HTTP/1.1\r\nhost: localhost\r\n\r\n" socket;
-    Eio.Stream.take connections_done;
-    let elapsed = elapsed_since clock start in
-    if elapsed > 1.5 then Alcotest.failf "closed after %.3f s" elapsed;
+    until_blocked ~polls:0;
+    advance clock;
+    Alcotest.(check (float 0.))
+      "fired at the write timeout"
+      0.3
+      (Eio.Time.now clock);
+    (* Late kernel work can still move bytes after the probe: each move restarts
+       the write clock. *)
+    Eio.Fiber.first
+      (fun () -> Eio.Stream.take connections_done)
+      (fun () ->
+         while true do
+           advance clock
+         done);
+    if Eio.Time.now clock > 1.5
+    then Alcotest.failf "closed at %.3f s" (Eio.Time.now clock);
     Eio.Flow.close socket)
 
 let test_slow_handler_not_timed_out () =
@@ -4064,8 +4175,8 @@ let test_keep_alive_hint () =
        3)
 
 let test_keep_alive_idle_one_second_longer () =
-  with_server ~idle_timeout:1. (fun ~sw ~net addr ->
-    let clock = !real_clock in
+  let clock = Eio_mock.Clock.make () in
+  with_server ~clock ~idle_timeout:1. (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
     let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
     Eio.Flow.copy_string get_hello socket;
@@ -4080,21 +4191,12 @@ let test_keep_alive_idle_one_second_longer () =
       "response"
       response
       (Eio.Buf_read.take (String.length response) reader);
-    let start = Eio.Time.now clock in
-    let open_at_1_4 =
-      Eio.Fiber.first
-        (fun () ->
-           ignore (Eio.Buf_read.at_end_of_input reader : bool);
-           false)
-        (fun () ->
-           Eio.Time.sleep clock 1.4;
-           true)
-    in
-    Alcotest.(check bool) "open 1.4 s after the response" true open_at_1_4;
+    advance clock;
+    Alcotest.(check (float 0.))
+      "fired 2 s after the response"
+      2.
+      (Eio.Time.now clock);
     Alcotest.(check bool) "closed" true (Eio.Buf_read.at_end_of_input reader);
-    let elapsed = Eio.Time.now clock -. start in
-    if elapsed < 1.9 || elapsed > 2.3
-    then Alcotest.failf "closed after %.3f s" elapsed;
     Eio.Flow.close socket;
     Eio.Stream.take connections_done)
 
@@ -4541,7 +4643,10 @@ let () =
         ; ( "unread body after the response: body_timeout"
           , `Quick
           , test_unread_body_timeout )
-        ; ( "unread body past 256 KiB closes the connection"
+        ; ( "413 to a 10 MB body: connection: close, then closed"
+          , `Quick
+          , test_unread_body_large_413 )
+        ; ( "unread body: drained up to 256 KiB, closed past it"
           , `Quick
           , test_unread_body_drain_limit )
         ; ( "response while a body read waits: body_timeout, system clock"
