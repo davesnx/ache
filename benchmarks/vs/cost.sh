@@ -63,8 +63,8 @@
 #               snapshots. user_instr is then the instructions of the
 #               program as callgrind counts them, and kernel_instr is 0.
 #               The server runs about 50 times slower.
-#   CALLGRIND_OUT  directory: with COUNTER=callgrind, copy the callgrind
-#               dumps there (callgrind.out.N)
+#   CALLGRIND_OUT  directory, created if missing: with COUNTER=callgrind,
+#               copy the callgrind dumps there (callgrind.out.N)
 #   PERF_RECORD file: also record the window into this perf.data, with call
 #               branch stacks (perf record -e instructions:u -c 20000
 #               -j any_call,u); read it with
@@ -197,6 +197,17 @@ window=$((duration - 2))
   echo "cost.sh: DURATION must be at least 3" >&2
   exit 2
 }
+perf_period=${PERF_PERIOD:-20000}
+[[ $perf_period =~ ^[1-9][0-9]*$ ]] || {
+  echo "cost.sh: PERF_PERIOD must be a positive integer" >&2
+  exit 2
+}
+if [ -n "${CALLGRIND_OUT:-}" ]; then
+  mkdir -p "$CALLGRIND_OUT" || {
+    echo "cost.sh: cannot create CALLGRIND_OUT $CALLGRIND_OUT" >&2
+    exit 2
+  }
+fi
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 vs=$root/_build/default/benchmarks/vs
@@ -396,7 +407,7 @@ sleep 1
 kill -USR1 "$server_pid"
 record_pid=
 if [ -n "${PERF_RECORD:-}" ]; then
-  perf record -q -o "$PERF_RECORD" -e instructions:u -c "${PERF_PERIOD:-20000}" \
+  perf record -q -o "$PERF_RECORD" -e instructions:u -c "$perf_period" \
     -j any_call,u \
     -p "$server_pid" -- sleep "$window" 2>"$tmp/record.err" &
   record_pid=$!
@@ -408,7 +419,11 @@ else
     -p "$server_pid" -- sleep "$window"
 fi
 kill -USR1 "$server_pid"
-[ -n "$record_pid" ] && wait "$record_pid"
+if [ -n "$record_pid" ] && ! wait "$record_pid"; then
+  echo "cost.sh: perf record failed:" >&2
+  cat "$tmp/record.err" >&2
+  exit 1
+fi
 wait "$wrk_pid"
 wrk_pid=
 
@@ -424,7 +439,10 @@ if [ "$counter" = callgrind ]; then
     echo "cost.sh: no callgrind dump of the window" >&2
     exit 1
   }
-  [ -n "${CALLGRIND_OUT:-}" ] && cp "$tmp"/callgrind.out.* "$CALLGRIND_OUT"/
+  if [ -n "${CALLGRIND_OUT:-}" ] && ! cp "$tmp"/callgrind.out.* "$CALLGRIND_OUT"/; then
+    echo "cost.sh: cannot copy the callgrind dumps to $CALLGRIND_OUT" >&2
+    exit 1
+  fi
   kernel=0
 else
   user=$(awk -F, '$3 ~ /^instructions:u/ { print $1 }' "$tmp/perf.out")
