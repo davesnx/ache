@@ -608,6 +608,42 @@ let target_form_accepted () =
     ; "POST", "urn:x-y.z+1:a"
     ]
 
+let target_byte_at_each_position () =
+  let target_char = function
+    | 'a' .. 'z'
+    | 'A' .. 'Z'
+    | '0' .. '9'
+    | '-' | '.' | '_' | '~' | ':' | '/' | '?' | '[' | ']' | '@' | '!' | '$'
+    | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' | '%' ->
+      true
+    | _ -> false
+  in
+  List.iter
+    (fun template ->
+       for i = 1 to String.length template - 1 do
+         for b = 0 to 255 do
+           let target =
+             String.mapi (fun j c -> if j = i then Char.chr b else c) template
+           in
+           List.iter
+             (fun chunk ->
+                let s =
+                  serve ~chunk ("GET " ^ target ^ " HTTP/1.1\r\nHost: a\r\n\r\n")
+                in
+                let ok =
+                  match s.exchanges with
+                  | [ ex ] -> ex.request.target = target
+                  | _ -> false
+                in
+                Alcotest.(check bool)
+                  (Printf.sprintf "target %S, reads of %d bytes" target chunk)
+                  (target_char (Char.chr b))
+                  ok)
+             [ max_int; 5 ]
+         done
+       done)
+    [ "/a"; "/fixed/12"; "/wp-content/uploads/2010/03/hello-kitty.jpg" ]
+
 let content_length_shared () =
   let response cl =
     Response.create ~headers:(Headers.of_list [ "content-length", cl ]) `OK
@@ -752,6 +788,7 @@ let tests =
   ; "request line limits", `Quick, line_limits
   ; "target form rejected", `Quick, target_form_rejected
   ; "target form accepted", `Quick, target_form_accepted
+  ; "target byte at each position", `Quick, target_byte_at_each_position
   ; "content-length shared", `Quick, content_length_shared
   ; "connection close option", `Quick, connection_close_option
   ; "smuggling", `Quick, smuggling

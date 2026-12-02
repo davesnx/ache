@@ -114,27 +114,16 @@ module IO_loop = struct
      this often, so that one that applies again later starts counting. *)
   let phase_recheck = 1.0
 
-  let iovecs_to_cstructs iovecs =
-    List.fold_left_map
-      (fun acc { Ache.IOVec.buffer; off; len } ->
-         acc + len, Cstruct.of_bigarray buffer ~off ~len)
-      0
-      iovecs
+  let[@tail_mod_cons] rec iovecs_to_cstructs = function
+    | [] -> []
+    | { Ache.IOVec.buffer; off; len } :: iovecs ->
+      Cstruct.of_bigarray buffer ~off ~len :: iovecs_to_cstructs iovecs
 
-  let read_once ~on_read flow buffer =
-    let result = ref 0 in
-    Buffer.put
-      ~f:(fun buf ~off ~len k ->
-        let cstruct = Cstruct.of_bigarray buf ~off ~len in
-        let n = Eio.Flow.single_read flow cstruct in
-        on_read buf ~off ~len:n;
-        k n)
-      buffer
-      (fun n -> result := n);
-    !result
-
-  let read ~on_read flow buffer =
-    match read_once ~on_read flow buffer with
+  let read read_into read_bytes buffer =
+    match
+      Buffer.put buffer ~f:read_into ignore;
+      !read_bytes
+    with
     | r -> r
     | exception Eio.Cancel.Cancelled _ ->
       (* tls-eio raises the exception of a cancelled write (a write timeout)
@@ -220,6 +209,23 @@ module IO_loop = struct
     and write_cancel = ref None
     and unreported = ref None
     and fd = Eio_unix.Resource.fd_opt socket in
+    let read_bytes = ref 0
+    and read_cstruct = ref Cstruct.empty in
+    let read_into buf ~off ~len k =
+      let cstruct =
+        let last = !read_cstruct in
+        if last.Cstruct.buffer == buf && last.off = off && last.len = len
+        then last
+        else
+          let cstruct = Cstruct.of_bigarray buf ~off ~len in
+          read_cstruct := cstruct;
+          cstruct
+      in
+      let n = Eio.Flow.single_read socket cstruct in
+      on_read buf ~off ~len:n;
+      read_bytes := n;
+      k n
+    in
     let shutdown_once cmd =
       let receive =
         (match cmd with `Receive | `All -> true | `Send -> false)
@@ -421,7 +427,8 @@ module IO_loop = struct
         raise exn
     in
     let writev iovecs =
-      let lenv, cstructs = iovecs_to_cstructs iovecs in
+      let lenv = Ache.IOVec.lengthv iovecs
+      and cstructs = iovecs_to_cstructs iovecs in
       match
         match write_timeout with
         | None -> Eio.Flow.write socket cstructs
@@ -451,7 +458,7 @@ module IO_loop = struct
           then Eio.Condition.loop_no_mutex request_read requested;
           read_requested := false;
           (read_result :=
-             match read ~on_read socket read_buffer with
+             match read read_into read_bytes read_buffer with
              | n -> Some (Ok n)
              | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
              | exception exn -> Some (Error exn));
@@ -509,7 +516,7 @@ module IO_loop = struct
       let read_input () =
         if interruptible
         then await_read ()
-        else read ~on_read socket read_buffer
+        else read read_into read_bytes read_buffer
       in
       let drop () =
         let (_ : int) = Buffer.get read_buffer ~f:(fun _ ~off:_ ~len -> len) in
@@ -554,7 +561,7 @@ module IO_loop = struct
             else
               let deadline = deadlines.read in
               if deadline = Float.infinity && not timed
-              then Ok n
+              then Ok ()
               else (
                 deadlines.read <- Float.infinity;
                 if !timer_fired && deadline <= now time
@@ -566,10 +573,10 @@ module IO_loop = struct
                   then (
                     drop ();
                     Error `Timeout)
-                  else Ok n)
+                  else Ok ())
                 else (
                   timeout.ended n;
-                  Ok n))
+                  Ok ()))
           | exception exn ->
             reading := false;
             if !lingering
@@ -595,18 +602,16 @@ module IO_loop = struct
         if not !receive_shut then drop_input ();
         deadlines.read <- Float.infinity
       in
+      let consume buf ~off ~len = Runtime.read t buf ~off ~len in
       fun () ->
         let rec read_loop_step () =
           match Runtime.next_read_operation t with
           | `Read ->
             (match
-               if Buffer.unread read_buffer then Ok 0 else timed_read ()
+               if Buffer.unread read_buffer then Ok () else timed_read ()
              with
-            | Ok (_ : int) ->
-              let (_ : int) =
-                Buffer.get read_buffer ~f:(fun buf ~off ~len ->
-                  Runtime.read t buf ~off ~len)
-              in
+            | Ok () ->
+              let (_ : int) = Buffer.get read_buffer ~f:consume in
               ()
             | Error `Timeout -> ()
             | exception End_of_file ->

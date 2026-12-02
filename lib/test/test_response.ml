@@ -134,14 +134,20 @@ let test_serialize_rejects_invalid_head () =
     ; "OK\x7f"
     ; "OK\x01"
     ];
-  check_rejected
-    "field name"
-    ~expect:{|ache: invalid field name "Bad Name"|}
-    (Response.create ~headers:(Headers.of_list [ "Bad Name", "v" ]) `OK);
-  check_rejected
-    "field value"
-    ~expect:{|ache: invalid value for field "X-A"|}
-    (Response.create ~headers:(Headers.of_list [ "X-A", "a\000b" ]) `OK);
+  List.iter
+    (fun name ->
+       check_rejected
+         (Printf.sprintf "field name %S" name)
+         ~expect:(Printf.sprintf "ache: invalid field name %S" name)
+         (Response.create ~headers:(Headers.of_list [ name, "v" ]) `OK))
+    [ "Bad Name"; ""; ":Bad"; "Bad:"; "Bad\x80"; "("; "Long-Name-Ending-In\r" ];
+  List.iter
+    (fun value ->
+       check_rejected
+         (Printf.sprintf "field value %S" value)
+         ~expect:{|ache: invalid value for field "X-A"|}
+         (Response.create ~headers:(Headers.of_list [ "X-A", value ]) `OK))
+    [ "a\000b"; "\nab"; "ab\r"; "\001"; "a-long-value-that-ends-in-nul\000" ];
   Alcotest.(check string)
     "valid head is written"
     "HTTP/1.1 200 All good\tthanks\r\nX-A: a, \"b\"\r\n\r\n"
@@ -151,6 +157,100 @@ let test_serialize_rejects_invalid_head () =
           ~headers:(Headers.of_list [ "X-A", "a, \"b\"" ])
           `OK))
 
+let test_serialize_field_name_bytes () =
+  let tchar = function
+    | '0' .. '9'
+    | 'a' .. 'z'
+    | 'A' .. 'Z'
+    | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_'
+    | '`' | '|' | '~' ->
+      true
+    | _ -> false
+  in
+  let accepted name =
+    match
+      Ache_private.Serialize.write_response
+        (Encoder.create 0x100)
+        (Response.create ~headers:(Headers.of_list [ name, "v" ]) `OK)
+    with
+    | () -> true
+    | exception Invalid_argument _ -> false
+  in
+  List.iter
+    (fun template ->
+       for i = 0 to String.length template - 1 do
+         for b = 0 to 255 do
+           let name =
+             String.mapi (fun j c -> if j = i then Char.chr b else c) template
+           in
+           Alcotest.(check bool)
+             (Printf.sprintf "field name %S" name)
+             (tchar (Char.chr b))
+             (accepted name)
+         done
+       done)
+    [ "Ab"; "Content-Type"; "x-0123456789-abcdefghijklmnop-z" ];
+  Alcotest.(check bool) "every tchar" true (accepted "!#$%&'*+-.^_`|~09azAZ")
+
+let test_serialize_head_at_any_room () =
+  let fields = [ "Content-Length", "12"; "X-Long", String.make 300 'v' ] in
+  let fields_text =
+    "Content-Length: 12\r\nX-Long: " ^ String.make 300 'v' ^ "\r\n"
+  in
+  let cases =
+    [ ( "1.1"
+      , Response.create ~headers:(Headers.of_list fields) `OK
+      , "HTTP/1.1 200 OK\r\n" ^ fields_text ^ "\r\n" )
+    ; ( "1.0, no fields"
+      , Response.create ~version:Version.v1_0 `Not_found
+      , "HTTP/1.0 404 Not Found\r\n\r\n" )
+    ; ( "2.0, code 599, empty reason"
+      , Response.create
+          ~version:{ Version.major = 2; minor = 0 }
+          ~reason:""
+          (`Code 599)
+      , "HTTP/2.0 599 \r\n\r\n" )
+    ]
+  in
+  List.iter
+    (fun (name, response, expect) ->
+       List.iter
+         (fun (size, used) ->
+            let f = Encoder.create size in
+            Encoder.write_string f (String.make used '.');
+            Ache_private.Serialize.write_response f response;
+            Alcotest.(check string)
+              (Printf.sprintf "%s, buffer %d, %d used" name size used)
+              (String.make used '.' ^ expect)
+              (Encoder.serialize_to_string f))
+         [ 1, 0
+         ; 16, 0
+         ; 0x100, 0
+         ; 0x400, 0
+         ; 0x400, 0x3f0
+         ; 0x1000, 0x10
+         ; 0x400, 0x400 - String.length expect
+         ; 0x400, 0x401 - String.length expect
+         ])
+    cases;
+  let f = Encoder.create 0x1000 in
+  Encoder.close f;
+  Alcotest.check_raises
+    "closed"
+    (Failure "cannot write to closed writer")
+    (fun () -> Ache_private.Serialize.write_response f (Response.create `OK))
+
+let test_reserve_rejects_negative_length () =
+  let f = Encoder.create 0x100 in
+  List.iter
+    (fun len ->
+       Alcotest.(check int)
+         (Printf.sprintf "reserve %d" len)
+         (-1)
+         (Encoder.reserve f len))
+    [ -1; min_int; 0x101 ];
+  Alcotest.(check int) "reserve 0x100" 0 (Encoder.reserve f 0x100)
+
 let tests =
   [ "parse valid", `Quick, test_parse_valid
   ; "parse invalid error", `Quick, test_parse_invalid_error
@@ -158,4 +258,13 @@ let tests =
   ; ( "serialize rejects an invalid head"
     , `Quick
     , test_serialize_rejects_invalid_head )
+  ; ( "serialize checks each byte of a field name"
+    , `Quick
+    , test_serialize_field_name_bytes )
+  ; ( "serialize writes a head at any buffer room"
+    , `Quick
+    , test_serialize_head_at_any_room )
+  ; ( "reserve gives no space for a negative length"
+    , `Quick
+    , test_reserve_rejects_negative_length )
   ]

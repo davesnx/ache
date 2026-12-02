@@ -1,6 +1,26 @@
 open Ache
 open Ache_test_helpers
 
+module Line_echo = struct
+  include Echo
+
+  let read t bs ~off ~len =
+    let s = Ache.Bigstring.substring bs ~off ~len in
+    match String.rindex_opt s '\n' with
+    | Some i ->
+      t.on_read t (String.sub s 0 (i + 1));
+      i + 1
+    | None -> 0
+
+  let read_eof t bs ~off ~len =
+    let n = read t bs ~off ~len in
+    shutdown t;
+    n
+end
+
+let line_echo_server () =
+  Runtime.make (module Line_echo) (Echo.create (fun t s -> Echo.send t s))
+
 let server_errors : Server_connection.error list ref = ref []
 let partial_body_cut = ref false
 let stream_flush_closed : unit Eio.Promise.u option ref = ref None
@@ -124,6 +144,12 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
       reqd
       (Headers.of_list [ "connection", "upgrade"; "upgrade", "echo" ])
       (echo_server ())
+  | `GET, "/upgrade-lines" ->
+    Body.Reader.close body;
+    Request_descriptor.respond_with_upgrade
+      reqd
+      (Headers.of_list [ "connection", "upgrade"; "upgrade", "lines" ])
+      (line_echo_server ())
   | `GET, "/ws-flood" ->
     (match
        Websocket.upgrade reqd (fun ws ->
@@ -689,6 +715,37 @@ let test_upgrade_incomplete_token_reaches_new_protocol () =
       "101 then echoed bytes"
       expected
       (Eio.Buf_read.take (String.length expected) reader);
+    Eio.Flow.close socket)
+
+let test_upgrade_unconsumed_bytes_stay_before_next_read () =
+  with_server (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    Eio.Flow.copy_string
+      "GET /upgrade-lines HTTP/1.1\r\n\
+       host: localhost\r\n\
+       connection: upgrade\r\n\
+       upgrade: lines\r\n\
+       \r\n\
+       ab"
+      socket;
+    let head =
+      "HTTP/1.1 101 Switching Protocols\r\n\
+       connection: upgrade\r\n\
+       upgrade: lines\r\n\
+       \r\n"
+    in
+    let reader = Eio.Buf_read.of_flow socket ~max_size:4096 in
+    Alcotest.(check string)
+      "101"
+      head
+      (Eio.Buf_read.take (String.length head) reader);
+    Eio.Flow.copy_string "c\nd" socket;
+    Alcotest.(check string) "first line" "abc\n" (Eio.Buf_read.take 4 reader);
+    Eio.Flow.copy_string "e\nfg\n" socket;
+    Alcotest.(check string)
+      "later lines"
+      "de\nfg\n"
+      (Eio.Buf_read.take 6 reader);
     Eio.Flow.close socket)
 
 module Failing_flow = struct
@@ -2281,72 +2338,107 @@ let test_server_run_survives_accept_errors () =
   Eio_main.run (fun env ->
     let net = Eio.Stdenv.net env in
     let clock = Eio.Stdenv.clock env in
-    Eio.Time.with_timeout_exn clock 30.0 (fun () ->
-      Eio.Switch.run (fun sw ->
-        let out_r, out_w = Eio_unix.pipe sw in
-        let child =
-          Eio.Process.spawn
-            ~sw
-            (Eio.Stdenv.process_mgr env)
-            ~stdout:out_w
-            [ "/bin/sh"
-            ; "-c"
-            ; "ulimit -n 48 && exec ./accept_error_server.exe"
-            ]
-        in
-        Eio.Flow.close out_w;
-        let output = Eio.Buf_read.of_flow out_r ~max_size:1_000_000 in
-        let addr =
-          `Tcp
-            ( Eio.Net.Ipaddr.V4.loopback
-            , Scanf.sscanf (Eio.Buf_read.line output) "listening %d" Fun.id )
-        in
-        let connect () = Eio.Net.connect ~sw net addr in
-        let get = "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n"
-        and ok =
-          "HTTP/1.1 200 OK\r\n\
-           content-length: 2\r\n\
-           Keep-Alive: timeout=60\r\n\
-           \r\n\
-           ok"
-        in
-        let first = connect () in
-        let first_reader = Eio.Buf_read.of_flow first ~max_size:65536 in
-        Eio.Flow.copy_string get first;
-        Alcotest.(check string)
-          "first response"
-          ok
-          (Eio.Buf_read.take (String.length ok) first_reader);
-        let flood =
-          List.filter_map
-            (fun () ->
-               match Eio.Net.connect ~sw net addr with
-               | socket -> Some socket
-               | exception Eio.Io _ -> None)
-            (List.init 96 (fun _ -> ()))
-        in
-        let line = Eio.Buf_read.line output in
-        if not (String.starts_with ~prefix:"on_error" line)
-        then Alcotest.failf "server output: %s" line;
-        Eio.Flow.copy_string get first;
-        Alcotest.(check string)
-          "live connection still served"
-          ok
-          (match Eio.Buf_read.take (String.length ok) first_reader with
-          | response -> response
-          | exception End_of_file -> "connection cut");
-        List.iter Eio.Flow.close flood;
-        Eio.Flow.close first;
-        let socket = connect () in
-        Eio.Flow.copy_string
-          "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
-          socket;
-        Alcotest.(check string)
-          "new connection served"
-          "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
-          (read_all socket);
+    Eio.Switch.run (fun sw ->
+      let out_r, out_w = Eio_unix.pipe sw in
+      let err_r, err_w = Eio_unix.pipe sw in
+      let child =
+        Eio.Process.spawn
+          ~sw
+          (Eio.Stdenv.process_mgr env)
+          ~stdout:out_w
+          ~stderr:err_w
+          [ "/bin/sh"; "-c"; "ulimit -n 48 && exec ./accept_error_server.exe" ]
+      in
+      Eio.Flow.close out_w;
+      Eio.Flow.close err_w;
+      let step = ref "read the listening line" in
+      match
+        Eio.Time.with_timeout_exn clock 30.0 (fun () ->
+          let output = Eio.Buf_read.of_flow out_r ~max_size:1_000_000 in
+          let addr =
+            `Tcp
+              ( Eio.Net.Ipaddr.V4.loopback
+              , Scanf.sscanf (Eio.Buf_read.line output) "listening %d" Fun.id )
+          in
+          let connect () = Eio.Net.connect ~sw net addr in
+          let get = "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n"
+          and ok =
+            "HTTP/1.1 200 OK\r\n\
+             content-length: 2\r\n\
+             Keep-Alive: timeout=60\r\n\
+             \r\n\
+             ok"
+          in
+          step := "first request";
+          let first = connect () in
+          let first_reader = Eio.Buf_read.of_flow first ~max_size:65536 in
+          Eio.Flow.copy_string get first;
+          Alcotest.(check string)
+            "first response"
+            ok
+            (Eio.Buf_read.take (String.length ok) first_reader);
+          step := "flood";
+          let flood =
+            List.filter_map
+              (fun () ->
+                 match Eio.Net.connect ~sw net addr with
+                 | socket -> Some socket
+                 | exception Eio.Io _ -> None)
+              (List.init 96 (fun _ -> ()))
+          in
+          step := "read the on_error line";
+          let line = Eio.Buf_read.line output in
+          if not (String.starts_with ~prefix:"on_error" line)
+          then Alcotest.failf "server output: %s" line;
+          step := "second request on the live connection";
+          Eio.Flow.copy_string get first;
+          Alcotest.(check string)
+            "live connection still served"
+            ok
+            (match Eio.Buf_read.take (String.length ok) first_reader with
+            | response -> response
+            | exception End_of_file -> "connection cut");
+          List.iter Eio.Flow.close flood;
+          Eio.Flow.close first;
+          step := "new connection";
+          let socket = connect () in
+          Eio.Flow.copy_string
+            "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+            socket;
+          Alcotest.(check string)
+            "new connection served"
+            "HTTP/1.1 200 OK\r\n\
+             content-length: 2\r\n\
+             connection: close\r\n\
+             \r\n\
+             ok"
+            (read_all socket))
+      with
+      | () ->
         Eio.Process.signal child Sys.sigkill;
-        ignore (Eio.Process.await child : Eio.Process.exit_status))))
+        ignore (Eio.Process.await child : Eio.Process.exit_status)
+      | exception exn ->
+        let bt = Printexc.get_raw_backtrace () in
+        let status =
+          match
+            Eio.Time.with_timeout clock 1.0 (fun () ->
+              Ok (Eio.Process.await child))
+          with
+          | Ok status -> Format.asprintf "%a" Eio.Process.pp_status status
+          | Error `Timeout ->
+            Eio.Process.signal child Sys.sigkill;
+            ignore (Eio.Process.await child : Eio.Process.exit_status);
+            "still running"
+        in
+        Printf.eprintf
+          "failed at %s; child %s; child stderr:\n%s%!"
+          !step
+          status
+          (Eio.Buf_read.parse_exn
+             Eio.Buf_read.take_all
+             ~max_size:1_000_000
+             err_r);
+        Printexc.raise_with_backtrace exn bt))
 
 let test_server_run_domain_start_error () =
   Eio_main.run (fun env ->
@@ -3986,6 +4078,9 @@ let () =
              protocol"
           , `Quick
           , test_upgrade_incomplete_token_reaches_new_protocol )
+        ; ( "bytes a new protocol leaves unread stay before the next read"
+          , `Quick
+          , test_upgrade_unconsumed_bytes_stay_before_next_read )
         ; "read failure ends the connection", `Quick, test_read_failure
         ; "write failure ends the connection", `Quick, test_write_failure
         ; "peer closes mid-body", `Quick, test_eof_mid_body

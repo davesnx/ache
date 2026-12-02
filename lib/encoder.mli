@@ -185,6 +185,16 @@ val buffer : t -> bigstring
 (** [buffer t] is [t]'s internal buffer: the one given to {!of_bigstring}, or
     the larger one that replaced it. *)
 
+val reserve : t -> int -> int
+(** [reserve t len] is the offset in {!buffer} at which [t]'s next buffered
+    write starts, when [t] is open, [len >= 0] and [len] bytes from there are
+    free; it is [-1] otherwise. Bytes written there become output only after {!advance}. *)
+
+val advance : t -> int -> unit
+(** [advance t len] appends the [len] bytes written at the offset {!reserve}
+    returned, which must have been given for at least [len] bytes, to [t]'s
+    output. *)
+
 val shift : t -> int -> unit
 (** [shift t n] removes the first [n] bytes in [t]'s write queue. Any flush
     callbacks registered with [t] within this span of the write queue will be

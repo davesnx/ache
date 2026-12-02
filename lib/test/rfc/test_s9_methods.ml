@@ -4,11 +4,6 @@ open Rfc
 let meth = Alcotest.of_pp Method.pp_hum
 let ignore_request (_ : Server.exchange) = ()
 
-let only_request s =
-  match Server.requests s with
-  | [ r ] -> r
-  | rs -> Alcotest.failf "expected one request, got %d" (List.length rs)
-
 let standard : (string * Method.standard) list =
   [ "GET", `GET
   ; "HEAD", `HEAD
@@ -22,12 +17,6 @@ let standard : (string * Method.standard) list =
 
 let registered = List.map (fun (name, m) -> name, (m :> Method.t)) standard
 let target_for = function "CONNECT" -> "example.com:443" | _ -> "/"
-
-let head_only s =
-  match Wire.split_head (Server.output s) with
-  | None -> Alcotest.failf "no response head in %S" (Server.output s)
-  | Some (_, _, rest) ->
-    Alcotest.(check string) "no bytes after the response head" "" rest
 
 let tests =
   [ test "§9.1 both DEF: method token is case-sensitive" (fun () ->
@@ -203,7 +192,7 @@ let tests =
            "content-length"
            (Some "5")
            (Wire.header r "content-length");
-         head_only s;
+         no_content_after_head s;
          check_open "connection open" s)
   ; test
       "§9.3.2 server MUST NOT: no content in a HEAD respond_with_string"
@@ -213,7 +202,7 @@ let tests =
              ~handler:(Server.respond ~body:"hello" `OK)
              (req "HEAD" "/")
          in
-         head_only s)
+         no_content_after_head s)
   ; test
       "§9.3.2 server MUST NOT: no content in a streamed HEAD response"
       (fun () ->
@@ -234,7 +223,7 @@ let tests =
              (req "HEAD" "/")
          in
          Alcotest.(check bool) "flush answered" true (Option.is_some !flushed);
-         head_only s;
+         no_content_after_head s;
          check_open "connection open" s)
   ; test
       "§9.3.2 server MUST NOT: no content in an error response to HEAD"
