@@ -25,7 +25,7 @@
   tls_crypto
   mirage-crypto-rng.unix
   mirage-crypto-pk
-  mirage-crypto-ec
+  ache-tls.ec
   alcotest
   logs.fmt))
 
@@ -120,3 +120,27 @@
  (package ache-tls)
  (action
   (diff handshake13.expected handshake13_generic.output)))
+
+(executable
+ (name ec_certificates)
+ (modules ec_certificates)
+ (libraries ache-tls x509 digestif ptime fmt mirage-crypto-rng))
+
+(rule
+ (deps server.key server.pem)
+ (action
+  (with-stdout-to
+   ec_certificates.output
+   (run %{exe:ec_certificates.exe}))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (diff ec_certificates.expected ec_certificates.output)))
+
+(test
+ (name ec_signature)
+ (package ache-tls)
+ (modules ec_signature)
+ (libraries ache-tls ache-tls.ec x509 digestif alcotest mirage-crypto-rng))

@@ -14,6 +14,7 @@
   domain-name
   fmt
   mirage-crypto-ec
+  ache-tls.ec
   ipaddr))
 
 (library

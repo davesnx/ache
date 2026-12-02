@@ -957,15 +957,15 @@ c9 82 88 76 11 20 95 fe  66 76 2b db f7 c6 72 e1
 |}
   in
   let check_pub pr pu =
-    match Mirage_crypto_ec.X25519.secret_of_octets pr with
+    match Tls_ec.X25519.secret_of_octets pr with
     | Ok (_, pub) -> Alcotest.check cs __LOC__ pu pub
     | Error _ -> Alcotest.fail "couldn't decode DH secret"
   in
   let check_one p ks =
-    match Mirage_crypto_ec.X25519.secret_of_octets p with
+    match Tls_ec.X25519.secret_of_octets p with
     | Error _ -> Alcotest.fail "couldn't decode DH secret"
     | Ok (priv, _) ->
-      (match Mirage_crypto_ec.X25519.key_exchange priv ks with
+      (match Tls_ec.X25519.key_exchange priv ks with
       | Ok shared -> Alcotest.check cs __LOC__ ikm shared
       | Error _ -> Alcotest.fail "bad kex")
   in

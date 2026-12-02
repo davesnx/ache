@@ -50,10 +50,10 @@ type hs_log = string list
 
 type dh_secret =
   [ `Finite_field of Mirage_crypto_pk.Dh.secret
-  | `P256 of Mirage_crypto_ec.P256.Dh.secret
-  | `P384 of Mirage_crypto_ec.P384.Dh.secret
-  | `P521 of Mirage_crypto_ec.P521.Dh.secret
-  | `X25519 of Mirage_crypto_ec.X25519.secret
+  | `P256 of Tls_ec.P256.Dh.secret
+  | `P384 of Tls_ec.P384.Dh.secret
+  | `P521 of Tls_ec.P521.Dh.secret
+  | `X25519 of Tls_ec.X25519.secret
   ]
 
 (* a collection of client and server verify bytes for renegotiation *)

@@ -27,7 +27,7 @@ let dh_shared secret share =
   let map_ecdh_error =
     Result.map_error (fun e -> `Fatal (`Handshake (`BadECDH e)))
   in
-  let open Mirage_crypto_ec in
+  let open Tls_ec in
   not_all_zero
     (match secret with
     | `Finite_field secret ->
@@ -57,16 +57,16 @@ let dh_gen_key group =
     let sec, shared = Mirage_crypto_pk.Dh.gen_key mc_group in
     `Finite_field sec, left_pad_dh mc_group shared
   | `P256 ->
-    let secret, shared = Mirage_crypto_ec.P256.Dh.gen_key () in
+    let secret, shared = Tls_ec.P256.Dh.gen_key () in
     `P256 secret, shared
   | `P384 ->
-    let secret, shared = Mirage_crypto_ec.P384.Dh.gen_key () in
+    let secret, shared = Tls_ec.P384.Dh.gen_key () in
     `P384 secret, shared
   | `P521 ->
-    let secret, shared = Mirage_crypto_ec.P521.Dh.gen_key () in
+    let secret, shared = Tls_ec.P521.Dh.gen_key () in
     `P521 secret, shared
   | `X25519 ->
-    let secret, shared = Mirage_crypto_ec.X25519.gen_key () in
+    let secret, shared = Tls_ec.X25519.gen_key () in
     `X25519 secret, shared
 
 let trace tag cs = Tracing.cs ~tag:("crypto " ^ tag) cs
