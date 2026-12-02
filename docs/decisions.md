@@ -456,4 +456,7 @@ within 2 % from 1 to 64 domains, and no measured row costs more (task 116,
 .workplace/docs/scaling-64 and minor-heap). Cost: about 31 MiB more
 resident memory per domain under load (245 MiB at 8 domains, 1.9 GiB at
 64). One domain stays unchanged: the gain there is 2 to 17 % for the same
-memory.
+memory. `?domains` defaults to `Domain.recommended_domain_count ()`, so
+without options this applies on every multi-core host (about 2 GiB more on
+64 cores); the user chose this over growing the heap only for an explicit
+`?domains`, or under a cap on the total.
