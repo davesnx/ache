@@ -2117,9 +2117,11 @@ let test_server_run_domains
   Fun.protect ~finally:(fun () ->
     Gc.set { (Gc.get ()) with minor_heap_size = default_minor_heap_size })
   @@ fun () ->
-  Option.iter
-    (fun n -> Gc.set { (Gc.get ()) with minor_heap_size = n })
-    caller_minor_heap;
+  Gc.set
+    { (Gc.get ()) with
+      minor_heap_size =
+        Option.value caller_minor_heap ~default:default_minor_heap_size
+    };
   Eio_main.run (fun env ->
     let net = Eio.Stdenv.net env in
     let listening, on_listen = Eio.Promise.create () in
@@ -4102,28 +4104,13 @@ let () =
         ; ( "run_server takes the partially applied handler"
           , `Quick
           , test_run_server )
-        ; ( "Server.run with 2 domains serves from both on Linux, with 4M words"
+        ; ( "Server.run with 2 domains serves, from both on Linux"
           , `Quick
           , fun () ->
               test_server_run_domains
                 ~domains:2
                 ~minor_heap_size:
                   (Int.max default_minor_heap_size (4 * 1024 * 1024))
-                () )
-        ; ( "Server.run with 1 domain keeps the minor heap"
-          , `Quick
-          , fun () ->
-              test_server_run_domains
-                ~domains:1
-                ~minor_heap_size:default_minor_heap_size
-                () )
-        ; ( "Server.run does not shrink the minor heap of the caller"
-          , `Quick
-          , fun () ->
-              test_server_run_domains
-                ~domains:2
-                ~caller_minor_heap:(8 * 1024 * 1024)
-                ~minor_heap_size:(8 * 1024 * 1024)
                 () )
         ; ( "Server.run ~minor_heap_words sets it in each domain"
           , `Quick
@@ -4404,5 +4391,22 @@ let () =
         ; ( "bytes sent before a delayed 101 reach the new protocol"
           , `Quick
           , test_upgrade_with_read_pending )
+        ] )
+    ; ( "minor heap"
+      , [ ( "Server.run with 1 domain keeps the minor heap"
+          , `Quick
+          , fun () ->
+              test_server_run_domains
+                ~domains:1
+                ~minor_heap_size:default_minor_heap_size
+                () )
+        ; ( "Server.run does not shrink the minor heap of the caller"
+          , `Quick
+          , fun () ->
+              test_server_run_domains
+                ~domains:2
+                ~caller_minor_heap:(8 * 1024 * 1024)
+                ~minor_heap_size:(8 * 1024 * 1024)
+                () )
         ] )
     ]
