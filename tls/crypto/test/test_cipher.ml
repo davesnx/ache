@@ -1064,18 +1064,27 @@ let poly1305_rfc8439_2_5_2 () =
     (Poly1305.mac ~key data)
     output
 
-let chacha20_counter_rollover () =
-  let key = Chacha20.of_secret (String.make 32 '\x00')
-  and nonce = String.make 12 '\x00'
-  and data = String.make 65 '\x00' in
-  let first =
-    Chacha20.crypt ~key ~nonce ~ctr:0xffffffffL (String.sub data 0 64)
+let chacha20_counter_rollover =
+  let key = Chacha20.of_secret (String.make 32 '\x00') in
+  let case ~nonce ~ctr =
+    let full = String.make 64 '\x00'
+    and over = String.make 65 '\x00' in
+    ( (fun () ->
+        Alcotest.(check int)
+          "last block"
+          64
+          (String.length (Chacha20.crypt ~key ~nonce ~ctr full)))
+    , fun () ->
+        match Chacha20.crypt ~key ~nonce ~ctr over with
+        | _ -> Alcotest.fail "Chacha20 counter wrapped"
+        | exception Invalid_argument _ -> () )
   in
-  let last = Chacha20.crypt ~key ~nonce ~ctr:0L (String.sub data 64 1) in
-  assert_oct_equal
-    ~msg:"Chacha20 counter rollover"
-    (Chacha20.crypt ~key ~nonce ~ctr:0xffffffffL data)
-    (first ^ last)
+  let ietf_last, ietf_wrap =
+    case ~nonce:(String.make 12 '\x00') ~ctr:0xffffffffL
+  and original_last, original_wrap =
+    case ~nonce:(String.make 8 '\x00') ~ctr:Int64.minus_one
+  in
+  [ ietf_last; ietf_wrap; original_last; original_wrap ]
 
 let empty_cases () =
   let plain = ""
@@ -1271,6 +1280,38 @@ let aead_forged_tag =
   in
   [ gcm; chacha; ccm ]
 
+let unaligned_dst =
+  let len = 203 in
+  let msg = String.init len (fun i -> Char.chr (i land 0xff)) in
+  let chacha off () =
+    let key = Chacha20.of_secret (String.make 32 '\x01')
+    and nonce = String.make 12 '\x02' in
+    let dst = Bytes.make (off + len + Chacha20.tag_size) '\x00' in
+    Chacha20.authenticate_encrypt_into
+      ~key
+      ~nonce
+      msg
+      ~src_off:0
+      dst
+      ~dst_off:off
+      ~tag_off:(off + len)
+      len;
+    assert_oct_equal
+      ~msg:"Chacha20 unaligned dst"
+      (Chacha20.authenticate_encrypt ~key ~nonce msg)
+      (Bytes.sub_string dst off (len + Chacha20.tag_size))
+  and xor off () =
+    let other = String.make len '\xa5' in
+    let dst = Bytes.make (off + len) '\x00' in
+    Bytes.blit_string other 0 dst off len;
+    Uncommon.unsafe_xor_into msg ~src_off:0 dst ~dst_off:off len;
+    assert_oct_equal
+      ~msg:"xor unaligned dst"
+      (Uncommon.xor msg other)
+      (Bytes.sub_string dst off len)
+  in
+  List.concat_map (fun off -> [ chacha off; xor off ]) [ 1; 3; 5 ]
+
 let invalid_arg_messages =
   let raises msg f () =
     Alcotest.check_raises msg (Invalid_argument msg) (fun () -> ignore (f ()))
@@ -1305,13 +1346,9 @@ let suite =
   ; "AES-GCM-REGRESSION", numbered gcm_regressions
   ; "Chacha20", numbered chacha20_cases
   ; "poly1305", [ Alcotest.test_case "poly1305" `Quick poly1305_rfc8439_2_5_2 ]
-  ; ( "Chacha20 counter rollover"
-    , [ Alcotest.test_case
-          "Chacha20 counter rollover"
-          `Quick
-          chacha20_counter_rollover
-      ] )
+  ; "Chacha20 counter rollover", numbered chacha20_counter_rollover
   ; "empty", [ Alcotest.test_case "empty" `Quick empty_cases ]
   ; "AEAD-forged-tag", numbered aead_forged_tag
+  ; "unaligned dst", numbered unaligned_dst
   ; "invalid_arg messages", numbered invalid_arg_messages
   ]
