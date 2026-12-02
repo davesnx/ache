@@ -21,6 +21,11 @@
 
 #define xor(a, b) _mm_xor_si128 (a, b)
 
+static inline void wipe (void *p, size_t n) {
+  memset (p, 0, n);
+  __asm__ __volatile__ ("" : : "r" (p) : "memory");
+}
+
 static inline __m128i bswap128 (__m128i x) {
   return _mm_shuffle_epi8 (x, _mm_set_epi8 (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
 }
@@ -217,6 +222,7 @@ gcm_enc128_r (const uint8_t *rk, int rounds, const uint8_t *tab8, const uint8_t 
   x = ctr_ghash128 (&ks, rounds, tab, x, ctr_add (bswap128 (j0), 1), src, dst, n);
   x = ghash_lengths (tab, x, alen, n);
   _mm_storeu_si128 ((__m128i *) tag, xor (aes1 (&ks, rounds, j0), bswap128 (x)));
+  wipe (&ks, sizeof ks);
 }
 
 static inline int __attribute__ ((always_inline))
@@ -233,9 +239,10 @@ gcm_dec128_r (const uint8_t *rk, int rounds, const uint8_t *tab8, const uint8_t 
   ghash128 (tab, &x, src, n);
   x = ghash_lengths (tab, x, alen, n);
   __m128i t = xor (aes1 (&ks, rounds, j0), bswap128 (x));
-  if (tag_differs (t, _mm_loadu_si128 ((const __m128i *) tag))) return 0;
-  ctr128 (&ks, rounds, ctr_add (bswap128 (j0), 1), src, dst, n);
-  return 1;
+  int ok = !tag_differs (t, _mm_loadu_si128 ((const __m128i *) tag));
+  if (ok) ctr128 (&ks, rounds, ctr_add (bswap128 (j0), 1), src, dst, n);
+  wipe (&ks, sizeof ks);
+  return ok;
 }
 
 #define GCM_ROUNDS_SWITCH(f, rounds, ...) \
@@ -465,6 +472,7 @@ gcm_enc512_r (const uint8_t *rk, int rounds, const uint8_t *tab8, const uint8_t 
   x = ctr_ghash512 (&ks, rounds, tab, x, ctr_init512 (ctr_add (bswap128 (j0), 1)), src, dst, n);
   x = ghash_lengths (tab, x, alen, n);
   _mm_storeu_si128 ((__m128i *) tag, xor (aes1_512 (&ks, rounds, j0), bswap128 (x)));
+  wipe (&ks, sizeof ks);
 }
 
 static inline AVX512 __attribute__ ((always_inline)) int
@@ -480,9 +488,10 @@ gcm_dec512_r (const uint8_t *rk, int rounds, const uint8_t *tab8, const uint8_t 
   x = ghash512 (tab, x, src, n);
   x = ghash_lengths (tab, x, alen, n);
   __m128i t = xor (aes1_512 (&ks, rounds, j0), bswap128 (x));
-  if (tag_differs (t, _mm_loadu_si128 ((const __m128i *) tag))) return 0;
-  ctr512 (&ks, rounds, ctr_init512 (ctr_add (bswap128 (j0), 1)), src, dst, n);
-  return 1;
+  int ok = !tag_differs (t, _mm_loadu_si128 ((const __m128i *) tag));
+  if (ok) ctr512 (&ks, rounds, ctr_init512 (ctr_add (bswap128 (j0), 1)), src, dst, n);
+  wipe (&ks, sizeof ks);
+  return ok;
 }
 
 #define ENC512(rk, tab, iv, ivlen, ad, alen, src, dst, tag, n, rounds) \

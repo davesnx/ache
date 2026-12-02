@@ -227,7 +227,44 @@ let check_case st len =
   | None, None -> ()
   | _ -> fail "authenticate_decrypt accepted a flipped input: %s" ctx
 
+let check_negative_length () =
+  let key = Ours.of_secret (String.make 16 'k') in
+  let nonce = String.make 12 'n' in
+  let src = String.make 64 's' in
+  let dst = Bytes.make 64 'd' in
+  let rejected f =
+    match f () with exception Invalid_argument _ -> true | (_ : bool) -> false
+  in
+  if
+    not
+      (rejected (fun () ->
+         Ours.unsafe_authenticate_encrypt_into
+           ~key
+           ~nonce
+           src
+           ~src_off:0
+           dst
+           ~dst_off:0
+           ~tag_off:48
+           (-1);
+         true))
+  then fail "unsafe_authenticate_encrypt_into accepted a negative length";
+  if
+    not
+      (rejected (fun () ->
+         Ours.unsafe_authenticate_decrypt_into
+           ~key
+           ~nonce
+           src
+           ~src_off:0
+           ~tag_off:48
+           dst
+           ~dst_off:0
+           (-1)))
+  then fail "unsafe_authenticate_decrypt_into accepted a negative length"
+
 let () =
+  check_negative_length ();
   let seed =
     match Sys.getenv_opt "GCM_DIFF_SEED" with
     | Some s -> int_of_string s

@@ -455,8 +455,14 @@ let src = Logs.Src.create "tls.tracing" ~doc:"TLS tracing"
 module Tracing = struct
   include (val Logs.src_log src : Logs.LOG)
 
-  let cs ~tag buf = debug (fun m -> m "%s@.%a" tag (Ohex.pp_hexdump ()) buf)
-  let hs ~tag hs = debug (fun m -> m "%s %a" tag pp_handshake hs)
+  let enabled () =
+    match Logs.Src.level src with Some Logs.Debug -> true | _ -> false
+
+  let cs ~tag buf =
+    if enabled () then debug (fun m -> m "%s@.%a" tag (Ohex.pp_hexdump ()) buf)
+
+  let hs ~tag hs =
+    if enabled () then debug (fun m -> m "%s %a" tag pp_handshake hs)
 end
 
 type tls_alert = alert_level * alert_type

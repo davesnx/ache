@@ -619,7 +619,9 @@ module Modes = struct
         ~dst_off:tag_off
         tag_size
 
-    let check_blocks len = Counters.C128be32.check_blocks (len // block_size)
+    let check_blocks len =
+      if len < 0 then invalid_arg "GCM: negative length %d" len;
+      Counters.C128be32.check_blocks (len // block_size)
     [@@inline always]
 
     let unsafe_authenticate_encrypt_into

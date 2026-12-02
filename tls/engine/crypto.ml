@@ -80,13 +80,10 @@ let sequence_buf seq =
   Bytes.unsafe_to_string buf
 
 let aead_nonce nonce seq =
-  let s =
-    let l = String.length nonce in
-    let buf = Bytes.make l '\x00' in
-    Bytes.set_int64_be buf (l - 8) seq;
-    Bytes.unsafe_to_string buf
-  in
-  Uncommon.xor nonce s
+  let buf = Bytes.of_string nonce in
+  let off = Bytes.length buf - 8 in
+  Bytes.set_int64_be buf off (Int64.logxor (Bytes.get_int64_be buf off) seq);
+  Bytes.unsafe_to_string buf
 
 let adata_1_3 len =
   (* additional data in TLS 1.3 is using the header (RFC 8446 Section 5.2): -

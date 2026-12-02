@@ -381,6 +381,23 @@ Rules that follow from it:
   published while it is there: first upstream ocaml-tls releases the series
   and the packages depend on that release, or ache vendors the changes.
 
+Amended 2026-12-02: the vendored engine of 0031 keeps a reference to the
+string given to `Tls.Engine.handle_tls` only when that string ends inside a
+record (`tls/engine/engine.ml`, `handle_tls`: `fragment` is the input when
+bytes are left over, `""` otherwise). Every record it handles is copied out:
+decrypt reads it into a scratch buffer and returns a new string, and the
+other paths use `String.sub`. So a caller may give `handle_tls` a reused
+buffer when the string holds only complete records. ache-eio-tls's server
+does this (`Server_flow.pull`): it keeps a partial record in its own input
+buffer and passes one complete record at a time, through one reused buffer
+for records over 2 KiB; any other input is still a fresh string. Reason: a
+fresh 16 KiB string per read went to the major heap and drove a major cycle
+about every 20 requests on 64 KiB TLS echo; the reused buffer gives −28 %
+user instructions there, for +127 minor words per request (accepted by the
+user). If the engine starts keeping a reference to a complete record's
+string, the reused buffer is overwritten under it and the Eio TLS test
+"POST echo of 200 kB" fails with a corrupt body.
+
 ## 0031 — ache keeps ocaml-tls and mirage-crypto's ciphers as its own code (2026-12-02)
 
 Supersedes the pin of decision 0030. The new package `ache-tls` holds
@@ -408,3 +425,17 @@ Rules that follow from it:
   `ache_mc_*`, not `mc_*`. Certificates, public keys and random numbers stay
   with those opam packages.
 - The fresh-string rule of 0030 for `Tls.Engine.handle_tls` holds.
+
+## 0032 — No ache library has the dune name `tls` (2026-12-02)
+
+The ocaml-tls engine of 0031 is the library `ache_tls_engine` (installed as
+`ache-tls.engine`). `ache-tls` is the one-module library `ache_tls`, whose
+module `Tls` includes `Ache_tls_engine` and re-exports it, so programs still
+write `Tls.Config.server`. Reason: dune 3.25 resolves the `tls` that an
+installed library requires (tls-lwt, httpcats) to any library of the
+project whose dune name is `tls`, private or public, and then stops with
+"Conflict between the following libraries". This broke the comparison
+servers of benchmarks/vs that run httpun-lwt-unix and httpcats. A separate
+dune project for tls/ or benchmarks/vs also avoids the conflict, but tls/
+tests and benchmarks/vs use the private library `ache_test_certs`, and a
+nested project does not read the root `.ocamlformat`.
