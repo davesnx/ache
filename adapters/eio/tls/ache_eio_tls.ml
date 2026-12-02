@@ -111,15 +111,8 @@ module Client_flow = struct
   let read_methods = []
 
   let rec single_read t (buf : Cstruct.t) =
-    match
-      Tls_session.read
-        t.session
-        buf.buffer
-        ~off:buf.off
-        ~len:buf.len
-        ~close_delimited:t.close_delimited
-    with
-    | `Data n -> n
+    match Tls_session.status t.session ~close_delimited:t.close_delimited with
+    | `Data -> Tls_session.read t.session buf.buffer ~off:buf.off ~len:buf.len
     | `Eof -> raise End_of_file
     | `Truncated -> raise Truncated
     | `Need_input ->
@@ -303,15 +296,8 @@ module Server_flow = struct
   let read_methods = []
 
   let rec single_read t (buf : Cstruct.t) =
-    match
-      Tls_session.read
-        t.session
-        buf.buffer
-        ~off:buf.off
-        ~len:buf.len
-        ~close_delimited:false
-    with
-    | `Data n -> n
+    match Tls_session.status t.session ~close_delimited:false with
+    | `Data -> Tls_session.read t.session buf.buffer ~off:buf.off ~len:buf.len
     | `Eof | `Truncated -> raise End_of_file
     | `Need_input ->
       pull t;
