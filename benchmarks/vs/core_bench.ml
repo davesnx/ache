@@ -263,10 +263,10 @@ type scenario =
 
 let kib64 = 65536
 
-let browser_head =
+let browser_head_to route =
   let path = "/wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg" in
   Printf.sprintf
-    "GET /fixed/12?%s HTTP/1.1\r\n\
+    "GET %s?%s HTTP/1.1\r\n\
      Host: www.kittyhell.com\r\n\
      User-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; \
      rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3 Pathtraq/0.9\r\n\
@@ -277,8 +277,10 @@ let browser_head =
      Keep-Alive: 115\r\n\
      Connection: keep-alive\r\n\
      \r\n"
+    route
     (String.sub path 10 (String.length path - 10))
 
+let browser_head = browser_head_to "/fixed/12"
 let times n s = String.concat "" (List.init n (fun _ -> s))
 
 let post_content_length size =
@@ -318,6 +320,13 @@ let scenarios =
     }
   ; { id = "get_browser_head"
     ; side = Server_side browser_head
+    ; expect_suffix = String.make 12 'x'
+    ; expect_body = 0
+    ; first_read = window
+    ; responses = 1
+    }
+  ; { id = "get_browser_head_read3"
+    ; side = Server_side (browser_head_to "/read3/12")
     ; expect_suffix = String.make 12 'x'
     ; expect_body = 0
     ; first_read = window
