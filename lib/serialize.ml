@@ -61,39 +61,70 @@ let is_tchar = function
     true
   | _ -> false
 
-let tchars =
-  Bytes.init 256 (fun i -> if is_tchar (Char.chr i) then '\001' else '\000')
-
-let rec is_token_from s i =
-  i = String.length s
-  || (Bytes.unsafe_get tchars (Char.code (String.unsafe_get s i)) = '\001'
-     && is_token_from s (i + 1))
-
-let is_token s = s <> "" && is_token_from s 0
-
 let table f =
   String.init 256 (fun i -> if f (Char.chr i) then '\001' else '\000')
 
-let rec has_non table s i =
-  i < String.length s
-  && (String.unsafe_get table (Char.code (String.unsafe_get s i)) = '\000'
-     || has_non table s (i + 1))
+let rec all_in table s i len =
+  i = len
+  || (String.unsafe_get table (Char.code (String.unsafe_get s i)) = '\001'
+     && all_in table s (i + 1) len)
+
+let tchars = table is_tchar
+
+external string_get64 : string -> int -> int64 = "%caml_string_get64u"
+
+let[@inline] bytes_in w lo hi =
+  Int64.logand
+    (Int64.logand (Int64.add w lo) (Int64.lognot (Int64.add w hi)))
+    0x8080808080808080L
+
+(* Whether each byte of [w] is an ASCII letter, a digit or '-': a byte below
+   0x80 gets its high bit from [x + (0x80 - lo)] when [x >= lo], without a carry
+   into the next byte. *)
+let[@inline] alnum_dash_word w =
+  Int64.equal (Int64.logand w 0x8080808080808080L) 0L
+  &&
+  let letter =
+    bytes_in
+      (Int64.logor w 0x2020202020202020L)
+      0x1f1f1f1f1f1f1f1fL
+      0x0505050505050505L
+  and digit = bytes_in w 0x5050505050505050L 0x4646464646464646L
+  and dash =
+    Int64.logand
+      (Int64.lognot
+         (Int64.add (Int64.logxor w 0x2d2d2d2d2d2d2d2dL) 0x7f7f7f7f7f7f7f7fL))
+      0x8080808080808080L
+  in
+  Int64.equal (Int64.logor letter (Int64.logor digit dash)) 0x8080808080808080L
+
+(* Called with [len = String.length s >= 8]: each load reads the 8 bytes at an
+   offset from 0 to [len - 8]. *)
+let rec alnum_dash_words s i len =
+  if i + 8 <= len
+  then alnum_dash_word (string_get64 s i) && alnum_dash_words s (i + 8) len
+  else alnum_dash_word (string_get64 s (len - 8))
+
+let is_token s =
+  let len = String.length s in
+  len > 0 && ((len >= 8 && alnum_dash_words s 0 len) || all_in tchars s 0 len)
 
 let field_chars = table Char_class.is_field_char
-let has_non_field_char s i = has_non field_chars s i
+let has_non_field_char s i = not (all_in field_chars s i (String.length s))
 let target_chars = table Char_class.is_target_char
-let has_non_target_char s i = has_non target_chars s i
+let has_non_target_char s i = not (all_in target_chars s i (String.length s))
 let invalid_argf fmt = Printf.ksprintf invalid_arg fmt
 
-let rec check_fields = function
-  | [] -> ()
+let rec check_fields len = function
+  | [] -> len
   | (name, value) :: rest ->
     if not (is_token name) then invalid_argf "ache: invalid field name %S" name;
     if has_non_field_char value 0
     then invalid_argf "ache: invalid value for field %S" name;
-    check_fields rest
+    check_fields (len + String.length name + String.length value + 4) rest
 
-let check_headers headers = check_fields (Headers.to_rev_list headers)
+let check_headers headers =
+  ignore (check_fields 0 (Headers.to_rev_list headers) : int)
 
 let rec write_fields t = function
   | [] -> ()
@@ -145,32 +176,48 @@ let write_request t ({ Request.meth; target; version; headers } as request) =
   write_crlf t;
   write_headers t headers
 
-let check_response { Response.reason; headers; _ } =
+let checked_fields_length { Response.reason; headers; _ } =
   if has_non_field_char reason 0
   then invalid_argf "ache: invalid reason phrase %S" reason;
-  check_headers headers
+  check_fields 0 (Headers.to_rev_list headers)
 
-let write_response t ({ Response.version; status; reason; headers } as response)
-  =
-  check_response response;
-  write_version t version;
-  write_space t;
-  write_status t status;
-  write_space t;
-  write_string t reason;
-  write_crlf t;
-  write_headers t headers
+let check_response response = ignore (checked_fields_length response : int)
 
 let check_date date =
   if has_non_field_char date 0 then invalid_argf "ache: invalid date %S" date
 
-let write_response_with
+let crlf_ne = if Sys.big_endian then 0x0d0a else 0x0a0d
+let colon_space_ne = if Sys.big_endian then 0x3a20 else 0x203a
+
+let put buf p s =
+  let len = String.length s in
+  Bigstring.unsafe_blit_from_string s ~src_off:0 buf ~dst_off:p ~len;
+  p + len
+
+let put_crlf buf p =
+  Bigstring.unsafe_set_int16_ne buf p crlf_ne;
+  p + 2
+
+let rec put_fields_before buf stop = function
+  | [] -> ()
+  | (name, value) :: rest ->
+    let start = stop - String.length name - String.length value - 4 in
+    let p = put buf start name in
+    Bigstring.unsafe_set_int16_ne buf p colon_space_ne;
+    ignore (put_crlf buf (put buf (p + 2) value) : int);
+    put_fields_before buf start rest
+
+let version_and_space : Version.t -> string = function
+  | { major = 1; minor = 1 } -> "HTTP/1.1 "
+  | { major = 1; minor = 0 } -> "HTTP/1.0 "
+  | _ -> ""
+
+let write_head_slowly
       t
-      ({ Response.version; status; reason; headers } as response)
+      { Response.version; status; reason; headers }
       ~date
       ~keep_alive
   =
-  check_response response;
   write_version t version;
   write_space t;
   write_status t status;
@@ -189,6 +236,54 @@ let write_response_with
     write_string t keep_alive;
     write_crlf t);
   write_crlf t
+
+let write_response_with
+      t
+      ({ Response.version; status; reason; headers } as response)
+      ~date
+      ~keep_alive
+  =
+  let fields_length = checked_fields_length response in
+  let version_s = version_and_space version in
+  let status_s = Status.to_string status in
+  let len =
+    String.length version_s
+    + String.length status_s
+    + String.length reason
+    + 3
+    + fields_length
+    + (if String.length date = 0 then 0 else String.length date + 8)
+    + (if String.length keep_alive = 0 then 0 else String.length keep_alive + 14)
+    + 2
+  in
+  let pos = if String.length version_s = 0 then -1 else reserve t len in
+  if pos >= 0
+  then (
+    (* [reserve] gave [len] free bytes from [pos], and [len] is the sum of the
+       lengths of the writes below, so they all stay inside the buffer. *)
+    let buf = buffer t in
+    let p = put buf (put buf pos version_s) status_s in
+    Bigstring.unsafe_set buf p ' ';
+    let p = put_crlf buf (put buf (p + 1) reason) in
+    let p = p + fields_length in
+    put_fields_before buf p (Headers.to_rev_list headers);
+    let p =
+      if String.length date = 0
+      then p
+      else put_crlf buf (put buf (put buf p "Date: ") date)
+    in
+    let p =
+      if String.length keep_alive = 0
+      then p
+      else put_crlf buf (put buf (put buf p "Keep-Alive: ") keep_alive)
+    in
+    let stop = put_crlf buf p in
+    assert (stop - pos = len);
+    advance t len)
+  else write_head_slowly t response ~date ~keep_alive
+
+let write_response t response =
+  write_response_with t response ~date:"" ~keep_alive:""
 
 let rec write_hex_digits t len shift =
   if shift >= 0

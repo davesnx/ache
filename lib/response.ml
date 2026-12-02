@@ -153,8 +153,9 @@ let body_length ?(proxy = false) ~request_method { status; headers; _ } :
   | Some length -> length
   | None -> length_of_fields ~proxy (fields headers)
 
+let reject fn reason = invalid_arg (Printf.sprintf "%s: %s" fn reason)
+
 let frame ~fn ~proxy ~request_method ~request_version ~persistent ~length t =
-  let reject reason = invalid_arg (Printf.sprintf "%s: %s" fn reason) in
   let add name value t =
     { t with headers = Headers.add t.headers name value }
   in
@@ -166,7 +167,7 @@ let frame ~fn ~proxy ~request_method ~request_version ~persistent ~length t =
   let persists = persistent && persistent_of_options t.version f.options in
   (* RFC 9112 §6.2 *)
   if has_length && has_coding
-  then reject "content-length and transfer-encoding are both set";
+  then reject fn "content-length and transfer-encoding are both set";
   (* RFC 9110 §8.6, RFC 9112 §6.1 *)
   if
     (has_length || has_coding)
@@ -175,6 +176,7 @@ let frame ~fn ~proxy ~request_method ~request_version ~persistent ~length t =
        || Status.to_code t.status = 204)
   then
     reject
+      fn
       "content-length or transfer-encoding in a 1xx, a 204, or a 2xx to CONNECT";
   let close t = t, `Close_delimited in
   let body_length =
@@ -186,6 +188,7 @@ let frame ~fn ~proxy ~request_method ~request_version ~persistent ~length t =
     match body_length with
     | `Error (`Bad_gateway | `Internal_server_error) ->
       reject
+        fn
         (Printf.sprintf
            "invalid content-length %S"
            (String.concat ", " (Headers.get_multi t.headers "content-length")))
@@ -194,6 +197,7 @@ let frame ~fn ~proxy ~request_method ~request_version ~persistent ~length t =
       (match length with
       | Some length when Int64.of_int length <> n ->
         reject
+          fn
           (Printf.sprintf
              "content-length is %Ld but the body has %d bytes"
              n
@@ -201,7 +205,7 @@ let frame ~fn ~proxy ~request_method ~request_version ~persistent ~length t =
       | _ -> t, `Fixed n)
     | `Close_delimited when tunnel -> t, `Close_delimited
     | (`Chunked | `Close_delimited) when length <> None && has_coding ->
-      reject "transfer-encoding is set on a body of known length"
+      reject fn "transfer-encoding is set on a body of known length"
     | (`Chunked | `Close_delimited) when has_coding && not http_1_1 ->
       close { t with headers = Headers.remove t.headers "transfer-encoding" }
     | `Chunked -> t, `Chunked
