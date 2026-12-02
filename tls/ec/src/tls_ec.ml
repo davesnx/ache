@@ -1435,8 +1435,13 @@ module X25519 = struct
 
   type secret = string
 
-  let basepoint = String.init key_len (function 0 -> '\009' | _ -> '\000')
-  let public priv = scalar_mult priv basepoint
+  external x25519_public : bytes -> string -> unit = "ache_mc_x25519_public"
+  [@@noalloc]
+
+  let public priv =
+    let out = Bytes.create key_len in
+    x25519_public out priv;
+    Bytes.unsafe_to_string out
 
   let gen_key ?compress:_ ?g () =
     let secret = Mirage_crypto_rng.generate ?g key_len in

@@ -1207,6 +1207,7 @@ let p521_regression () =
   | Error _ -> Alcotest.fail "regression failed"
 
 let () =
+  Ec_path.check ();
   Mirage_crypto_rng_unix.use_default ();
   Alcotest.run
     "EC"

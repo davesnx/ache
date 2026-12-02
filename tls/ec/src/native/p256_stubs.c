@@ -17,13 +17,96 @@
 #include "p256_tables_32.h"
 #endif
 
-#define LEN_PRIME 256
+#include "mont_mulx.h"
+#if defined(HAVE_MONT_MULX) && LIMBS == 4
+static const uint64_t p256_modulus[4] = {
+	UINT64_C(0xffffffffffffffff), UINT64_C(0x00000000ffffffff),
+	UINT64_C(0x0000000000000000), UINT64_C(0xffffffff00000001)};
+
+__attribute__((target("bmi2"))) static void
+p256_mul_mulx(uint64_t out[4], const uint64_t a[4], const uint64_t b[4])
+{
+	mont_mul_mulx(out, a, b, p256_modulus, 1);
+}
+
+static void p256_mul(uint64_t out[4], const uint64_t a[4], const uint64_t b[4])
+{
+	if (ec_cpu & EC_CPU_MULX)
+		p256_mul_mulx(out, a, b);
+	else
+		fiat_p256_mul(out, a, b);
+}
+
+static void p256_square(uint64_t out[4], const uint64_t a[4])
+{
+	if (ec_cpu & EC_CPU_MULX)
+		p256_mul_mulx(out, a, a);
+	else
+		fiat_p256_square(out, a);
+}
+
+#define fiat_p256_mul p256_mul
+#define fiat_p256_square p256_square
+#endif
+
 #define CURVE_DESCRIPTION fiat_p256
 
-#include "inversion_template.h"
 #include "point_operations.h"
 
+/* x^-1 * R mod p by Fermat, x^(p-2) in the Montgomery domain, where
+   p-2 = 2^256 - 2^224 + 2^192 + 2^96 - 3. The sequence of squarings and
+   multiplications is fixed: no branch or memory index depends on x. */
+static void fe_sqr_n(WORD out[LIMBS], const WORD in[LIMBS], int n)
+{
+	fiat_p256_square(out, in);
+	for (int i = 1; i < n; i++)
+		fiat_p256_square(out, out);
+}
+
+static void fermat_inv(WORD out[LIMBS], const WORD in[LIMBS])
+{
+	WORD x[LIMBS], x2[LIMBS], x3[LIMBS], x6[LIMBS], x12[LIMBS], x15[LIMBS],
+		x30[LIMBS], x32[LIMBS], t[LIMBS];
+	fiat_p256_to_montgomery(x, in);
+	fiat_p256_square(t, x);
+	fiat_p256_mul(x2, t, x);
+	fiat_p256_square(t, x2);
+	fiat_p256_mul(x3, t, x);
+	fe_sqr_n(t, x3, 3);
+	fiat_p256_mul(x6, t, x3);
+	fe_sqr_n(t, x6, 6);
+	fiat_p256_mul(x12, t, x6);
+	fe_sqr_n(t, x12, 3);
+	fiat_p256_mul(x15, t, x3);
+	fe_sqr_n(t, x15, 15);
+	fiat_p256_mul(x30, t, x15);
+	fe_sqr_n(t, x30, 2);
+	fiat_p256_mul(x32, t, x2);
+	fe_sqr_n(t, x32, 32);
+	fiat_p256_mul(t, t, x);
+	fe_sqr_n(t, t, 128);
+	fiat_p256_mul(t, t, x32);
+	fe_sqr_n(t, t, 32);
+	fiat_p256_mul(t, t, x32);
+	fe_sqr_n(t, t, 30);
+	fiat_p256_mul(t, t, x30);
+	fe_sqr_n(t, t, 2);
+	fiat_p256_mul(out, t, x);
+}
+
 #include <caml/memory.h>
+
+CAMLprim value ache_mc_ec_impl(value unit)
+{
+	(void)unit;
+#if defined(HAVE_MONT_MULX) && defined(HAVE_CURVE25519_ADX)
+	return Val_int(ec_cpu);
+#elif defined(HAVE_MONT_MULX)
+	return Val_int(ec_cpu & EC_CPU_MULX);
+#else
+	return Val_int(0);
+#endif
+}
 
 CAMLprim value ache_mc_p256_sub(value out, value a, value b)
 {
@@ -97,7 +180,7 @@ CAMLprim value ache_mc_p256_set_one(value x)
 CAMLprim value ache_mc_p256_inv(value out, value in)
 {
 	CAMLparam2(out, in);
-	inversion((WORD*)Bytes_val(out), (const WORD*)String_val(in));
+	fermat_inv((WORD*)Bytes_val(out), (const WORD*)String_val(in));
 	CAMLreturn(Val_unit);
 }
 

@@ -340,6 +340,7 @@ let ed25519_tests =
        groups)
 
 let () =
+  Ec_path.check ();
   Alcotest.run
     "Wycheproof NIST curves"
     [ "ECDH P256 test vectors", ecdh_tests "ecdh_secp256r1_test.json"
