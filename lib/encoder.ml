@@ -264,7 +264,9 @@ let[@inline] ensure_space t len =
   if free_bytes_in_buffer t < len then grow t len
 
 let reserve t len =
-  if t.closed || free_bytes_in_buffer t < len then -1 else t.write_pos
+  if t.closed || len < 0 || free_bytes_in_buffer t < len
+  then -1
+  else t.write_pos
 
 let advance t len = t.write_pos <- t.write_pos + len
 

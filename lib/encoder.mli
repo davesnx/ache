@@ -187,8 +187,8 @@ val buffer : t -> bigstring
 
 val reserve : t -> int -> int
 (** [reserve t len] is the offset in {!buffer} at which [t]'s next buffered
-    write starts, when [t] is open and [len] bytes from there are free; it is
-    [-1] otherwise. Bytes written there become output only after {!advance}. *)
+    write starts, when [t] is open, [len >= 0] and [len] bytes from there are
+    free; it is [-1] otherwise. Bytes written there become output only after {!advance}. *)
 
 val advance : t -> int -> unit
 (** [advance t len] appends the [len] bytes written at the offset {!reserve}
