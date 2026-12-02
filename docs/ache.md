@@ -39,18 +39,32 @@ ache is not on opam yet. Pin it from GitHub:
 ```sh
 opam pin add ache https://github.com/davesnx/ache.git
 opam pin add ache-eio https://github.com/davesnx/ache.git  # or ache-lwt, ache-miou
-opam pin add ache-eio-tls https://github.com/davesnx/ache.git  # or ache-lwt-tls, ache-miou-tls, for TLS
+opam pin add ache-tls https://github.com/davesnx/ache.git  # for TLS, with:
+opam pin add ache-eio-tls https://github.com/davesnx/ache.git  # or ache-lwt-tls, ache-miou-tls
 ```
 
 ache needs OCaml 5.3 or later.
 
 ## TLS
 
-TLS uses [ocaml-tls](https://github.com/mirleft/ocaml-tls): `ache-eio-tls`
-runs `ache-eio` over `tls-eio`, `ache-lwt-tls` runs `ache-lwt` over
-`tls-lwt`, and `ache-miou-tls` runs `ache-miou` over the protocol engine of
-ocaml-tls (`Tls.Engine`), with the exceptions of `tls-miou-unix`. OpenSSL
-(`lwt_ssl`) is not supported.
+TLS uses [ocaml-tls](https://github.com/mirleft/ocaml-tls), kept as ache
+code in the `ache-tls` package with the symmetric ciphers of
+[mirage-crypto](https://github.com/mirage/mirage-crypto) (decision 0031):
+`ache-eio-tls` runs `ache-eio` over `Tls_eio`, `ache-lwt-tls` runs
+`ache-lwt` over `Tls_lwt`, and `ache-miou-tls` runs `ache-miou` over the
+protocol engine of ocaml-tls (`Tls.Engine`), with the exceptions of
+`Tls_miou_unix`. The runtime package installs `Tls_eio` and `X509_eio`
+(`ache-eio-tls.tls-eio`), `Tls_lwt` and `X509_lwt` (`ache-lwt-tls.tls-lwt`),
+or `Tls_miou_unix` (`ache-miou-tls.tls-miou-unix`). OpenSSL (`lwt_ssl`) is
+not supported.
+
+The module `Tls` comes from `ache-tls`, not from the `tls` package of opam,
+so a program cannot link `ache-tls` (or any `ache-*-tls` package) together
+with `tls`, `tls-eio`, `tls-lwt`, `tls-miou-unix` or a library that needs
+them: both define `Tls`. Certificates still come from the `x509` package of
+opam, and random numbers from `mirage-crypto-rng`. `ache-tls` keeps the
+licenses of ocaml-tls (BSD-2-Clause) and mirage-crypto (ISC, and the notices
+of its C files) and installs them with its documentation.
 
 The examples load a certificate from PEM files. To make a test CA and a
 certificate for `localhost` and `127.0.0.1` (the repository has no key
@@ -72,7 +86,7 @@ the input, as without TLS: a complete response with `Content-Length` or
 chunked framing is not an error, and a request that got no byte of its
 response gets `` `Connection_closed ``, so that the application can retry
 it when its method is idempotent. `Ache_eio` also accepts a `Tls_eio` flow directly,
-but `tls-eio` 2.1.5 does not tell `close_notify` from the end of TCP, so a
+but `Tls_eio` does not tell `close_notify` from the end of TCP, so a
 client on such a flow reports a cut response as complete. A request body
 always has an explicit length, so a server reports a cut body without this
 check.

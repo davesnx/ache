@@ -1,0 +1,10 @@
+(library
+ (name test_common)
+ (modules test_common)
+ (libraries tls_crypto alcotest ohex))
+
+(test
+ (name test_symmetric_runner)
+ (package ache-tls)
+ (modules test_base test_cipher test_symmetric_runner)
+ (libraries test_common tls_crypto alcotest))

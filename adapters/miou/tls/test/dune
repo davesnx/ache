@@ -12,6 +12,6 @@
   ipaddr
   miou
   miou.unix
-  tls
-  tls-miou-unix
+  ache-tls
+  ache-miou-tls.tls-miou-unix
   unix))

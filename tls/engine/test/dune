@@ -1,0 +1,46 @@
+(library
+ (name testlib)
+ (modules testlib)
+ (libraries ache-tls alcotest mirage-crypto-rng.unix ohex))
+
+(test
+ (name unittestrunner)
+ (package ache-tls)
+ (modules
+  readertests
+  readerwritertests
+  writertests
+  unittests
+  unittestrunner
+  regression)
+ (libraries ache-tls alcotest testlib x509 domain-name)
+ (deps server.key server.pem))
+
+(test
+ (name key_derivation)
+ (package ache-tls)
+ (modules key_derivation)
+ (libraries
+  ache-tls
+  tls_crypto
+  mirage-crypto-rng.unix
+  mirage-crypto-pk
+  mirage-crypto-ec
+  alcotest
+  logs.fmt))
+
+(test
+ (name feedback)
+ (package ache-tls)
+ (modules feedback)
+ (deps server.key server.pem)
+ (libraries
+  ache-tls
+  x509
+  testlib
+  mirage-crypto-rng
+  cmdliner
+  fmt.cli
+  logs.fmt
+  fmt.tty
+  logs.cli))

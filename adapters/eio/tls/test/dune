@@ -14,5 +14,5 @@
   eio
   eio_main
   eio_posix
-  tls
-  tls-eio))
+  ache-tls
+  ache-eio-tls.tls-eio))
