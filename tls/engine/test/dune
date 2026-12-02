@@ -60,7 +60,7 @@
 (test
  (name ktls_layout)
  (package ache-tls)
- (enabled_if
+ (build_if
   (= %{system} linux))
  (modules ktls_layout)
  (foreign_stubs
