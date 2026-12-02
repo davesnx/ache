@@ -381,6 +381,23 @@ Rules that follow from it:
   published while it is there: first upstream ocaml-tls releases the series
   and the packages depend on that release, or ache vendors the changes.
 
+Amended 2026-12-02: the vendored engine of 0031 keeps a reference to the
+string given to `Tls.Engine.handle_tls` only when that string ends inside a
+record (`tls/engine/engine.ml`, `handle_tls`: `fragment` is the input when
+bytes are left over, `""` otherwise). Every record it handles is copied out:
+decrypt reads it into a scratch buffer and returns a new string, and the
+other paths use `String.sub`. So a caller may give `handle_tls` a reused
+buffer when the string holds only complete records. ache-eio-tls's server
+does this (`Server_flow.pull`): it keeps a partial record in its own input
+buffer and passes one complete record at a time, through one reused buffer
+for records over 2 KiB; any other input is still a fresh string. Reason: a
+fresh 16 KiB string per read went to the major heap and drove a major cycle
+about every 20 requests on 64 KiB TLS echo; the reused buffer gives −28 %
+user instructions there, for +127 minor words per request (accepted by the
+user). If the engine starts keeping a reference to a complete record's
+string, the reused buffer is overwritten under it and the Eio TLS test
+"POST echo of 200 kB" fails with a corrupt body.
+
 ## 0031 — ache keeps ocaml-tls and mirage-crypto's ciphers as its own code (2026-12-02)
 
 Supersedes the pin of decision 0030. The new package `ache-tls` holds
