@@ -2348,7 +2348,7 @@ let test_stray_bytes_after_response () =
 let test_pipelined_error_handler_raises () =
   let config = { Config.default with max_pipelined_requests = 2 } in
   let t = create ~config () in
-  let _a = send t "/a" in
+  let a = send t "/a" in
   Alcotest.(check string) "first request" (get "/a") (drain_output t);
   report_write_result t `Closed;
   let writer =
@@ -2366,7 +2366,8 @@ let test_pipelined_error_handler_raises () =
     (fun () ->
        ignore
          (next_write_operation t
-          : [ `Write of Bigstring.t IOVec.t list | `Yield | `Close of int ]))
+          : [ `Write of Bigstring.t IOVec.t list | `Yield | `Close of int ]));
+  Alcotest.(check (list string)) "a has no error" [] a.errors
 
 let reuse_tests =
   [ "no pipelining by default", `Quick, test_no_pipelining_by_default
