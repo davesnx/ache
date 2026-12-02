@@ -1271,6 +1271,27 @@ let aead_forged_tag =
   in
   [ gcm; chacha; ccm ]
 
+let invalid_arg_messages =
+  let raises msg f () =
+    Alcotest.check_raises msg (Invalid_argument msg) (fun () -> ignore (f ()))
+  in
+  let aes_key_length () = AES.GCM.of_secret "short" in
+  let aes = "Tls_crypto: AES.of_secret: key length 5" in
+  let other_domain () =
+    Domain.join (Domain.spawn (raises aes aes_key_length));
+    raises aes aes_key_length ()
+  and chacha_key_nonce () =
+    let key = Chacha20.of_secret (String.make 16 '\x00')
+    and nonce = String.make 12 '\x00' in
+    raises
+      "Tls_crypto: ChaCha20: invalid key and nonce length. Supported are: key \
+       32 bytes with nonce 12 bytes, or key 16 or 32 bytes with nonce 8 bytes. \
+       Provided: key 16 bytes and nonce 12 bytes"
+      (fun () -> Chacha20.authenticate_encrypt ~key ~nonce "")
+      ()
+  in
+  [ other_domain; chacha_key_nonce ]
+
 let suite =
   [ "3DES-ECB", numbered des_ecb_cases
   ; "3DES-CBC", numbered des_cbc_cases
@@ -1292,4 +1313,5 @@ let suite =
       ] )
   ; "empty", [ Alcotest.test_case "empty" `Quick empty_cases ]
   ; "AEAD-forged-tag", numbered aead_forged_tag
+  ; "invalid_arg messages", numbered invalid_arg_messages
   ]
