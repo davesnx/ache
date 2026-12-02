@@ -15,7 +15,9 @@ Changes made in ache:
 - `lib/explorator.ml`, an empty file, is not copied.
 - The record ciphers come from `Tls_crypto` (../crypto) in place of
   `Mirage_crypto`: `crypto.ml`, `state.ml`, `handshake_crypto.ml`.
-- The library is installed as `ache-tls`; the module stays `Tls`.
+- The library is installed as `ache-tls.engine` (module `Ache_tls_engine`);
+  `ache-tls` holds the module `Tls` (`tls.ml`), which includes it, so the
+  module stays `Tls`.
 - The tests use Alcotest in place of OUnit2: `>::` is
   `Alcotest.test_case`, `assert_equal` is `Alcotest.check` (with `Testlib.poly`,
   structural equality, or `Testlib.octets`), `assert_failure` is
