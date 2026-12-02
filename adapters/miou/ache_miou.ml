@@ -1488,17 +1488,7 @@ end
 let input_waiting fd =
   match Unix.select [ fd ] [] [] 0. with
   | [], _, _ -> false
-  | _ :: _, _, _ ->
-    let buf = Bytes.create 64 in
-    (match Unix.recv fd buf 0 (Bytes.length buf) [ Unix.MSG_PEEK ] with
-    | n ->
-      n = 0
-      || Bytes.exists
-           (function '\r' | '\n' -> false | _ -> true)
-           (Bytes.sub buf 0 n)
-    | exception Unix.Unix_error ((ECONNRESET | ECONNABORTED | EPIPE), _, _) ->
-      true
-    | exception Unix.Unix_error _ -> false)
+  | _ :: _, _, _ -> Common.input_waiting fd
   | exception Unix.Unix_error _ -> false
 
 module Make_with_idle_check
@@ -1574,14 +1564,6 @@ module Server = struct
 
   let accept_pause = 0.1
 
-  (* OCaml 5's Gc.set checks no upper bound. The runtime aborts when the
-     reservation for all minor heaps, size * 8 * max_domains bytes, does not fit
-     in the address space, and wraps sizes from 2^61 words (runtime/domain.c:
-     caml_norm_minor_heap_size,
-     reserve_minor_heaps_reservation_from_stw_single). OCaml 4.14's
-     Minor_heap_max, 2^28, fits even at OCAMLRUNPARAM's 4096 domains. *)
-  let max_minor_heap_words = 1 lsl 28
-
   let run
         ?config
         ?(clock = Clock.monotonic)
@@ -1617,13 +1599,9 @@ module Server = struct
         (Printf.sprintf
            "Ache_miou.Server.run: domains must be between 1 and %d"
            available);
-    (match minor_heap_words with
-    | Some n when n < 1 || n > max_minor_heap_words ->
-      invalid_arg
-        (Printf.sprintf
-           "Ache_miou.Server.run: minor_heap_words must be between 1 and %d"
-           max_minor_heap_words)
-    | Some _ | None -> ());
+    Common.check_minor_heap_words
+      ~caller:"Ache_miou.Server.run"
+      minor_heap_words;
     let socket =
       match addr with
       | Unix.ADDR_UNIX _ ->
@@ -1698,18 +1676,11 @@ module Server = struct
         clean_up orphans;
         match next_client listening with
         | None -> ()
-        | exception
-            (Unix.Unix_error ((EMFILE | ENFILE | ENOBUFS | ENOMEM), _, _) as exn)
-          ->
+        | exception exn when Common.accept_pauses exn ->
           on_error exn;
           Miou_unix.sleep accept_pause;
           accept ()
-        | exception
-            (Unix.Unix_error
-               ( ( ECONNABORTED | EPERM | ENETDOWN | ENETUNREACH | EHOSTDOWN
-                 | EHOSTUNREACH | ENOPROTOOPT )
-               , _
-               , _ ) as exn) ->
+        | exception exn when Common.accept_retries exn ->
           on_error exn;
           accept ()
         | Some (client, client_addr) ->

@@ -1,3 +1,5 @@
+(copy_files ../common/common.ml)
+
 (library
  (name ache_lwt)
  (public_name ache-lwt)
