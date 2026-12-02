@@ -244,10 +244,13 @@ and starts the two loops:
   pipelined response would be its own `writev`.
 - **Reads.** The read loop reads with `Lwt_bytes.read` into free space in
   the read buffer, then gives the new bytes to the core. When the read
-  completes without a wait, the loop calls `Lwt.pause` first. Without it, a
-  client that always has data ready keeps the read and write loops in one
-  chain of callbacks that does not return to `Lwt_main`, and no other
-  connection or timer runs.
+  completes without a wait, the loop calls `Lwt.pause` first when 1 ms has
+  passed since the last such pause of any connection
+  (`Lwt_unix.auto_pause`). Without it, a client that always has data ready
+  keeps the read and write loops in one chain of callbacks that does not
+  return to `Lwt_main`, and no other connection or timer runs. With one
+  shared limit, busy connections take turns of about 1 ms, and a timer or
+  a waiting connection waits about 1 ms for each busy connection.
 - **TLS.** `ache-lwt-tls` gives the `Lwt_io` channels under the TLS session
   17 KiB buffers, a little more than one full TLS record (16 KiB of data,
   its header and its padding). A large response goes out in about one write

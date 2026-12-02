@@ -52,6 +52,8 @@ module IO_loop = struct
       mutable left : (int Lwt.t * int Lwt.u) option
     }
 
+  let pause = Lwt_unix.auto_pause 0.001
+
   let reader () =
     { reading = Lwt.return 0; resolver = snd (Lwt.wait ()); left = None }
 
@@ -253,7 +255,7 @@ module IO_loop = struct
                       reading)
                     else
                       reading >>= fun n ->
-                      Lwt.pause () >|= fun () -> n)
+                      pause () >|= fun () -> n)
                >|= fun n ->
                timing.returned n;
                let (_ : int) = Buffer.get read_buffer ~f:(Runtime.read t) in
@@ -317,13 +319,16 @@ module IO_loop = struct
                    drain (read ())))
               (fun (_ : exn) -> finish ())
           | Lwt.Return (_ : int) ->
-            (* Input was ready at once: let other connections and the timers run
-               before the next read, or a client that always has input ready
-               would keep the drain from returning to [Lwt_main], and its
-               deadline from passing. *)
+            (* Input was ready at once: [pause] lets other connections and the
+               timers run, or a client that always has input ready would keep
+               the drain from returning to [Lwt_main], and its deadline from
+               passing. *)
             drop ();
-            Lwt.on_success (Lwt.pause ()) (fun () ->
-              if not !ended then drain (read ()))
+            let next () = if not !ended then drain (read ()) in
+            let paused = pause () in
+            if Lwt.is_sleeping paused
+            then Lwt.on_success paused next
+            else next ()
           | Lwt.Fail (_ : exn) -> finish ()
         in
         drop ();
