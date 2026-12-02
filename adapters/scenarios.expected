@@ -76,6 +76,7 @@ a body trickle times out though each gap is shorter	lwt
 a body with 2048 bytes per wait is not timed out	eio
 a client that sends after a 408 reads it, then the end of input	lwt
 a client that stops reading 1 MiB writes is closed after write_timeout	eio
+a client that stops reading 1 MiB writes is closed after write_timeout, idle_timeout longer	eio
 a client that stops reading is closed after write_timeout	eio,miou
 a client that stops reading is closed at write_timeout	lwt
 a closed connection gives its buffers to the pool	eio,miou
@@ -86,6 +87,8 @@ a failing All shutdown ends the connection	eio
 a failing Receive shutdown ends the connection	eio
 a failing Send shutdown ends the connection	eio
 a flooding client does not block the event loop	lwt
+a flow that reads and writes a few bytes per call	eio
+a flow that reads and writes a few bytes per call, write_timeout	eio
 a half-close does not cut a large response (head_timeout)	miou
 a half-close does not cut a large response (idle_timeout)	miou
 a half-closed Connection: close request answered later	eio
@@ -111,12 +114,14 @@ a session exception closes with 1011 and goes to the handler	eio
 a session that returns closes with 1000	eio
 a slow error_handler does not delay another idle timeout	miou
 a timeout must be positive	lwt
+a write that starts late in the idle period is closed after write_timeout	eio
 after a head timeout, input is dropped until the linger ends	eio
 an idle WebSocket closes with 1001	eio,lwt
 an idle WebSocket gets close 1001 after idle_timeout	miou
 an idle connection closes at once	eio,miou
 an idle connection closes at once, no clock	eio
 an idle connection closes at once: idle_timeout	miou
+an idle deadline later than write_timeout is kept	eio
 body bytes that arrive at the body timeout are not delivered	eio
 body read stops end with their read	eio
 body_timeout with late ticks: a tenth late at most	lwt
