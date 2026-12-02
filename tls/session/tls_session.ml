@@ -22,8 +22,8 @@ let abort t =
   t.close_notify_sent <- true;
   t.tcp_eof <- true
 
-(* Decision 0030: the pinned tls keeps a reference to [raw] for a partial
-   record, so callers must not write it again. *)
+(* Decisions 0030 and 0031: Tls keeps a reference to [raw] for a partial record,
+   so callers must not write it again. *)
 let feed t raw =
   match Tls.Engine.handle_tls t.state raw with
   | Ok (state, eof, `Response response, `Data data) ->

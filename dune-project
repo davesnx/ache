@@ -57,10 +57,71 @@
   (alcotest :with-test)))
 
 (package
+ (name ache-tls)
+ (authors
+  "David Sancho <dsnxmoreno@gmail.com>"
+  "David Kaloper Meršinjak"
+  "Hannes Mehnert")
+ (synopsis "TLS for ache: ocaml-tls and the symmetric ciphers of mirage-crypto")
+ (description
+  "The TLS protocol engine of ocaml-tls (module Tls) and the symmetric ciphers of mirage-crypto (module Tls_crypto), kept as ache code, with the TLS session that the ache-eio-tls, ache-lwt-tls and ache-miou-tls packages share. A program that links ache-tls cannot also link the tls package of opam: both define the module Tls.")
+ (license "BSD-3-Clause AND BSD-2-Clause AND ISC AND MIT")
+ (documentation "https://ocaml.org/p/ache-tls/latest/doc/index.html")
+ (tags
+  (http tls crypto))
+ (depends
+  (ocaml
+   (>= 5.3))
+  (ache
+   (= :version))
+  (dune-configurator
+   (>= 2.0.0))
+  (eqaf
+   (>= 0.8))
+  (x509
+   (>= 1.2.0))
+  (mirage-crypto-rng
+   (>= 1.2.0))
+  (mirage-crypto-pk
+   (>= 1.0.0))
+  (mirage-crypto-ec
+   (>= 1.0.0))
+  (mirage-crypto
+   (and
+    (>= 1.0.0)
+    :with-test))
+  (kdf
+   (>= 1.0.0))
+  (digestif
+   (>= 1.2.0))
+  (domain-name
+   (>= 0.3.0))
+  (fmt
+   (>= 0.8.7))
+  logs
+  ipaddr
+  (ohex
+   (>= 0.2.0))
+  (ptime
+   (>= 1.2.0))
+  (alcotest :with-test)
+  (cmdliner
+   (and
+    (>= 1.3.0)
+    :with-test))))
+
+(package
  (name ache-eio-tls)
+ (authors
+  "David Sancho <dsnxmoreno@gmail.com>"
+  "Spiros Eliopoulos"
+  "Antonio Nuno Monteiro"
+  "Thomas Leonard"
+  "Hannes Mehnert")
  (synopsis "TLS for the Eio runtime of ache")
  (description
-  "Runs ache HTTP/1.1 servers and clients over TLS on Eio flows, with ocaml-tls (tls-eio). A client reports a response that ends at the close of the connection without a TLS close_notify as an error.")
+  "Runs ache HTTP/1.1 servers and clients over TLS on Eio flows, with the ocaml-tls of ache-tls (module Tls_eio, installed as ache-eio-tls.tls-eio). A client reports a response that ends at the close of the connection without a TLS close_notify as an error.")
+ (license "BSD-3-Clause AND BSD-2-Clause")
  (documentation "https://ocaml.org/p/ache-eio-tls/latest/doc/index.html")
  (tags
   (http http-server http-client web eio tls))
@@ -71,19 +132,19 @@
    (= :version))
   (ache-eio
    (= :version))
+  (ache-tls
+   (= :version))
   domain-name
   (cstruct
    (>= 6.0.1))
   eio
   ipaddr
-  (tls
-   (>= 2.1.5))
-  (tls-eio
-   (>= 2.1.5))
+  (x509
+   (>= 1.2.0))
+  (ptime
+   (>= 1.2.0))
   (eio_main :with-test)
   (eio_posix :with-test)
-  (x509 :with-test)
-  (ptime :with-test)
   (mirage-crypto-rng :with-test)
   (alcotest :with-test)))
 
@@ -123,9 +184,16 @@
 
 (package
  (name ache-lwt-tls)
+ (authors
+  "David Sancho <dsnxmoreno@gmail.com>"
+  "Spiros Eliopoulos"
+  "Antonio Nuno Monteiro"
+  "Hannes Mehnert"
+  "David Kaloper Meršinjak")
  (synopsis "TLS for the Lwt runtime of ache")
  (description
-  "Runs ache HTTP/1.1 servers and clients over TLS on Lwt_unix sockets, with ocaml-tls (tls-lwt). A client reports a response that ends at the close of the connection without a TLS close_notify as an error.")
+  "Runs ache HTTP/1.1 servers and clients over TLS on Lwt_unix sockets, with the ocaml-tls of ache-tls (module Tls_lwt, installed as ache-lwt-tls.tls-lwt). A client reports a response that ends at the close of the connection without a TLS close_notify as an error.")
+ (license "BSD-3-Clause AND BSD-2-Clause")
  (documentation "https://ocaml.org/p/ache-lwt-tls/latest/doc/index.html")
  (tags
   (http http-server http-client web lwt tls))
@@ -136,24 +204,32 @@
    (= :version))
   (ache-lwt
    (= :version))
+  (ache-tls
+   (= :version))
   domain-name
   ipaddr
   (lwt
    (>= 5.7.0))
-  (tls
-   (>= 2.1.5))
-  (tls-lwt
-   (>= 2.1.5))
-  (x509 :with-test)
-  (ptime :with-test)
-  (mirage-crypto-rng :with-test)
+  (x509
+   (>= 1.2.0))
+  (ptime
+   (>= 1.2.0))
+  (mirage-crypto-rng
+   (>= 1.2.0))
   (alcotest :with-test)))
 
 (package
  (name ache-miou-tls)
+ (authors
+  "David Sancho <dsnxmoreno@gmail.com>"
+  "Spiros Eliopoulos"
+  "Antonio Nuno Monteiro"
+  "Romain Calascibetta"
+  "Hannes Mehnert")
  (synopsis "TLS for the Miou runtime of ache")
  (description
-  "Runs ache HTTP/1.1 servers and clients over TLS on Miou_unix sockets, with ocaml-tls. A client reports a response that ends at the close of the connection without a TLS close_notify as an error. The application must ignore SIGPIPE.")
+  "Runs ache HTTP/1.1 servers and clients over TLS on Miou_unix sockets, with the ocaml-tls of ache-tls (module Tls_miou_unix, installed as ache-miou-tls.tls-miou-unix). A client reports a response that ends at the close of the connection without a TLS close_notify as an error. The application must ignore SIGPIPE.")
+ (license "BSD-3-Clause AND BSD-2-Clause")
  (documentation "https://ocaml.org/p/ache-miou-tls/latest/doc/index.html")
  (tags
   (http http-server http-client web miou tls))
@@ -164,15 +240,14 @@
    (= :version))
   (ache-miou
    (= :version))
+  (ache-tls
+   (= :version))
   domain-name
   ipaddr
   (miou
    (>= 0.10.0))
-  (tls
-   (>= 2.1.5))
-  (tls-miou-unix
-   (>= 2.1.5))
-  (x509 :with-test)
+  (x509
+   (>= 1.2.0))
   (ptime :with-test)
   (mirage-crypto-rng :with-test)
   (alcotest :with-test)))

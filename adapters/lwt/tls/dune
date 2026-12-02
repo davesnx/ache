@@ -1,6 +1,14 @@
-(copy_files ../../tls-session/tls_session.ml)
-
 (library
  (name ache_lwt_tls)
  (public_name ache-lwt-tls)
- (libraries ache ache-lwt domain-name ipaddr lwt lwt.unix tls tls-lwt unix))
+ (libraries
+  ache
+  ache-lwt
+  domain-name
+  ipaddr
+  lwt
+  lwt.unix
+  ache-tls
+  ache-lwt-tls.tls-lwt
+  ache-tls.session
+  unix))

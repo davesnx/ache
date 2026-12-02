@@ -1,0 +1,51 @@
+(library
+ (name test_common)
+ (modules test_common)
+ (libraries tls_crypto alcotest ohex))
+
+(test
+ (name test_symmetric_runner)
+ (package ache-tls)
+ (modules test_base test_cipher test_symmetric_runner)
+ (libraries test_common tls_crypto alcotest))
+
+(executable
+ (name test_gcm_diff)
+ (modules test_gcm_diff)
+ (libraries tls_crypto mirage-crypto))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_GCM
+   generic
+   (run %{exe:test_gcm_diff.exe}))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_GCM
+   aesni
+   (run %{exe:test_gcm_diff.exe}))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_GCM
+   clmul
+   (run %{exe:test_gcm_diff.exe}))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_GCM
+   avx512
+   (run %{exe:test_gcm_diff.exe}))))

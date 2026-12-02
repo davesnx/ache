@@ -8,5 +8,5 @@
   alcotest
   domain-name
   ipaddr
-  tls
+  ache-tls
   unix))

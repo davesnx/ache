@@ -10,7 +10,14 @@
   lwt_hello_client))
 
 (executables
- (libraries ache ache-lwt-tls domain-name lwt lwt.unix tls tls-lwt)
+ (libraries
+  ache
+  ache-lwt-tls
+  domain-name
+  lwt
+  lwt.unix
+  ache-tls
+  ache-lwt-tls.tls-lwt)
  (names lwt_tls_hello_server lwt_tls_hello_client))
 
 (alias

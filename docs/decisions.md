@@ -380,3 +380,31 @@ Rules that follow from it:
   opam-repository does not accept `pin-depends`, so no ache release is
   published while it is there: first upstream ocaml-tls releases the series
   and the packages depend on that release, or ache vendors the changes.
+
+## 0031 — ache keeps ocaml-tls and mirage-crypto's ciphers as its own code (2026-12-02)
+
+Supersedes the pin of decision 0030. The new package `ache-tls` holds
+ocaml-tls from davesnx/ocaml-tls 538317676b (2.1.5 and the copy patches of
+0030) as the library `ache-tls` (module `Tls`), and the symmetric ciphers of
+mirage-crypto 2.4.1 as `ache-tls.crypto` (module `Tls_crypto`). The runtime
+glue of ocaml-tls moves into the runtime packages with its module names:
+`Tls_eio` and `X509_eio` in ache-eio-tls, `Tls_lwt` and `X509_lwt` in
+ache-lwt-tls, `Tls_miou_unix` in ache-miou-tls. The packages no longer
+depend on `tls`, `tls-eio`, `tls-lwt`, `tls-miou-unix` or `mirage-crypto`,
+and have no `pin-depends`. Reason: ache can change the TLS code it runs
+(fewer copies, faster record ciphers, key export for kernel TLS) and still
+publish to opam-repository, which does not accept `pin-depends`.
+
+Rules that follow from it:
+- The code is ordinary ache code: built with ache's flags, formatted with
+  its `.ocamlformat`, tested by ache's suites. It is not a dune vendored
+  directory. Each copied directory keeps the upstream LICENSE.md and a
+  PROVENANCE.md (source, commit, changes made in ache); the packages
+  install both, and their `license` fields name every license.
+- The module stays `Tls`, so a program cannot link `ache-tls` with the `tls`
+  package of opam.
+- `Tls_crypto` must link into one program with the mirage-crypto of opam,
+  which x509, mirage-crypto-rng, -pk and -ec use: every C symbol is
+  `ache_mc_*`, not `mc_*`. Certificates, public keys and random numbers stay
+  with those opam packages.
+- The fresh-string rule of 0030 for `Tls.Engine.handle_tls` holds.
