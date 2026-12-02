@@ -1,0 +1,11 @@
+(library
+ (name ache_test_tls_suite)
+ (libraries
+  ache
+  ache_test_certs
+  ache_test_tls_stray
+  alcotest
+  domain-name
+  ipaddr
+  tls
+  unix))
