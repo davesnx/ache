@@ -342,6 +342,12 @@ end
     A [stop] that is never resolved holds no memory for connections that
     ended.
 
+    When [error_handler] raises, the promise of the connection is rejected
+    with the first such exception when the connection ends, so that the
+    [on_error] of {!Server.run} gets it. An exception that the connection
+    gets from the core while it reports an error is surfaced in the same
+    way.
+
     Closing (lingering close, RFC 9112 9.6): once the last response is
     written the connection calls [shutdown_send]. When it stops reading
     while the client may still be sending

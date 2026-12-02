@@ -2826,6 +2826,34 @@ let test_server_run_timeout_must_be_positive () =
   | (_ : unit Lwt.t) -> Alcotest.fail "expected Invalid_argument"
   | exception Invalid_argument _ -> ()
 
+let test_server_run_error_handler_exception () =
+  let stop, stop_now = Lwt.wait () in
+  let listening, listen = Lwt.wait () in
+  let failed, fail = Lwt.wait () in
+  let error_handler (_ : Unix.sockaddr) ?request:_ _ _ = failwith "boom" in
+  run (fun () ->
+    let server =
+      Ache_lwt.Server.run
+        ~date:false
+        ~stop
+        ~on_listen:(Lwt.wakeup listen)
+        ~on_error:(fun exn -> Lwt.wakeup_later fail exn)
+        ~request_handler
+        ~error_handler
+        (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+    in
+    listening >>= connect_to >>= fun socket ->
+    write_all socket "BAD\r\n\r\n" >>= fun () ->
+    Lwt_unix.shutdown socket Unix.SHUTDOWN_SEND;
+    failed >>= fun exn ->
+    Alcotest.(check string)
+      "on_error gets the error_handler exception"
+      (Printexc.to_string (Failure "boom"))
+      (Printexc.to_string exn);
+    Lwt_unix.close socket >>= fun () ->
+    Lwt.wakeup stop_now ();
+    server)
+
 let inet_port = function
   | Unix.ADDR_INET (_, port) -> port
   | ADDR_UNIX _ -> Alcotest.fail "not an Internet address"
@@ -3828,6 +3856,9 @@ let () =
         ; ( "Server.run: grace must be positive"
           , `Quick
           , test_server_run_timeout_must_be_positive )
+        ; ( "Server.run gives an error_handler exception to on_error"
+          , `Quick
+          , test_server_run_error_handler_exception )
         ; ( "Server.run on_listen gives the port that port 0 got"
           , `Quick
           , test_server_run_on_listen )

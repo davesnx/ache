@@ -188,6 +188,7 @@ module IO_loop = struct
     -> close:(unit -> unit Lwt.t)
     -> ?writer_waits:(unit -> unit)
     -> ?linger:(unit -> ((unit -> unit) -> unit) option)
+    -> ?failed:(exn -> unit)
     -> ?writev:
          (Ache.Bigstring.t Ache.IOVec.t list -> [ `Closed | `Ok of int ] Lwt.t)
     -> fd
@@ -201,6 +202,7 @@ module IO_loop = struct
      ~close
      ?(writer_waits = ignore)
      ?linger
+     ?(failed = ignore)
      ?writev
      socket ->
     let read_buffer = Buffer.create read_buffer_size in
@@ -228,7 +230,7 @@ module IO_loop = struct
       if !running = 0 then close_socket ()
     in
     let fail exn =
-      (try Runtime.report_exn t exn with _ -> ());
+      (try Runtime.report_exn t exn with exn -> failed exn);
       close_socket ();
       Lwt.return_unit
     in
@@ -244,7 +246,8 @@ module IO_loop = struct
     let read_failed exn =
       match Runtime.report_exn t exn with
       | () -> read_loop_done ()
-      | exception _ ->
+      | exception exn ->
+        failed exn;
         close_socket ();
         Lwt.return_unit
     in
@@ -868,6 +871,7 @@ struct
         ended : unit Lwt.t
       ; notify_ended : unit Lwt.u
       ; mutable closing : bool
+      ; mutable failure : exn option
       }
 
     type connection =
@@ -906,7 +910,9 @@ struct
         t.closing <- true;
         let closed () =
           stop_timers t;
-          Lwt.wakeup_later t.notify_ended ()
+          match t.failure with
+          | None -> Lwt.wakeup_later t.notify_ended ()
+          | Some exn -> Lwt.wakeup_later_exn t.notify_ended exn
         in
         match Io.close t.socket with
         | closing -> Lwt.on_termination closing closed
@@ -1323,14 +1329,25 @@ struct
           ; ended
           ; notify_ended
           ; closing = false
+          ; failure = None
           }
+        in
+        let record_failure exn =
+          if Option.is_none timers.failure then timers.failure <- Some exn
+        in
+        let error_handler ?request error start_response =
+          try error_handler client_addr ?request error start_response with
+          | exn ->
+            let bt = Printexc.get_raw_backtrace () in
+            record_failure exn;
+            Printexc.raise_with_backtrace exn bt
         in
         let restart_body_clock () = restart_body_clock timers in
         let stop_head_timer () = stop_head_timer timers in
         let connection =
           Ache.Server_connection.create
             ~config
-            ~error_handler:(error_handler client_addr)
+            ~error_handler
             ?date:(if date then Some current_date else None)
             ?keep_alive_timeout
             (fun reqd ->
@@ -1357,6 +1374,7 @@ struct
           ~close:(close timers)
           ~writer_waits:(stop_write_clock timers)
           ~linger:(linger c)
+          ~failed:record_failure
           ?writev:(Option.map (writev c) write_timeout)
           socket;
         (* [Lwt.choose] removes its callback from [stop] when [ended] resolves
