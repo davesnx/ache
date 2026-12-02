@@ -28,6 +28,11 @@ let feed t raw =
   | Error (failure, `Response response) -> Error (failure, response)
 
 let set_tcp_eof t = t.tcp_eof <- true
+
+let abort t =
+  t.close_notify_sent <- true;
+  t.tcp_eof <- true
+
 let ended t = t.close_notify_received || t.tcp_eof
 
 let read t buffer ~off ~len ~close_delimited =
