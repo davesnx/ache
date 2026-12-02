@@ -1,0 +1,35 @@
+(test
+ (name test_ec)
+ (package ache-tls)
+ (modules test_ec)
+ (libraries tls_ec alcotest mirage-crypto-rng mirage-crypto-rng.unix))
+
+(test
+ (name test_ec_wycheproof)
+ (package ache-tls)
+ (modules wycheproof test_ec_wycheproof)
+ (deps
+  ecdh_secp256r1_test.json
+  ecdsa_secp256r1_sha256_test.json
+  ecdsa_secp256r1_sha512_test.json
+  ecdh_secp384r1_test.json
+  ecdsa_secp384r1_sha384_test.json
+  ecdsa_secp384r1_sha512_test.json
+  ecdh_secp521r1_test.json
+  ecdsa_secp521r1_sha512_test.json
+  x25519_test.json
+  eddsa_test.json)
+ (libraries tls_ec alcotest digestif asn1-combinators))
+
+(test
+ (name test_ec_diff)
+ (package ache-tls)
+ (modules test_ec_diff)
+ (libraries
+  tls_ec
+  mirage-crypto-ec
+  mirage-crypto-rng
+  mirage-crypto-rng.unix
+  digestif
+  ohex
+  alcotest))
