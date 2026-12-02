@@ -87,6 +87,7 @@ type settings =
   ; response_body_buffer_size : int
   ; timeouts : bool
   ; domains : int option
+  ; minor_heap_words : int option
   }
 
 let settings () =
@@ -96,7 +97,8 @@ let settings () =
   and response_buffer_size = ref 1024
   and response_body_buffer_size = ref 4096
   and timeouts = ref true
-  and domains_flag = ref None in
+  and domains_flag = ref None
+  and minor_heap_words = ref None in
   Arg.parse
     [ "--port", Arg.Set_int port, " Port on 127.0.0.1 (8080)"
     ; "--read-buffer-size", Arg.Set_int read_buffer_size, " (4096)"
@@ -113,6 +115,9 @@ let settings () =
     ; ( "--domains"
       , Arg.Int (fun n -> domains_flag := Some n)
       , " Serve with Server.run on this many domains (ache eio and miou)" )
+    ; ( "--minor-heap-words"
+      , Arg.Int (fun n -> minor_heap_words := Some n)
+      , " With --domains, the minor heap of each domain, in words" )
     ]
     (fun arg -> raise (Arg.Bad arg))
     "Benchmark server. Routes: GET /fixed/<bytes>, GET /string/<bytes>, GET \
@@ -127,6 +132,7 @@ let settings () =
   ; response_body_buffer_size = !response_body_buffer_size
   ; timeouts = !timeouts
   ; domains = !domains_flag
+  ; minor_heap_words = !minor_heap_words
   }
 
 module Int_table = Hashtbl.Make (Int)

@@ -29,6 +29,7 @@ let () =
       ?body_timeout:off
       ?write_timeout:off
       ~domains
+      ?minor_heap_words:s.minor_heap_words
       ~backlog:4096
       ~tcp_nodelay:true
       ~on_error:(fun exn -> prerr_endline (Printexc.to_string exn))
