@@ -209,6 +209,39 @@ module Block = struct
     val block_size : int
   end
 
+  module type GCM_accel = sig
+    type ekey
+    type t
+
+    val init : h:string -> t option
+
+    val enc :
+       ekey
+      -> t
+      -> iv:string
+      -> adata:string
+      -> string
+      -> src_off:int
+      -> bytes
+      -> dst_off:int
+      -> tag_off:int
+      -> int
+      -> unit
+
+    val dec :
+       ekey
+      -> t
+      -> iv:string
+      -> adata:string
+      -> string
+      -> src_off:int
+      -> tag_off:int
+      -> bytes
+      -> dst_off:int
+      -> int
+      -> bool
+  end
+
   module type CCM16 = sig
     include Aead.AEAD
 
@@ -512,7 +545,8 @@ module Modes = struct
       Bytes.unsafe_to_string res
   end
 
-  module GCM_of (C : Block.Core) : Block.GCM = struct
+  module GCM_of (C : Block.Core) (A : Block.GCM_accel with type ekey = C.ekey) :
+    Block.GCM = struct
     assert (C.block = 16);;
 
     module CTR = CTR_of (C) (Counters.C128be32)
@@ -520,6 +554,7 @@ module Modes = struct
     type key =
       { key : C.ekey
       ; hkey : GHASH.key
+      ; accel : A.t option
       }
 
     let tag_size = GHASH.tagsize
@@ -530,7 +565,8 @@ module Modes = struct
       let h = Bytes.create block_size in
       let key = C.e_of_secret cs in
       C.encrypt ~key ~blocks:1 z128 0 h 0;
-      { key; hkey = GHASH.derive (Bytes.unsafe_to_string h) }
+      let h = Bytes.unsafe_to_string h in
+      { key; hkey = GHASH.derive h; accel = A.init ~h }
 
     let bits64 cs = Int64.of_int (String.length cs * 8)
 
@@ -550,6 +586,13 @@ module Modes = struct
         CTR.ctr_of_octets
         @@ GHASH.digesti ~key:hkey
         @@ iter2 nonce (pack64s 0L (bits64 nonce))
+
+    let accel_iv ~hkey nonce =
+      if String.length nonce = 12
+      then nonce
+      else
+        let w1, w0 = counter ~hkey nonce in
+        pack64s w1 w0
 
     let unsafe_tag_into
           ~key
@@ -580,7 +623,7 @@ module Modes = struct
     [@@inline always]
 
     let unsafe_authenticate_encrypt_into
-          ~key:{ key; hkey }
+          ~key:{ key; hkey; accel }
           ~nonce
           ?adata
           src
@@ -591,26 +634,40 @@ module Modes = struct
           len
       =
       check_blocks len;
-      let ctr = counter ~hkey nonce in
-      CTR.(
-        unsafe_encrypt_into
-          ~key
-          ~ctr:(add_ctr ctr 1L)
+      match accel with
+      | Some t ->
+        A.enc
+          key
+          t
+          ~iv:(accel_iv ~hkey nonce)
+          ~adata:(Option.value adata ~default:"")
           src
           ~src_off
           dst
           ~dst_off
-          len);
-      unsafe_tag_into
-        ~key
-        ~hkey
-        ~ctr
-        ?adata
-        (Bytes.unsafe_to_string dst)
-        ~off:dst_off
-        ~len
-        dst
-        ~tag_off
+          ~tag_off
+          len
+      | None ->
+        let ctr = counter ~hkey nonce in
+        CTR.(
+          unsafe_encrypt_into
+            ~key
+            ~ctr:(add_ctr ctr 1L)
+            src
+            ~src_off
+            dst
+            ~dst_off
+            len);
+        unsafe_tag_into
+          ~key
+          ~hkey
+          ~ctr
+          ?adata
+          (Bytes.unsafe_to_string dst)
+          ~off:dst_off
+          ~len
+          dst
+          ~tag_off
 
     let authenticate_encrypt_into
           ~key
@@ -663,7 +720,7 @@ module Modes = struct
       , String.sub r (String.length data) tag_size )
 
     let unsafe_authenticate_decrypt_into
-          ~key:{ key; hkey }
+          ~key:{ key; hkey; accel }
           ~nonce
           ?adata
           src
@@ -674,35 +731,49 @@ module Modes = struct
           len
       =
       check_blocks len;
-      let ctr = counter ~hkey nonce in
-      let ctag = Bytes.create tag_size in
-      unsafe_tag_into
-        ~key
-        ~hkey
-        ~ctr
-        ?adata
-        src
-        ~off:src_off
-        ~len
-        ctag
-        ~tag_off:0;
-      let r =
-        Eqaf.equal
-          (String.sub src tag_off tag_size)
-          (Bytes.unsafe_to_string ctag)
-      in
-      (if r
-       then
-         CTR.(
-           unsafe_encrypt_into
-             ~key
-             ~ctr:(add_ctr ctr 1L)
-             src
-             ~src_off
-             dst
-             ~dst_off
-             len));
-      r
+      match accel with
+      | Some t ->
+        A.dec
+          key
+          t
+          ~iv:(accel_iv ~hkey nonce)
+          ~adata:(Option.value adata ~default:"")
+          src
+          ~src_off
+          ~tag_off
+          dst
+          ~dst_off
+          len
+      | None ->
+        let ctr = counter ~hkey nonce in
+        let ctag = Bytes.create tag_size in
+        unsafe_tag_into
+          ~key
+          ~hkey
+          ~ctr
+          ?adata
+          src
+          ~off:src_off
+          ~len
+          ctag
+          ~tag_off:0;
+        let r =
+          Eqaf.equal
+            (String.sub src tag_off tag_size)
+            (Bytes.unsafe_to_string ctag)
+        in
+        (if r
+         then
+           CTR.(
+             unsafe_encrypt_into
+               ~key
+               ~ctr:(add_ctr ctr 1L)
+               src
+               ~src_off
+               dst
+               ~dst_off
+               len));
+        r
 
     let authenticate_decrypt_into
           ~key
@@ -924,7 +995,9 @@ module Modes = struct
 end
 
 module AES = struct
-  module Core : Block.Core = struct
+  module Core :
+    Block.Core with type ekey = string * int and type dkey = string * int =
+  struct
     let key = [| 16; 24; 32 |]
     let block = 16
 
@@ -962,7 +1035,29 @@ module AES = struct
   module ECB = Modes.ECB_of (Core)
   module CBC = Modes.CBC_of (Core)
   module CTR = Modes.CTR_of (Core) (Counters.C128be)
-  module GCM = Modes.GCM_of (Core)
+
+  module GCM_accel = struct
+    type ekey = string * int
+    type t = string
+
+    let impl = Native.GCM.impl ()
+
+    let init ~h =
+      if impl = 0
+      then None
+      else
+        let tab = Bytes.create (Native.GCM.tab_size ()) in
+        Native.GCM.init h tab;
+        Some (Bytes.unsafe_to_string tab)
+
+    let enc (rk, rounds) tab ~iv ~adata src ~src_off dst ~dst_off ~tag_off len =
+      Native.GCM.enc rk rounds tab iv adata src src_off dst dst_off tag_off len
+
+    let dec (rk, rounds) tab ~iv ~adata src ~src_off ~tag_off dst ~dst_off len =
+      Native.GCM.dec rk rounds tab iv adata src src_off tag_off dst dst_off len
+  end
+
+  module GCM = Modes.GCM_of (Core) (GCM_accel)
   module CCM16 = Modes.CCM16_of (Core)
 end
 

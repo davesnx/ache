@@ -5,6 +5,8 @@
 #ifndef _MSC_VER
 # include <cpuid.h>
 #endif
+#include <stdlib.h>
+#include <string.h>
 
 struct _mc_cpu_features ache_mc_detected_cpu_features = { 0 };
 
@@ -67,11 +69,42 @@ ache_mc_detect_cpu_features (__unit ()) {
   if (ecx & bit_RDRND)
     ache_mc_detected_cpu_features.rdrand = 1;
 
+  int osxsave = (ecx & bit_OSXSAVE) != 0;
+  int avx = (ecx & bit_AVX) != 0;
+
   if (max >= 7) {
     __cpuid_count(7, 0, eax, ebx, ecx, edx);
     if (ebx & bit_RDSEED)
       ache_mc_detected_cpu_features.rdseed = 1;
   }
+
+#if defined (__mc_ACCELERATE__) && defined (__x86_64__)
+  struct _mc_cpu_features *f = &ache_mc_detected_cpu_features;
+  if (f->aesni && f->pclmul && f->ssse3)
+    f->gcm = 1;
+  if (f->gcm && osxsave && max >= 7) {
+    unsigned int xcr0_lo, xcr0_hi;
+    __asm__ volatile ("xgetbv" : "=a" (xcr0_lo), "=d" (xcr0_hi) : "c" (0));
+    (void) xcr0_hi;
+    if ((xcr0_lo & 0xe6) == 0xe6 && avx && (ebx & bit_AVX2)
+        && (ebx & bit_AVX512F) && (ebx & bit_AVX512BW) && (ebx & bit_AVX512VL)
+        && (ecx & bit_VAES) && (ecx & bit_VPCLMULQDQ))
+      f->gcm = 2;
+  }
+  const char *force = getenv ("ACHE_TLS_CRYPTO_GCM");
+  if (force != NULL) {
+    if (strcmp (force, "generic") == 0) {
+      f->aesni = 0; f->pclmul = 0; f->ssse3 = 0; f->gcm = 0;
+    } else if (strcmp (force, "aesni") == 0) {
+      f->gcm = 0;
+    } else if (strcmp (force, "clmul") == 0 && f->gcm > 1) {
+      f->gcm = 1;
+    }
+  }
+#else
+  (void) osxsave;
+  (void) avx;
+#endif
 
   return Val_unit;
 }
