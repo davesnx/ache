@@ -2,6 +2,7 @@ open Ache
 open Ache_test_tls_suite
 
 let stream_closed = ref false
+let paused = ref None
 
 let request_handler (addr : Unix.sockaddr) reqd =
   let body = Request_descriptor.request_body reqd in
@@ -37,6 +38,29 @@ let request_handler (addr : Unix.sockaddr) reqd =
           | `Closed -> stream_closed := true))
     in
     write 1024
+  | "/pause-then-close" ->
+    Body.Reader.close body;
+    let response_body =
+      Request_descriptor.respond_with_streaming
+        reqd
+        (Response.create
+           ~headers:
+             (Headers.of_list
+                [ "content-length", string_of_int (2 * 0x10000)
+                ; "connection", "close"
+                ])
+           `OK)
+    in
+    let chunk = String.make 0x10000 'x' in
+    Body.Writer.write_string response_body chunk;
+    Body.Writer.flush response_body (function
+      | `Written ->
+        paused :=
+          Some
+            (fun () ->
+              Body.Writer.write_string response_body chunk;
+              Body.Writer.close response_body)
+      | `Closed -> ())
   | _ -> request_handler addr reqd
 
 let resolve computation value =
@@ -914,6 +938,62 @@ let test_key_update_answers_read_slowly () =
           then Alcotest.failf "the live heap grew by %d words in 2 s" words));
     check_no_handler_error ())
 
+let test_key_update_answers_before_response_end () =
+  skip_on_macos ();
+  paused := None;
+  let wrap handler fd addr =
+    set_buffers ~send:32768 ~receive:32768 (Miou_unix.to_file_descr fd);
+    handler fd addr
+  in
+  with_server ~wrap (fun connect ->
+    with_raw_client connect (fun fd ->
+      set_buffers ~send:32768 ~receive:32768 (Miou_unix.to_file_descr fd);
+      let raw = raw_client fd in
+      raw_write raw "GET /pause-then-close HTTP/1.1\r\nhost: localhost\r\n\r\n";
+      let rec resume () =
+        match !paused with
+        | Some resume -> resume
+        | None ->
+          Miou_unix.sleep 0.01;
+          resume ()
+      in
+      let resume = resume () in
+      let key_updates = Buffer.create 0x40000 in
+      for _ = 1 to 5000 do
+        match Tls.Engine.key_update ~request:true raw.state with
+        | Ok (next, data) ->
+          raw.state <- next;
+          Buffer.add_string key_updates data
+        | Error failure ->
+          Alcotest.failf "key update: %a" Tls.Engine.pp_failure failure
+      done;
+      let sender =
+        Miou.async (fun () ->
+          try Miou_unix.write fd (Buffer.contents key_updates) with
+          | Unix.Unix_error ((EPIPE | ECONNRESET), _, _) -> ())
+      in
+      Miou_unix.sleep 0.3;
+      resume ();
+      let received = ref 0 in
+      while Option.is_none raw.ending do
+        raw_pull raw;
+        received := !received + String.length raw.received;
+        raw.received <- ""
+      done;
+      Miou.cancel sender;
+      let head =
+        "HTTP/1.1 200 OK\r\ncontent-length: 131072\r\nconnection: close\r\n\r\n"
+      in
+      Alcotest.(check int)
+        "every response byte"
+        (String.length head + (2 * 0x10000))
+        !received;
+      Alcotest.(check bool)
+        "then close_notify"
+        true
+        (raw.ending = Some `Close_notify)));
+  check_no_handler_error ()
+
 let test_keep_alive_hint () =
   with_server ~idle_timeout:3.5 (fun connect ->
     let raw = raw_client (connect () : socket).fd in
@@ -960,6 +1040,11 @@ let () =
              the heap"
             `Quick
             test_key_update_answers_read_slowly
+        ; Alcotest.test_case
+            "key update answers that wait on a full socket: the response that \
+             ends after them is whole, then close_notify"
+            `Quick
+            test_key_update_answers_before_response_end
         ; case "stop closes an idle connection" test_stop_idle_connection
         ; case "stop ends a handshake in progress" test_stop_during_handshake
         ; case "WebSocket echo" test_websocket_echo
