@@ -367,7 +367,7 @@ ache-eio-tls, ache-lwt-tls and ache-miou-tls pin `tls` and its runtime
 package to davesnx/ocaml-tls 538317676b (version `2.1.5+copies`): ocaml-tls
 2.1.5 plus the series open upstream as mirleft/ocaml-tls#542 to #549, which
 removes copies of each TLS record. Reason: 64 KiB TLS echo costs 36 to 42 %
-fewer user instructions per request, and 64 KiB TLS responses about 34 %
+fewer user instructions per request, and 64 KiB TLS responses 34 to 36 %
 fewer, with 2.3 to 3 times fewer major collections (PR #66).
 
 Rules that follow from it:

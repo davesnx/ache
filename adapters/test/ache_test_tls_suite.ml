@@ -265,7 +265,7 @@ let ports fd =
    the [local] socket sent and that its [peer] socket did not read. *)
 let unread_bytes ~local ~peer =
   match In_channel.with_open_text "/proc/net/tcp" In_channel.input_all with
-  | exception Sys_error _ -> None
+  | exception Sys_error _ -> `No_proc
   | table ->
     let row line =
       Scanf.sscanf line " %d: %x:%x %x:%x %x %x:%x" (fun _ _ l _ p _ tx rx ->
@@ -288,8 +288,8 @@ let unread_bytes ~local ~peer =
               if l = peer && p = local then Some rx else None)
            rows )
      with
-    | Some sent, Some unread -> Some (sent + unread)
-    | _ -> Alcotest.failf "no /proc/net/tcp rows for ports %d and %d" local peer)
+    | Some sent, Some unread -> `Unread (sent + unread)
+    | _ -> `No_rows)
 
 let flood_size = 4 * 1024 * 1024
 
@@ -657,11 +657,18 @@ module Make (R : RUNTIME) = struct
     let deadline = Unix.gettimeofday () +. 10. in
     let rec loop () =
       match unread_bytes ~local ~peer with
-      | None -> sleep 0.05
-      | Some 0 -> return ()
-      | Some n ->
+      | `No_proc -> sleep 0.05
+      | `Unread 0 -> return ()
+      | (`Unread _ | `No_rows) as unread ->
         if Unix.gettimeofday () > deadline
-        then Alcotest.failf "the server did not read %d bytes" n
+        then
+          match unread with
+          | `Unread n -> Alcotest.failf "the server did not read %d bytes" n
+          | `No_rows ->
+            Alcotest.failf
+              "no /proc/net/tcp rows for ports %d and %d"
+              local
+              peer
         else
           let* () = sleep 0.001 in
           loop ()
