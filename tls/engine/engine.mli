@@ -180,3 +180,111 @@ val channel_binding :
     channel binding. Please note that [`Tls_unique] will error for TLS 1.3
     sessions, and [`Tls_exporter] is not recommended for TLS < 1.3 sessions
     (unless the uniqueness is ensured via another path). *)
+
+(** {1 Kernel TLS}
+
+    Hand the record encryption of one direction to the Linux kernel (kTLS,
+    [Documentation/networking/tls.rst]) after the handshake.
+
+    {!Ktls.offload} returns the traffic keys of a direction in the shape of
+    the kernel's [struct tls12_crypto_info_*] (see [linux/tls.h]) and marks
+    the direction as done by the kernel. From then on the state does not
+    encrypt or decrypt that direction; it exchanges TLSPlaintext records
+    (a 5-byte header with the real content type, then the plain payload):
+
+    - transmit: every record that {!send_application_data},
+      {!send_close_notify}, {!key_update} and {!handle_tls} return is
+      plaintext. Write an application data payload to the socket; send any
+      other payload with the [TLS_SET_RECORD_TYPE] control message.
+    - receive: give {!handle_tls} the records that the kernel decrypted,
+      each framed as TLSPlaintext with the type of [TLS_GET_RECORD_TYPE]
+      and the record version [0x0303].
+
+    When the state changes the keys of an offloaded direction (a TLS 1.3
+    KeyUpdate sent or received), {!Ktls.rekey_needed} becomes true for that
+    direction. The records already returned (for transmit, the KeyUpdate
+    message itself) still use the old keys. Call {!Ktls.offload} again and
+    give the new keys to the kernel before it sends or receives more data in
+    that direction. A TLS 1.2 renegotiation also changes the keys; the
+    kernel cannot rekey TLS 1.2, so disable renegotiation or close the
+    connection when {!Ktls.rekey_needed} is true for TLS 1.2. *)
+module Ktls : sig
+  type version =
+    | TLS_1_2
+    | TLS_1_3
+
+  (** The key material of one direction. Field sizes match the kernel
+      structure for the cipher and are checked when the value is built. *)
+  type cipher = private
+    | AES_128_GCM of
+        { key : string  (** 16 bytes *)
+        ; salt : string  (** 4 bytes *)
+        ; iv : string  (** 8 bytes *)
+        }
+    | AES_256_GCM of
+        { key : string  (** 32 bytes *)
+        ; salt : string  (** 4 bytes *)
+        ; iv : string  (** 8 bytes *)
+        }
+    | CHACHA20_POLY1305 of
+        { key : string  (** 32 bytes *)
+        ; iv : string  (** 12 bytes *)
+        }
+    (** For TLS 1.3 AES-GCM, [salt ^ iv] is the 12-byte write IV of RFC 8446
+      section 7.3. For TLS 1.2 AES-GCM, [salt] is the 4-byte implicit nonce
+      and [iv] the explicit nonce of the next record, which is the record
+      sequence number (big endian). For CHACHA20-POLY1305 (RFC 7905 and RFC
+      8446), [iv] is the 12-byte write IV. *)
+
+  type keys = private
+    { version : version
+    ; cipher : cipher
+    ; sequence : int64  (** sequence number of the next record *)
+    }
+
+  type direction =
+    | Tx
+    | Rx
+
+  type error =
+    [ `Handshake_in_progress
+      (** the handshake is not done, or a renegotiation runs *)
+    | `Unsupported_version of Core.tls_version  (** only TLS 1.2 and TLS 1.3 *)
+    | `Unsupported_cipher of Ciphersuite.ciphersuite
+      (** only AES-128-GCM, AES-256-GCM and CHACHA20-POLY1305 *)
+    | `Buffered_input
+      (** [Rx] only: part of a record is buffered; the kernel would not see
+          these bytes. Read until a record boundary and try again. *)
+    | `Closed  (** the direction is closed *)
+    | `Already_offloaded
+      (** the kernel has the current keys of this direction *)
+    ]
+
+  val pp_error : error Fmt.t
+
+  val offload : direction -> state -> (state * keys, error) result
+  (** [offload dir state] is [(state', keys)]: [keys] are the current
+      traffic keys of [dir] and the sequence number of the next record, and
+      [state'] leaves [dir] to the kernel. It fails if the handshake is not
+      done, if the version or cipher is not one the kernel supports, if
+      [dir] is [Rx] and part of a record is buffered, if [dir] is closed,
+      or if the kernel already has the current keys ([`Already_offloaded]
+      unless {!rekey_needed}). A failure leaves [state] unchanged.
+
+      After [offload Rx], [state'] authenticates nothing: it takes each
+      record as plaintext. Install [keys] with [setsockopt(SOL_TLS, TLS_RX)]
+      before the next read, and give [state'] only records that the kernel
+      decrypted; otherwise anyone on the network can inject data, alerts and
+      key updates. [keys] holds the traffic secret: do not log or keep it
+      longer than the [setsockopt] call. *)
+
+  val rekey_needed : direction -> state -> bool
+  (** [rekey_needed dir state] is [true] when [dir] is offloaded and the
+      state changed its keys since the last {!offload}. *)
+
+  val crypto_info : keys -> string
+  (** [crypto_info keys] is the [struct tls12_crypto_info_aes_gcm_128],
+      [_aes_gcm_256] or [_chacha20_poly1305] for [setsockopt(SOL_TLS,
+      TLS_TX or TLS_RX)]: [version] and [cipher_type] in host byte order,
+      then [iv], [key], [salt] and [rec_seq] (big endian). *)
+end

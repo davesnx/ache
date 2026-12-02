@@ -22,3 +22,13 @@ Changes made in ache:
   `Alcotest.fail`, and a test function takes `()`. `key_derivation` uses
   `Tls_crypto.AES.GCM`.
 - Formatted with ache's `.ocamlformat`.
+- Fixed the CBC record MAC for writes over 16384 bytes: `encrypt` (engine.ml)
+  computed the MAC over the whole write, not over the record. The bug is in
+  upstream 2.1.5. Test: "CBC writes over 16384 bytes" in `test/ktls.ml`.
+- `Engine.Ktls` (engine.ml, engine.mli) exports the traffic keys of one
+  direction for Linux kernel TLS and leaves that direction's records to the
+  kernel: the state then exchanges plaintext records in that direction. An
+  AEAD state keeps its cipher and raw key (`state.ml`, `crypto.ml`) for
+  that export. Tests: `test/ktls.ml`, `test/ktls_layout.ml` (Linux: checks
+  the bytes against `linux/tls.h`), and `test/transcript.ml`, whose
+  expected digests come from the engine before this change.

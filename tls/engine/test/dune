@@ -44,3 +44,45 @@
   logs.fmt
   fmt.tty
   logs.cli))
+
+(library
+ (name pair)
+ (modules pair)
+ (libraries ache-tls x509 alcotest))
+
+(test
+ (name ktls)
+ (package ache-tls)
+ (modules ktls)
+ (deps server.key server.pem)
+ (libraries ache-tls pair alcotest fmt mirage-crypto mirage-crypto-rng.unix))
+
+(test
+ (name ktls_layout)
+ (package ache-tls)
+ (enabled_if
+  (= %{system} linux))
+ (modules ktls_layout)
+ (foreign_stubs
+  (language c)
+  (names ktls_layout_stubs))
+ (deps server.key server.pem)
+ (libraries ache-tls pair alcotest mirage-crypto-rng.unix))
+
+(executable
+ (name transcript)
+ (modules transcript)
+ (libraries ache-tls x509 digestif mirage-crypto-rng))
+
+(rule
+ (deps server.key server.pem)
+ (action
+  (with-stdout-to
+   transcript.output
+   (run %{exe:transcript.exe}))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (diff transcript.expected transcript.output)))

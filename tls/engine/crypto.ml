@@ -55,7 +55,15 @@ module Ciphers = struct
     match get_aead aead_cipher with
     | K_AEAD (cipher, sec, explicit_nonce) ->
       let cipher_secret = sec secret in
-      State.(AEAD { cipher; cipher_secret; nonce; explicit_nonce })
+      State.(
+        AEAD
+          { cipher
+          ; cipher_secret
+          ; aead = aead_cipher
+          ; secret
+          ; nonce
+          ; explicit_nonce
+          })
 
   let get_cipher ~secret ~hmac_secret ~iv_mode ~nonce = function
     | `Block (cipher, hmac) ->

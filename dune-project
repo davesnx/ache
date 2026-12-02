@@ -86,6 +86,10 @@
    (>= 1.0.0))
   (mirage-crypto-ec
    (>= 1.0.0))
+  (mirage-crypto
+   (and
+    (>= 1.0.0)
+    :with-test))
   (kdf
    (>= 1.0.0))
   (digestif

@@ -66,6 +66,8 @@ let new_state config role =
   { handshake
   ; decryptor = None
   ; encryptor = None
+  ; rx_protection = Engine
+  ; tx_protection = Engine
   ; fragment = ""
   ; fragment_off = 0
   ; read_closed = false
@@ -123,7 +125,7 @@ let encrypt (version : tls_version) (st : crypto_state) ty buf off len =
           let enc iv =
             (* TODO only until digestif goes beyond 1.2.0 (feedable hmac) *)
             let data = String.sub buf off len in
-            let signature = Crypto.mac c.hmac c.hmac_secret pseudo_hdr buf in
+            let signature = Crypto.mac c.hmac c.hmac_secret pseudo_hdr data in
             let to_encrypt = data ^ signature in
             Crypto.encrypt_cbc
               ~cipher:c.cipher
@@ -413,6 +415,12 @@ let encrypt_records encryptor version records =
   in
   crypt encryptor [] records
 
+let protect_records protection encryptor version records =
+  match protection with
+  | Engine -> encrypt_records encryptor version records
+  | Kernel | Kernel_rekey ->
+    encryptor, snd (encrypt_records None version records)
+
 module Alert = struct
   (* The alert protocol: - receiving a close_notify leads to eof (never read()
      any further data) - any fatal alert leads to sending a close_notify and
@@ -584,7 +592,12 @@ let handle_raw_record state ((hdr, src, off, len) as record : raw_record) =
     | _ -> false
   in
   let* dec_st, dec, ty =
-    decrypt ~trial version state.decryptor hdr.content_type src off len
+    match state.rx_protection with
+    | Engine ->
+      decrypt ~trial version state.decryptor hdr.content_type src off len
+    | Kernel | Kernel_rekey ->
+      let* () = guard (len <= 1 lsl 14) (`Fatal (`Record_overflow len)) in
+      Ok (state.decryptor, String.sub src off len, hdr.content_type)
   in
   let* handshake = decrement_early_data hs ty len in
   Tracing.debug (fun m -> m "frame-in %a" pp_frame (ty, dec));
@@ -597,17 +610,40 @@ let handle_raw_record state ((hdr, src, off, len) as record : raw_record) =
          | `Record r ->
            Tracing.debug (fun m -> m "frame-out %a" pp_frame r);
            let enc', encbuf =
-             encrypt_records enc handshake.protocol_version [ r ]
+             protect_records
+               state.tx_protection
+               enc
+               handshake.protocol_version
+               [ r ]
            in
            enc', dec, es @ encbuf)
       (state.encryptor, dec_st, [])
       items
   in
+  let rekeyed protection changed =
+    match protection with
+    | Kernel when List.exists changed items -> Kernel_rekey
+    | p -> p
+  in
+  let tx_protection =
+    rekeyed state.tx_protection (function `Change_enc _ -> true | _ -> false)
+  and rx_protection =
+    rekeyed state.rx_protection (function `Change_dec _ -> true | _ -> false)
+  in
   List.iter
     (fun f -> Tracing.debug (fun m -> m "record-out %a" pp_frame f))
     encs;
   let read_closed = read_closed || state.read_closed in
-  let state' = { state with handshake; encryptor; decryptor; read_closed } in
+  let state' =
+    { state with
+      handshake
+    ; encryptor
+    ; decryptor
+    ; read_closed
+    ; tx_protection
+    ; rx_protection
+    }
+  in
   Ok (state', encs, data)
 
 let assemble_records (version : tls_version) rs =
@@ -730,7 +766,9 @@ let handle_tls state buf =
     let version = state.handshake.protocol_version in
     let level, alert = alert_of_failure x in
     let record = Alert.make ~level alert in
-    let _, enc = encrypt_records state.encryptor version [ record ] in
+    let _, enc =
+      protect_records state.tx_protection state.encryptor version [ record ]
+    in
     let resp = assemble_records version enc in
     Tracing.debug (fun m ->
       m "fail-alert-out %a" Packet.pp_alert (Packet.FATAL, alert));
@@ -789,11 +827,13 @@ let send_records (st : state) records =
     (fun f -> Tracing.debug (fun m -> m "frame-out %a" pp_frame f))
     records;
   let encryptor, data =
-    match version, st.encryptor with
-    | `TLS_1_3, Some ({ cipher_st = AEAD c; _ } as ctx) ->
+    match st.tx_protection, version, st.encryptor with
+    | Engine, `TLS_1_3, Some ({ cipher_st = AEAD c; _ } as ctx) ->
       encrypt_records_13 ctx c records
     | _ ->
-      let encryptor, encs = encrypt_records st.encryptor version records in
+      let encryptor, encs =
+        protect_records st.tx_protection st.encryptor version records
+      in
       List.iter
         (fun f -> Tracing.debug (fun m -> m "record-out %a" pp_frame f))
         encs;
@@ -872,7 +912,10 @@ let key_update ?(request = true) state =
   else
     let* state', out = Handshake_common.output_key_update ~request state in
     let _, outbuf = send_records state [ out ] in
-    Ok (state', outbuf)
+    let tx_protection =
+      match state'.tx_protection with Kernel -> Kernel_rekey | p -> p
+    in
+    Ok ({ state' with tx_protection }, outbuf)
 
 let client config =
   let config = Config.of_client config in
@@ -1063,3 +1106,160 @@ let channel_binding e = function
     | `TLS_1_3, _ -> Error (`Msg "tls-unique not defined for TLS 1.3")
     | _, None -> Error (`Msg "couldn't find a tls-unique in the session data")
     | _, Some data -> Ok data)
+
+module Ktls = struct
+  type version =
+    | TLS_1_2
+    | TLS_1_3
+
+  type cipher =
+    | AES_128_GCM of
+        { key : string
+        ; salt : string
+        ; iv : string
+        }
+    | AES_256_GCM of
+        { key : string
+        ; salt : string
+        ; iv : string
+        }
+    | CHACHA20_POLY1305 of
+        { key : string
+        ; iv : string
+        }
+
+  type keys =
+    { version : version
+    ; cipher : cipher
+    ; sequence : int64
+    }
+
+  type direction =
+    | Tx
+    | Rx
+
+  type error =
+    [ `Handshake_in_progress
+    | `Unsupported_version of Core.tls_version
+    | `Unsupported_cipher of Ciphersuite.ciphersuite
+    | `Buffered_input
+    | `Closed
+    | `Already_offloaded
+    ]
+
+  let pp_error ppf = function
+    | `Handshake_in_progress -> Fmt.string ppf "handshake in progress"
+    | `Unsupported_version v ->
+      Fmt.pf ppf "kernel TLS does not support %a" pp_tls_version v
+    | `Unsupported_cipher c ->
+      Fmt.pf ppf "kernel TLS does not support %a" Ciphersuite.pp_ciphersuite c
+    | `Buffered_input -> Fmt.string ppf "part of a record is buffered"
+    | `Closed -> Fmt.string ppf "direction closed"
+    | `Already_offloaded -> Fmt.string ppf "keys already offloaded"
+
+  let sized name len s =
+    if String.length s <> len
+    then invalid_arg (Printf.sprintf "Ktls: %s is not %d bytes" name len)
+    else s
+
+  let gcm ~version ~key_len ~nonce ~sequence =
+    let salt, iv =
+      match version with
+      | TLS_1_3 -> String.sub nonce 0 4, String.sub nonce 4 8
+      | TLS_1_2 -> nonce, Crypto.sequence_buf sequence
+    in
+    fun key -> sized "key" key_len key, sized "salt" 4 salt, sized "iv" 8 iv
+
+  let cipher_of_aead ~version ~sequence (c : _ aead_state) =
+    let nonce = c.nonce in
+    match c.aead with
+    | Ciphersuite.AES_128_GCM ->
+      let key, salt, iv = gcm ~version ~key_len:16 ~nonce ~sequence c.secret in
+      Some (AES_128_GCM { key; salt; iv })
+    | AES_256_GCM ->
+      let key, salt, iv = gcm ~version ~key_len:32 ~nonce ~sequence c.secret in
+      Some (AES_256_GCM { key; salt; iv })
+    | CHACHA20_POLY1305 ->
+      Some
+        (CHACHA20_POLY1305
+           { key = sized "key" 32 c.secret; iv = sized "iv" 12 nonce })
+    | AES_128_CCM | AES_256_CCM -> None
+
+  let ciphersuite st =
+    match st.handshake.session with
+    | Some (`TLS s) -> s.ciphersuite
+    | Some (`TLS13 s) -> (s.ciphersuite13 :> Ciphersuite.ciphersuite)
+    | None -> assert false
+
+  let protection dir st =
+    match dir with Tx -> st.tx_protection | Rx -> st.rx_protection
+
+  let rekey_needed dir st = protection dir st = Kernel_rekey
+
+  let offload dir st =
+    let ( let* ) = Result.bind in
+    let closed, ctx =
+      match dir with
+      | Tx -> st.write_closed, st.encryptor
+      | Rx -> st.read_closed, st.decryptor
+    in
+    let* () = if closed then Error `Closed else Ok () in
+    let* () =
+      if handshake_in_progress st then Error `Handshake_in_progress else Ok ()
+    in
+    let* () =
+      match protection dir st with
+      | Kernel -> Error `Already_offloaded
+      | Engine | Kernel_rekey -> Ok ()
+    in
+    let* () =
+      match dir with
+      | Rx when String.length st.fragment > st.fragment_off ->
+        Error `Buffered_input
+      | Tx | Rx -> Ok ()
+    in
+    let* version =
+      match st.handshake.protocol_version with
+      | `TLS_1_3 -> Ok TLS_1_3
+      | `TLS_1_2 -> Ok TLS_1_2
+      | v -> Error (`Unsupported_version v)
+    in
+    let* ctx = Option.to_result ~none:`Handshake_in_progress ctx in
+    let* cipher =
+      let unsupported = `Unsupported_cipher (ciphersuite st) in
+      match ctx.cipher_st with
+      | CBC _ -> Error unsupported
+      | AEAD c ->
+        Option.to_result
+          ~none:unsupported
+          (cipher_of_aead ~version ~sequence:ctx.sequence c)
+    in
+    let st =
+      match dir with
+      | Tx -> { st with tx_protection = Kernel }
+      | Rx -> { st with rx_protection = Kernel }
+    in
+    Ok (st, { version; cipher; sequence = ctx.sequence })
+
+  let crypto_info { version; cipher; sequence } =
+    let cipher_type, iv, key, salt =
+      match cipher with
+      | AES_128_GCM { key; salt; iv } -> 51, iv, key, salt
+      | AES_256_GCM { key; salt; iv } -> 52, iv, key, salt
+      | CHACHA20_POLY1305 { key; iv } -> 54, iv, key, ""
+    in
+    let header = Bytes.create 4 in
+    Bytes.set_uint16_ne
+      header
+      0
+      (match version with TLS_1_2 -> 0x0303 | TLS_1_3 -> 0x0304);
+    Bytes.set_uint16_ne header 2 cipher_type;
+    String.concat
+      ""
+      [ Bytes.unsafe_to_string header
+      ; iv
+      ; key
+      ; salt
+      ; Crypto.sequence_buf sequence
+      ]
+end
