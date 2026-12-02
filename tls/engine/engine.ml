@@ -352,8 +352,13 @@ let decrypt
                 len
                 scratch
             then
-              let* data, ty = unpad scratch plen in
-              Ok (Some { ctx with sequence = Int64.succ ctx.sequence }, data, ty)
+              match unpad scratch plen with
+              | Ok (data, ty) ->
+                Ok
+                  ( Some { ctx with sequence = Int64.succ ctx.sequence }
+                  , data
+                  , ty )
+              | Error e -> Error e
             else failed ()
           in
           Scratch.give scratch;
@@ -383,8 +388,9 @@ let separate_records :
     match Reader.parse_record_off buf off with
     | Ok (`Fragment off) -> Ok ([], off)
     | Ok (`Record ((hdr, poff, len), off)) ->
-      let* tl, frag = go buf off in
-      Ok ((hdr, buf, poff, len) :: tl, frag)
+      (match go buf off with
+      | Ok (tl, frag) -> Ok ((hdr, buf, poff, len) :: tl, frag)
+      | Error _ as e -> e)
     | Error e ->
       Tracing.cs ~tag:"buf-in" buf;
       Error (`Fatal e)
@@ -568,83 +574,102 @@ let decrement_early_data hs ty len =
 
 (* the main thingy *)
 let handle_raw_record state ((hdr, src, off, len) as record : raw_record) =
-  Tracing.debug (fun m -> m "record-in %a" pp_raw_record record);
+  if Tracing.enabled ()
+  then Tracing.debug (fun m -> m "record-in %a" pp_raw_record record);
   let hs = state.handshake in
   let version = hs.protocol_version in
-  let* () =
+  let checked =
     match hs.machina, version with
     | Client (AwaitServerHello _), _ -> Ok ()
     | Server AwaitClientHello, _ -> Ok ()
     | Server13 AwaitClientHelloHRR13, _ -> Ok ()
     | _, `TLS_1_3 ->
-      guard
-        (hdr.version = `TLS_1_2)
-        (`Fatal (`Protocol_version (`Bad_record hdr.version)))
+      (match hdr.version with
+      | `TLS_1_2 -> Ok ()
+      | _ -> Error (`Fatal (`Protocol_version (`Bad_record hdr.version))))
     | _, v ->
       guard
         (version_eq hdr.version v)
         (`Fatal (`Protocol_version (`Bad_record hdr.version)))
   in
-  let trial =
-    match hs.machina with
-    | Server13 (AwaitEndOfEarlyData13 _) | Server13 Established13 -> false
-    | Server13 _ -> hs.early_data_left > 0l && String.length hs.hs_fragment = 0
-    | _ -> false
-  in
-  let* dec_st, dec, ty =
-    match state.rx_protection with
-    | Engine ->
-      decrypt ~trial version state.decryptor hdr.content_type src off len
-    | Kernel | Kernel_rekey ->
-      let* () = guard (len <= 1 lsl 14) (`Fatal (`Record_overflow len)) in
-      Ok (state.decryptor, String.sub src off len, hdr.content_type)
-  in
-  let* handshake = decrement_early_data hs ty len in
-  Tracing.debug (fun m -> m "frame-in %a" pp_frame (ty, dec));
-  let* handshake, items, data, read_closed = handle_packet handshake dec ty in
-  let encryptor, decryptor, encs =
-    List.fold_left
-      (fun (enc, dec, es) -> function
-         | `Change_enc enc' -> Some enc', dec, es
-         | `Change_dec dec' -> enc, Some dec', es
-         | `Record r ->
-           Tracing.debug (fun m -> m "frame-out %a" pp_frame r);
-           let enc', encbuf =
-             protect_records
-               state.tx_protection
-               enc
-               handshake.protocol_version
-               [ r ]
-           in
-           enc', dec, es @ encbuf)
-      (state.encryptor, dec_st, [])
-      items
-  in
-  let rekeyed protection changed =
-    match protection with
-    | Kernel when List.exists changed items -> Kernel_rekey
-    | p -> p
-  in
-  let tx_protection =
-    rekeyed state.tx_protection (function `Change_enc _ -> true | _ -> false)
-  and rx_protection =
-    rekeyed state.rx_protection (function `Change_dec _ -> true | _ -> false)
-  in
-  List.iter
-    (fun f -> Tracing.debug (fun m -> m "record-out %a" pp_frame f))
-    encs;
-  let read_closed = read_closed || state.read_closed in
-  let state' =
-    { state with
-      handshake
-    ; encryptor
-    ; decryptor
-    ; read_closed
-    ; tx_protection
-    ; rx_protection
-    }
-  in
-  Ok (state', encs, data)
+  match checked with
+  | Error e -> Error e
+  | Ok () ->
+    let trial =
+      match hs.machina with
+      | Server13 (AwaitEndOfEarlyData13 _) | Server13 Established13 -> false
+      | Server13 _ ->
+        hs.early_data_left > 0l && String.length hs.hs_fragment = 0
+      | _ -> false
+    in
+    let decrypted =
+      match state.rx_protection with
+      | Engine ->
+        decrypt ~trial version state.decryptor hdr.content_type src off len
+      | Kernel | Kernel_rekey ->
+        let* () = guard (len <= 1 lsl 14) (`Fatal (`Record_overflow len)) in
+        Ok (state.decryptor, String.sub src off len, hdr.content_type)
+    in
+    (match decrypted with
+    | Error e -> Error e
+    | Ok (dec_st, dec, ty) ->
+      (match decrement_early_data hs ty len with
+      | Error e -> Error e
+      | Ok handshake ->
+        if Tracing.enabled ()
+        then Tracing.debug (fun m -> m "frame-in %a" pp_frame (ty, dec));
+        (match handle_packet handshake dec ty with
+        | Error e -> Error e
+        | Ok (handshake, items, data, read_closed) ->
+          let encryptor, decryptor, encs =
+            List.fold_left
+              (fun (enc, dec, es) -> function
+                 | `Change_enc enc' -> Some enc', dec, es
+                 | `Change_dec dec' -> enc, Some dec', es
+                 | `Record r ->
+                   Tracing.debug (fun m -> m "frame-out %a" pp_frame r);
+                   let enc', encbuf =
+                     protect_records
+                       state.tx_protection
+                       enc
+                       handshake.protocol_version
+                       [ r ]
+                   in
+                   enc', dec, es @ encbuf)
+              (state.encryptor, dec_st, [])
+              items
+          in
+          let rekeyed protection changed =
+            match protection with
+            | Kernel when List.exists changed items -> Kernel_rekey
+            | p -> p
+          in
+          let tx_protection =
+            rekeyed state.tx_protection (function
+              | `Change_enc _ -> true
+              | _ -> false)
+          and rx_protection =
+            rekeyed state.rx_protection (function
+              | `Change_dec _ -> true
+              | _ -> false)
+          in
+          if Tracing.enabled ()
+          then
+            List.iter
+              (fun f -> Tracing.debug (fun m -> m "record-out %a" pp_frame f))
+              encs;
+          let read_closed = read_closed || state.read_closed in
+          let state' =
+            { state with
+              handshake
+            ; encryptor
+            ; decryptor
+            ; read_closed
+            ; tx_protection
+            ; rx_protection
+            }
+          in
+          Ok (state', encs, data))))
 
 let assemble_records (version : tls_version) rs =
   let version = match version with `TLS_1_3 -> `TLS_1_2 | x -> x in
@@ -679,10 +704,14 @@ let handle_tls state buf =
       in
       Ok (st, [], data)
     | r :: rs ->
-      let* st, raw_rs, data = handle_raw_record st r in
-      let datas = match data with None -> datas | Some d -> d :: datas in
-      let* st', raw_rs', data = handle_records st datas rs in
-      Ok (st', raw_rs @ raw_rs', data)
+      (match handle_raw_record st r with
+      | Error e -> Error e
+      | Ok (st, raw_rs, data) ->
+        let datas = match data with None -> datas | Some d -> d :: datas in
+        (match handle_records st datas rs with
+        | Ok (st', [], data) -> Ok (st', raw_rs, data)
+        | Ok (st', raw_rs', data) -> Ok (st', raw_rs @ raw_rs', data)
+        | Error _ as e -> e))
   in
   match
     let flen = String.length state.fragment - state.fragment_off in
@@ -794,7 +823,7 @@ let encrypt_records_13 (type k) ctx (c : k aead_state) records =
     | (ty, buf) :: rest ->
       let bufl = String.length buf in
       let rec chunk seq pos off =
-        let len = min max_len (bufl - off) in
+        let len = Int.min max_len (bufl - off) in
         Bytes.blit_string buf off scratch 0 len;
         Bytes.set_uint8 scratch len (Packet.content_type_to_int ty);
         let clen = len + 1 + tag in
@@ -823,9 +852,11 @@ let encrypt_records_13 (type k) ctx (c : k aead_state) records =
 
 let send_records (st : state) records =
   let version = st.handshake.protocol_version in
-  List.iter
-    (fun f -> Tracing.debug (fun m -> m "frame-out %a" pp_frame f))
-    records;
+  if Tracing.enabled ()
+  then
+    List.iter
+      (fun f -> Tracing.debug (fun m -> m "frame-out %a" pp_frame f))
+      records;
   let encryptor, data =
     match st.tx_protection, version, st.encryptor with
     | Engine, `TLS_1_3, Some ({ cipher_st = AEAD c; _ } as ctx) ->
@@ -834,9 +865,11 @@ let send_records (st : state) records =
       let encryptor, encs =
         protect_records st.tx_protection st.encryptor version records
       in
-      List.iter
-        (fun f -> Tracing.debug (fun m -> m "record-out %a" pp_frame f))
-        encs;
+      if Tracing.enabled ()
+      then
+        List.iter
+          (fun f -> Tracing.debug (fun m -> m "record-out %a" pp_frame f))
+          encs;
       encryptor, assemble_records version encs
   in
   Tracing.cs ~tag:"wire-out" data;
@@ -853,7 +886,8 @@ let send_application_data st css =
   if st.write_closed || not (hs_can_handle_appdata st.handshake)
   then None
   else begin
-    List.iter (fun cs -> Tracing.cs ~tag:"application-data-out" cs) css;
+    if Tracing.enabled ()
+    then List.iter (fun cs -> Tracing.cs ~tag:"application-data-out" cs) css;
     let datas =
       match st.encryptor with
       (* Mitigate implicit IV in CBC mode: prepend empty fragment *)
