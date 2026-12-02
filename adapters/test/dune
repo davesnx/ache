@@ -4,6 +4,7 @@
   ache
   ache_test_certs
   ache_test_tls_stray
+  ache_test_helpers
   alcotest
   domain-name
   ipaddr

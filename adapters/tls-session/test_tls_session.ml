@@ -56,10 +56,9 @@ let read_all ?(close_delimited = false) session ~chunk =
   let buffer = Ache.Bigstring.create chunk in
   let output = Buffer.create 16 in
   let rec loop reads =
-    match
-      Tls_session.read session buffer ~off:0 ~len:chunk ~close_delimited
-    with
-    | `Data n ->
+    match Tls_session.status session ~close_delimited with
+    | `Data ->
+      let n = Tls_session.read session buffer ~off:0 ~len:chunk in
       Buffer.add_string output (Ache.Bigstring.substring buffer ~off:0 ~len:n);
       loop (reads + 1)
     | (`Eof | `Truncated | `Need_input) as outcome ->
@@ -87,6 +86,19 @@ let test_short_reads () =
   Alcotest.(check int) "reads of at most 3 bytes" 4 reads;
   Alcotest.check outcome "then more input is needed" `Need_input ending
 
+let test_record_after_partial_read () =
+  let client, server = connected () in
+  transfer ~from:server ~into:client [ "hello" ];
+  let buffer = Ache.Bigstring.create 2 in
+  Alcotest.(check int)
+    "partial read"
+    2
+    (Tls_session.read client buffer ~off:0 ~len:2);
+  transfer ~from:server ~into:client [ "world" ];
+  let data, _, ending = read_all client ~chunk:16 in
+  Alcotest.(check string) "the rest in order" "lloworld" data;
+  Alcotest.check outcome "then more input is needed" `Need_input ending
+
 let test_large_write () =
   let client, server = connected () in
   let parts =
@@ -105,9 +117,7 @@ let test_response_byte () =
   transfer ~from:server ~into:client [ "H" ];
   Alcotest.(check bool) "H" true (Tls_session.has_response_byte client);
   let buffer = Ache.Bigstring.create 3 in
-  ignore
-    (Tls_session.read client buffer ~off:0 ~len:3 ~close_delimited:false
-     : [ `Data of int | `Eof | `Truncated | `Need_input ]);
+  ignore (Tls_session.read client buffer ~off:0 ~len:3 : int);
   Alcotest.(check bool)
     "H after a partial read"
     true
@@ -193,6 +203,10 @@ let () =
             "short reads across records"
             `Quick
             test_short_reads
+        ; Alcotest.test_case
+            "a record after a partial read"
+            `Quick
+            test_record_after_partial_read
         ; Alcotest.test_case "a write over 16 KiB" `Quick test_large_write
         ; Alcotest.test_case "response bytes" `Quick test_response_byte
         ; Alcotest.test_case "close_notify" `Quick test_close_notify

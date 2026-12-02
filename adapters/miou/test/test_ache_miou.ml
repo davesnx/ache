@@ -1,75 +1,5 @@
 open Ache
-
-module Echo = struct
-  type t =
-    { mutable pending : string
-    ; on_read : t -> string -> unit
-    ; mutable closed : bool
-    ; mutable reader_k : (unit -> unit) option
-    ; mutable writer_k : (unit -> unit) option
-    }
-
-  let create ?(pending = "") on_read =
-    { pending; on_read; closed = false; reader_k = None; writer_k = None }
-
-  let wake k = match k with None -> () | Some k -> k ()
-
-  let wakeup_writer t =
-    let k = t.writer_k in
-    t.writer_k <- None;
-    wake k
-
-  let send t s =
-    t.pending <- t.pending ^ s;
-    wakeup_writer t
-
-  let shutdown t =
-    t.closed <- true;
-    let k = t.reader_k in
-    t.reader_k <- None;
-    wake k;
-    wakeup_writer t
-
-  let next_read_operation t = if t.closed then `Close else `Read
-
-  let read t bs ~off ~len =
-    if len > 0 then t.on_read t (Ache.Bigstring.substring bs ~off ~len);
-    len
-
-  let read_eof t bs ~off ~len =
-    let n = read t bs ~off ~len in
-    shutdown t;
-    n
-
-  let yield_reader t k = t.reader_k <- Some k
-
-  let next_write_operation t =
-    let len = String.length t.pending in
-    if len > 0
-    then
-      `Write
-        [ { IOVec.buffer = Ache.Bigstring.of_string t.pending ~off:0 ~len
-          ; off = 0
-          ; len
-          }
-        ]
-    else if t.closed
-    then `Close 0
-    else `Yield
-
-  let report_write_result t = function
-    | `Ok n -> t.pending <- String.sub t.pending n (String.length t.pending - n)
-    | `Closed ->
-      t.pending <- "";
-      shutdown t
-
-  let yield_writer t k = t.writer_k <- Some k
-  let report_exn t _ = shutdown t
-  let is_closed t = t.closed && t.pending = ""
-end
-
-let echo_server () =
-  Runtime.make (module Echo) (Echo.create (fun t s -> Echo.send t s))
+open Ache_test_helpers
 
 let resolve computation value =
   ignore (Miou.Computation.try_return computation value : bool)
@@ -87,9 +17,6 @@ let on_ws_closed : (int option -> unit) ref = ref ignore
 let pending_upgrade : Request_descriptor.t option ref = ref None
 let pending_response : Request_descriptor.t option ref = ref None
 let pending_body_failed = ref false
-
-exception Respond_later
-
 let late_error_response : (unit -> unit) option ref = ref None
 let big_body = String.make (16 * 1024 * 1024) 'a'
 
@@ -158,7 +85,6 @@ let ws_hold ws =
   Option.iter (fun held -> resolve held ws) !ws_held;
   Option.iter await !ws_release
 
-let ws_backlog_size = 0x1000000
 let ws_backlog_written = ref false
 let ws_backlog_sending = ref false
 
@@ -191,7 +117,6 @@ let ws_session = function
 let ws_gates : unit Miou.Computation.t list ref = ref []
 let body_failed = ref false
 let stream_closed : unit Miou.Computation.t option ref = ref None
-let big_close_size = 8 * 1024 * 1024
 
 let request_handler (_ : Unix.sockaddr) reqd =
   incr requests_seen;
@@ -568,13 +493,6 @@ let read_body body =
   Body.Reader.schedule_read body ~on_eof ~on_error ~on_read;
   result
 
-let client_error_handler error =
-  match error with
-  | `Malformed_response msg -> Alcotest.failf "malformed response: %s" msg
-  | `Invalid_response_body_length _ -> Alcotest.fail "invalid body length"
-  | `Connection_closed -> Alcotest.fail "connection closed"
-  | `Exn exn -> raise exn
-
 let request client ?(body = "") request =
   let result = Miou.Computation.create () in
   let request_body =
@@ -589,16 +507,6 @@ let request client ?(body = "") request =
   Body.Writer.close request_body;
   let response, body = await result in
   response, await body
-
-let get_hello = "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n"
-let hello_response = "HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\nhello world"
-
-let hello_response_close =
-  "HTTP/1.1 200 OK\r\n\
-   content-length: 11\r\n\
-   connection: close\r\n\
-   \r\n\
-   hello world"
 
 (* [keep_alive ?idle_timeout response] is [response] with the [Keep-Alive:
    timeout=n] field that a server with [idle_timeout] adds. *)
@@ -615,11 +523,6 @@ let keep_alive ?idle_timeout response =
     ^ Printf.sprintf "Keep-Alive: timeout=%d\r\n" (int_of_float seconds)
     ^ String.sub response (head_end + 2) (String.length response - head_end - 2)
   | Some _ | None -> response
-
-let status_line output =
-  match String.index_opt output '\r' with
-  | Some i -> String.sub output 0 i
-  | None -> output
 
 let check_elapsed name ~from ~min ~max =
   let elapsed = Unix.gettimeofday () -. from in
@@ -662,9 +565,6 @@ let rec advance_until_done advance seconds =
     settle ();
     advance_until_done advance seconds)
 
-(* Tests check that a connection is open this long before a deadline. *)
-let step = 1. /. 64.
-
 let readable socket =
   match Unix.select [ Miou_unix.to_file_descr socket ] [] [] 0. with
   | [], _, _ -> false
@@ -687,54 +587,6 @@ let test_get () =
     Ache_miou.Client.shutdown client;
     Alcotest.(check bool) "closed" true (Ache_miou.Client.is_closed client);
     Miou_unix.close socket)
-
-(* [value] is an IMF-fixdate (RFC 9110 §5.6.7) within a few seconds of now. *)
-let check_date_value value =
-  let digits from len =
-    String.for_all
-      (function '0' .. '9' -> true | _ -> false)
-      (String.sub value from len)
-  in
-  let one_of from names = List.mem (String.sub value from 3) names in
-  let format_ok =
-    String.length value = 29
-    && one_of 0 [ "Mon"; "Tue"; "Wed"; "Thu"; "Fri"; "Sat"; "Sun" ]
-    && String.sub value 3 2 = ", "
-    && digits 5 2
-    && value.[7] = ' '
-    && one_of
-         8
-         [ "Jan"
-         ; "Feb"
-         ; "Mar"
-         ; "Apr"
-         ; "May"
-         ; "Jun"
-         ; "Jul"
-         ; "Aug"
-         ; "Sep"
-         ; "Oct"
-         ; "Nov"
-         ; "Dec"
-         ]
-    && value.[11] = ' '
-    && digits 12 4
-    && value.[16] = ' '
-    && digits 17 2
-    && value.[19] = ':'
-    && digits 20 2
-    && value.[22] = ':'
-    && digits 23 2
-    && String.sub value 25 4 = " GMT"
-  in
-  if not format_ok then Alcotest.failf "Date %S is not an IMF-fixdate" value;
-  let now = int_of_float (Unix.gettimeofday ()) in
-  let near =
-    List.init 11 (fun i ->
-      Ache.Ache_private.Http_date.imf_fixdate (now - 5 + i))
-  in
-  if not (List.mem value near)
-  then Alcotest.failf "Date %S is not within 5 s of now" value
 
 let test_date_header () =
   List.iter
@@ -1025,22 +877,6 @@ let test_half_close_gets_response () =
     wait_connection_done ());
   Alcotest.(check int) "no error" 0 (List.length !server_errors)
 
-let ws_flood_request =
-  "GET /ws-flood HTTP/1.1\r\n\
-   host: localhost\r\n\
-   upgrade: websocket\r\n\
-   connection: Upgrade\r\n\
-   sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-   sec-websocket-version: 13\r\n\
-   \r\n"
-
-let ws_101 =
-  "HTTP/1.1 101 Switching Protocols\r\n\
-   upgrade: websocket\r\n\
-   connection: Upgrade\r\n\
-   sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
-   \r\n"
-
 let test_websocket_peer_reset () =
   let closed = Miou.Computation.create () in
   on_ws_closed := resolve closed;
@@ -1070,28 +906,6 @@ let test_websocket_peer_reset () =
       true
       (elapsed < 1.0));
   on_ws_closed := ignore
-
-let ws_handshake target =
-  Printf.sprintf
-    "GET %s HTTP/1.1\r\n\
-     host: localhost\r\n\
-     upgrade: websocket\r\n\
-     connection: Upgrade\r\n\
-     sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-     sec-websocket-version: 13\r\n\
-     \r\n"
-    target
-
-let ws_frame ?(fin = true) opcode payload =
-  let mask = "\x01\x02\x03\x04" in
-  let len = String.length payload in
-  assert (len < 126);
-  String.make 1 (Char.chr ((if fin then 0x80 else 0) lor opcode))
-  ^ String.make 1 (Char.chr (0x80 lor len))
-  ^ mask
-  ^ String.mapi
-      (fun i c -> Char.chr (Char.code c lxor Char.code mask.[i land 3]))
-      payload
 
 let read_ws_frame socket =
   let head = take socket 2 in
@@ -2064,36 +1878,6 @@ let test_linger_not_renewed_by_input () =
     check_elapsed "linger" ~from ~min:0.25 ~max:1.5;
     Miou_unix.close socket)
 
-module Raising = struct
-  type t = { mutable sent : bool }
-
-  let next_read_operation _ = `Read
-  let read _ _ ~off:_ ~len:_ = failwith "read"
-  let read_eof _ _ ~off:_ ~len:_ = failwith "read_eof"
-  let yield_reader _ _ = ()
-
-  let next_write_operation t =
-    if t.sent
-    then `Yield
-    else
-      `Write
-        [ { IOVec.buffer = Ache.Bigstring.of_string "ping" ~off:0 ~len:4
-          ; off = 0
-          ; len = 4
-          }
-        ]
-
-  let report_write_result t _ = t.sent <- true
-  let yield_writer _ _ = ()
-  let report_exn _ _ = failwith "report_exn"
-  let is_closed _ = false
-  let shutdown _ = ()
-end
-
-let live_words () =
-  Gc.full_major ();
-  (Gc.stat ()).live_words
-
 let check_timers_bounded ?idle_timeout ?head_timeout ~requests send_request =
   let growth = ref 0 in
   with_server ?idle_timeout ?head_timeout (fun addr ->
@@ -2816,17 +2600,6 @@ let test_slow_body_not_cut () =
     wait_connection_done ());
   Alcotest.(check int) "no error" 0 (List.length !server_errors)
 
-let unread_body_request target =
-  Printf.sprintf
-    "POST %s HTTP/1.1\r\nhost: localhost\r\ncontent-length: 100000\r\n\r\nabc"
-    target
-
-let early_close_response =
-  "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nno"
-
-let early_413_response =
-  "HTTP/1.1 413 Content Too Large\r\ncontent-length: 2\r\n\r\nno"
-
 let test_unread_body_closing_response () =
   with_server (fun addr ->
     let socket = connect addr in
@@ -2837,19 +2610,6 @@ let test_unread_body_closing_response () =
       (read_all socket);
     Miou_unix.close socket;
     wait_connection_done ())
-
-let large_413_head =
-  "POST /early-413 HTTP/1.1\r\n\
-   host: localhost\r\n\
-   content-length: 10000000\r\n\
-   \r\n"
-
-let large_413_response =
-  "HTTP/1.1 413 Content Too Large\r\n\
-   content-length: 2\r\n\
-   connection: close\r\n\
-   \r\n\
-   no"
 
 let test_unread_body_large_413 () =
   with_server ~idle_timeout:5.0 (fun addr ->
@@ -2865,33 +2625,6 @@ let test_unread_body_large_413 () =
     check_elapsed "closed before the idle timeout" ~from ~min:0. ~max:2.0;
     wait_connection_done ();
     Miou_unix.close socket)
-
-(* Decision 0010: after a response that keeps the connection, the server drains
-   at most 256 KiB of an unread body. No timeout is set, so only that limit can
-   close the connection. 63 chunks of 4 KiB end within it, 64 pass it. *)
-let chunked_413_head =
-  "POST /early-413 HTTP/1.1\r\n\
-   host: localhost\r\n\
-   transfer-encoding: chunked\r\n\
-   \r\n"
-
-let chunks n =
-  String.concat
-    ""
-    (List.init n (fun _ -> "1000\r\n" ^ String.make 0x1000 'x' ^ "\r\n"))
-  ^ "0\r\n\r\n"
-
-let drain_limit_cases =
-  [ ( "content-length 100 KiB"
-    , "POST /early-413 HTTP/1.1\r\n\
-       host: localhost\r\n\
-       content-length: 102400\r\n\
-       \r\n"
-    , String.make 102400 'x'
-    , true )
-  ; "63 chunks", chunked_413_head, chunks 63, true
-  ; "64 chunks", chunked_413_head, chunks 64, false
-  ]
 
 let test_unread_body_drain_limit () =
   List.iter
@@ -3036,8 +2769,6 @@ let respond_when_pending () =
       respond ()
   in
   respond ()
-
-let late_response = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nlate"
 
 let body_on_error_raises ?idle_timeout () =
   pending_response := None;
@@ -3410,34 +3141,6 @@ let domain_handler (_ : Unix.sockaddr) reqd =
        `OK)
     body
 
-let kernel_spreads_connections =
-  match
-    In_channel.with_open_text "/proc/sys/kernel/ostype" In_channel.input_all
-  with
-  | ostype -> String.trim ostype = "Linux"
-  | exception Sys_error _ -> false
-
-let default_minor_heap_size = (Gc.get ()).minor_heap_size
-
-let check_domain_response ~minor_heap_size seen response =
-  let body =
-    match String.split_on_char '\n' response |> List.rev with
-    | body :: _ -> body
-    | [] -> ""
-  in
-  Alcotest.(check string)
-    "response"
-    (Printf.sprintf
-       "HTTP/1.1 200 OK\r\ncontent-length: %d\r\nconnection: close\r\n\r\n%s"
-       (String.length body)
-       body)
-    response;
-  Scanf.sscanf body "%d %d" (fun domain size ->
-    Alcotest.(check int) "minor heap size" minor_heap_size size;
-    Hashtbl.replace seen domain ())
-
-let get_close = "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
-
 let test_server_run_domains minor_heap_words () =
   let minor_heap_size =
     Option.value minor_heap_words ~default:default_minor_heap_size
@@ -3511,32 +3214,6 @@ let test_server_run_minor_heap_bounds () =
                 ~error_handler
                 (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))))
     [ 0; max + 1; max_int ]
-
-let accepted_socket_nodelay ~server_port ~client_port =
-  (* Unix.file_descr is int on Unix: otherlibs/unix/unix.ml. *)
-  let fd_of_int : int -> Unix.file_descr = Obj.magic in
-  let port = function
-    | Unix.ADDR_INET (_, port) -> Some port
-    | ADDR_UNIX _ -> None
-  in
-  let rec find n =
-    if n = 1024
-    then Alcotest.fail "no accepted socket"
-    else
-      let fd = fd_of_int n in
-      match port (Unix.getsockname fd), port (Unix.getpeername fd) with
-      | Some local, Some peer when local = server_port && peer = client_port ->
-        Unix.getsockopt fd TCP_NODELAY
-      | _ | (exception Unix.Unix_error _) -> find (n + 1)
-  in
-  find 0
-
-let nodelay_response nodelay =
-  let body = string_of_bool nodelay in
-  Printf.sprintf
-    "HTTP/1.1 200 OK\r\ncontent-length: %d\r\nconnection: close\r\n\r\n%s"
-    (String.length body)
-    body
 
 let test_server_run_tcp_nodelay ?tcp_nodelay expected () =
   server_errors := [];
@@ -3838,8 +3515,6 @@ let test_server_run_accepts_nothing_before_on_listen () =
       resolve stop ();
       Miou.await_exn server))
 
-exception On_listen_failed
-
 let test_server_run_on_listen_raises domains () =
   List.iter
     (fun on_listen_exn ->
@@ -3858,8 +3533,6 @@ let test_server_run_on_listen_raises domains () =
            | () -> Alcotest.fail "run returned"
            | exception exn when exn == on_listen_exn -> ())))
     [ On_listen_failed; Miou.Cancelled ]
-
-exception Error_handler_failed
 
 let test_server_run_cancelled_after_listen () =
   Miou_unix.run ~domains:0 (fun () ->
@@ -3931,64 +3604,6 @@ let test_server_run_on_error () =
     Alcotest.failf
       "on_error got [%s], expected [Error_handler_failed]"
       (String.concat "; " (List.map Printexc.to_string errors))
-
-(* Client: response bytes on an idle connection (undici GHSA-35p6-xmwp-9g52).
-   The server runs in another domain with blocking sockets, so that the client
-   domain can block while the stray bytes arrive. For each of [strays], it
-   accepts a connection, answers the first request, sends the stray bytes 50 ms
-   later, and answers a second request if one comes within 1 s. The domain
-   returns the second requests. *)
-let stray_server strays =
-  let listening = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
-  Unix.setsockopt listening Unix.SO_REUSEADDR true;
-  Unix.bind listening (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
-  Unix.listen listening 1;
-  let port =
-    match Unix.getsockname listening with
-    | Unix.ADDR_INET (_, port) -> port
-    | Unix.ADDR_UNIX _ -> assert false
-  in
-  let serve stray =
-    let socket, _ = Unix.accept listening in
-    let write s =
-      try ignore (Unix.write_substring socket s 0 (String.length s) : int) with
-      | Unix.Unix_error _ -> ()
-    in
-    let buf = Bytes.create 4096 in
-    let rec read_head acc =
-      let rec has_end i =
-        i + 4 <= String.length acc
-        && (String.sub acc i 4 = "\r\n\r\n" || has_end (i + 1))
-      in
-      if has_end 0
-      then acc
-      else
-        match Unix.read socket buf 0 (Bytes.length buf) with
-        | 0 -> acc
-        | n -> read_head (acc ^ Bytes.sub_string buf 0 n)
-        | exception Unix.Unix_error _ -> acc
-    in
-    ignore (read_head "" : string);
-    write "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-    Unix.sleepf 0.05;
-    write stray;
-    Unix.setsockopt_float socket Unix.SO_RCVTIMEO 1.0;
-    let second = read_head "" in
-    if second <> ""
-    then write "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nreal";
-    Unix.close socket;
-    second
-  in
-  ( port
-  , Domain.spawn (fun () ->
-      Fun.protect
-        ~finally:(fun () -> Unix.close listening)
-        (fun () -> List.map serve strays)) )
-
-let stray_cases =
-  [ "a response", "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"
-  ; "part of a head", "HTTP/1.1 200 OK\r\n"
-  ]
 
 let stray_outcome client =
   let result = Miou.Computation.create () in
@@ -4620,43 +4235,6 @@ let test_client_reuse_deadline () =
   in
   run ~hint:(Some "timeout=3") ~closes:true;
   run ~hint:None ~closes:false
-
-let continue_size = 2 * 1024 * 1024
-
-let continue_request =
-  Printf.sprintf
-    "POST /upload HTTP/1.1\r\n\
-     host: localhost\r\n\
-     expect: 100-continue\r\n\
-     content-length: %d\r\n\
-     \r\n"
-    continue_size
-
-let continue_100 = "HTTP/1.1 100 Continue\r\n\r\n"
-
-let continue_final =
-  Printf.sprintf "HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\n%d" continue_size
-
-let continue_handler _ reqd =
-  let body = Request_descriptor.request_body reqd in
-  let received = ref 0 in
-  let rec on_read _ ~off:_ ~len =
-    received := !received + len;
-    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
-  and on_eof () =
-    let s = string_of_int !received in
-    Request_descriptor.respond_with_string
-      reqd
-      (Response.create
-         ~headers:
-           (Headers.of_list
-              [ "content-length", string_of_int (String.length s) ])
-         `OK)
-      s
-  and on_error () = () in
-  Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
-
-let auto_continue = { Config.default with auto_continue = true }
 
 let test_auto_continue_upload () =
   Miou_unix.run ~domains:0 (fun () ->
