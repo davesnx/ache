@@ -348,6 +348,7 @@ module R = struct
   let await_record socket = use_fd socket await_record
   let await_bytes socket n = use_fd socket (fun fd -> await_waiting_bytes fd n)
   let check_client_closed (_ : socket) = ()
+  let ports socket = use_fd socket ports
 
   type nonrec raw = raw
 
@@ -1307,6 +1308,10 @@ let () =
             "a streamed response: one TLS record for each 16 KiB"
             `Quick
             test_stream_records
+        ; Alcotest.test_case
+            "one request record in two TCP reads"
+            `Quick
+            test_record_in_two_reads
         ; Alcotest.test_case "POST echo of 200 kB" `Quick test_post_echo
         ; Alcotest.test_case "client pipelines" `Quick test_client_pipelined
         ; Alcotest.test_case

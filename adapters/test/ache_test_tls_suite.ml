@@ -256,6 +256,41 @@ let await_record fd =
   let (_ : int) = Unix.recv fd header 0 5 [ Unix.MSG_PEEK ] in
   await_waiting_bytes fd (5 + Bytes.get_uint16_be header 3)
 
+let ports fd =
+  match Unix.getsockname fd, Unix.getpeername fd with
+  | Unix.ADDR_INET (_, local), Unix.ADDR_INET (_, peer) -> local, peer
+  | _ -> invalid_arg "ports: not a TCP socket"
+
+(* From the rows of /proc/net/tcp (proc_net_tcp(5), Linux only): the bytes that
+   the [local] socket sent and that its [peer] socket did not read. *)
+let unread_bytes ~local ~peer =
+  match In_channel.with_open_text "/proc/net/tcp" In_channel.input_all with
+  | exception Sys_error _ -> None
+  | table ->
+    let row line =
+      Scanf.sscanf line " %d: %x:%x %x:%x %x %x:%x" (fun _ _ l _ p _ tx rx ->
+        l, p, tx, rx)
+    in
+    let rows =
+      List.filter_map
+        (fun line ->
+           try Some (row line) with
+           | Scanf.Scan_failure _ | End_of_file | Failure _ -> None)
+        (String.split_on_char '\n' table)
+    in
+    (match
+       ( List.find_map
+           (fun (l, p, tx, _) ->
+              if l = local && p = peer then Some tx else None)
+           rows
+       , List.find_map
+           (fun (l, p, _, rx) ->
+              if l = peer && p = local then Some rx else None)
+           rows )
+     with
+    | Some sent, Some unread -> Some (sent + unread)
+    | _ -> Alcotest.failf "no /proc/net/tcp rows for ports %d and %d" local peer)
+
 let flood_size = 4 * 1024 * 1024
 
 (* Small socket buffers keep the kernel from taking the flood for the client. *)
@@ -497,6 +532,7 @@ module type RUNTIME = sig
   val await_record : socket -> unit
   val await_bytes : socket -> int -> unit
   val check_client_closed : socket -> unit
+  val ports : socket -> int * int
 
   type raw
 
@@ -576,36 +612,95 @@ module Make (R : RUNTIME) = struct
     let* body = await body in
     return (response, body)
 
+  let pump socket (records : Records.t) ~reply until =
+    let buf = Bytes.create 0x4000 in
+    let rec pump () =
+      if until ()
+      then return ()
+      else
+        let* n = read socket buf in
+        if n = 0
+        then return ()
+        else
+          let replies = Records.feed records (Bytes.sub_string buf 0 n) in
+          let* () =
+            if reply then iter_s (write socket) replies else return ()
+          in
+          pump ()
+    in
+    pump ()
+
+  let raw_tls_client socket =
+    let state, init =
+      Tls.Engine.client (Tls.Config.peer client_config localhost)
+    in
+    let records = Records.create state in
+    let* () = write socket init in
+    let* () =
+      pump socket records ~reply:true (fun () ->
+        not (Tls.Engine.handshake_in_progress records.state))
+    in
+    return records
+
   let test_stream_records () =
     with_server (fun connect ->
       let* socket = connect () in
-      let state, init =
-        Tls.Engine.client (Tls.Config.peer client_config localhost)
-      in
-      let records = Records.create state in
-      let buf = Bytes.create 0x4000 in
-      let rec pump ~reply until =
-        if until ()
-        then return ()
-        else
-          let* n = read socket buf in
-          if n = 0
-          then return ()
-          else
-            let replies = Records.feed records (Bytes.sub_string buf 0 n) in
-            let* () =
-              if reply then iter_s (write socket) replies else return ()
-            in
-            pump ~reply until
-      in
-      let* () = write socket init in
-      let* () =
-        pump ~reply:true (fun () ->
-          not (Tls.Engine.handshake_in_progress records.state))
-      in
+      let* records = raw_tls_client socket in
       let* () = write socket (Records.send records stream_request) in
-      let* () = pump ~reply:false (fun () -> records.closed) in
+      let* () = pump socket records ~reply:false (fun () -> records.closed) in
       check_stream_records records;
+      close socket);
+    check_no_handler_error ()
+
+  let await_peer_read socket =
+    let local, peer = ports socket in
+    let deadline = Unix.gettimeofday () +. 10. in
+    let rec loop () =
+      match unread_bytes ~local ~peer with
+      | None -> sleep 0.05
+      | Some 0 -> return ()
+      | Some n ->
+        if Unix.gettimeofday () > deadline
+        then Alcotest.failf "the server did not read %d bytes" n
+        else
+          let* () = sleep 0.001 in
+          loop ()
+    in
+    loop ()
+
+  (* One request record in two TCP reads of the same length: the TLS engine
+     keeps the first part while the server reads the second. *)
+  let test_record_in_two_reads () =
+    with_server (fun connect ->
+      let* socket = connect () in
+      let* records = raw_tls_client socket in
+      let request target =
+        Printf.sprintf
+          "GET /%s HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+          target
+      in
+      let record_length plain =
+        match Tls.Engine.send_application_data records.state [ plain ] with
+        | Some (_, record) -> String.length record
+        | None -> Alcotest.fail "TLS client not ready"
+      in
+      let target =
+        if record_length (request "split") mod 2 = 0 then "split" else "split_"
+      in
+      let record = Records.send records (request target) in
+      let half = String.length record / 2 in
+      Alcotest.(check int) "even record" (2 * half) (String.length record);
+      let* () = await_peer_read socket in
+      let* () = write socket (String.sub record 0 half) in
+      let* () = await_peer_read socket in
+      let* () = write socket (String.sub record half half) in
+      let* () = pump socket records ~reply:false (fun () -> records.closed) in
+      let response = Stdlib.Buffer.contents records.plain in
+      Alcotest.(check bool)
+        ("200 with body /" ^ target ^ ": " ^ String.escaped response)
+        true
+        (String.starts_with ~prefix:"HTTP/1.1 200" response
+        && String.ends_with ~suffix:("\r\n\r\n/" ^ target) response);
       close socket);
     check_no_handler_error ()
 

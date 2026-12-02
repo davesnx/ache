@@ -323,6 +323,7 @@ module R = struct
     await_waiting_bytes (Miou_unix.to_file_descr socket.fd) n
 
   let check_client_closed (_ : socket) = ()
+  let ports (socket : socket) = ports (Miou_unix.to_file_descr socket.fd)
 
   type nonrec raw = raw
 
@@ -965,6 +966,7 @@ let () =
         ; case
             "a streamed response: one TLS record for each 16 KiB"
             test_stream_records
+        ; case "one request record in two TCP reads" test_record_in_two_reads
         ; case "client_of_fd, epoch and create_connection" test_epoch
         ; case "POST echo of 200 kB" test_post_echo
         ; case "client pipelines" test_client_pipelined

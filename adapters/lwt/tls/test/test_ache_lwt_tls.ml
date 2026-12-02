@@ -204,6 +204,7 @@ module R = struct
 
   let await_record fd = await_record (Lwt_unix.unix_file_descr fd)
   let await_bytes fd n = await_waiting_bytes (Lwt_unix.unix_file_descr fd) n
+  let ports fd = ports (Lwt_unix.unix_file_descr fd)
 
   let check_client_closed fd =
     Alcotest.(check bool)
@@ -786,6 +787,7 @@ let () =
         ; case
             "a streamed response: one TLS record for each 16 KiB"
             test_stream_records
+        ; case "one request record in two TCP reads" test_record_in_two_reads
         ; case "POST echo of 200 kB" test_post_echo
         ; case "client pipelines" test_client_pipelined
         ; case
