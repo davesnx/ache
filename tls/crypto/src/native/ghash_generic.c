@@ -22,12 +22,22 @@
  */
 #if defined(ARCH_64BIT) && !defined(_MSC_VER)
 
+/* The key table lives in OCaml bytes, which are word aligned, not 16-byte
+ * aligned as __uint128_t requires. */
+typedef __uint128_t __table_t __attribute__ ((aligned (8)));
+
 #define __set_uint128_t(w1, w0) (((__uint128_t) w1 << 64) | w0)
 
 static const __uint128_t r = __set_uint128_t (0xe100000000000000, 0);
 
 static inline __uint128_t __load_128_t (const uint64_t s[2]) {
   return __set_uint128_t (be64_to_cpu (s[0]), be64_to_cpu (s[1]));
+}
+
+static inline __uint128_t __load_128_t_unaligned (const uint8_t *src) {
+  uint64_t buf[2];
+  memcpy (buf, src, 16);
+  return __load_128_t (buf);
 }
 
 static inline __uint128_t __load_128_t_with_padding (const uint8_t *src, size_t n) {
@@ -64,7 +74,7 @@ static inline __uint128_t __gfmul (__uint128_t a, __uint128_t b) {
 
 // NB Exponents are reversed.
 // TODO: Fast table derivation.
-static inline void __derive (uint64_t key[2], __uint128_t m[__t_size]) {
+static inline void __derive (uint64_t key[2], __table_t *m) {
   __uint128_t e = 1 << (__t_width - 1),
               h = __load_128_t (key);
   for (int i = 0; i < __t_tables; i ++, e <<= __t_width) {
@@ -75,17 +85,17 @@ static inline void __derive (uint64_t key[2], __uint128_t m[__t_size]) {
 }
 
 #define __t_mask ((1 << __t_width) - 1)
-static inline __uint128_t __gfmul_tab (__uint128_t m[__t_size], __uint128_t x) {
+static inline __uint128_t __gfmul_tab (const __table_t *m, __uint128_t x) {
   __uint128_t r = 0;
   for (int i = 0; i < __t_tables; i ++)
     r ^= m[(i << __t_width) | ((uint8_t) (x >> (i * __t_width)) & __t_mask)];
   return r;
 }
 
-static inline void __ghash (__uint128_t m[__t_size], uint64_t hash[2], const uint8_t *src, size_t n) {
+static inline void __ghash (const __table_t *m, uint64_t hash[2], const uint8_t *src, size_t n) {
   __uint128_t acc = __load_128_t (hash);
   for (; n >= 16; src += 16, n -= 16)
-    acc = __gfmul_tab (m, acc ^ __load_128_t ((uint64_t *) src));
+    acc = __gfmul_tab (m, acc ^ __load_128_t_unaligned (src));
   if (n > 0)
     acc = __gfmul_tab (m, acc ^ __load_128_t_with_padding (src, n));
   __store_128_t (hash, acc);
@@ -96,13 +106,13 @@ CAMLprim value ache_mc_ghash_key_size_generic (__unit ()) {
 }
 
 CAMLprim value ache_mc_ghash_init_key_generic (value key, value m) {
-  __derive ((uint64_t *) _st_uint8 (key), (__uint128_t *) Bp_val (m));
+  __derive ((uint64_t *) _st_uint8 (key), (__table_t *) Bp_val (m));
   return Val_unit;
 }
 
 CAMLprim value
 ache_mc_ghash_generic (value m, value hash, value src, value off, value len) {
-  __ghash ((__uint128_t *) Bp_val (m), (uint64_t *) Bp_val (hash),
+  __ghash ((const __table_t *) Bp_val (m), (uint64_t *) Bp_val (hash),
            _st_uint8_off (src, off), Int_val (len) );
   return Val_unit;
 }
