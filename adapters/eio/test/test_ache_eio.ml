@@ -1,6 +1,26 @@
 open Ache
 open Ache_test_helpers
 
+module Line_echo = struct
+  include Echo
+
+  let read t bs ~off ~len =
+    let s = Ache.Bigstring.substring bs ~off ~len in
+    match String.rindex_opt s '\n' with
+    | Some i ->
+      t.on_read t (String.sub s 0 (i + 1));
+      i + 1
+    | None -> 0
+
+  let read_eof t bs ~off ~len =
+    let n = read t bs ~off ~len in
+    shutdown t;
+    n
+end
+
+let line_echo_server () =
+  Runtime.make (module Line_echo) (Echo.create (fun t s -> Echo.send t s))
+
 let server_errors : Server_connection.error list ref = ref []
 let partial_body_cut = ref false
 let stream_flush_closed : unit Eio.Promise.u option ref = ref None
@@ -124,6 +144,12 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
       reqd
       (Headers.of_list [ "connection", "upgrade"; "upgrade", "echo" ])
       (echo_server ())
+  | `GET, "/upgrade-lines" ->
+    Body.Reader.close body;
+    Request_descriptor.respond_with_upgrade
+      reqd
+      (Headers.of_list [ "connection", "upgrade"; "upgrade", "lines" ])
+      (line_echo_server ())
   | `GET, "/ws-flood" ->
     (match
        Websocket.upgrade reqd (fun ws ->
@@ -689,6 +715,37 @@ let test_upgrade_incomplete_token_reaches_new_protocol () =
       "101 then echoed bytes"
       expected
       (Eio.Buf_read.take (String.length expected) reader);
+    Eio.Flow.close socket)
+
+let test_upgrade_unconsumed_bytes_stay_before_next_read () =
+  with_server (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    Eio.Flow.copy_string
+      "GET /upgrade-lines HTTP/1.1\r\n\
+       host: localhost\r\n\
+       connection: upgrade\r\n\
+       upgrade: lines\r\n\
+       \r\n\
+       ab"
+      socket;
+    let head =
+      "HTTP/1.1 101 Switching Protocols\r\n\
+       connection: upgrade\r\n\
+       upgrade: lines\r\n\
+       \r\n"
+    in
+    let reader = Eio.Buf_read.of_flow socket ~max_size:4096 in
+    Alcotest.(check string)
+      "101"
+      head
+      (Eio.Buf_read.take (String.length head) reader);
+    Eio.Flow.copy_string "c\nd" socket;
+    Alcotest.(check string) "first line" "abc\n" (Eio.Buf_read.take 4 reader);
+    Eio.Flow.copy_string "e\nfg\n" socket;
+    Alcotest.(check string)
+      "later lines"
+      "de\nfg\n"
+      (Eio.Buf_read.take 6 reader);
     Eio.Flow.close socket)
 
 module Failing_flow = struct
@@ -3986,6 +4043,9 @@ let () =
              protocol"
           , `Quick
           , test_upgrade_incomplete_token_reaches_new_protocol )
+        ; ( "bytes a new protocol leaves unread stay before the next read"
+          , `Quick
+          , test_upgrade_unconsumed_bytes_stay_before_next_read )
         ; "read failure ends the connection", `Quick, test_read_failure
         ; "write failure ends the connection", `Quick, test_write_failure
         ; "peer closes mid-body", `Quick, test_eof_mid_body
