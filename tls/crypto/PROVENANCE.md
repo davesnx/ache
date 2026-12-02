@@ -51,3 +51,7 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   with an 8-byte nonce), where mirage-crypto wraps to 0 and repeats the key
   stream. The upstream test "Chacha20 counter rollover", which expected the
   wrap, now expects the exception.
+- The ChaCha20 block function (`chacha.c`, `chacha_generic.c`) and
+  `xor_into` (`misc.c`, `misc_sse.c`) write to `dst` through `memcpy`, not
+  through a `uint32_t *` or `uint64_t *` cast: TLS records are encrypted at
+  an odd offset, and an unaligned store is undefined behavior in C.
