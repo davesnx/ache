@@ -52,6 +52,20 @@ module IO_loop = struct
       mutable left : (int Lwt.t * int Lwt.u) option
     }
 
+  let auto_pause us =
+    let now () = int_of_float (Ache.Ache_private.Clock.monotonic () *. 1e6) in
+    let limit = ref (now () + us) in
+    fun () ->
+      let now = now () in
+      if now >= !limit
+      then (
+        limit := now + us;
+        Lwt.pause ())
+      else Lwt.return_unit
+
+  let pause = auto_pause 25
+  let body_pause = auto_pause 500
+
   let reader () =
     { reading = Lwt.return 0; resolver = snd (Lwt.wait ()); left = None }
 
@@ -64,10 +78,17 @@ module IO_loop = struct
       waits : unit -> unit
     ; (* The read returned this many bytes. *)
       returned : int -> unit
+    ; (* The read returned without a wait. *)
+      pause : unit -> unit Lwt.t
     }
 
   let untimed () =
-    { reader = reader (); starts = ignore; waits = ignore; returned = ignore }
+    { reader = reader ()
+    ; starts = ignore
+    ; waits = ignore
+    ; returned = ignore
+    ; pause
+    }
 
   let waiting r = Lwt.is_sleeping r.reading
 
@@ -251,9 +272,14 @@ module IO_loop = struct
                     then (
                       timing.waits ();
                       reading)
-                    else
-                      reading >>= fun n ->
-                      Lwt.pause () >|= fun () -> n)
+                    else (
+                      match Lwt.state reading with
+                      | Lwt.Return (_ : int) ->
+                        let paused = timing.pause () in
+                        if Lwt.is_sleeping paused
+                        then paused >>= fun () -> reading
+                        else reading
+                      | Lwt.Fail (_ : exn) | Lwt.Sleep -> reading))
                >|= fun n ->
                timing.returned n;
                let (_ : int) = Buffer.get read_buffer ~f:(Runtime.read t) in
@@ -317,13 +343,16 @@ module IO_loop = struct
                    drain (read ())))
               (fun (_ : exn) -> finish ())
           | Lwt.Return (_ : int) ->
-            (* Input was ready at once: let other connections and the timers run
-               before the next read, or a client that always has input ready
-               would keep the drain from returning to [Lwt_main], and its
-               deadline from passing. *)
+            (* Input was ready at once: [pause] lets other connections and the
+               timers run, or a client that always has input ready would keep
+               the drain from returning to [Lwt_main], and its deadline from
+               passing. *)
             drop ();
-            Lwt.on_success (Lwt.pause ()) (fun () ->
-              if not !ended then drain (read ()))
+            let next () = if not !ended then drain (read ()) in
+            let paused = pause () in
+            if Lwt.is_sleeping paused
+            then Lwt.on_success paused next
+            else next ()
           | Lwt.Fail (_ : exn) -> finish ()
         in
         drop ();
@@ -1104,6 +1133,11 @@ struct
               t.body_progress <- t.body_progress + n;
               if t.body_progress >= progress_bytes then restart_body_clock t
             | (`Idle | `Head | `Body | `Close | `None), _ -> ())
+      ; pause =
+          (fun () ->
+            match c.timers.phase with
+            | `Body -> IO_loop.body_pause ()
+            | `Idle | `Head | `Close | `None -> IO_loop.pause ())
       }
 
     module Observed = struct

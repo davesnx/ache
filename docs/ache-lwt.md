@@ -244,10 +244,24 @@ and starts the two loops:
   pipelined response would be its own `writev`.
 - **Reads.** The read loop reads with `Lwt_bytes.read` into free space in
   the read buffer, then gives the new bytes to the core. When the read
-  completes without a wait, the loop calls `Lwt.pause` first. Without it, a
-  client that always has data ready keeps the read and write loops in one
-  chain of callbacks that does not return to `Lwt_main`, and no other
-  connection or timer runs.
+  completes without a wait, the loop calls `Lwt.pause` first when a
+  shared limit has passed since its last pause. Without it, a client that
+  always has data ready keeps the read and write loops in one chain of
+  callbacks that does not return to `Lwt_main`, and no other connection or
+  timer runs. A read of a request body (the core's read phase is
+  `` `Body ``) uses a limit of 0.5 ms: a pause on each body read makes an
+  upload of 64 KiB to 1 MiB cost 50% to 75% more instructions, and from
+  0.5 ms up the cost no longer falls. Every other read, and the linger drain, uses
+  0.025 ms: a read of pipelined requests carries many requests, so a pause
+  costs nothing measurable there, and the short limit keeps the wait of
+  other connections close to that of a pause on each read. Each limit is
+  shared by all connections, so busy connections take turns of about the
+  same length, and a timer or a waiting connection waits about one turn
+  for each busy connection. The limits are counted on `CLOCK_MONOTONIC`.
+  `Lwt_unix.auto_pause` does the same on the wall clock: after a backward
+  step of the wall clock it does not pause for the length of the step, so
+  one busy client would hold every other connection and timer for that
+  long.
 - **TLS.** `ache-lwt-tls` gives the `Lwt_io` channels under the TLS session
   17 KiB buffers, a little more than one full TLS record (16 KiB of data,
   its header and its padding). A large response goes out in about one write
