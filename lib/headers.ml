@@ -107,10 +107,21 @@ end
 
 let ci_equal = Case_insensitive.equal
 
-let rec mem t name =
+let rec skip t len =
   match t with
-  | (name', _) :: t' -> Case_insensitive.equal name name' || mem t' name
-  | _ -> false
+  | (name', _) :: t' when String.length name' <> len -> skip t' len
+  | _ -> t
+
+let rec find t name len =
+  match skip t len with
+  | [] -> []
+  | (name', _) :: t' as t ->
+    if Case_insensitive.equal_same_length name name' len
+    then t
+    else find t' name len
+
+let mem t name =
+  match find t name (String.length name) with [] -> false | _ :: _ -> true
 
 let add t name value = (name, value) :: t
 let add_list t ls = ls @ t (* XXX(seliopou): do better here *)
@@ -153,32 +164,21 @@ let remove t name =
   try loop t name false with Local -> t
 
 let get t name =
-  let rec loop t n =
-    match t with
-    | [] -> None
-    | (n', v) :: t' -> if Case_insensitive.equal n n' then Some v else loop t' n
-  in
-  loop t name
+  match find t name (String.length name) with
+  | (_, v) :: _ -> Some v
+  | [] -> None
 
 let get_exn t name =
-  let rec loop t n =
-    match t with
-    | [] -> raise Not_found
-    | (n', v) :: t' -> if Case_insensitive.equal n n' then v else loop t' n
-  in
-  loop t name
+  match find t name (String.length name) with
+  | (_, v) :: _ -> v
+  | [] -> raise Not_found
 
-let get_multi t name =
-  let rec loop t n acc =
-    match t with
-    | [] -> acc
-    | (n', v) :: t' ->
-      if Case_insensitive.equal n n'
-      then loop t' n (v :: acc)
-      else loop t' n acc
-  in
-  loop t name []
+let rec find_all t name len acc =
+  match find t name len with
+  | (_, v) :: t' -> find_all t' name len (v :: acc)
+  | [] -> acc
 
+let get_multi t name = find_all t name (String.length name) []
 let iter ~f t = List.iter (fun (name, value) -> f name value) t
 
 let fold ~f ~init t =
