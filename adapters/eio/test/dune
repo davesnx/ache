@@ -13,4 +13,12 @@
  (package ache-eio)
  (modules test_ache_eio)
  (deps accept_error_server.exe domain_start_error_server.exe)
- (libraries ache ache-eio alcotest eio eio.mock eio.unix eio_main))
+ (libraries
+  ache
+  ache-eio
+  ache_test_helpers
+  alcotest
+  eio
+  eio.mock
+  eio.unix
+  eio_main))

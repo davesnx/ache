@@ -1,4 +1,5 @@
 open Ache
+open Ache_test_helpers
 
 let certs = Ache_test_certs.generate ()
 let server_config = Ache_test_certs.server_config certs
@@ -26,74 +27,6 @@ let check_no_handler_error () =
     (List.map Printexc.to_string !handler_errors)
 
 let open_fds () = Array.length (Sys.readdir "/dev/fd")
-
-module Echo = struct
-  type t =
-    { mutable pending : string
-    ; on_read : t -> string -> unit
-    ; mutable closed : bool
-    ; mutable reader_k : (unit -> unit) option
-    ; mutable writer_k : (unit -> unit) option
-    }
-
-  let create ?(pending = "") on_read =
-    { pending; on_read; closed = false; reader_k = None; writer_k = None }
-
-  let wake k = match k with None -> () | Some k -> k ()
-
-  let wakeup_writer t =
-    let k = t.writer_k in
-    t.writer_k <- None;
-    wake k
-
-  let send t s =
-    t.pending <- t.pending ^ s;
-    wakeup_writer t
-
-  let shutdown t =
-    t.closed <- true;
-    let k = t.reader_k in
-    t.reader_k <- None;
-    wake k;
-    wakeup_writer t
-
-  let next_read_operation t = if t.closed then `Close else `Read
-
-  let read t bs ~off ~len =
-    if len > 0 then t.on_read t (Ache.Bigstring.substring bs ~off ~len);
-    len
-
-  let read_eof t bs ~off ~len =
-    let n = read t bs ~off ~len in
-    shutdown t;
-    n
-
-  let yield_reader t k = t.reader_k <- Some k
-
-  let next_write_operation t =
-    let len = String.length t.pending in
-    if len > 0
-    then
-      `Write
-        [ { IOVec.buffer = Ache.Bigstring.of_string t.pending ~off:0 ~len
-          ; off = 0
-          ; len
-          }
-        ]
-    else if t.closed
-    then `Close 0
-    else `Yield
-
-  let report_write_result t = function
-    | `Ok n -> t.pending <- String.sub t.pending n (String.length t.pending - n)
-    | `Closed ->
-      t.pending <- "";
-      shutdown t
-
-  let yield_writer t k = t.writer_k <- Some k
-  let report_exn t _ = shutdown t
-  let is_closed t = t.closed && t.pending = ""
-end
 
 let echo_upgrade () =
   Runtime.make (module Echo) (Echo.create (fun t s -> Echo.send t s))
