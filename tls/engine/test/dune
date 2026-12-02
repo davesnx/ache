@@ -86,3 +86,37 @@
  (package ache-tls)
  (action
   (diff transcript.expected transcript.output)))
+
+(executable
+ (name handshake13)
+ (modules handshake13)
+ (libraries ache-tls x509 digestif ptime ohex mirage-crypto-rng))
+
+(rule
+ (deps server.key server.pem)
+ (action
+  (with-stdout-to
+   handshake13.output
+   (run %{exe:handshake13.exe}))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (diff handshake13.expected handshake13.output)))
+
+(rule
+ (deps server.key server.pem)
+ (action
+  (with-stdout-to
+   handshake13_generic.output
+   (setenv
+    ACHE_TLS_CRYPTO_SHA256
+    generic
+    (run %{exe:handshake13.exe})))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (diff handshake13.expected handshake13_generic.output)))

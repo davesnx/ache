@@ -138,7 +138,10 @@ let derive_c_hs_traffic () =
   | None -> Alcotest.fail "expected my secret"
   | Some t ->
     let c_hs_traffic =
-      Tls.Handshake_crypto13.derive_secret t "c hs traffic" log
+      Tls.Handshake_crypto13.derive_secret
+        t
+        "c hs traffic"
+        (Tls.Handshake_crypto13.Transcript.of_string hash log)
     in
     Alcotest.check cs __LOC__ c_hs_traffic_secret c_hs_traffic;
     let key, iv = Tls.Handshake_crypto13.traffic_key cipher c_hs_traffic in
@@ -200,7 +203,10 @@ let derive_s_hs_traffic () =
   | None -> Alcotest.fail "expected my secret"
   | Some t ->
     let s_hs_traffic =
-      Tls.Handshake_crypto13.derive_secret t "s hs traffic" log
+      Tls.Handshake_crypto13.derive_secret
+        t
+        "s hs traffic"
+        (Tls.Handshake_crypto13.Transcript.of_string hash log)
     in
     Alcotest.check cs __LOC__ s_hs_traffic_secret s_hs_traffic;
     let key, iv = Tls.Handshake_crypto13.traffic_key cipher s_hs_traffic in
@@ -317,14 +323,20 @@ let derive_finished () =
   | None -> Alcotest.fail "expected some secret"
   | Some t ->
     let s_hs_traffic =
-      Tls.Handshake_crypto13.derive_secret t "s hs traffic" (ch ^ sh)
+      Tls.Handshake_crypto13.derive_secret
+        t
+        "s hs traffic"
+        (Tls.Handshake_crypto13.Transcript.of_string hash (ch ^ sh))
     in
     Alcotest.check cs __LOC__ s_hs_traffic_secret s_hs_traffic;
     Alcotest.check
       cs
       __LOC__
       finished_key
-      (Tls.Handshake_crypto13.finished t.hash s_hs_traffic log)
+      (Tls.Handshake_crypto13.finished
+         t.hash
+         s_hs_traffic
+         (Tls.Handshake_crypto13.Transcript.of_string hash log))
 
 let finished =
   Ohex.decode
@@ -448,14 +460,20 @@ let derive_traffic_keys () =
   | None -> Alcotest.fail "expected some secret"
   | Some t ->
     let c_ap_traffic' =
-      Tls.Handshake_crypto13.derive_secret t "c ap traffic" log
+      Tls.Handshake_crypto13.derive_secret
+        t
+        "c ap traffic"
+        (Tls.Handshake_crypto13.Transcript.of_string hash log)
     in
     Alcotest.check cs __LOC__ c_ap_traffic c_ap_traffic';
     let key, iv = Tls.Handshake_crypto13.traffic_key cipher c_ap_traffic' in
     Alcotest.check cs __LOC__ app_read_key key;
     Alcotest.check cs __LOC__ app_read_iv iv;
     let s_ap_traffic' =
-      Tls.Handshake_crypto13.derive_secret t "s ap traffic" log
+      Tls.Handshake_crypto13.derive_secret
+        t
+        "s ap traffic"
+        (Tls.Handshake_crypto13.Transcript.of_string hash log)
     in
     Alcotest.check cs __LOC__ s_ap_traffic s_ap_traffic';
     let key, iv = Tls.Handshake_crypto13.traffic_key cipher s_ap_traffic' in
@@ -667,7 +685,9 @@ let resumption () =
       cs
       __LOC__
       res_master
-      (Tls.Handshake_crypto13.resumption s log)
+      (Tls.Handshake_crypto13.resumption
+         s
+         (Tls.Handshake_crypto13.Transcript.of_string hash log))
 
 let private_key =
   let _modulus =
@@ -892,7 +912,10 @@ let binder () =
       cs
       __LOC__
       prk
-      (Tls.Handshake_crypto13.derive_secret s "res binder" "");
+      (Tls.Handshake_crypto13.derive_secret
+         s
+         "res binder"
+         (Tls.Handshake_crypto13.Transcript.of_string hash ""));
     let finished =
       Ohex.decode
         "3a dd 4f b2 d8 fd f8 22 a0 ca 3c f7 67 8e f5 e8 8d ae 99 01 41 c5 92 \
@@ -902,7 +925,10 @@ let binder () =
       cs
       __LOC__
       finished
-      (Tls.Handshake_crypto13.finished hash prk ch_res_prefix)
+      (Tls.Handshake_crypto13.finished
+         hash
+         prk
+         (Tls.Handshake_crypto13.Transcript.of_string hash ch_res_prefix))
 
 let x25519 () =
   let c_priv =

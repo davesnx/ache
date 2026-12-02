@@ -76,6 +76,12 @@ a faster one: `avx512`, `clmul` (AES-NI with PCLMULQDQ), `aesni`
 (mirage-crypto's AES-NI code) or `generic` (no CPU extension for any cipher
 of `ache-tls`). Other values have no effect.
 
+The TLS 1.3 handshake hashes with SHA-256 for most cipher suites. On x86-64,
+`ache-tls` uses the CPU's SHA extensions when the CPU has them. The
+environment variable `ACHE_TLS_CRYPTO_SHA256=generic`, read once at
+start-up, selects the portable code; `ACHE_TLS_CRYPTO_GCM` does not change
+this choice. Other values have no effect.
+
 The examples load a certificate from PEM files. To make a test CA and a
 certificate for `localhost` and `127.0.0.1` (the repository has no key
 material):

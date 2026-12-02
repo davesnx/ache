@@ -40,9 +40,19 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   once, by `ache_mc_detect_cpu_features` at start-up, and can only lower the
   path: `avx512` (the best path the CPU has), `clmul` (AES-NI with
   PCLMULQDQ), `aesni` (mirage-crypto's AES-NI and PCLMULQDQ code) or
-  `generic` (no CPU extension, for every cipher of this library). Other values
-  are ignored. The C function `ache_mc_gcm_impl` returns the active GCM path
+  `generic` (no CPU extension, for every cipher of this library; SHA-256 has
+  its own switch, `ACHE_TLS_CRYPTO_SHA256`). Other values are ignored. The C function `ache_mc_gcm_impl` returns the active GCM path
   (0, 1 or 2); it is not in `tls_crypto.mli`, and only the tests use it.
 - `test/test_gcm_diff.ml` compares AES-GCM with opam's mirage-crypto on
   random input, once for each path; `bench/bench_gcm.ml` runs AES-GCM in a
   loop for `perf stat`.
+- SHA-256, written for ache (not from mirage-crypto, task 134):
+  `src/sha256.ml` (`Tls_crypto.SHA256`: a persistent running hash, HMAC,
+  HKDF) on the block function of `src/native/sha256.c`, portable C or the
+  x86-64 SHA extensions. `detect_cpu_features.c` sets `sha` when CPUID leaf 7
+  reports SHA and leaf 1 SSSE3 and SSE4.1; the environment variable
+  `ACHE_TLS_CRYPTO_SHA256=generic`, read at start-up, selects the portable
+  code (other values are ignored). On other architectures, and without
+  `-DACCELERATE`, only the portable code is compiled. `test/test_sha256.ml`
+  checks FIPS 180-4, RFC 4231 and RFC 5869 vectors and compares with
+  Digestif on random input of 0 to 10000 bytes, once for each path.
