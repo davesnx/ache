@@ -957,14 +957,8 @@ let client config =
     | Some (psk, epoch), Some cache ->
       let kex = `PskKeyExchangeModes [ Packet.PSK_KE_DHE ] in
       (* what next!? *)
-      let now = cache.Config.timestamp () in
       (* TODO check lifetime! *)
-      let obf_age =
-        let span = Ptime.Span.to_float_s (Ptime.diff now psk.issued_at) in
-        (* _in milliseconds_ *)
-        let ms = int_of_float (span *. 1000.) in
-        Int32.add psk.obfuscation (Int32.of_int ms)
-      in
+      let obf_age = Handshake_common.obfuscated_ticket_age cache psk in
       let cipher =
         match Ciphersuite.ciphersuite_to_ciphersuite13 epoch.ciphersuite with
         | None -> assert false

@@ -176,21 +176,21 @@ let answer_hello_retry_request state (ch : client_hello) hrr _secrets raw log =
     H.(to_raw_string (digest_string log))
   in
   let ch0_hdr = Writer.assemble_message_hash (String.length ch0_data) in
-  (* RFC 8446 4.2.11: pre_shared_key stays last, its binder covers the HRR
-     transcript, and a PSK whose hash differs from the HRR cipher's is
-     dropped *)
+  (* RFC 8446 4.1.2: the second ClientHello recomputes the obfuscated_ticket_age
+     and binder of pre_shared_key; 4.2.11: it stays last, and a PSK whose hash
+     differs from the HRR cipher's is dropped *)
   let psk =
     match
-      ( Utils.map_find
-          ~f:(function
-            | `PreSharedKeys [ ((_, age), _) ] -> Some age | _ -> None)
+      ( List.exists
+          (function `PreSharedKeys _ -> true | _ -> false)
           ch.extensions
-      , state.config.cached_ticket )
+      , state.config.cached_ticket
+      , state.config.ticket_cache )
     with
-    | Some obf_age, Some (psk, epoch) ->
+    | true, Some (psk, epoch), Some cache ->
       (match Ciphersuite.ciphersuite_to_ciphersuite13 epoch.ciphersuite with
       | Some c when Ciphersuite.hash13 c = Ciphersuite.hash13 hrr.ciphersuite ->
-        Some (psk, c, obf_age)
+        Some (psk, c, obfuscated_ticket_age cache psk)
       | _ -> None)
     | _ -> None
   in
