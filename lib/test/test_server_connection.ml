@@ -4704,6 +4704,41 @@ let test_body_timeout_after_response_started () =
   check_one_ending "body read" "error" events;
   Alcotest.check read_operation "reader closed" `Close (Raw.read_op t)
 
+let test_read_timeouts_of_later_requests () =
+  let bodies = ref [] in
+  let t =
+    Raw.create (fun reqd ->
+      let events = ref [] in
+      bodies := events :: !bodies;
+      record_body events (Request_descriptor.request_body reqd);
+      Request_descriptor.respond_with_string
+        reqd
+        (Response.create ~headers:(Headers.encoding_fixed 2) `OK)
+        "ok")
+  in
+  let kind label expected =
+    Alcotest.(check string) label expected (read_timeout_kind t.conn)
+  in
+  for i = 1 to 3 do
+    let label s = Printf.sprintf "request %d: %s" i s in
+    kind (label "before") "idle";
+    Raw.feed ~chunk:max_int t "POST / HT";
+    kind (label "inside the head") "head";
+    Raw.feed ~chunk:max_int t "TP/1.1\r\nHost: a\r\ncontent-length: 4\r\n\r\nab";
+    kind (label "body read waits") "body";
+    Raw.feed ~chunk:max_int t "cd";
+    Alcotest.(check bool) (label "written") true (Raw.write_all t = `Yield);
+    check_one_ending (label "body") "eof" (List.hd !bodies)
+  done;
+  Raw.feed ~chunk:max_int t (post_head 4 ^ "ab");
+  (match Server_connection.read_timeout t.conn with
+  | Some (`Body, expire) -> expire ()
+  | _ ->
+    Alcotest.failf "expected a body timeout, got %s" (read_timeout_kind t.conn));
+  check_one_ending "request 4: body" "error" (List.hd !bodies);
+  Alcotest.check read_operation "reader closed" `Close (Raw.read_op t);
+  Alcotest.(check int) "four requests" 4 (List.length !bodies)
+
 (* Decision 0025: the bytes given to [on_read] are the body's buffer, valid
    until [on_read] returns. A write while [on_read] runs (here, a read from
    inside it) must not overwrite them; a later read may. *)
@@ -5237,6 +5272,43 @@ let test_buffer_acquire_after_release () =
   Alcotest.(check int) "then the bytes put in" 3 (get b);
   Alcotest.(check (list string)) "only them" [ "abc"; ""; "" ] !seen
 
+(* A read that ends later, as in ache-lwt, and reads that end at once, each with
+   its own continuation. *)
+let test_buffer_put_continuations () =
+  let module Buffer = Ache.Ache_private.Runtime.Buffer in
+  let b = Buffer.create 16 in
+  let fill s bs ~off ~len:_ k =
+    Ache.Bigstring.blit_from_string
+      s
+      ~src_off:0
+      bs
+      ~dst_off:off
+      ~len:(String.length s);
+    k (String.length s)
+  in
+  let got = ref [] in
+  let pending = ref None in
+  Buffer.put
+    b
+    ~f:(fun bs ~off ~len k ->
+      pending := Some (fun () -> fill "ab" bs ~off ~len k))
+    (fun n -> got := ("first", n) :: !got);
+  Alcotest.(check (list (pair string int))) "not yet" [] !got;
+  Option.get !pending ();
+  Buffer.put b ~f:(fill "cde") (fun n -> got := ("second", n) :: !got);
+  Buffer.put b ~f:(fill "f") ignore;
+  Alcotest.(check (list (pair string int)))
+    "each continuation gets its count"
+    [ "second", 3; "first", 2 ]
+    !got;
+  let seen = ref "" in
+  let (_ : int) =
+    Buffer.get b ~f:(fun bs ~off ~len ->
+      seen := Ache.Bigstring.substring bs ~off ~len;
+      len)
+  in
+  Alcotest.(check string) "the bytes in order" "abcdef" !seen
+
 let tests =
   [ "release gives the write buffer back", `Quick, test_release_write_buffer
   ; ( "a grown response body buffer serves the next responses"
@@ -5251,6 +5323,7 @@ let tests =
   ; ( "a pooled read buffer starts empty"
     , `Quick
     , test_buffer_acquire_after_release )
+  ; "put continuations", `Quick, test_buffer_put_continuations
   ; "lingers", `Quick, test_lingers
   ; "shutdown reader closed", `Quick, test_reader_is_closed_after_eof
   ; "Date from the application kept", `Quick, test_date_kept_from_application
@@ -5564,6 +5637,9 @@ let tests =
   ; ( "body timeout after the response started closes"
     , `Quick
     , test_body_timeout_after_response_started )
+  ; ( "read timeouts of later requests on a connection"
+    , `Quick
+    , test_read_timeouts_of_later_requests )
   ; ( "on_read bytes are valid until it returns"
     , `Quick
     , test_on_read_bytes_valid_until_return )

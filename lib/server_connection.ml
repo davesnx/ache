@@ -56,6 +56,8 @@ type error_code =
       ; mutable response_state : Response_state.t
       }
 
+type read_timeout = ([ `Idle | `Head | `Body | `Close ] * (unit -> unit)) option
+
 type t =
   { config : Config.t
   ; reader : Reader.request
@@ -81,6 +83,9 @@ type t =
     (* The last read left bytes that the connection did not take. *)
   ; mutable input_ended : bool (* A linger would read nothing. *)
   ; mutable released : bool
+  ; mutable idle_timeout : read_timeout
+  ; mutable head_timeout : read_timeout
+  ; mutable body_timeout : read_timeout
   }
 
 let is_closed t = Reader.is_closed t.reader && Writer.is_closed t.writer
@@ -249,6 +254,9 @@ let create
     ; unread_input = false
     ; input_ended = false
     ; released = false
+    ; idle_timeout = None
+    ; head_timeout = None
+    ; body_timeout = None
     }
   in
   self := Some (t, upgrade t);
@@ -652,12 +660,38 @@ let body_timed_out t =
     | None, None -> Request_descriptor.report_error reqd `Request_timeout
     | _ -> shutdown t
 
-let read_timeout t =
+let idle_timeout t =
+  match t.idle_timeout with
+  | Some _ as timeout -> timeout
+  | None ->
+    let timeout = Some (`Idle, fun () -> shutdown t) in
+    t.idle_timeout <- timeout;
+    timeout
+
+let head_timeout t =
+  match t.head_timeout with
+  | Some _ as timeout -> timeout
+  | None ->
+    let timeout =
+      Some (`Head, fun () -> set_error_and_handle t `Request_timeout)
+    in
+    t.head_timeout <- timeout;
+    timeout
+
+let body_timeout t =
+  match t.body_timeout with
+  | Some _ as timeout -> timeout
+  | None ->
+    let timeout = Some (`Body, fun () -> body_timed_out t) in
+    t.body_timeout <- timeout;
+    timeout
+
+let read_timeout t : read_timeout =
   match t.upgraded, t.error_code with
   | None, No_error when not (is_active t) ->
     (match Reader.next t.reader with
-    | `Start -> Some (`Idle, fun () -> shutdown t)
-    | `Read -> Some (`Head, fun () -> set_error_and_handle t `Request_timeout)
+    | `Start -> idle_timeout t
+    | `Read -> head_timeout t
     | `Close | `Error _ -> None)
   | None, No_error ->
     let reqd = current_reqd_exn t in
@@ -666,11 +700,9 @@ let read_timeout t =
      with
     | ((Wait | Ready | Complete), Ready | Complete, Wait)
       when not (Reader.is_closed t.reader) ->
-      Some (`Body, fun () -> body_timed_out t)
+      body_timeout t
     | _ -> None)
-  | Some impl, _ ->
-    (Runtime.read_timeout impl
-      :> ([ `Idle | `Head | `Body | `Close ] * (unit -> unit)) option)
+  | Some impl, _ -> (Runtime.read_timeout impl :> read_timeout)
   | None, Error _ -> None
 
 (* Decision 0023: the client may still be sending when a message is partly read
