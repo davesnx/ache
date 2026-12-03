@@ -1,17 +1,12 @@
 #include "mirage_crypto.h"
 
-/* Microsoft compiler does not support 128-bit integers. Drop down to
- * 32-bit for MSVC.
- */
-#if defined(ARCH_64BIT) && !defined(_MSC_VER)
+#if !defined(ARCH_64BIT) || defined(_MSC_VER)
+#error "ache-tls needs a 64-bit, non-MSVC C compiler"
+#endif
+
 #include "curve25519_64.h"
 #define WORD uint64_t
 #define LIMBS 5
-#else
-#include "curve25519_32.h"
-#define WORD uint32_t
-#define LIMBS 10
-#endif
 
 #include <assert.h>
 typedef WORD fe_limb_t;
@@ -80,8 +75,6 @@ typedef struct {
 
 // Field operations.
 
-#if defined(ARCH_64BIT)
-
 // assert_fe asserts that |f| satisfies bounds:
 //
 //  [[0x0 ~> 0x8cccccccccccc],
@@ -115,46 +108,6 @@ typedef struct {
       assert(f[_assert_fe_i] <= UINT64_C(0x1a666666666664));            \
     }                                                                   \
   } while (0)
-
-#else
-
-// assert_fe asserts that |f| satisfies bounds:
-//
-//  [[0x0 ~> 0x4666666], [0x0 ~> 0x2333333],
-//   [0x0 ~> 0x4666666], [0x0 ~> 0x2333333],
-//   [0x0 ~> 0x4666666], [0x0 ~> 0x2333333],
-//   [0x0 ~> 0x4666666], [0x0 ~> 0x2333333],
-//   [0x0 ~> 0x4666666], [0x0 ~> 0x2333333]]
-//
-// See comments in curve25519_32.h for which functions use these bounds for
-// inputs or outputs.
-#define assert_fe(f)                                                     \
-  do {                                                                   \
-    for (unsigned _assert_fe_i = 0; _assert_fe_i < 10; _assert_fe_i++) { \
-      assert(f[_assert_fe_i] <=                                          \
-             ((_assert_fe_i & 1) ? 0x2333333u : 0x4666666u));            \
-    }                                                                    \
-  } while (0)
-
-// assert_fe_loose asserts that |f| satisfies bounds:
-//
-//  [[0x0 ~> 0xd333332], [0x0 ~> 0x6999999],
-//   [0x0 ~> 0xd333332], [0x0 ~> 0x6999999],
-//   [0x0 ~> 0xd333332], [0x0 ~> 0x6999999],
-//   [0x0 ~> 0xd333332], [0x0 ~> 0x6999999],
-//   [0x0 ~> 0xd333332], [0x0 ~> 0x6999999]]
-//
-// See comments in curve25519_32.h for which functions use these bounds for
-// inputs or outputs.
-#define assert_fe_loose(f)                                               \
-  do {                                                                   \
-    for (unsigned _assert_fe_i = 0; _assert_fe_i < 10; _assert_fe_i++) { \
-      assert(f[_assert_fe_i] <=                                          \
-             ((_assert_fe_i & 1) ? 0x6999999u : 0xd333332u));            \
-    }                                                                    \
-  } while (0)
-
-#endif  // ARCH_64BIT
 
 static void fe_frombytes_strict(fe *h, const uint8_t s[32]) {
   // |fiat_25519_from_bytes| requires the top-most bit be clear.

@@ -130,6 +130,7 @@ let mac_into ~key ~adata src ~src_off len dst ~dst_off =
     ~dst_off
 
 let check_aead_blocks_and_key key nonce len =
+  if len < 0 then invalid_arg "Chacha20: negative length %d" len;
   let blocks = len // block in
   match String.length key, String.length nonce with
   | 32, 12 ->
@@ -159,16 +160,20 @@ let unsafe_authenticate_encrypt_into
       len
   =
   check_aead_blocks_and_key key nonce len;
-  let poly1305_key = generate_poly1305_key ~key ~nonce in
-  crypt_into ~key ~nonce ~ctr:1L src ~src_off dst ~dst_off len;
-  mac_into
-    ~key:poly1305_key
-    ~adata
-    (Bytes.unsafe_to_string dst)
-    ~src_off:dst_off
-    len
-    dst
-    ~dst_off:tag_off
+  if String.length nonce = 12
+  then
+    Native.Chacha.aead_enc key nonce adata src src_off dst dst_off tag_off len
+  else
+    let poly1305_key = generate_poly1305_key ~key ~nonce in
+    crypt_into ~key ~nonce ~ctr:1L src ~src_off dst ~dst_off len;
+    mac_into
+      ~key:poly1305_key
+      ~adata
+      (Bytes.unsafe_to_string dst)
+      ~src_off:dst_off
+      len
+      dst
+      ~dst_off:tag_off
 
 let authenticate_encrypt_into
       ~key
@@ -247,14 +252,18 @@ let unsafe_authenticate_decrypt_into
       len
   =
   check_aead_blocks_and_key key nonce len;
-  let poly1305_key = generate_poly1305_key ~key ~nonce in
-  let ctag = Bytes.create tag_size in
-  mac_into ~key:poly1305_key ~adata src ~src_off len ctag ~dst_off:0;
-  let r =
-    Eqaf.equal (String.sub src tag_off tag_size) (Bytes.unsafe_to_string ctag)
-  in
-  if r then crypt_into ~key ~nonce ~ctr:1L src ~src_off dst ~dst_off len;
-  r
+  if String.length nonce = 12
+  then
+    Native.Chacha.aead_dec key nonce adata src src_off tag_off dst dst_off len
+  else
+    let poly1305_key = generate_poly1305_key ~key ~nonce in
+    let ctag = Bytes.create tag_size in
+    mac_into ~key:poly1305_key ~adata src ~src_off len ctag ~dst_off:0;
+    let r =
+      Eqaf.equal (String.sub src tag_off tag_size) (Bytes.unsafe_to_string ctag)
+    in
+    if r then crypt_into ~key ~nonce ~ctr:1L src ~src_off dst ~dst_off len;
+    r
 
 let authenticate_decrypt_into
       ~key

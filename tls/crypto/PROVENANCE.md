@@ -46,6 +46,13 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
 - `test/test_gcm_diff.ml` compares AES-GCM with opam's mirage-crypto on
   random input, once for each path; `bench/bench_gcm.ml` runs AES-GCM in a
   loop for `perf stat`.
+- ChaCha20-Poly1305 with a 12-byte nonce has a faster path, written for
+  ache (not from mirage-crypto): `src/native/chacha20_poly1305.c` seals or
+  opens one record in one C call, with AVX2 or AVX-512 on x86_64
+  (`__builtin_cpu_supports`) and generic C elsewhere. The environment
+  variable `ACHE_TLS_CRYPTO_CHACHA` (`generic` or `avx2`), read at start-up,
+  lowers the path. `test/test_chacha_diff.ml` compares it with opam's
+  mirage-crypto, once for each path.
 - `Chacha20.crypt` raises `Invalid_argument` when the block counter would
   wrap (`ctr` plus the block count is more than 2^32 in IETF mode or 2^64
   with an 8-byte nonce), where mirage-crypto wraps to 0 and repeats the key

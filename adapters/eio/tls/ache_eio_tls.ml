@@ -297,6 +297,21 @@ module Server_flow = struct
         (try Eio.Flow.write t.tcp bufs with exn -> break t exn);
         drain t)
 
+  external cork : Unix.file_descr -> bool -> unit = "ache_eio_tls_cork"
+
+  let cork_on fd = try cork fd true with Unix.Unix_error _ -> ()
+  let cork_off fd = try cork fd false with Unix.Unix_error _ -> ()
+
+  (* kTLS hands each 16 KiB record to TCP on its own, so with TCP_NODELAY a
+     large write leaves as one segment per record. *)
+  let send_corked t fd bufs =
+    Eio_unix.Fd.use fd ~if_closed:ignore cork_on;
+    match send_plain t bufs with
+    | () -> Eio_unix.Fd.use fd ~if_closed:ignore cork_off
+    | exception exn ->
+      Eio_unix.Fd.use fd ~if_closed:ignore cork_off;
+      raise exn
+
   let ignoring_errors f =
     try f () with Eio.Cancel.Cancelled _ as exn -> raise exn | _ -> ()
 
@@ -478,9 +493,11 @@ module Server_flow = struct
 
   let single_write t bufs =
     match t.ktls with
-    | Some _ ->
+    | Some fd ->
       if t.session.close_notify_sent then raise End_of_file;
-      send_plain t bufs;
+      if Cstruct.lenv bufs > 16384
+      then send_corked t fd bufs
+      else send_plain t bufs;
       Cstruct.lenv bufs
     | None ->
       (match

@@ -21,7 +21,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-C stubs in `*_32.h` and `*_64.h` were generated using
+C stubs in `*_64.h` were generated using
 Fiat (https://github.com/mit-plv/fiat-crypto) and thus these files are
 licensed under the MIT license with the following copyright :
 ----------------------------
