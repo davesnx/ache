@@ -34,3 +34,15 @@ Changes made in ache:
   that export. Tests: `test/ktls.ml`, `test/ktls_layout.ml` (Linux: checks
   the bytes against `linux/tls.h`), and `test/transcript.ml`, whose
   expected digests come from the engine before this change.
+- TLS 1.3 hashes the transcript once (task 134): `State.transcript` is a
+  running SHA-256 or SHA-384 context, fed once per handshake message
+  (`Handshake_crypto13.Transcript`); the TLS 1.3 server and client states
+  carry it in place of the log string (the client keeps the string until
+  ServerHello, which fixes the hash). `derive_secret`, `finished`, `hs_ctx`,
+  `app_ctx`, `exporter`, `resumption` and `early_traffic` take a transcript;
+  `hs_ctx` and `app_ctx` finalize it once for both secrets. The server
+  derives the client early-traffic context only when it accepts 0-RTT data.
+  For SHA-256 suites, HKDF and HMAC use `Tls_crypto.SHA256` in place of
+  `kdf.hkdf` and Digestif. Test: `test/handshake13.ml`, whose expected
+  output comes from the engine before this change, run with both SHA-256
+  paths.

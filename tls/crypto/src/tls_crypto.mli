@@ -716,9 +716,9 @@ module Chacha20 : sig
       the counter is 8 byte, same as the nonce) and the IETF RFC 8439
       specification (where nonce is 12 bytes, and counter 4 bytes).
 
-      @raise Invalid_argument if invalid parameters are provided or [data] spans
-      more than [2^32] blocks in IETF mode or [2^64 - 1] blocks in the original
-      mode. Valid parameters are: [key] must be 32 bytes and [nonce] 12 bytes
+      @raise Invalid_argument if invalid parameters are provided, or if the
+      counter would wrap: [ctr] plus the number of blocks of [data] is more
+      than [2^32] in IETF mode or [2^64] in the original mode. Valid parameters are: [key] must be 32 bytes and [nonce] 12 bytes
       for the IETF mode (and counter fit into 32 bits), or [key] must be either
       16 bytes or 32 bytes and [nonce] 8 bytes.
   *)
@@ -740,3 +740,31 @@ end
 
 module ARC4 : Stream
 (** {e Alleged Rivest Cipher 4}. *)
+
+(** SHA-256 (FIPS 180-4), with HMAC (RFC 2104) and HKDF (RFC 5869) on it.
+    On x86-64 the block function uses the CPU's SHA extensions when CPUID
+    reports them; the environment variable [ACHE_TLS_CRYPTO_SHA256=generic],
+    read once at start-up, selects the portable code. *)
+module SHA256 : sig
+  type ctx
+  (** A running hash. [feed] returns a new context and leaves its argument
+      unchanged. *)
+
+  val digest_size : int
+  val empty : ctx
+  val feed : ctx -> string -> ctx
+
+  val get : ctx -> string
+  (** [get ctx] is the 32-byte digest of the bytes fed into [ctx]. *)
+
+  val digest : string -> string
+  val hmac : key:string -> string -> string
+  val hkdf_extract : salt:string -> string -> string
+
+  val hkdf_expand : prk:string -> info:string -> int -> string
+  (** @raise Failure if the length is negative or above 8160, with the
+      messages of opam's [kdf]. *)
+
+  val impl : unit -> int
+  (** The active block function: 1 for the SHA extensions, 0 otherwise. *)
+end

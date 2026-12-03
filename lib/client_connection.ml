@@ -242,7 +242,7 @@ let maybe_pipeline_queued_requests t =
       in
       ()
     with
-    | _ -> ()
+    | Local -> ()
 
 let max_keep_alive_timeout = 600
 let keep_alive_margin = 2.
