@@ -219,10 +219,11 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `badTrailer` list) are dropped when received and raise `Invalid_argument`
   when sent. Trailers were read and discarded.
 - `ache-eio-tls`: `Server.create_connection_handler ?ktls` (default
-  `false`). When it is `true`, on Linux, with AES-GCM and TLS 1.2 or 1.3,
-  the server gives its send keys to the kernel after the handshake (kernel
-  TLS) and writes plaintext; it falls back to encryption in OCaml when the
-  kernel refuses (ChaCha20, no `tls` module, macOS). Linux cannot change
+  `false`). When it is `true`, on Linux, with AES-GCM or
+  ChaCha20-Poly1305 and TLS 1.2 or 1.3, the server gives its send keys to
+  the kernel after the handshake (kernel TLS) and writes plaintext; it
+  falls back to encryption in OCaml when the kernel refuses (a cipher the
+  kernel lacks, no `tls` module, macOS). Linux cannot change
   these keys: a client's key update, or a TLS 1.2 renegotiation, closes the
   connection without close_notify. On a 64 KiB POST echo, user plus kernel
   instructions per request fall 26 %; on a 5-byte response they rise 2 %.

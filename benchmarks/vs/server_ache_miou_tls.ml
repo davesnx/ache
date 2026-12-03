@@ -75,8 +75,9 @@ let () =
         (fun domain -> not (Miou.Domain.Uid.equal domain self))
         (Miou.Domain.all ())
     in
-    let (_ : (unit, exn) result list) =
-      Miou.await_all
-        (Miou.async serve :: List.map (fun pin -> Miou.call ~pin serve) others)
-    in
-    ()
+    (match
+       Miou.await_first
+         (Miou.async serve :: List.map (fun pin -> Miou.call ~pin serve) others)
+     with
+    | Ok () -> ()
+    | Error exn -> raise exn)

@@ -116,7 +116,11 @@ let settings () =
       , Arg.Int (fun n -> domains_flag := Some n)
       , " Serve with Server.run on this many domains (ache eio and miou)" )
     ; ( "--minor-heap-words"
-      , Arg.Int (fun n -> minor_heap_words := Some n)
+      , Arg.Int
+          (fun n ->
+            if n < 1 || n > 1 lsl 28
+            then raise (Arg.Bad "--minor-heap-words: between 1 and 2^28");
+            minor_heap_words := Some n)
       , " With --domains, the minor heap of each domain, in words" )
     ]
     (fun arg -> raise (Arg.Bad arg))

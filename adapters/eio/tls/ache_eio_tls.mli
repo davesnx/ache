@@ -148,8 +148,8 @@ module Server : sig
       With [~ktls:true] (default [false]), after the handshake the Linux
       kernel encrypts what the connection sends (kernel TLS, [TLS_TX]):
       responses go to the socket without a copy into TLS records. It needs a
-      socket with a file descriptor, TLS 1.2 or 1.3 and an AES-GCM cipher
-      that the kernel supports; otherwise, or when the kernel refuses the
+      socket with a file descriptor, TLS 1.2 or 1.3 and an AES-GCM or
+      ChaCha20-Poly1305 cipher that the kernel supports; otherwise, or when the kernel refuses the
       keys, ocaml-tls encrypts as without the flag. Decryption stays in
       ocaml-tls. A Linux kernel that cannot change the keys of a kTLS socket
       (6.12 cannot) cannot answer a TLS 1.3 KeyUpdate that requests an

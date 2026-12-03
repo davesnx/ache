@@ -4547,7 +4547,8 @@ let () =
           , fun () ->
               test_server_run_domains
                 ~domains:6
-                ~minor_heap_size:(6 * 256 * 1024)
+                ~minor_heap_size:
+                  (Int.max default_minor_heap_size (6 * 256 * 1024))
                 () )
         ; ( "Server.run with 1 domain keeps the minor heap"
           , `Quick

@@ -8,7 +8,8 @@ let ktls = Sys.getenv_opt "ACHE_TEST_KTLS" = Some "1"
 let skip_with_ktls () = if ktls then Alcotest.skip ()
 
 external tcp_ulp : Unix.file_descr -> string = "ache_eio_tls_test_tcp_ulp"
-external set_tls_ulp : Unix.file_descr -> bool = "ache_eio_tls_test_set_tls_ulp"
+external tls_tx : Unix.file_descr -> bool = "ache_eio_tls_test_tls_tx"
+external set_tls_tx : Unix.file_descr -> bool = "ache_eio_tls_test_set_tls_tx"
 
 let kernel_tls =
   lazy
@@ -25,7 +26,7 @@ let kernel_tls =
           let server, _ = Unix.accept listener in
           Fun.protect
             ~finally:(fun () -> Unix.close server)
-            (fun () -> set_tls_ulp server)))
+            (fun () -> set_tls_tx server)))
 
 let stream_closed : unit Eio.Promise.u option ref = ref None
 let big_chunks = 256
@@ -1393,7 +1394,8 @@ let with_ktls_server f =
       let raw = raw_client (connect sw) in
       let ulp () =
         match !server with
-        | Some fd -> Eio_unix.Fd.use_exn "getsockopt" fd tcp_ulp
+        | Some fd ->
+          Eio_unix.Fd.use_exn "getsockopt" fd (fun fd -> tcp_ulp fd, tls_tx fd)
         | None -> Alcotest.fail "the server socket has no file descriptor"
       in
       f env raw ulp))
@@ -1404,7 +1406,10 @@ let test_ktls_send () =
       "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n"
       raw.tls;
     Alcotest.(check string) "GET" "/hello" (read_response raw);
-    Alcotest.(check string) "kernel TLS on the server socket" "tls" (ulp ());
+    Alcotest.(check (pair string bool))
+      "kernel TLS on the server socket"
+      ("tls", true)
+      (ulp ());
     let payload = String.init 200_000 (fun i -> Char.chr (97 + (i mod 26))) in
     Eio.Flow.copy_string
       (Printf.sprintf
@@ -1429,7 +1434,10 @@ let test_ktls_key_update_closes () =
       "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n"
       raw.tls;
     Alcotest.(check string) "GET" "/hello" (read_response raw);
-    Alcotest.(check string) "kernel TLS on the server socket" "tls" (ulp ());
+    Alcotest.(check (pair string bool))
+      "kernel TLS on the server socket"
+      ("tls", true)
+      (ulp ());
     Tls_eio.key_update ~request:true raw.tls;
     Eio.Flow.copy_string
       "GET /again HTTP/1.1\r\nhost: localhost\r\n\r\n"
