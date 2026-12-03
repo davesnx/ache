@@ -345,6 +345,10 @@ let error_handler (_ : Unix.sockaddr) ?request:_ error start_response =
 
 let connections_done = ref 0
 let connections_taken = ref 0
+let server_addr = ref None
+let client_connects = ref 0
+let server_accepts = ref 0
+let server_sockets : Miou_unix.file_descr list ref = ref []
 
 let rec wait_connection_done () =
   if !connections_done > !connections_taken
@@ -382,6 +386,9 @@ let with_server
   requests_seen := 0;
   connections_done := 0;
   connections_taken := 0;
+  client_connects := 0;
+  server_accepts := 0;
+  server_sockets := [];
   Miou_unix.run ~domains:0 (fun () ->
     let listening = Miou_unix.tcpv4 () in
     Miou_unix.bind_and_listen
@@ -389,15 +396,20 @@ let with_server
       listening
       (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
     let addr = Unix.getsockname (Miou_unix.to_file_descr listening) in
+    server_addr := Some addr;
     let server =
       Miou.async (fun () ->
         let orphans = Miou.orphans () in
         let rec accept () =
           let socket, peer = Miou_unix.accept listening in
+          incr server_accepts;
+          server_sockets := socket :: !server_sockets;
           ignore
             (Miou.async ~orphans (fun () ->
                Fun.protect
-                 ~finally:(fun () -> Miou_unix.close socket)
+                 ~finally:(fun () ->
+                   server_sockets := List.filter (( != ) socket) !server_sockets;
+                   Miou_unix.close socket)
                  (fun () ->
                     Ache_miou.Server.create_connection_handler
                       ~date
@@ -422,12 +434,14 @@ let with_server
     in
     Fun.protect
       ~finally:(fun () ->
+        server_addr := None;
         Miou.cancel server;
         Miou_unix.close listening)
       (fun () -> with_timeout 10.0 (fun () -> f addr)))
 
 let connect addr =
   let socket = Miou_unix.tcpv4 () in
+  if !server_addr = Some addr then incr client_connects;
   Miou_unix.connect socket addr;
   socket
 
@@ -551,9 +565,39 @@ let manual_clock () =
   in
   { Ache_miou.Clock.now = (fun () -> !now); sleep }, advance
 
-(* Real time for the server's tasks to take what the test sent or the time it
-   set: the domain polls its sockets while the test sleeps. *)
-let settle () = Miou_unix.sleep 0.05
+(* Rounds, not a wall-clock limit: a stall of the whole process must not use up
+   the wait for the server's read. *)
+let settle () =
+  let unread () =
+    List.exists
+      (fun socket ->
+         match Unix.select [ Miou_unix.to_file_descr socket ] [] [] 0. with
+         | [], _, _ -> false
+         | _ :: _, _, _ -> true)
+      !server_sockets
+  in
+  let rec wait_accepted until =
+    if !server_accepts < !client_connects
+    then
+      if Unix.gettimeofday () > until
+      then
+        Alcotest.failf
+          "settle: %d of %d connections accepted after 5 s"
+          !server_accepts
+          !client_connects
+      else (
+        Miou_unix.sleep 0.001;
+        wait_accepted until)
+  in
+  let rec wait_read rounds =
+    if unread () && rounds > 0
+    then (
+      Miou_unix.sleep 0.001;
+      wait_read (rounds - 1))
+  in
+  wait_accepted (Unix.gettimeofday () +. 5.);
+  wait_read 1000;
+  Miou_unix.sleep 0.05
 
 (* [seconds] at a time until the connection ends: the server may set its linger
    deadline after the test's last [advance]. *)
