@@ -344,17 +344,23 @@ module Server_flow = struct
       mark_broken t;
       Tls_session.abort t.session
 
-  let feed t raw =
+  let concat = function
+    | [ data ] -> data
+    | rev -> String.concat "" (List.rev rev)
+
+  let respond t = function
+    | [] -> ()
+    | rev ->
+      ignoring_errors (fun () -> bounded t (fun () -> send t (concat rev)))
+
+  let feed t responses raw =
     match Tls_session.feed t.session raw with
-    | Ok response ->
-      Option.iter
-        (fun data ->
-           ignoring_errors (fun () -> bounded t (fun () -> send t data)))
-        response
+    | Ok None -> responses
+    | Ok (Some data) -> data :: responses
     | Error (failure, alert) ->
       if not t.broken
       then (
-        Queue.push alert t.records;
+        Queue.push (concat (alert :: responses)) t.records;
         t.broken <- true;
         ignoring_errors (fun () -> bounded t (fun () -> flush t)));
       raise
@@ -374,21 +380,23 @@ module Server_flow = struct
       Cstruct.blit_to_bytes t.input off t.spare 0 len;
       Bytes.unsafe_to_string t.spare)
 
-  let rec feed_records t off =
+  let rec feed_records t responses off =
     let left = t.filled - off in
     if left < 5
-    then off
+    then (
+      respond t responses;
+      off)
     else
       let len = 5 + Cstruct.BE.get_uint16 t.input (off + 3) in
       if len > Cstruct.length t.input
       then (
-        feed t (Cstruct.to_string t.input ~off ~len:left);
+        respond t (feed t responses (Cstruct.to_string t.input ~off ~len:left));
         t.filled)
       else if left < len
-      then off
-      else (
-        feed t (record t off len);
-        feed_records t (off + len))
+      then (
+        respond t responses;
+        off)
+      else feed_records t (feed t responses (record t off len)) (off + len)
 
   let pull t =
     match
@@ -400,7 +408,7 @@ module Server_flow = struct
     with
     | n ->
       t.filled <- t.filled + n;
-      let off = feed_records t 0 in
+      let off = feed_records t [] 0 in
       let rest = t.filled - off in
       if rest > 0 && off > 0 then Cstruct.blit t.input off t.input 0 rest;
       t.filled <- rest

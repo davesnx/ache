@@ -218,6 +218,14 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `TE: trailers`. Framing, routing and authentication fields (Go's
   `badTrailer` list) are dropped when received and raise `Invalid_argument`
   when sent. Trailers were read and discarded.
+- `ache-eio-tls`: `Server.create_connection_handler ?ktls` (default
+  `false`). When it is `true`, on Linux, with AES-GCM and TLS 1.2 or 1.3,
+  the server gives its send keys to the kernel after the handshake (kernel
+  TLS) and writes plaintext; it falls back to encryption in OCaml when the
+  kernel refuses (ChaCha20, no `tls` module, macOS). Linux cannot change
+  these keys: a client's key update, or a TLS 1.2 renegotiation, closes the
+  connection without close_notify. On a 64 KiB POST echo, user plus kernel
+  instructions per request fall 26 %; on a 5-byte response they rise 2 %.
 - `ache-eio`, `ache-miou`: with several domains, `Server.run` grows the
   minor heap of each domain that it serves on to 4M words (32 MiB per
   domain on 64-bit), or to the calling domain's size if that is larger; it
@@ -318,6 +326,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   POST echo costs about 30 % fewer user instructions and 70 % fewer kernel
   instructions per request. Its answer to a client's TLS key update no longer
   goes out in the middle of a response write, which broke the TLS stream.
+- The `ache-eio-tls` server gives the TLS engine one whole record at a time
+  from its own input buffer, instead of a new 16 KiB string per read. A
+  64 KiB POST echo costs 28 % fewer user instructions per request.
 - The servers of `ache-eio-tls`, `ache-lwt-tls` and `ache-miou-tls` bound
   with `?write_timeout` their answers to a client's TLS key updates, and
   also their alerts and close_notify. A client that sent key updates and

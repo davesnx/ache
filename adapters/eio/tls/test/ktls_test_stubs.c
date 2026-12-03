@@ -19,3 +19,12 @@ value ache_eio_tls_test_tcp_ulp(value fd) {
 #endif
   return caml_copy_string("");
 }
+
+value ache_eio_tls_test_set_tls_ulp(value fd) {
+#ifdef __linux__
+  return Val_bool(setsockopt(Int_val(fd), SOL_TCP, TCP_ULP, "tls", 3) == 0);
+#else
+  (void)fd;
+  return Val_false;
+#endif
+}

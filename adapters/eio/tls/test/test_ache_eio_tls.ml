@@ -8,6 +8,24 @@ let ktls = Sys.getenv_opt "ACHE_TEST_KTLS" = Some "1"
 let skip_with_ktls () = if ktls then Alcotest.skip ()
 
 external tcp_ulp : Unix.file_descr -> string = "ache_eio_tls_test_tcp_ulp"
+external set_tls_ulp : Unix.file_descr -> bool = "ache_eio_tls_test_set_tls_ulp"
+
+let kernel_tls =
+  lazy
+    (let listener = Unix.socket PF_INET SOCK_STREAM 0 in
+     let client = Unix.socket PF_INET SOCK_STREAM 0 in
+     Fun.protect
+       ~finally:(fun () ->
+         Unix.close listener;
+         Unix.close client)
+       (fun () ->
+          Unix.bind listener (ADDR_INET (Unix.inet_addr_loopback, 0));
+          Unix.listen listener 1;
+          Unix.connect client (Unix.getsockname listener);
+          let server, _ = Unix.accept listener in
+          Fun.protect
+            ~finally:(fun () -> Unix.close server)
+            (fun () -> set_tls_ulp server)))
 
 let stream_closed : unit Eio.Promise.u option ref = ref None
 let big_chunks = 256
@@ -1364,7 +1382,7 @@ let read_response raw =
   Eio.Buf_read.take length raw.reader
 
 let with_ktls_server f =
-  skip_on_macos ();
+  if not (Lazy.force kernel_tls) then Alcotest.skip ();
   let server = ref None in
   let wrap handler socket addr =
     server := Eio_unix.Resource.fd_opt socket;
