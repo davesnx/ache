@@ -71,6 +71,7 @@ ache_mc_detect_cpu_features (__unit ()) {
 
   int osxsave = (ecx & bit_OSXSAVE) != 0;
   int avx = (ecx & bit_AVX) != 0;
+  int sse41 = (ecx & bit_SSE4_1) != 0;
 
   if (max >= 7) {
     __cpuid_count(7, 0, eax, ebx, ecx, edx);
@@ -91,6 +92,11 @@ ache_mc_detect_cpu_features (__unit ()) {
         && (ecx & bit_VAES) && (ecx & bit_VPCLMULQDQ))
       f->gcm = 2;
   }
+  if (max >= 7 && (ebx & bit_SHA) && sse41 && f->ssse3)
+    f->sha = 1;
+  const char *force_sha = getenv ("ACHE_TLS_CRYPTO_SHA256");
+  if (force_sha != NULL && strcmp (force_sha, "generic") == 0)
+    f->sha = 0;
   const char *force = getenv ("ACHE_TLS_CRYPTO_GCM");
   if (force != NULL) {
     if (strcmp (force, "generic") == 0) {
@@ -104,6 +110,7 @@ ache_mc_detect_cpu_features (__unit ()) {
 #else
   (void) osxsave;
   (void) avx;
+  (void) sse41;
 #endif
 
   return Val_unit;

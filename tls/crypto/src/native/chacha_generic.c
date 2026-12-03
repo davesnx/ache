@@ -9,7 +9,7 @@ static inline void ache_mc_chacha_quarterround(uint32_t *x, int a, int b, int c,
   x[c] += x[d]; x[b] = rol32(x[b] ^ x[c], 7);
 }
 
-void ache_mc_chacha_core_generic(int count, const uint32_t *src, uint32_t *dst) {
+void ache_mc_chacha_core_generic(int count, const uint32_t *src, uint8_t *dst) {
   uint32_t x[16];
   cpu_to_le32_array(x, src, 16);
   for (int i = 0; i < count; i++) {
@@ -26,7 +26,8 @@ void ache_mc_chacha_core_generic(int count, const uint32_t *src, uint32_t *dst) 
   for (int i = 0; i < 16; i++) {
     uint32_t xi = x[i];
     uint32_t hj = cpu_to_le32(src[i]);
-    dst[i] = le32_to_cpu(xi + hj);
+    uint32_t v = le32_to_cpu(xi + hj);
+    memcpy(dst + 4 * i, &v, 4);
   }
 }
 

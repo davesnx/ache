@@ -40,8 +40,8 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   once, by `ache_mc_detect_cpu_features` at start-up, and can only lower the
   path: `avx512` (the best path the CPU has), `clmul` (AES-NI with
   PCLMULQDQ), `aesni` (mirage-crypto's AES-NI and PCLMULQDQ code) or
-  `generic` (no CPU extension, for every cipher of this library). Other values
-  are ignored. The C function `ache_mc_gcm_impl` returns the active GCM path
+  `generic` (no CPU extension, for every cipher of this library; SHA-256 has
+  its own switch, `ACHE_TLS_CRYPTO_SHA256`). Other values are ignored. The C function `ache_mc_gcm_impl` returns the active GCM path
   (0, 1 or 2); it is not in `tls_crypto.mli`, and only the tests use it.
 - `test/test_gcm_diff.ml` compares AES-GCM with opam's mirage-crypto on
   random input, once for each path; `bench/bench_gcm.ml` runs AES-GCM in a
@@ -51,3 +51,21 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   with an 8-byte nonce), where mirage-crypto wraps to 0 and repeats the key
   stream. The upstream test "Chacha20 counter rollover", which expected the
   wrap, now expects the exception.
+- The ChaCha20 block function (`chacha.c`, `chacha_generic.c`) and
+  `xor_into` (`misc.c`, `misc_sse.c`) write to `dst` through `memcpy`, not
+  through a `uint32_t *` or `uint64_t *` cast: TLS records are encrypted at
+  an odd offset, and an unaligned store is undefined behavior in C.
+- SHA-256, written for ache (not from mirage-crypto, task 134):
+  `src/sha256.ml` (`Tls_crypto.SHA256`: a persistent running hash, HMAC,
+  HKDF) on the block function of `src/native/sha256.c`, portable C or the
+  x86-64 SHA extensions. `detect_cpu_features.c` sets `sha` when CPUID leaf 7
+  reports SHA and leaf 1 SSSE3 and SSE4.1; the environment variable
+  `ACHE_TLS_CRYPTO_SHA256=generic`, read at start-up, selects the portable
+  code (other values are ignored). On other architectures, and without
+  `-DACCELERATE`, only the portable code is compiled. `test/test_sha256.ml`
+  checks FIPS 180-4, RFC 4231 and RFC 5869 vectors and compares with
+  Digestif on random input of 0 to 10000 bytes, once for each path.
+- `Uncommon.invalid_arg` formats with `Format.kasprintf`, not the shared
+  `Format.str_formatter`, so a message raised on any domain but the first
+  keeps its text. The ChaCha20 AEAD key and nonce error message states the
+  supported lengths and the given ones in the right order.

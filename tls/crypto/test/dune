@@ -49,3 +49,26 @@
    ACHE_TLS_CRYPTO_GCM
    avx512
    (run %{exe:test_gcm_diff.exe}))))
+
+(executable
+ (name test_sha256)
+ (modules test_sha256)
+ (libraries tls_crypto digestif ohex))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_SHA256
+   generic
+   (run %{exe:test_sha256.exe}))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_SHA256
+   best
+   (run %{exe:test_sha256.exe}))))

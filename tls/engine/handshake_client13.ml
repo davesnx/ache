@@ -3,6 +3,46 @@ open Core
 open Handshake_common
 open Config
 
+let psk_binder ~hash ~binder_key ~prefix ~partial_ch =
+  Handshake_crypto13.(
+    finished
+      hash
+      binder_key
+      (Transcript.feed (Transcript.of_string hash prefix) partial_ch))
+
+let add_pre_shared_key ~prefix (psk : psk13) cipher obf_age (ch : client_hello) =
+  let early_secret = Handshake_crypto13.(derive (empty cipher) psk.secret) in
+  let binder_key =
+    Handshake_crypto13.(
+      derive_secret
+        early_secret
+        "res binder"
+        (Transcript.init early_secret.hash))
+  in
+  let hash =
+    let module H = (val Digestif.module_of_hash' (Ciphersuite.hash13 cipher)) in
+    String.make H.digest_size '\x00'
+  in
+  let incomplete_psks = [ (psk.identifier, obf_age), hash ] in
+  let ch' =
+    { ch with extensions = ch.extensions @ [ `PreSharedKeys incomplete_psks ] }
+  in
+  let ch'_raw = Writer.assemble_handshake (ClientHello ch') in
+  let binders_len = binders_len incomplete_psks in
+  let ch_part = String.(sub ch'_raw 0 (length ch'_raw - binders_len)) in
+  let binder =
+    psk_binder ~hash:early_secret.hash ~binder_key ~prefix ~partial_ch:ch_part
+  in
+  let blen = String.length binder in
+  let prefix = Bytes.create 3 in
+  Bytes.set_uint16_be prefix 0 (blen + 1);
+  Bytes.set_uint8 prefix 2 blen;
+  let raw =
+    String.concat "" [ ch_part; Bytes.unsafe_to_string prefix; binder ]
+  in
+  let psks = [ (psk.identifier, obf_age), binder ] in
+  { ch with extensions = ch.extensions @ [ `PreSharedKeys psks ] }, raw
+
 let answer_server_hello state ch (sh : server_hello) secrets raw log =
   (* assume SH valid, version 1.3, extensions are subset *)
   match Ciphersuite.ciphersuite_to_ciphersuite13 sh.ciphersuite with
@@ -61,9 +101,12 @@ let answer_server_hello state ch (sh : server_hello) secrets raw log =
         in
         let early_secret = Handshake_crypto13.(derive (empty cipher) psk) in
         let hs_secret = Handshake_crypto13.derive early_secret shared in
-        let log = log ^ raw in
+        let transcript =
+          Handshake_crypto13.Transcript.(
+            feed (of_string (Ciphersuite.hash13 cipher) log) raw)
+        in
         let server_hs_secret, server_ctx, client_hs_secret, client_ctx =
-          Handshake_crypto13.hs_ctx hs_secret log
+          Handshake_crypto13.hs_ctx hs_secret transcript
         in
         let master_secret =
           Handshake_crypto13.derive hs_secret (String.make hlen '\x00')
@@ -81,17 +124,14 @@ let answer_server_hello state ch (sh : server_hello) secrets raw log =
         in
         let st =
           AwaitServerEncryptedExtensions13
-            (session, server_hs_secret, client_hs_secret, log)
+            (session, server_hs_secret, client_hs_secret, transcript)
         in
         Ok
           ( { state with machina = Client13 st; protocol_version = `TLS_1_3 }
           , [ `Change_enc client_ctx; `Change_dec server_ctx ] )))
 
 (* called from handshake_client.ml *)
-let answer_hello_retry_request state (ch : client_hello) hrr _secrets raw log =
-  (* when is a HRR invalid / what do we need to check? -> we advertised the
-     group and cipher -> TODO we did advertise such a keyshare already (does it
-     matter?) *)
+let answer_hello_retry_request state (ch : client_hello) hrr secrets raw log =
   let* () =
     guard
       (`TLS_1_3 = hrr.retry_version)
@@ -105,13 +145,21 @@ let answer_hello_retry_request state (ch : client_hello) hrr _secrets raw log =
           (`Handshake
               (`Message "hello retry request with group we didn't advertise")))
   in
+  (* RFC 8446 4.1.4 *)
+  let* () =
+    guard
+      (not (List.exists (fun (g, _) -> g = hrr.selected_group) secrets))
+      (`Fatal
+          (`Handshake
+              (`Message "hello retry request with group we sent a keyshare for")))
+  in
   let* () =
     guard
       (List.mem hrr.ciphersuite (ciphers13 state.config))
       (`Fatal
           (`Handshake
               (`Message
-                  "hello retet request with ciphersuite we didn't advertise")))
+                  "hello retry request with ciphersuite we didn't advertise")))
   in
   (* generate a fresh keyshare *)
   let secret, keyshare =
@@ -129,15 +177,14 @@ let answer_hello_retry_request state (ch : client_hello) hrr _secrets raw log =
     | None -> []
     | Some c -> [ `Cookie c ]
   in
-  (* use the same extensions as in original CH, apart from PSK!? and
-     early_data *)
   let other_exts =
-    List.filter (function `KeyShare _ -> false | _ -> true) ch.extensions
+    List.filter
+      (function `KeyShare _ | `PreSharedKeys _ -> false | _ -> true)
+      ch.extensions
   in
   let new_ch =
     { ch with extensions = (`KeyShare [ keyshare ] :: other_exts) @ cookie }
   in
-  let new_ch_raw = Writer.assemble_handshake (ClientHello new_ch) in
   let ch0_data =
     let module H =
       (val Digestif.module_of_hash' (Ciphersuite.hash13 hrr.ciphersuite))
@@ -145,6 +192,35 @@ let answer_hello_retry_request state (ch : client_hello) hrr _secrets raw log =
     H.(to_raw_string (digest_string log))
   in
   let ch0_hdr = Writer.assemble_message_hash (String.length ch0_data) in
+  (* RFC 8446 4.1.2: the second ClientHello recomputes the obfuscated_ticket_age
+     and binder of pre_shared_key; 4.2.11: it stays last, and a PSK whose hash
+     differs from the HRR cipher's is dropped *)
+  let psk =
+    match
+      ( List.exists
+          (function `PreSharedKeys _ -> true | _ -> false)
+          ch.extensions
+      , state.config.cached_ticket
+      , state.config.ticket_cache )
+    with
+    | true, Some (psk, epoch), Some cache ->
+      (match Ciphersuite.ciphersuite_to_ciphersuite13 epoch.ciphersuite with
+      | Some c when Ciphersuite.hash13 c = Ciphersuite.hash13 hrr.ciphersuite ->
+        Some (psk, c, obfuscated_ticket_age cache psk)
+      | _ -> None)
+    | _ -> None
+  in
+  let new_ch, new_ch_raw =
+    match psk with
+    | None -> new_ch, Writer.assemble_handshake (ClientHello new_ch)
+    | Some (psk, cipher, obf_age) ->
+      add_pre_shared_key
+        ~prefix:(String.concat "" [ ch0_hdr; ch0_data; raw ])
+        psk
+        cipher
+        obf_age
+        new_ch
+  in
   let st =
     AwaitServerHello13
       ( new_ch
@@ -164,7 +240,7 @@ let answer_encrypted_extensions
       client_hs_secret
       ee
       raw
-      log
+      transcript
   =
   (* TODO we now know: - hostname - early_data (preserve this in session!!) *)
   (* next message is either CertificateRequest or Certificate (or finished if PSK) *)
@@ -191,10 +267,17 @@ let answer_encrypted_extensions
     if session.resumed
     then
       AwaitServerFinished13
-        (session, server_hs_secret, client_hs_secret, None, log ^ raw)
+        ( session
+        , server_hs_secret
+        , client_hs_secret
+        , None
+        , Handshake_crypto13.Transcript.feed transcript raw )
     else
       AwaitServerCertificateRequestOrCertificate13
-        (session, server_hs_secret, client_hs_secret, log ^ raw)
+        ( session
+        , server_hs_secret
+        , client_hs_secret
+        , Handshake_crypto13.Transcript.feed transcript raw )
   in
   Ok ({ state with machina = Client13 st }, [])
 
@@ -206,7 +289,7 @@ let answer_certificate
       sigalgs
       certs
       raw
-      log
+      transcript
   =
   (* certificates are (cs, ext) list - ext being statusrequest or
      signed_cert_timestamp *)
@@ -236,7 +319,11 @@ let answer_certificate
   in
   let st =
     AwaitServerCertificateVerify13
-      (session, server_hs_secret, client_hs_secret, sigalgs, log ^ raw)
+      ( session
+      , server_hs_secret
+      , client_hs_secret
+      , sigalgs
+      , Handshake_crypto13.Transcript.feed transcript raw )
   in
   Ok ({ state with machina = Client13 st }, [])
 
@@ -248,14 +335,9 @@ let answer_certificate_verify
       sigalgs
       cv
       raw
-      log
+      transcript
   =
-  let tbs =
-    let module H =
-      (val Digestif.module_of_hash' (Ciphersuite.hash13 session.ciphersuite13))
-    in
-    H.(to_raw_string (digest_string log))
-  in
+  let tbs = Handshake_crypto13.Transcript.hash transcript in
   let* () =
     verify_digitally_signed
       state.protocol_version
@@ -267,7 +349,11 @@ let answer_certificate_verify
   in
   let st =
     AwaitServerFinished13
-      (session, server_hs_secret, client_hs_secret, sigalgs, log ^ raw)
+      ( session
+      , server_hs_secret
+      , client_hs_secret
+      , sigalgs
+      , Handshake_crypto13.Transcript.feed transcript raw )
   in
   Ok ({ state with machina = Client13 st }, [])
 
@@ -278,7 +364,7 @@ let answer_certificate_request
       client_hs_secret
       extensions
       raw
-      log
+      transcript
   =
   (* TODO respect extensions (CA, OIDfilter)! *)
   let session =
@@ -294,7 +380,11 @@ let answer_certificate_request
   in
   let st =
     AwaitServerCertificate13
-      (session, server_hs_secret, client_hs_secret, sigalgs, log ^ raw)
+      ( session
+      , server_hs_secret
+      , client_hs_secret
+      , sigalgs
+      , Handshake_crypto13.Transcript.feed transcript raw )
   in
   Ok ({ state with machina = Client13 st }, [])
 
@@ -306,10 +396,10 @@ let answer_finished
       sigalgs
       fin
       raw
-      log
+      transcript
   =
   let hash = Ciphersuite.hash13 session.ciphersuite13 in
-  let f_data = Handshake_crypto13.finished hash server_hs_secret log in
+  let f_data = Handshake_crypto13.finished hash server_hs_secret transcript in
   let* () =
     guard
       (String.equal fin f_data)
@@ -318,15 +408,15 @@ let answer_finished
   let* () =
     guard (String.length state.hs_fragment = 0) (`Fatal (`Handshake `Fragments))
   in
-  let log = log ^ raw in
+  let transcript = Handshake_crypto13.Transcript.feed transcript raw in
   let server_app_secret, server_app_ctx, client_app_secret, client_app_ctx =
-    Handshake_crypto13.app_ctx session.master_secret log
+    Handshake_crypto13.app_ctx session.master_secret transcript
   in
   let exporter_master_secret =
-    Handshake_crypto13.exporter session.master_secret log
+    Handshake_crypto13.exporter session.master_secret transcript
   in
 
-  let* c_cv, log =
+  let* c_cv, transcript =
     if session.common_session_data13.client_auth
     then (
       let own_certificate, own_private_key =
@@ -340,14 +430,11 @@ let answer_finished
       in
       let cert_raw = Writer.assemble_handshake certificate in
       Tracing.hs ~tag:"handshake-out" certificate;
-      let log = log ^ cert_raw in
+      let transcript = Handshake_crypto13.Transcript.feed transcript cert_raw in
       match own_private_key with
-      | None -> Ok ([ cert_raw ], log)
+      | None -> Ok ([ cert_raw ], transcript)
       | Some priv ->
-        let tbs =
-          let module H = (val Digestif.module_of_hash' hash) in
-          H.(to_raw_string (digest_string log))
-        in
+        let tbs = Handshake_crypto13.Transcript.hash transcript in
         let* signed =
           signature
             `TLS_1_3
@@ -360,15 +447,19 @@ let answer_finished
         let cv = CertificateVerify signed in
         Tracing.hs ~tag:"handshake-out" cv;
         let cv_raw = Writer.assemble_handshake cv in
-        Ok ([ cert_raw; cv_raw ], log ^ cv_raw))
-    else Ok ([], log)
+        Ok
+          ( [ cert_raw; cv_raw ]
+          , Handshake_crypto13.Transcript.feed transcript cv_raw ))
+    else Ok ([], transcript)
   in
 
-  let myfin = Handshake_crypto13.finished hash client_hs_secret log in
+  let myfin = Handshake_crypto13.finished hash client_hs_secret transcript in
   let mfin = Writer.assemble_handshake (Finished myfin) in
 
   let resumption_secret =
-    Handshake_crypto13.resumption session.master_secret (log ^ mfin)
+    Handshake_crypto13.resumption
+      session.master_secret
+      (Handshake_crypto13.Transcript.feed transcript mfin)
   in
   let session =
     { session with
@@ -476,10 +567,9 @@ let handle_handshake cs hs buf =
   match cs, handshake with
   | AwaitServerHello13 (ch, secrets, log), ServerHello sh ->
     answer_server_hello hs ch sh secrets buf log
-  | AwaitServerEncryptedExtensions13 (sd, es, ss, log), EncryptedExtensions ee
-    ->
-    answer_encrypted_extensions hs sd es ss ee buf log
-  | ( AwaitServerCertificateRequestOrCertificate13 (sd, es, ss, log)
+  | AwaitServerEncryptedExtensions13 (sd, es, ss, tr), EncryptedExtensions ee ->
+    answer_encrypted_extensions hs sd es ss ee buf tr
+  | ( AwaitServerCertificateRequestOrCertificate13 (sd, es, ss, tr)
     , CertificateRequest cr ) ->
     let* ctx, exts = map_reader_error (parse_certificate_request_1_3 cr) in
     (* during handshake, context must be empty! *)
@@ -489,8 +579,8 @@ let handle_handshake cs hs buf =
         (`Fatal
             (`Handshake (`Message "certificate request context must be empty")))
     in
-    answer_certificate_request hs sd es ss exts buf log
-  | ( AwaitServerCertificateRequestOrCertificate13 (sd, es, ss, log)
+    answer_certificate_request hs sd es ss exts buf tr
+  | ( AwaitServerCertificateRequestOrCertificate13 (sd, es, ss, tr)
     , Certificate cs ) ->
     let* con, cs = map_reader_error (parse_certificates_1_3 cs) in
     (* during handshake, context must be empty! and we'll not get any new
@@ -500,8 +590,8 @@ let handle_handshake cs hs buf =
         (String.length con = 0)
         (`Fatal (`Handshake (`Message "certificate context must be empty")))
     in
-    answer_certificate hs sd es ss None cs buf log
-  | AwaitServerCertificate13 (sd, es, ss, sigalgs, log), Certificate cs ->
+    answer_certificate hs sd es ss None cs buf tr
+  | AwaitServerCertificate13 (sd, es, ss, sigalgs, tr), Certificate cs ->
     let* con, cs = map_reader_error (parse_certificates_1_3 cs) in
     (* during handshake, context must be empty! and we'll not get any new
        certificate from server *)
@@ -510,12 +600,12 @@ let handle_handshake cs hs buf =
         (String.length con = 0)
         (`Fatal (`Handshake (`Message "certificate context must be empty")))
     in
-    answer_certificate hs sd es ss sigalgs cs buf log
-  | ( AwaitServerCertificateVerify13 (sd, es, ss, sigalgs, log)
+    answer_certificate hs sd es ss sigalgs cs buf tr
+  | ( AwaitServerCertificateVerify13 (sd, es, ss, sigalgs, tr)
     , CertificateVerify cv ) ->
-    answer_certificate_verify hs sd es ss sigalgs cv buf log
-  | AwaitServerFinished13 (sd, es, ss, sigalgs, log), Finished fin ->
-    answer_finished hs sd es ss sigalgs fin buf log
+    answer_certificate_verify hs sd es ss sigalgs cv buf tr
+  | AwaitServerFinished13 (sd, es, ss, sigalgs, tr), Finished fin ->
+    answer_finished hs sd es ss sigalgs fin buf tr
   | Established13, SessionTicket se -> answer_session_ticket hs se
   | Established13, CertificateRequest _ ->
     Error (`Fatal (`Unexpected (`Handshake handshake)))
