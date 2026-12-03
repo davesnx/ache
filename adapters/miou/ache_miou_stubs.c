@@ -13,6 +13,12 @@
 #define ACHE_IOV_MAX IOV_MAX
 #endif
 
+#ifdef MSG_NOSIGNAL
+#define ACHE_SEND_FLAGS (MSG_DONTWAIT | MSG_NOSIGNAL)
+#else
+#define ACHE_SEND_FLAGS MSG_DONTWAIT
+#endif
+
 value ache_miou_sendmsg(value fd, value iovecs) {
   struct iovec iov[ACHE_IOV_MAX];
   int count = 0;
@@ -29,7 +35,7 @@ value ache_miou_sendmsg(value fd, value iovecs) {
   msg.msg_iovlen = count;
   ssize_t written;
   do {
-    written = sendmsg(Int_val(fd), &msg, MSG_DONTWAIT);
+    written = sendmsg(Int_val(fd), &msg, ACHE_SEND_FLAGS);
   } while (written < 0 && errno == EINTR);
   if (written >= 0) return Val_long(written);
   if (errno == EAGAIN || errno == EWOULDBLOCK) return Val_long(-1);

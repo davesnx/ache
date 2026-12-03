@@ -1,0 +1,7 @@
+(install
+ (files
+  (LICENSE.md as LICENSE.mirage-crypto-ec.md)
+  (PROVENANCE.md as PROVENANCE.mirage-crypto-ec.md)
+  (implementation.mld as mirage-crypto-ec-implementation.mld))
+ (section doc)
+ (package ache-tls))

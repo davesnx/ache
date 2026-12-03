@@ -26,6 +26,7 @@ depends: [
   "mirage-crypto-pk" {>= "1.0.0"}
   "mirage-crypto-ec" {>= "1.0.0"}
   "mirage-crypto" {>= "1.0.0" & with-test}
+  "asn1-combinators" {>= "0.3.1" & with-test}
   "kdf" {>= "1.0.0"}
   "digestif" {>= "1.2.0"}
   "domain-name" {>= "0.3.0"}

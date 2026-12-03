@@ -31,6 +31,7 @@ struct _mc_cpu_features {
   int rdrand;
   int rdseed;
   int gcm;
+  int sha;
 };
 
 /* Supported accelerations */
