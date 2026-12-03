@@ -88,10 +88,7 @@ let answer_server_hello state ch (sh : server_hello) secrets raw log =
           , [ `Change_enc client_ctx; `Change_dec server_ctx ] )))
 
 (* called from handshake_client.ml *)
-let answer_hello_retry_request state (ch : client_hello) hrr _secrets raw log =
-  (* when is a HRR invalid / what do we need to check? -> we advertised the
-     group and cipher -> TODO we did advertise such a keyshare already (does it
-     matter?) *)
+let answer_hello_retry_request state (ch : client_hello) hrr secrets raw log =
   let* () =
     guard
       (`TLS_1_3 = hrr.retry_version)
@@ -105,13 +102,21 @@ let answer_hello_retry_request state (ch : client_hello) hrr _secrets raw log =
           (`Handshake
               (`Message "hello retry request with group we didn't advertise")))
   in
+  (* RFC 8446 4.1.4 *)
+  let* () =
+    guard
+      (not (List.exists (fun (g, _) -> g = hrr.selected_group) secrets))
+      (`Fatal
+          (`Handshake
+              (`Message "hello retry request with group we sent a keyshare for")))
+  in
   let* () =
     guard
       (List.mem hrr.ciphersuite (ciphers13 state.config))
       (`Fatal
           (`Handshake
               (`Message
-                  "hello retet request with ciphersuite we didn't advertise")))
+                  "hello retry request with ciphersuite we didn't advertise")))
   in
   (* generate a fresh keyshare *)
   let secret, keyshare =

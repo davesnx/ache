@@ -36,6 +36,32 @@ let load_server_certificate () =
   | Error (`Msg m), _ -> invalid_arg ("can't parse certificate " ^ m)
   | _, Error (`Msg m) -> invalid_arg ("can't parse private key " ^ m)
 
+let hello_retry_request selected_group =
+  let authenticator ?ip:_ ~host:_ _ = Ok None in
+  let cfg = Result.get_ok (Tls.Config.client ~authenticator ()) in
+  let st, client_hello = Tls.Engine.client cfg in
+  let sessionid =
+    match
+      Tls.Reader.parse_handshake
+        (String.sub client_hello 5 (String.length client_hello - 5))
+    with
+    | Ok (Tls.Core.ClientHello ch) -> ch.sessionid
+    | _ -> Alcotest.fail "client did not send a ClientHello"
+  in
+  let hrr =
+    Tls.Writer.assemble_handshake
+      (Tls.Core.HelloRetryRequest
+         { retry_version = `TLS_1_3
+         ; ciphersuite = `AES_128_GCM_SHA256
+         ; sessionid
+         ; selected_group
+         ; extensions = []
+         })
+  in
+  Tls.Engine.handle_tls
+    st
+    (Tls.Writer.assemble_hdr `TLS_1_2 (Tls.Packet.HANDSHAKE, hrr))
+
 let self_signed_chain key name =
   let dn =
     X509.Distinguished_name.
@@ -84,6 +110,28 @@ let tests =
          | exception exn ->
            Alcotest.fail
              ("exception escaped handle_tls: " ^ Printexc.to_string exn))
+  ; Alcotest.test_case
+      "hello retry request for a group the client sent a key share for fails \
+       (RFC 8446 4.1.4)"
+      `Quick
+      (fun () ->
+         match hello_retry_request `X25519 with
+         | Error (`Fatal (`Handshake (`Message _)), _) -> ()
+         | Error (f, _) ->
+           Alcotest.fail
+             ("unexpected failure: " ^ Tls.Engine.string_of_failure f)
+         | Ok _ ->
+           Alcotest.fail
+             "accepted HelloRetryRequest for a group with a key share")
+  ; Alcotest.test_case
+      "hello retry request for an offered group without a key share is accepted"
+      `Quick
+      (fun () ->
+         match hello_retry_request `P256 with
+         | Ok _ -> ()
+         | Error (f, _) ->
+           Alcotest.fail
+             ("rejected HelloRetryRequest: " ^ Tls.Engine.string_of_failure f))
   ; Alcotest.test_case
       "server config with overlapping certificate names is an error, does not \
        raise"
