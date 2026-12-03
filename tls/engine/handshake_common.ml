@@ -725,3 +725,9 @@ let output_key_update ~request state =
       ( { state with encryptor = Some encryptor; handshake }
       , (Packet.HANDSHAKE, out) )
   | _ -> Error (`Fatal (`Handshake (`Message "no earlier session found")))
+
+let obfuscated_ticket_age (cache : Config.ticket_cache) (psk : psk13) =
+  let span =
+    Ptime.Span.to_float_s (Ptime.diff (cache.timestamp ()) psk.issued_at)
+  in
+  Int32.add psk.obfuscation (Int32.of_int (int_of_float (span *. 1000.)))

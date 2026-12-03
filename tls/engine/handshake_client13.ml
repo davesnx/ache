@@ -3,6 +3,46 @@ open Core
 open Handshake_common
 open Config
 
+let psk_binder ~hash ~binder_key ~prefix ~partial_ch =
+  Handshake_crypto13.(
+    finished
+      hash
+      binder_key
+      (Transcript.feed (Transcript.of_string hash prefix) partial_ch))
+
+let add_pre_shared_key ~prefix (psk : psk13) cipher obf_age (ch : client_hello) =
+  let early_secret = Handshake_crypto13.(derive (empty cipher) psk.secret) in
+  let binder_key =
+    Handshake_crypto13.(
+      derive_secret
+        early_secret
+        "res binder"
+        (Transcript.init early_secret.hash))
+  in
+  let hash =
+    let module H = (val Digestif.module_of_hash' (Ciphersuite.hash13 cipher)) in
+    String.make H.digest_size '\x00'
+  in
+  let incomplete_psks = [ (psk.identifier, obf_age), hash ] in
+  let ch' =
+    { ch with extensions = ch.extensions @ [ `PreSharedKeys incomplete_psks ] }
+  in
+  let ch'_raw = Writer.assemble_handshake (ClientHello ch') in
+  let binders_len = binders_len incomplete_psks in
+  let ch_part = String.(sub ch'_raw 0 (length ch'_raw - binders_len)) in
+  let binder =
+    psk_binder ~hash:early_secret.hash ~binder_key ~prefix ~partial_ch:ch_part
+  in
+  let blen = String.length binder in
+  let prefix = Bytes.create 3 in
+  Bytes.set_uint16_be prefix 0 (blen + 1);
+  Bytes.set_uint8 prefix 2 blen;
+  let raw =
+    String.concat "" [ ch_part; Bytes.unsafe_to_string prefix; binder ]
+  in
+  let psks = [ (psk.identifier, obf_age), binder ] in
+  { ch with extensions = ch.extensions @ [ `PreSharedKeys psks ] }, raw
+
 let answer_server_hello state ch (sh : server_hello) secrets raw log =
   (* assume SH valid, version 1.3, extensions are subset *)
   match Ciphersuite.ciphersuite_to_ciphersuite13 sh.ciphersuite with
@@ -137,15 +177,14 @@ let answer_hello_retry_request state (ch : client_hello) hrr secrets raw log =
     | None -> []
     | Some c -> [ `Cookie c ]
   in
-  (* use the same extensions as in original CH, apart from PSK!? and
-     early_data *)
   let other_exts =
-    List.filter (function `KeyShare _ -> false | _ -> true) ch.extensions
+    List.filter
+      (function `KeyShare _ | `PreSharedKeys _ -> false | _ -> true)
+      ch.extensions
   in
   let new_ch =
     { ch with extensions = (`KeyShare [ keyshare ] :: other_exts) @ cookie }
   in
-  let new_ch_raw = Writer.assemble_handshake (ClientHello new_ch) in
   let ch0_data =
     let module H =
       (val Digestif.module_of_hash' (Ciphersuite.hash13 hrr.ciphersuite))
@@ -153,6 +192,35 @@ let answer_hello_retry_request state (ch : client_hello) hrr secrets raw log =
     H.(to_raw_string (digest_string log))
   in
   let ch0_hdr = Writer.assemble_message_hash (String.length ch0_data) in
+  (* RFC 8446 4.1.2: the second ClientHello recomputes the obfuscated_ticket_age
+     and binder of pre_shared_key; 4.2.11: it stays last, and a PSK whose hash
+     differs from the HRR cipher's is dropped *)
+  let psk =
+    match
+      ( List.exists
+          (function `PreSharedKeys _ -> true | _ -> false)
+          ch.extensions
+      , state.config.cached_ticket
+      , state.config.ticket_cache )
+    with
+    | true, Some (psk, epoch), Some cache ->
+      (match Ciphersuite.ciphersuite_to_ciphersuite13 epoch.ciphersuite with
+      | Some c when Ciphersuite.hash13 c = Ciphersuite.hash13 hrr.ciphersuite ->
+        Some (psk, c, obfuscated_ticket_age cache psk)
+      | _ -> None)
+    | _ -> None
+  in
+  let new_ch, new_ch_raw =
+    match psk with
+    | None -> new_ch, Writer.assemble_handshake (ClientHello new_ch)
+    | Some (psk, cipher, obf_age) ->
+      add_pre_shared_key
+        ~prefix:(String.concat "" [ ch0_hdr; ch0_data; raw ])
+        psk
+        cipher
+        obf_age
+        new_ch
+  in
   let st =
     AwaitServerHello13
       ( new_ch
