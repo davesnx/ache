@@ -17,6 +17,7 @@ type t =
   ; input : Bytes.t
   ; mutable filled : int
   ; mutable spare : Bytes.t
+  ; mutable responses : string list
   }
 
 let create () =
@@ -24,6 +25,7 @@ let create () =
   ; input = Bytes.create size
   ; filled = 0
   ; spare = Bytes.empty
+  ; responses = []
   }
 
 (* A read of the TCP flow goes here, at offset 0, at most [read_size] bytes. *)
@@ -46,43 +48,54 @@ let record t off len =
     Bytes.blit t.input off spare 0 len;
     Bytes.unsafe_to_string spare
 
-let merge result next =
-  match result, next with
-  | Ok None, next -> next
-  | Ok (Some _), Ok None -> result
-  | Ok (Some a), Ok (Some b) -> Ok (Some (a ^ b))
-  | Ok (Some a), Error (failure, alert) -> Error (failure, a ^ alert)
-  | Error _, _ -> result
+let concat = function
+  | [ data ] -> data
+  | rev -> String.concat "" (List.rev rev)
 
-let rec records t session off result =
+let responses t =
+  match t.responses with
+  | [] -> Ok None
+  | rev ->
+    t.responses <- [];
+    Ok (Some (concat rev))
+
+let fail t failure alert =
+  let rev = alert :: t.responses in
+  t.responses <- [];
+  t.filled <- 0;
+  Error (failure, concat rev)
+
+(* The engine refuses a length over [size] as soon as it has the 5-byte header;
+   it checks the content type and the version only on a complete record
+   (tls/engine/reader.ml, [parse_record_off]). *)
+let rec records t session off =
   let left = t.filled - off in
   let length =
     if left < 5 then 0 else 5 + Bytes.get_uint16_be t.input (off + 3)
   in
-  if left < 5 || (length <= size && left < length)
+  let refused = length > size in
+  if left < 5 || ((not refused) && left < length)
   then (
     if left > 0 && off > 0 then Bytes.blit t.input off t.input 0 left;
     t.filled <- left;
-    result)
+    Ok ())
   else
     let raw =
-      if length > size
-      then Bytes.sub_string t.input off left
-      else record t off length
+      if refused then Bytes.sub_string t.input off left else record t off length
     in
-    let off = if length > size then t.filled else off + length in
-    let next = Tls_session.feed session raw in
-    match match result with Ok None -> next | _ -> merge result next with
-    | Ok _ as result -> records t session off result
-    | Error _ as result ->
-      t.filled <- 0;
-      result
+    let next = if refused then t.filled else off + length in
+    match Tls_session.feed session raw with
+    | Ok None -> records t session next
+    | Ok (Some data) ->
+      t.responses <- data :: t.responses;
+      records t session next
+    | Error (failure, alert) -> fail t failure alert
 
 (* The bytes of a read are added where [input] ends when the read returns: a
    client's read can wait while [poll] takes the bytes that came before. *)
-let rec append t session src_off n result =
+let rec append t session src_off n =
   if n = 0
-  then result
+  then Ok ()
   else
     let k = Int.min n (room t) in
     Ache.Bigstring.unsafe_blit_to_bytes
@@ -92,9 +105,9 @@ let rec append t session src_off n result =
       ~dst_off:t.filled
       ~len:k;
     t.filled <- t.filled + k;
-    match records t session 0 result with
-    | Ok _ as result -> append t session (src_off + k) (n - k) result
-    | Error _ as result -> result
+    match records t session 0 with
+    | Ok () -> append t session (src_off + k) (n - k)
+    | Error _ as error -> error
 
 (* [n] bytes were read into [read_buffer t]. The responses of the records come
    back as one string, as from [Tls_session.feed]. *)
@@ -120,7 +133,10 @@ let received t session n =
            ~dst_off:0
            ~len:n;
          Bytes.unsafe_to_string spare)
-  else append t session 0 n (Ok None)
+  else
+    match append t session 0 n with
+    | Ok () -> responses t
+    | Error error -> Error error
 
 (* An idle client: read the bytes that wait, without blocking, as long as
    [ready] and the session is not [Tls_session.waiting]. *)
@@ -131,5 +147,8 @@ let rec poll t session ~ready ~feed fd =
     | 0 -> Tls_session.set_tcp_eof session
     | n ->
       t.filled <- t.filled + n;
-      feed (records t session 0 (Ok None));
+      feed
+        (match records t session 0 with
+        | Ok () -> responses t
+        | Error error -> Error error);
       poll t session ~ready ~feed fd

@@ -1381,6 +1381,55 @@ module Make (R : RUNTIME) = struct
       check_nothing_after_alert (snd (split_at_alert state rest));
       close socket)
 
+  (* Client: the answers to the records of one read are joined once. Joined
+     record by record, 1,000 KeyUpdates in one write cost the client 4 to 7 MB
+     in the major heap; joined once, about 300 KB. *)
+  let test_client_many_key_updates () =
+    let major_words = ref 0. in
+    with_listener
+      (fun socket ->
+         let buf = Bytes.create 0x4000 in
+         let* state, _ =
+           pump
+             socket
+             buf
+             (Tls.Engine.server server_config)
+             ""
+             (fun state data ->
+                handshake_done state data
+                && String.ends_with ~suffix:"\r\n\r\n" data)
+         in
+         let rec key_updates state acc = function
+           | 0 -> state, String.concat "" (List.rev acc)
+           | n ->
+             (match Tls.Engine.key_update ~request:true state with
+             | Ok (state, data) -> key_updates state (data :: acc) (n - 1)
+             | Error _ -> Alcotest.fail "key update needs TLS 1.3")
+         in
+         let state, updates = key_updates state [] 1000 in
+         let _, response =
+           Option.get
+             (Tls.Engine.send_application_data
+                state
+                [ "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok" ])
+         in
+         let* () = write socket (updates ^ response) in
+         let* (_ : string) = read_all socket in
+         hang_up socket)
+      (fun connect ->
+         let* socket = connect () in
+         let* client = client socket in
+         let before = (Gc.quick_stat ()).major_words in
+         let* outcome = stray_outcome client in
+         major_words := (Gc.quick_stat ()).major_words -. before;
+         Alcotest.(check string) "response" "200 ok" outcome;
+         shutdown client);
+    if !major_words > 250_000.
+    then
+      Alcotest.failf
+        "%.0f words allocated in the major heap for 1,000 key updates"
+        !major_words
+
   (* Client: TLS records that arrive on an idle connection (undici
      GHSA-35p6-xmwp-9g52). Application data or a close_notify closes the
      connection; a key update or an empty line does not. *)
