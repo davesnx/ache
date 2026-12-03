@@ -2,6 +2,9 @@ type t =
   { mutable state : Tls.Engine.state
   ; plain : string Queue.t
   ; mutable plain_off : int
+  ; mutable decrypted : Bytes.t
+  ; mutable decrypted_off : int
+  ; mutable decrypted_end : int
   ; mutable close_notify_received : bool
   ; mutable tcp_eof : bool
   ; mutable close_notify_sent : bool
@@ -11,6 +14,9 @@ let create state =
   { state
   ; plain = Queue.create ()
   ; plain_off = 0
+  ; decrypted = Bytes.empty
+  ; decrypted_off = 0
+  ; decrypted_end = 0
   ; close_notify_received = false
   ; tcp_eof = false
   ; close_notify_sent = false
@@ -37,11 +43,40 @@ let feed t raw =
     abort t;
     Error (failure, response)
 
+let buffered t =
+  t.decrypted_off < t.decrypted_end || not (Queue.is_empty t.plain)
+
+(* The largest payload of a TLS 1.2 record (RFC 5246 §6.2.3). *)
+let max_payload = 0x4000 + 0x800
+
+(* [Tls.Engine.handle_record] keeps no reference to [buf] or [decrypted]. *)
+let feed_record t buf ~off ~len =
+  if buffered t
+  then invalid_arg "Tls_session.feed_record: decrypted data is not read yet";
+  let payload = len - 5 in
+  if
+    len > 0
+    && String.get_uint8 buf off = 23
+    && Bytes.length t.decrypted < payload
+  then
+    t.decrypted <-
+      Bytes.create (if payload > 0x800 then max_payload else payload);
+  match Tls.Engine.handle_record t.state buf ~off ~len t.decrypted with
+  | Ok (state, eof, `Response response, `Data n) ->
+    t.state <- state;
+    if Option.is_some eof then t.close_notify_received <- true;
+    t.decrypted_off <- 0;
+    t.decrypted_end <- n;
+    Ok response
+  | Error (failure, `Response response) ->
+    abort t;
+    Error (failure, response)
+
 let set_tcp_eof t = t.tcp_eof <- true
 let ended t = t.close_notify_received || t.tcp_eof
 
 let status t ~close_delimited =
-  if not (Queue.is_empty t.plain)
+  if (not (Queue.is_empty t.plain)) || t.decrypted_off < t.decrypted_end
   then `Data
   else if t.close_notify_received
   then `Eof
@@ -50,20 +85,32 @@ let status t ~close_delimited =
   else `Need_input
 
 let read t buffer ~off ~len =
-  let chunk = Queue.peek t.plain in
-  let n = Int.min len (String.length chunk - t.plain_off) in
-  Ache.Bigstring.blit_from_string
-    chunk
-    ~src_off:t.plain_off
-    buffer
-    ~dst_off:off
-    ~len:n;
-  t.plain_off <- t.plain_off + n;
-  if t.plain_off = String.length chunk
+  if t.decrypted_off < t.decrypted_end
   then (
-    ignore (Queue.pop t.plain : string);
-    t.plain_off <- 0);
-  n
+    let n = Int.min len (t.decrypted_end - t.decrypted_off) in
+    Ache.Bigstring.blit_from_string
+      (Bytes.unsafe_to_string t.decrypted)
+      ~src_off:t.decrypted_off
+      buffer
+      ~dst_off:off
+      ~len:n;
+    t.decrypted_off <- t.decrypted_off + n;
+    n)
+  else
+    let chunk = Queue.peek t.plain in
+    let n = Int.min len (String.length chunk - t.plain_off) in
+    Ache.Bigstring.blit_from_string
+      chunk
+      ~src_off:t.plain_off
+      buffer
+      ~dst_off:off
+      ~len:n;
+    t.plain_off <- t.plain_off + n;
+    if t.plain_off = String.length chunk
+    then (
+      ignore (Queue.pop t.plain : string);
+      t.plain_off <- 0);
+    n
 
 let has_response_byte t =
   let rec scan off = function
@@ -76,7 +123,15 @@ let has_response_byte t =
       in
       from off
   in
-  scan t.plain_off (Queue.to_seq t.plain ())
+  let rec scan_decrypted i =
+    if i = t.decrypted_end
+    then scan t.plain_off (Queue.to_seq t.plain ())
+    else
+      match Bytes.get t.decrypted i with
+      | '\r' | '\n' -> scan_decrypted (i + 1)
+      | _ -> true
+  in
+  scan_decrypted t.decrypted_off
 
 let waiting t = ended t || has_response_byte t
 
@@ -170,6 +225,75 @@ let send t iovecs =
     | Some (state, data) ->
       t.state <- state;
       `Records (length, data)
+
+(* [Atomic.exchange] empties the slot, as for [pool]; [send_into] does not yield
+   between taking and giving back. *)
+type staging =
+  { data : Bytes.t
+  ; wire : Bytes.t
+  }
+
+let no_staging = { data = Bytes.empty; wire = Bytes.empty }
+let staging = Domain.DLS.new_key (fun () -> Atomic.make no_staging)
+
+(* At most one record of data; with this room
+   [Tls.Engine.send_application_data_into] fits the records of any cipher suite
+   (engine.mli). *)
+let record_room = record_size + 261
+
+let send_into t iovecs buffer ~off ~len =
+  if t.close_notify_sent
+  then `Closed
+  else (
+    if len < record_room
+    then invalid_arg "Tls_session.send_into: less than 2^14 + 261 bytes";
+    let length = Int.min record_size (Ache.IOVec.lengthv iovecs) in
+    let slot = Domain.DLS.get staging in
+    let staged =
+      match Atomic.exchange slot no_staging with
+      | staged when staged != no_staging -> staged
+      | _ ->
+        { data = Bytes.create record_size; wire = Bytes.create record_room }
+    in
+    let { data; wire } = staged in
+    let rec fill pos = function
+      | { Ache.IOVec.buffer = src; off = src_off; len = src_len } :: rest
+        when pos < length ->
+        let n = Int.min src_len (length - pos) in
+        Ache.Bigstring.unsafe_blit_to_bytes
+          src
+          ~src_off
+          data
+          ~dst_off:pos
+          ~len:n;
+        fill (pos + n) rest
+      | _ -> ()
+    in
+    fill 0 iovecs;
+    let sent =
+      Tls.Engine.send_application_data_into
+        t.state
+        (Bytes.unsafe_to_string data)
+        ~off:0
+        ~len:length
+        wire
+        0
+    in
+    let result =
+      match sent with
+      | None -> `Not_ready
+      | Some (state, n) ->
+        t.state <- state;
+        Ache.Bigstring.blit_from_string
+          (Bytes.unsafe_to_string wire)
+          ~src_off:0
+          buffer
+          ~dst_off:off
+          ~len:n;
+        `Records (length, n)
+    in
+    Atomic.set slot staged;
+    result)
 
 let close_notify t =
   if t.close_notify_sent

@@ -408,6 +408,21 @@ costs the engine about 2 ms, against about 4 µs on Linux, so the test's
 timing depends on how many key updates one read holds; the exact mechanism
 is not proven.
 
+Amended 2026-12-03: the ache-eio-tls server gives each complete record to
+`Tls.Engine.handle_record` with its own plaintext buffer, `Tls_session`'s
+`decrypted`. The engine decrypts application data of AEAD suites into that
+buffer and keeps no reference to the input string or to the buffer after it
+returns; other records and other suites are copied into the buffer. The
+session reads the buffer before it hands out another record, and uses the
+old `feed` with a fresh string when data is still unread. On send, the
+server encrypts with `Tls.Engine.send_application_data_into` into its own
+output buffer, up to 4 records of 16 KiB per TCP write, while it holds the
+writer slot. Reason: the 16 KiB plaintext string of each received record
+and the output string of each sent record went to the major heap; without
+them a 64 KiB TLS echo costs about half the user instructions per request
+and a 64 KiB TLS response 55 % fewer. One TCP write per record cost 13 %
+more kernel instructions than 4 records per write.
+
 ## 0031 — ache keeps ocaml-tls and mirage-crypto's ciphers as its own code (2026-12-02)
 
 Supersedes the pin of decision 0030. The new package `ache-tls` holds

@@ -149,14 +149,25 @@ let decrypt_aead (type a) ~cipher ~key ~nonce ?adata data =
   let module C = (val cipher : AEAD with type key = a) in
   C.authenticate_decrypt ~key ~nonce ?adata data
 
-let encrypt_aead_into (type a) ~cipher ~key ~nonce ?adata src len dst dst_off =
+let encrypt_aead_into
+      (type a)
+      ~cipher
+      ~key
+      ~nonce
+      ?adata
+      ~src_off
+      src
+      len
+      dst
+      dst_off
+  =
   let module C = (val cipher : AEAD with type key = a) in
   C.authenticate_encrypt_into
     ~key
     ~nonce
     ?adata
     src
-    ~src_off:0
+    ~src_off
     dst
     ~dst_off
     ~tag_off:(dst_off + len)

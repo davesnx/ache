@@ -126,6 +126,30 @@ val handle_tls : state -> string -> ret
     and [buffer], the result is the appropriate {!ret}. The returned state may
     keep a reference to [buffer], which must not be mutated afterwards. *)
 
+val handle_record :
+   state
+  -> string
+  -> off:int
+  -> len:int
+  -> bytes
+  -> ( state
+       * [ `Eof ] option
+       * [ `Response of string option ]
+       * [ `Data of int ]
+       , failure * [ `Response of string ] )
+       result
+(** [handle_record state buf ~off ~len plain] handles the one complete record
+    at [buf] from [off], [len] bytes with its header, like {!handle_tls}. The
+    application data it holds is written to [plain] from offset 0, and
+    [`Data n] is its length. The state keeps no reference to [buf] or [plain],
+    so both may be reused after the call; any call may write into [plain].
+
+    @raise Invalid_argument
+      if the bytes are not one complete record, if part of a record given to
+      {!handle_tls} is still buffered, or if the record is application data
+      (content type 23) and [plain] is shorter than its payload ([len - 5]
+      bytes). *)
+
 val handshake_in_progress : state -> bool
 (** [handshake_in_progrss state] is a predicate which indicates whether there
     is a handshake in progress or scheduled. *)
@@ -135,6 +159,23 @@ val send_application_data : state -> string list -> (state * string) option
     [tls'] is the new tls state, and [out] the cstruct to send over the
     wire (encrypted [outs]) when the TLS session is ready. When the TLS
     session is not ready it is [None]. *)
+
+val send_application_data_into :
+   state
+  -> string
+  -> off:int
+  -> len:int
+  -> bytes
+  -> int
+  -> (state * int) option
+(** [send_application_data_into tls buf ~off ~len out pos] is like
+    {!send_application_data} for [buf] from [off], [len] bytes, but writes the
+    records into [out] at [pos] and is [Some (tls', n)] for the [n] bytes
+    written. The state keeps no reference to [buf]. With at most 2^14 bytes of
+    data, 2^14 + 261 bytes of [out] are enough for any cipher suite.
+
+    @raise Invalid_argument if the slice is not in [buf], or if [out] from
+    [pos] is too small for the records. *)
 
 val send_close_notify : state -> state * string
 (** [send_close_notify tls] is [tls' * out] where [tls'] is the new

@@ -144,3 +144,10 @@
  (package ache-tls)
  (modules ec_signature)
  (libraries ache-tls ache-tls.ec x509 digestif alcotest mirage-crypto-rng))
+
+(test
+ (name into)
+ (package ache-tls)
+ (modules into)
+ (deps server.key server.pem)
+ (libraries ache-tls pair alcotest mirage-crypto-rng.unix))
