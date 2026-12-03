@@ -1,4 +1,5 @@
 external chacha_impl : unit -> int = "ache_mc_chacha20_poly1305_impl"
+external cpu_level : unit -> int = "ache_test_chacha_cpu"
 
 module Ours = Tls_crypto.Chacha20
 module Ref = Mirage_crypto.Chacha20
@@ -263,7 +264,178 @@ let check_negative_length () =
            (-1)))
   then fail "unsafe_authenticate_decrypt_into accepted a negative length"
 
+let vx s =
+  let s = String.concat "" (String.split_on_char ' ' s) in
+  let s = String.concat "" (String.split_on_char '\n' s) in
+  String.init
+    (String.length s / 2)
+    (fun i -> Char.chr (int_of_string ("0x" ^ String.sub s (2 * i) 2)))
+
+let check_rfc8439_2_8_2 () =
+  let key =
+    Ours.of_secret
+      (vx "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+  and adata = vx "50515253c0c1c2c3c4c5c6c7"
+  and nonce = vx "070000004041424344454647"
+  and msg =
+    "Ladies and Gentlemen of the class of '99: If I could offer you only one \
+     tip for the future, sunscreen would be it."
+  and sealed =
+    vx
+      {|d3 1a 8d 34 64 8e 60 db 7b 86 af bc 53 ef 7e c2
+        a4 ad ed 51 29 6e 08 fe a9 e2 b5 a7 36 ee 62 d6
+        3d be a4 5e 8c a9 67 12 82 fa fb 69 da 92 72 8b
+        1a 71 de 0a 9e 06 0b 29 05 d6 a5 b6 7e cd 3b 36
+        92 dd bd 7f 2d 77 8b 8c 98 03 ae e3 28 09 1b 58
+        fa b3 24 e4 fa d6 75 94 55 85 80 8b 48 31 d7 bc
+        3f f4 de f0 8e 4b 7a 9d e5 76 d2 65 86 ce c6 4b
+        61 16 1a e1 0b 59 4f 09 e2 6a 7e 90 2e cb d0 60 06 91|}
+  in
+  incr cases;
+  if Ours.authenticate_encrypt ~key ~nonce ~adata msg <> sealed
+  then fail "RFC 8439 2.8.2: seal differs";
+  if Ours.authenticate_decrypt ~key ~nonce ~adata sealed <> Some msg
+  then fail "RFC 8439 2.8.2: open differs"
+
+let chosen_lengths =
+  [ 0
+  ; 1
+  ; 15
+  ; 16
+  ; 17
+  ; 63
+  ; 64
+  ; 65
+  ; 127
+  ; 128
+  ; 129
+  ; 255
+  ; 256
+  ; 257
+  ; 511
+  ; 512
+  ; 513
+  ; 1023
+  ; 1024
+  ; 1025
+  ; 2048
+  ; 4095
+  ; 4096
+  ; 4097
+  ; 16384
+  ; 16385
+  ]
+
+let patterns =
+  [ ("0xff", fun _ -> '\xff')
+  ; ("0x00", fun _ -> '\x00')
+  ; ("0xff/0x00 bytes", fun i -> if i land 1 = 0 then '\xff' else '\x00')
+  ; ("0xff/0x00 blocks", fun i -> if i land 16 = 0 then '\xff' else '\x00')
+  ; ( "0xff blocks ending 0x03"
+    , fun i -> if i land 15 = 15 then '\x03' else '\xff' )
+  ]
+
+let check_in_place ~key ~ref_key ~nonce ~adata msg ctx =
+  let len = String.length msg
+  and off = 3 in
+  let expect = Ref.authenticate_encrypt ~key:ref_key ~nonce ~adata msg in
+  let b = Bytes.make (off + len + 16 + 5) '\x5a' in
+  Bytes.blit_string msg 0 b off len;
+  Ours.authenticate_encrypt_into
+    ~key
+    ~nonce
+    ~adata
+    (Bytes.unsafe_to_string b)
+    ~src_off:off
+    b
+    ~dst_off:off
+    ~tag_off:(off + len)
+    len;
+  if Bytes.sub_string b off (len + 16) <> expect
+  then fail "in-place seal differs: %s" ctx;
+  let ok =
+    Ours.authenticate_decrypt_into
+      ~key
+      ~nonce
+      ~adata
+      (Bytes.unsafe_to_string b)
+      ~src_off:off
+      ~tag_off:(off + len)
+      b
+      ~dst_off:off
+      len
+  in
+  if (not ok) || Bytes.sub_string b off len <> msg
+  then fail "in-place open failed: %s" ctx
+
+let check_chosen st =
+  let secret = random_string st 32
+  and nonce = random_string st 12 in
+  let key = Ours.of_secret secret
+  and ref_key = Ref.of_secret secret in
+  let adatas =
+    [ ""; String.make 13 '\xff'; String.make 64 '\xff'; random_string st 13 ]
+  in
+  List.iter
+    (fun (pname, f) ->
+       List.iter
+         (fun len ->
+            let ct = String.init len f in
+            let msg = Ref.crypt ~key:ref_key ~nonce ~ctr:1L ct in
+            List.iter
+              (fun adata ->
+                 incr cases;
+                 let ctx =
+                   Printf.sprintf
+                     "%s ciphertext len %d aad %d"
+                     pname
+                     len
+                     (String.length adata)
+                 in
+                 let sealed =
+                   Ref.authenticate_encrypt ~key:ref_key ~nonce ~adata msg
+                 in
+                 if String.sub sealed 0 len <> ct
+                 then fail "chosen ciphertext not reproduced: %s" ctx;
+                 if
+                   Ours.authenticate_decrypt ~key ~nonce ~adata sealed
+                   <> Some msg
+                 then fail "open of chosen ciphertext: %s" ctx;
+                 if Ours.authenticate_encrypt ~key ~nonce ~adata msg <> sealed
+                 then fail "seal to chosen ciphertext: %s" ctx;
+                 if
+                   Ours.authenticate_decrypt ~key ~nonce ~adata (flip st sealed)
+                   <> None
+                 then fail "forgery of chosen ciphertext accepted: %s" ctx;
+                 check_in_place ~key ~ref_key ~nonce ~adata msg ctx)
+              adatas)
+         chosen_lengths)
+    patterns
+
 let () =
+  let name = function 2 -> "avx512" | 1 -> "avx2" | _ -> "generic" in
+  let rank = function
+    | "generic" -> Some 0
+    | "avx2" -> Some 1
+    | "avx512" -> Some 2
+    | _ -> None
+  in
+  let path = name (chacha_impl ()) in
+  (match Option.bind (Sys.getenv_opt "ACHE_TLS_CRYPTO_CHACHA") rank with
+  | Some want when want > cpu_level () ->
+    Printf.printf
+      "chacha20-poly1305 differential: skipped, path %s needs CPU support this \
+       host lacks (best path: %s)\n"
+      (name want)
+      (name (cpu_level ()));
+    exit 0
+  | Some want when name want <> path ->
+    Printf.printf
+      "chacha20-poly1305 differential: path %s required, but path %s is active\n"
+      (name want)
+      path;
+    exit 1
+  | _ -> ());
   check_negative_length ();
   let seed =
     match Sys.getenv_opt "CHACHA_DIFF_SEED" with
@@ -282,6 +454,8 @@ let () =
   for _ = 1 to 300 do
     check_case st (Random.State.int st 70001)
   done;
+  check_rfc8439_2_8_2 ();
+  check_chosen st;
   (match
      Ours.crypt
        ~key:(Ours.of_secret (String.make 32 'k'))
@@ -291,14 +465,6 @@ let () =
    with
   | exception Invalid_argument _ -> ()
   | _ -> fail "crypt accepted a counter that wraps");
-  let path =
-    match chacha_impl () with 2 -> "avx512" | 1 -> "avx2" | _ -> "generic"
-  in
-  let rank = function "generic" -> 0 | "avx2" -> 1 | _ -> 2 in
-  (match Sys.getenv_opt "ACHE_TLS_CRYPTO_CHACHA" with
-  | Some forced when rank path > rank forced ->
-    fail "ACHE_TLS_CRYPTO_CHACHA=%s, but path %s is active" forced path
-  | _ -> ());
   Printf.printf
     "chacha20-poly1305 differential (%s): %d cases, %d failures\n"
     path

@@ -53,6 +53,9 @@
 (executable
  (name test_chacha_diff)
  (modules test_chacha_diff)
+ (foreign_stubs
+  (language c)
+  (names chacha_cpu))
  (libraries tls_crypto mirage-crypto))
 
 (rule

@@ -7,6 +7,7 @@
  */
 
 #include "mirage_crypto.h"
+#include <stdlib.h>
 
 typedef struct poly1305_context {
   size_t aligner;
@@ -390,6 +391,20 @@ static void aead_tag (int level, chacha_state *s, const uint8_t *ad, size_t alen
   wipe (&ctx, sizeof ctx);
 }
 
+/* The vector code spills key stream, state and Poly1305 powers to stack
+ * slots the compiler picks, which a wipe of the C variables does not reach.
+ * Callee frames under the entry points take about 1.6 KiB on x86_64 with
+ * gcc 14; this clears 4 KiB below the caller's frame. */
+#if defined (__GNUC__)
+__attribute__ ((noinline))
+#elif defined (_MSC_VER)
+__declspec (noinline)
+#endif
+static void burn_stack (void) {
+  uint8_t b[4096];
+  wipe (b, sizeof b);
+}
+
 CAMLprim value
 ache_mc_chacha20_poly1305_enc (value key, value nonce, value ad, value src, value src_off,
                                value dst, value dst_off, value tag_off, value len) {
@@ -401,6 +416,7 @@ ache_mc_chacha20_poly1305_enc (value key, value nonce, value ad, value src, valu
   chacha_xor (level, &s, 1, _st_uint8_off (src, src_off), out, n);
   aead_tag (level, &s, _st_uint8 (ad), caml_string_length (ad), out, n, _bp_uint8_off (dst, tag_off));
   wipe (&s, sizeof s);
+  burn_stack ();
   return Val_unit;
 }
 
@@ -419,6 +435,7 @@ ache_mc_chacha20_poly1305_dec (value key, value nonce, value ad, value src, valu
   if (diff == 0) chacha_xor (level, &s, 1, in, _bp_uint8_off (dst, dst_off), n);
   wipe (&s, sizeof s);
   wipe (tag, sizeof tag);
+  burn_stack ();
   return Val_bool (diff == 0);
 }
 
