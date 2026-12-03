@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796288761488,
+  "lastUpdate": 1796288777809,
   "repoUrl": "https://github.com/davesnx/ache",
   "entries": {
     "ache cost per request": [
@@ -25456,6 +25456,300 @@ window.BENCHMARK_DATA = {
             "value": 85.92,
             "unit": "words/req",
             "extra": "requests=7790 minor_gcs=295 major_gcs=147"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dsnxmoreno@gmail.com",
+            "name": "David Sancho",
+            "username": "davesnx"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9618f4b95c96cbf784e24aa76fd8300a28fbe593",
+          "message": "Merge pull request #90 from davesnx/t-bug-tls-resumption-b4\n\nache-tls: after a HelloRetryRequest the client sends pre_shared_key last with a fresh binder",
+          "timestamp": "2026-12-03T09:54:46+01:00",
+          "tree_id": "7e793cf77f09c18e623b93cd65177fda42fbd9d0",
+          "url": "https://github.com/davesnx/ache/commit/9618f4b95c96cbf784e24aa76fd8300a28fbe593"
+        },
+        "date": 1796288777027,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lwt /fixed/5 keep-alive - instructions",
+            "value": 13879,
+            "unit": "instr/req",
+            "extra": "requests=88647 minor_gcs=233 major_gcs=22"
+          },
+          {
+            "name": "lwt /fixed/5 keep-alive - minor words",
+            "value": 656.8,
+            "unit": "words/req",
+            "extra": "requests=88647 minor_gcs=233 major_gcs=22"
+          },
+          {
+            "name": "lwt /fixed/5 keep-alive - promoted words",
+            "value": 19.25,
+            "unit": "words/req",
+            "extra": "requests=88647 minor_gcs=233 major_gcs=22"
+          },
+          {
+            "name": "lwt /fixed/5 close - instructions",
+            "value": 36517,
+            "unit": "instr/req",
+            "extra": "requests=36682 minor_gcs=294 major_gcs=77"
+          },
+          {
+            "name": "lwt /fixed/5 close - minor words",
+            "value": 1551.6,
+            "unit": "words/req",
+            "extra": "requests=36682 minor_gcs=294 major_gcs=77"
+          },
+          {
+            "name": "lwt /fixed/5 close - promoted words",
+            "value": 138.86,
+            "unit": "words/req",
+            "extra": "requests=36682 minor_gcs=294 major_gcs=77"
+          },
+          {
+            "name": "lwt browser head keep-alive - instructions",
+            "value": 22073,
+            "unit": "instr/req",
+            "extra": "requests=68750 minor_gcs=230 major_gcs=22"
+          },
+          {
+            "name": "lwt browser head keep-alive - minor words",
+            "value": 834.1,
+            "unit": "words/req",
+            "extra": "requests=68750 minor_gcs=230 major_gcs=22"
+          },
+          {
+            "name": "lwt browser head keep-alive - promoted words",
+            "value": 24.67,
+            "unit": "words/req",
+            "extra": "requests=68750 minor_gcs=230 major_gcs=22"
+          },
+          {
+            "name": "lwt POST 64 KiB /sink - instructions",
+            "value": 89643,
+            "unit": "instr/req",
+            "extra": "requests=16511 minor_gcs=333 major_gcs=45"
+          },
+          {
+            "name": "lwt POST 64 KiB /sink - minor words",
+            "value": 4924.5,
+            "unit": "words/req",
+            "extra": "requests=16511 minor_gcs=333 major_gcs=45"
+          },
+          {
+            "name": "lwt POST 64 KiB /sink - promoted words",
+            "value": 214.75,
+            "unit": "words/req",
+            "extra": "requests=16511 minor_gcs=333 major_gcs=45"
+          },
+          {
+            "name": "lwt WebSocket 64 KiB echo - instructions",
+            "value": 345274,
+            "unit": "instr/req",
+            "extra": "requests=4145 minor_gcs=209 major_gcs=84"
+          },
+          {
+            "name": "lwt WebSocket 64 KiB echo - minor words",
+            "value": 7025.2,
+            "unit": "words/req",
+            "extra": "requests=4145 minor_gcs=209 major_gcs=84"
+          },
+          {
+            "name": "lwt WebSocket 64 KiB echo - promoted words",
+            "value": 392.73,
+            "unit": "words/req",
+            "extra": "requests=4145 minor_gcs=209 major_gcs=84"
+          },
+          {
+            "name": "eio /fixed/5 keep-alive - instructions",
+            "value": 14048,
+            "unit": "instr/req",
+            "extra": "requests=94144 minor_gcs=146 major_gcs=6"
+          },
+          {
+            "name": "eio /fixed/5 keep-alive - minor words",
+            "value": 398.7,
+            "unit": "words/req",
+            "extra": "requests=94144 minor_gcs=146 major_gcs=6"
+          },
+          {
+            "name": "eio /fixed/5 keep-alive - promoted words",
+            "value": 5.97,
+            "unit": "words/req",
+            "extra": "requests=94144 minor_gcs=146 major_gcs=6"
+          },
+          {
+            "name": "eio /fixed/5 close - instructions",
+            "value": 53170,
+            "unit": "instr/req",
+            "extra": "requests=20811 minor_gcs=224 major_gcs=15"
+          },
+          {
+            "name": "eio /fixed/5 close - minor words",
+            "value": 2730.1,
+            "unit": "words/req",
+            "extra": "requests=20811 minor_gcs=224 major_gcs=15"
+          },
+          {
+            "name": "eio /fixed/5 close - promoted words",
+            "value": 48.95,
+            "unit": "words/req",
+            "extra": "requests=20811 minor_gcs=224 major_gcs=15"
+          },
+          {
+            "name": "eio browser head keep-alive - instructions",
+            "value": 22169,
+            "unit": "instr/req",
+            "extra": "requests=70368 minor_gcs=158 major_gcs=7"
+          },
+          {
+            "name": "eio browser head keep-alive - minor words",
+            "value": 575.7,
+            "unit": "words/req",
+            "extra": "requests=70368 minor_gcs=158 major_gcs=7"
+          },
+          {
+            "name": "eio browser head keep-alive - promoted words",
+            "value": 8.78,
+            "unit": "words/req",
+            "extra": "requests=70368 minor_gcs=158 major_gcs=7"
+          },
+          {
+            "name": "eio POST 64 KiB /sink - instructions",
+            "value": 95733,
+            "unit": "instr/req",
+            "extra": "requests=14930 minor_gcs=160 major_gcs=15"
+          },
+          {
+            "name": "eio POST 64 KiB /sink - minor words",
+            "value": 2664.7,
+            "unit": "words/req",
+            "extra": "requests=14930 minor_gcs=160 major_gcs=15"
+          },
+          {
+            "name": "eio POST 64 KiB /sink - promoted words",
+            "value": 91.97,
+            "unit": "words/req",
+            "extra": "requests=14930 minor_gcs=160 major_gcs=15"
+          },
+          {
+            "name": "eio WebSocket 64 KiB echo - instructions",
+            "value": 334680,
+            "unit": "instr/req",
+            "extra": "requests=4140 minor_gcs=151 major_gcs=75"
+          },
+          {
+            "name": "eio WebSocket 64 KiB echo - minor words",
+            "value": 2551,
+            "unit": "words/req",
+            "extra": "requests=4140 minor_gcs=151 major_gcs=75"
+          },
+          {
+            "name": "eio WebSocket 64 KiB echo - promoted words",
+            "value": 91.87,
+            "unit": "words/req",
+            "extra": "requests=4140 minor_gcs=151 major_gcs=75"
+          },
+          {
+            "name": "miou /fixed/5 keep-alive - instructions",
+            "value": 21892,
+            "unit": "instr/req",
+            "extra": "requests=53863 minor_gcs=145 major_gcs=12"
+          },
+          {
+            "name": "miou /fixed/5 keep-alive - minor words",
+            "value": 672.4,
+            "unit": "words/req",
+            "extra": "requests=53863 minor_gcs=145 major_gcs=12"
+          },
+          {
+            "name": "miou /fixed/5 keep-alive - promoted words",
+            "value": 19.26,
+            "unit": "words/req",
+            "extra": "requests=53863 minor_gcs=145 major_gcs=12"
+          },
+          {
+            "name": "miou /fixed/5 close - instructions",
+            "value": 34141,
+            "unit": "instr/req",
+            "extra": "requests=32516 minor_gcs=258 major_gcs=18"
+          },
+          {
+            "name": "miou /fixed/5 close - minor words",
+            "value": 2009.4,
+            "unit": "words/req",
+            "extra": "requests=32516 minor_gcs=258 major_gcs=18"
+          },
+          {
+            "name": "miou /fixed/5 close - promoted words",
+            "value": 40.5,
+            "unit": "words/req",
+            "extra": "requests=32516 minor_gcs=258 major_gcs=18"
+          },
+          {
+            "name": "miou browser head keep-alive - instructions",
+            "value": 30129,
+            "unit": "instr/req",
+            "extra": "requests=46362 minor_gcs=157 major_gcs=13"
+          },
+          {
+            "name": "miou browser head keep-alive - minor words",
+            "value": 849.5,
+            "unit": "words/req",
+            "extra": "requests=46362 minor_gcs=157 major_gcs=13"
+          },
+          {
+            "name": "miou browser head keep-alive - promoted words",
+            "value": 24.31,
+            "unit": "words/req",
+            "extra": "requests=46362 minor_gcs=157 major_gcs=13"
+          },
+          {
+            "name": "miou POST 64 KiB /sink - instructions",
+            "value": 67383,
+            "unit": "instr/req",
+            "extra": "requests=19625 minor_gcs=125 major_gcs=10"
+          },
+          {
+            "name": "miou POST 64 KiB /sink - minor words",
+            "value": 1593.4,
+            "unit": "words/req",
+            "extra": "requests=19625 minor_gcs=125 major_gcs=10"
+          },
+          {
+            "name": "miou POST 64 KiB /sink - promoted words",
+            "value": 43.47,
+            "unit": "words/req",
+            "extra": "requests=19625 minor_gcs=125 major_gcs=10"
+          },
+          {
+            "name": "miou WebSocket 64 KiB echo - instructions",
+            "value": 289423,
+            "unit": "instr/req",
+            "extra": "requests=5068 minor_gcs=201 major_gcs=100"
+          },
+          {
+            "name": "miou WebSocket 64 KiB echo - minor words",
+            "value": 1197.7,
+            "unit": "words/req",
+            "extra": "requests=5068 minor_gcs=201 major_gcs=100"
+          },
+          {
+            "name": "miou WebSocket 64 KiB echo - promoted words",
+            "value": 89.77,
+            "unit": "words/req",
+            "extra": "requests=5068 minor_gcs=201 major_gcs=100"
           }
         ]
       }
