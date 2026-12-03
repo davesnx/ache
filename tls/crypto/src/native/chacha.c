@@ -2,7 +2,7 @@
 
 #include "mirage_crypto.h"
 
-extern void ache_mc_chacha_core_generic(int count, const uint32_t *src, uint32_t *dst);
+extern void ache_mc_chacha_core_generic(int count, const uint32_t *src, uint8_t *dst);
 
 #ifdef __mc_ACCELERATE__
 
@@ -13,7 +13,7 @@ static inline void ache_mc_chacha_quarterround(uint32_t *x, int a, int b, int c,
   x[c] += x[d]; x[b] = rol32(x[b] ^ x[c], 7);
 }
 
-static void ache_mc_chacha_core(int count, const uint32_t *src, uint32_t *dst) {
+static void ache_mc_chacha_core(int count, const uint32_t *src, uint8_t *dst) {
   uint32_t x[16];
   cpu_to_le32_array(x, src, 16);
   for (int i = 0; i < count; i++) {
@@ -30,7 +30,8 @@ static void ache_mc_chacha_core(int count, const uint32_t *src, uint32_t *dst) {
   for (int i = 0; i < 16; i++) {
     uint32_t xi = x[i];
     uint32_t hj = cpu_to_le32(src[i]);
-    dst[i] = le32_to_cpu(xi + hj);
+    uint32_t v = le32_to_cpu(xi + hj);
+    memcpy(dst + 4 * i, &v, 4);
   }
 }
 
@@ -38,8 +39,8 @@ CAMLprim value
 ache_mc_chacha_round(value count, value src, value dst, value off)
 {
   _mc_switch_accel(ssse3,
-    ache_mc_chacha_core_generic(Int_val(count), (const uint32_t *)(String_val(src)), (uint32_t *)(Bytes_val(dst) + Long_val(off))),
-    ache_mc_chacha_core(Int_val(count), (const uint32_t *)(String_val(src)), (uint32_t *)(Bytes_val(dst) + Long_val(off))));
+    ache_mc_chacha_core_generic(Int_val(count), (const uint32_t *)(String_val(src)), (uint8_t *)(Bytes_val(dst) + Long_val(off))),
+    ache_mc_chacha_core(Int_val(count), (const uint32_t *)(String_val(src)), (uint8_t *)(Bytes_val(dst) + Long_val(off))));
   return Val_unit;
 }
 
@@ -48,7 +49,7 @@ ache_mc_chacha_round(value count, value src, value dst, value off)
 CAMLprim value
 ache_mc_chacha_round(value count, value src, value dst, value off)
 {
-  ache_mc_chacha_core_generic(Int_val(count), (const uint32_t *)(String_val(src)), (uint32_t *)(Bytes_val(dst) + Long_val(off)));
+  ache_mc_chacha_core_generic(Int_val(count), (const uint32_t *)(String_val(src)), (uint8_t *)(Bytes_val(dst) + Long_val(off)));
   return Val_unit;
 }
 

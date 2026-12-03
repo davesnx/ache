@@ -365,6 +365,85 @@ let to_sign_1_3 context_string =
   Bytes.set buf (Bytes.length buf - 1) '\x00';
   Bytes.unsafe_to_string buf
 
+type ec_private_key =
+  [ `ED25519 of Tls_ec.Ed25519.priv
+  | `P256 of Tls_ec.P256.Dsa.priv
+  | `P384 of Tls_ec.P384.Dsa.priv
+  | `P521 of Tls_ec.P521.Dsa.priv
+  ]
+
+let ec_private_key_of_x509 : _ -> (ec_private_key, _) result = function
+  | `ED25519 k ->
+    Result.map
+      (fun k -> `ED25519 k)
+      (Tls_ec.Ed25519.priv_of_octets
+         (Mirage_crypto_ec.Ed25519.priv_to_octets k))
+  | `P256 k ->
+    Result.map
+      (fun k -> `P256 k)
+      (Tls_ec.P256.Dsa.priv_of_octets
+         (Mirage_crypto_ec.P256.Dsa.priv_to_octets k))
+  | `P384 k ->
+    Result.map
+      (fun k -> `P384 k)
+      (Tls_ec.P384.Dsa.priv_of_octets
+         (Mirage_crypto_ec.P384.Dsa.priv_to_octets k))
+  | `P521 k ->
+    Result.map
+      (fun k -> `P521 k)
+      (Tls_ec.P521.Dsa.priv_of_octets
+         (Mirage_crypto_ec.P521.Dsa.priv_to_octets k))
+
+let der_ecdsa_signature (r, s) =
+  let integer x =
+    let l = String.length x in
+    let rec skip i =
+      if l - i >= 2 && x.[i] = '\x00' && Char.code x.[i + 1] < 0x80
+      then skip (i + 1)
+      else i
+    in
+    let i = skip 0 in
+    let x = String.sub x i (l - i) in
+    let x = if x = "" || Char.code x.[0] > 0x7f then "\x00" ^ x else x in
+    "\x02" ^ String.make 1 (Char.chr (String.length x)) ^ x
+  in
+  let body = integer r ^ integer s in
+  let n = String.length body in
+  let len =
+    if n < 0x80
+    then String.make 1 (Char.chr n)
+    else "\x81" ^ String.make 1 (Char.chr n)
+  in
+  "\x30" ^ len ^ body
+
+let sign_with_private_key hash ?scheme (key : X509.Private_key.t) data =
+  let ecdsa (module H : Digestif.S) byte_length sign =
+    let d = H.(to_raw_string (digest_string data)) in
+    let d =
+      if String.length d > byte_length then String.sub d 0 byte_length else d
+    in
+    try Ok (der_ecdsa_signature (sign d)) with
+    | Tls_ec.Message_too_long -> Error (`Msg "message too long")
+  in
+  match key with
+  | `RSA _ -> X509.Private_key.sign hash ?scheme key (`Message data)
+  | (`ED25519 _ | `P256 _ | `P384 _ | `P521 _) as key ->
+    let* k =
+      Result.map_error
+        (fun e -> `Msg (Fmt.to_to_string Tls_ec.pp_error e))
+        (ec_private_key_of_x509 key)
+    in
+    let h () = Digestif.module_of_hash' hash in
+    (match k, scheme with
+    | `ED25519 key, (None | Some `ED25519) -> Ok (Tls_ec.Ed25519.sign ~key data)
+    | `P256 key, (None | Some `ECDSA) ->
+      Tls_ec.P256.Dsa.(ecdsa (h ()) byte_length (fun d -> sign ~key d))
+    | `P384 key, (None | Some `ECDSA) ->
+      Tls_ec.P384.Dsa.(ecdsa (h ()) byte_length (fun d -> sign ~key d))
+    | `P521 key, (None | Some `ECDSA) ->
+      Tls_ec.P521.Dsa.(ecdsa (h ()) byte_length (fun d -> sign ~key d))
+    | _ -> Error (`Msg "invalid key and signature scheme combination"))
+
 let signature
       version
       ?context_string
@@ -394,7 +473,7 @@ let signature
         Result.map_error
           (function
             | `Msg m -> `Fatal (`Handshake (`Message ("signing failed: " ^ m))))
-          (X509.Private_key.sign `SHA1 k (`Message data))
+          (sign_with_private_key `SHA1 k data)
     in
     Ok (Writer.assemble_digitally_signed signed)
   | `TLS_1_2 ->
@@ -419,7 +498,7 @@ let signature
       Result.map_error
         (function
           | `Msg m -> `Fatal (`Handshake (`Message ("signing failed: " ^ m))))
-        (X509.Private_key.sign hash ~scheme private_key (`Message data))
+        (sign_with_private_key hash ~scheme private_key data)
     in
     Ok (Writer.assemble_digitally_signed_1_2 sig_alg signature)
   | `TLS_1_3 ->
@@ -446,7 +525,7 @@ let signature
       Result.map_error
         (function
           | `Msg m -> `Fatal (`Handshake (`Message ("signing failed: " ^ m))))
-        (X509.Private_key.sign hash ~scheme private_key (`Message to_sign))
+        (sign_with_private_key hash ~scheme private_key to_sign)
     in
     Ok (Writer.assemble_digitally_signed_1_2 sig_alg signature)
 
@@ -516,7 +595,7 @@ let verify_digitally_signed
     in
     let* () =
       guard
-        (List.mem sig_alg sig_algs)
+        (tls13_sigalg sig_alg && List.mem sig_alg sig_algs)
         (`Error (`NoConfiguredSignatureAlgorithm sig_algs))
     in
     let hash = hash_of_signature_algorithm sig_alg

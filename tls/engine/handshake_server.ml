@@ -210,7 +210,7 @@ let answer_client_key_exchange_RSA state (session : session_data) kex raw log =
 
 let answer_client_key_exchange_DHE state session secret kex raw log =
   let* pms =
-    let open Mirage_crypto_ec in
+    let open Tls_ec in
     let map_ecdh_error =
       Result.map_error (fun e -> `Fatal (`Handshake (`BadECDH e)))
     in
@@ -471,7 +471,7 @@ let answer_client_hello_common state reneg ch raw =
       match session.group with
       | None -> assert false (* can not happen *)
       | Some g ->
-        let open Mirage_crypto_ec in
+        let open Tls_ec in
         (match group_to_impl g with
         | `Finite_field g ->
           let secret, msg = Mirage_crypto_pk.Dh.gen_key g in

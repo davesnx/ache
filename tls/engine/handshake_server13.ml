@@ -138,7 +138,7 @@ let answer_client_hello ~hrr state ch raw =
       let keyshare = snd (List.find (fun (g, _) -> g = group) keyshares) in
       (* DHE - full handshake *)
 
-      let* log =
+      let* transcript =
         if hrr
         then
           let* c =
@@ -159,8 +159,11 @@ let answer_client_hello ~hrr state ch raw =
             }
           in
           let hs_buf = Writer.assemble_handshake (HelloRetryRequest hrr) in
-          Ok (String.concat "" [ hash_hdr; c; hs_buf ])
-        else Ok ""
+          Ok
+            (Transcript.of_string
+               (Ciphersuite.hash13 cipher)
+               (String.concat "" [ hash_hdr; c; hs_buf ]))
+        else Ok (Transcript.init (Ciphersuite.hash13 cipher))
       in
 
       let hostname = hostname ch in
@@ -278,18 +281,17 @@ let answer_client_hello ~hrr state ch raw =
                           Handshake_crypto13.derive_secret
                             early_secret
                             "res binder"
-                            ""
+                            (Transcript.init early_secret.hash)
                         in
                         let binders_len = binders_len ids in
                         let ch_part =
                           String.(sub raw 0 (length raw - binders_len))
                         in
-                        let log = log ^ ch_part in
                         let binder' =
                           Handshake_crypto13.finished
                             early_secret.hash
                             binder_key
-                            log
+                            (Transcript.feed transcript ch_part)
                         in
                         if String.equal binder binder'
                         then begin
@@ -309,8 +311,12 @@ let answer_client_hello ~hrr state ch raw =
                 else no_resume))
       in
 
-      let _, early_traffic_ctx =
-        Handshake_crypto13.early_traffic early_secret raw
+      let early_traffic_ctx =
+        lazy
+          (snd
+             (Handshake_crypto13.early_traffic
+                early_secret
+                (Transcript.of_string early_secret.hash raw)))
       in
 
       let secret, public = Handshake_crypto13.dh_gen_key group in
@@ -324,9 +330,9 @@ let answer_client_hello ~hrr state ch raw =
       let sh_raw = Writer.assemble_handshake (ServerHello sh) in
       Tracing.hs ~tag:"handshake-out" (ServerHello sh);
 
-      let log = log ^ raw ^ sh_raw in
+      let transcript = Transcript.(feed (feed transcript raw) sh_raw) in
       let server_hs_secret, server_ctx, client_hs_secret, client_ctx =
-        hs_ctx hs_secret log
+        hs_ctx hs_secret transcript
       in
 
       let* sigalgs =
@@ -387,15 +393,15 @@ let answer_client_hello ~hrr state ch raw =
          signed_cert_timestamp ; client_cert_type ; server_cert_type *)
       let ee_raw = Writer.assemble_handshake ee in
       Tracing.hs ~tag:"handshake-out" ee;
-      let log = log ^ ee_raw in
+      let transcript = Transcript.feed transcript ee_raw in
 
-      let* c_out, log, session' =
+      let* c_out, transcript, session' =
         if session.resumed
-        then Ok ([], log, session)
+        then Ok ([], transcript, session)
         else
-          let out, log, session =
+          let out, transcript, session =
             match config.Config.authenticator with
-            | None -> [], log, session
+            | None -> [], transcript, session
             | Some _ ->
               let certreq =
                 let exts =
@@ -414,7 +420,7 @@ let answer_client_hello ~hrr state ch raw =
                 { session.common_session_data13 with client_auth = true }
               in
               ( [ raw_cert_req ]
-              , log ^ raw_cert_req
+              , Transcript.feed transcript raw_cert_req
               , { session with common_session_data13 } )
           in
 
@@ -422,14 +428,8 @@ let answer_client_hello ~hrr state ch raw =
           let cert = Certificate (Writer.assemble_certificates_1_3 "" certs) in
           let cert_raw = Writer.assemble_handshake cert in
           Tracing.hs ~tag:"handshake-out" cert;
-          let log = log ^ cert_raw in
-
-          let tbs =
-            let module H =
-              (val Digestif.module_of_hash' (Ciphersuite.hash13 cipher))
-            in
-            H.(to_raw_string (digest_string log))
-          in
+          let transcript = Transcript.feed transcript cert_raw in
+          let tbs = Transcript.hash transcript in
           let* signed =
             signature
               `TLS_1_3
@@ -442,8 +442,8 @@ let answer_client_hello ~hrr state ch raw =
           let cv = CertificateVerify signed in
           let cv_raw = Writer.assemble_handshake cv in
           Tracing.hs ~tag:"handshake-out" cv;
-          let log = log ^ cv_raw in
-          Ok (out @ [ cert_raw; cv_raw ], log, session)
+          let transcript = Transcript.feed transcript cv_raw in
+          Ok (out @ [ cert_raw; cv_raw ], transcript, session)
       in
 
       let master_secret =
@@ -451,18 +451,18 @@ let answer_client_hello ~hrr state ch raw =
       in
       Tracing.cs ~tag:"master-secret" master_secret.secret;
 
-      let f_data = finished hs_secret.hash server_hs_secret log in
+      let f_data = finished hs_secret.hash server_hs_secret transcript in
       let fin = Finished f_data in
       let fin_raw = Writer.assemble_handshake fin in
 
       Tracing.hs ~tag:"handshake-out" fin;
 
-      let log = log ^ fin_raw in
+      let transcript = Transcript.feed transcript fin_raw in
       let server_app_secret, server_app_ctx, client_app_secret, client_app_ctx =
-        app_ctx master_secret log
+        app_ctx master_secret transcript
       in
       let exporter_master_secret =
-        Handshake_crypto13.exporter master_secret log
+        Handshake_crypto13.exporter master_secret transcript
       in
       let session' =
         { session' with
@@ -520,15 +520,16 @@ let answer_client_hello ~hrr state ch raw =
         if can_use_early_data
         then
           ( AwaitEndOfEarlyData13
-              (client_hs_secret, client_ctx, client_app_ctx, st, log)
+              (client_hs_secret, client_ctx, client_app_ctx, st, transcript)
           , Some (`TLS13 { session with state = `ZeroRTT }) )
         else if session.common_session_data13.client_auth
         then
           ( AwaitClientCertificate13
-              (session, client_hs_secret, client_app_ctx, st, log)
+              (session, client_hs_secret, client_app_ctx, st, transcript)
           , state.session )
         else
-          ( AwaitClientFinished13 (client_hs_secret, client_app_ctx, st, log)
+          ( AwaitClientFinished13
+              (client_hs_secret, client_app_ctx, st, transcript)
           , Some (`TLS13 session) )
       in
       let early_data_left =
@@ -545,7 +546,9 @@ let answer_client_hello ~hrr state ch raw =
           | _ -> []))
           @ [ `Change_enc server_ctx
             ; `Change_dec
-                (if can_use_early_data then early_traffic_ctx else client_ctx)
+                (if can_use_early_data
+                 then Lazy.force early_traffic_ctx
+                 else client_ctx)
             ; `Record (Packet.HANDSHAKE, ee_raw)
             ]
           @ List.map (fun data -> `Record (Packet.HANDSHAKE, data)) c_out
@@ -560,7 +563,7 @@ let answer_client_certificate
       dec_ctx
       st
       raw
-      log
+      transcript
   =
   let* c = map_reader_error (Reader.parse_certificates_1_3 cert) in
   match c, state.config.Config.authenticator with
@@ -576,7 +579,10 @@ let answer_client_certificate
         { sd.common_session_data13 with trust_anchor }
       in
       let sd = { sd with common_session_data13 } in
-      let st = AwaitClientFinished13 (client_fini, dec_ctx, st, log ^ raw) in
+      let st =
+        AwaitClientFinished13
+          (client_fini, dec_ctx, st, Transcript.feed transcript raw)
+      in
       Ok ({ state with machina = Server13 st; session = Some (`TLS13 sd) }, [])
     | Error e -> Error (`Error (`AuthenticationFailure e))
     end
@@ -604,7 +610,8 @@ let answer_client_certificate
       { sd with common_session_data13 }
     in
     let st =
-      AwaitClientCertificateVerify13 (sd', client_fini, dec_ctx, st, log ^ raw)
+      AwaitClientCertificateVerify13
+        (sd', client_fini, dec_ctx, st, Transcript.feed transcript raw)
     in
     Ok ({ state with machina = Server13 st }, [])
 
@@ -616,14 +623,9 @@ let answer_client_certificate_verify
       dec_ctx
       st
       raw
-      log
+      transcript
   =
-  let tbs =
-    let module H =
-      (val Digestif.module_of_hash' (Ciphersuite.hash13 sd.ciphersuite13))
-    in
-    H.(to_raw_string (digest_string log))
-  in
+  let tbs = Transcript.hash transcript in
   let* () =
     verify_digitally_signed
       `TLS_1_3
@@ -633,14 +635,17 @@ let answer_client_certificate_verify
       tbs
       sd.common_session_data13.peer_certificate
   in
-  let st = AwaitClientFinished13 (client_fini, dec_ctx, st, log ^ raw) in
+  let st =
+    AwaitClientFinished13
+      (client_fini, dec_ctx, st, Transcript.feed transcript raw)
+  in
   Ok ({ state with machina = Server13 st; session = Some (`TLS13 sd) }, [])
 
-let answer_client_finished state fin client_fini dec_ctx st raw log =
+let answer_client_finished state fin client_fini dec_ctx st raw transcript =
   match state.session with
   | Some (`TLS13 session) ->
     let hash = Ciphersuite.hash13 session.ciphersuite13 in
-    let data = finished hash client_fini log in
+    let data = finished hash client_fini transcript in
     let* () =
       guard
         (String.equal data fin)
@@ -656,7 +661,9 @@ let answer_client_finished state fin client_fini dec_ctx st raw log =
       | None, _ | _, None -> session
       | Some st, Some cache ->
         let resumption_secret =
-          Handshake_crypto13.resumption session.master_secret (log ^ raw)
+          Handshake_crypto13.resumption
+            session.master_secret
+            (Transcript.feed transcript raw)
         in
         let session = { session with resumption_secret } in
         let secret =
@@ -685,8 +692,10 @@ let answer_client_finished state fin client_fini dec_ctx st raw log =
     Ok (state', [ `Change_dec dec_ctx ])
   | _ -> Error (`Fatal (`Handshake (`Message "no session found in finished")))
 
-let handle_end_of_early_data state cf hs_ctx cc st buf log =
-  let machina = AwaitClientFinished13 (cf, cc, st, log ^ buf) in
+let handle_end_of_early_data state cf hs_ctx cc st buf transcript =
+  let machina =
+    AwaitClientFinished13 (cf, cc, st, Transcript.feed transcript buf)
+  in
   match state.session with
   | Some (`TLS13 s1) ->
     let session = Some (`TLS13 { s1 with state = `Established }) in
@@ -735,14 +744,13 @@ let handle_handshake cs hs buf =
   match cs, handshake with
   | AwaitClientHelloHRR13, ClientHello ch ->
     answer_client_hello ~hrr:true hs ch buf
-  | AwaitClientCertificate13 (sd, cf, cc, st, log), Certificate cert ->
-    answer_client_certificate hs cert sd cf cc st buf log
-  | AwaitClientCertificateVerify13 (sd, cf, cc, st, log), CertificateVerify cv
-    ->
-    answer_client_certificate_verify hs cv sd cf cc st buf log
-  | AwaitClientFinished13 (cf, cc, st, log), Finished x ->
-    answer_client_finished hs x cf cc st buf log
-  | AwaitEndOfEarlyData13 (cf, hs_c, cc, st, log), EndOfEarlyData ->
-    handle_end_of_early_data hs cf hs_c cc st buf log
+  | AwaitClientCertificate13 (sd, cf, cc, st, tr), Certificate cert ->
+    answer_client_certificate hs cert sd cf cc st buf tr
+  | AwaitClientCertificateVerify13 (sd, cf, cc, st, tr), CertificateVerify cv ->
+    answer_client_certificate_verify hs cv sd cf cc st buf tr
+  | AwaitClientFinished13 (cf, cc, st, tr), Finished x ->
+    answer_client_finished hs x cf cc st buf tr
+  | AwaitEndOfEarlyData13 (cf, hs_c, cc, st, tr), EndOfEarlyData ->
+    handle_end_of_early_data hs cf hs_c cc st buf tr
   | Established13, KeyUpdate req -> handle_key_update hs req
   | _, hs -> Error (`Fatal (`Unexpected (`Handshake hs)))
