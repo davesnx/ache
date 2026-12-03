@@ -408,6 +408,17 @@ costs the engine about 2 ms, against about 4 µs on Linux, so the test's
 timing depends on how many key updates one read holds; the exact mechanism
 is not proven.
 
+Amended 2026-12-03 (task 139): ache-lwt-tls and ache-miou-tls, server and
+client, and the ache-eio-tls client do the same through
+`adapters/common/tls_input.ml`. Each TCP read goes into its own buffer of
+2^14 + 261 bytes and is then added to the input buffer, because a client's
+read can wait while its idle check (`input_waiting`) reads the bytes that
+came before (test "an empty line, then one in two TCP writes"). A read that
+is exactly one record, with nothing buffered, goes to the engine from the
+read buffer. Reason: 64 KiB TLS echo −26 % (Lwt) and −29 % (Miou) user
+instructions, major cycles halved; cost +40 to +60 user instructions per
+request on Lwt TLS requests that fit one read (0.27 % on /fixed/5).
+
 Amended 2026-12-03: the ache-eio-tls server gives each complete record to
 `Tls.Engine.handle_record` with its own plaintext buffer, `Tls_session`'s
 `decrypted`. The engine decrypts application data of AEAD suites into that

@@ -1615,6 +1615,10 @@ let () =
             `Quick
             test_client_no_record_after_fatal_alert
         ; Alcotest.test_case
+            "client: 1,000 key updates in one write"
+            `Quick
+            test_client_many_key_updates
+        ; Alcotest.test_case
             "no record after a fatal alert in a request head"
             `Quick
             test_no_record_after_fatal_alert_in_head

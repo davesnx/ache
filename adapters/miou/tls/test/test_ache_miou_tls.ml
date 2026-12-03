@@ -1066,6 +1066,9 @@ let () =
         ; case
             "client: no record after a fatal alert"
             test_client_no_record_after_fatal_alert
+        ; case
+            "client: 1,000 key updates in one write"
+            test_client_many_key_updates
         ; case "request body cut without close_notify" test_cut_request_body
         ; case
             "close-delimited response cut without close_notify"

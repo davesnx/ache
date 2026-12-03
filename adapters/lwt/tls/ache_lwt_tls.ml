@@ -8,7 +8,7 @@ exception Truncated
 type socket =
   { fd : Lwt_unix.file_descr
   ; session : Tls_session.t
-  ; input : Bytes.t
+  ; input : Tls_input.t
   ; writing : Lwt_mutex.t
   ; mutable close_delimited : bool
   ; mutable broken : bool
@@ -22,7 +22,7 @@ type socket =
 let create fd state =
   { fd
   ; session = Tls_session.create state
-  ; input = Bytes.create 0x4000
+  ; input = Tls_input.create ()
   ; writing = Lwt_mutex.create ()
   ; close_delimited = false
   ; broken = false
@@ -111,8 +111,7 @@ let bound_answers ?clock t seconds =
       Lwt.async (fun () ->
         Ache_lwt.Timeout.expired timeout >|= fun () -> break t))
 
-let feed t raw =
-  match Tls_session.feed t.session raw with
+let feed t = function
   | Ok response -> Option.iter (send_ignoring_errors t) response
   | Error (failure, response) ->
     send_ignoring_errors t response;
@@ -124,14 +123,15 @@ let feed t raw =
 let pull t =
   t.answering >>= fun () ->
   Lwt.catch
-    (fun () -> Lwt_unix.read t.fd t.input 0 (Bytes.length t.input))
+    (fun () ->
+       Lwt_bytes.read t.fd (Tls_input.read_buffer t.input) 0 Tls_input.read_size)
     (function
       | Unix.Unix_error ((EBADF | ECONNRESET | ENOTCONN | EPIPE), _, _) ->
         Lwt.return 0
       | exn -> Lwt.fail exn)
   >|= function
   | 0 -> Tls_session.set_tcp_eof t.session
-  | n -> feed t (Bytes.sub_string t.input 0 n)
+  | n -> feed t (Tls_input.received t.input t.session n)
 
 let ended t = Tls_session.ended t.session
 
@@ -177,7 +177,7 @@ let input_waiting t =
       match Lwt.state (Lwt_unix.blocking t.fd) with
       | Lwt.Return false -> true
       | Lwt.Return true | Lwt.Fail _ | Lwt.Sleep -> false
-    then Tls_session.poll t.session ~ready ~feed:(feed t) fd
+    then Tls_input.poll t.input t.session ~ready ~feed:(feed t) fd
   with
   | () | (exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) ->
     Tls_session.waiting t.session

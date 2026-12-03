@@ -8,6 +8,9 @@ type stray =
   | Close_notify  (** A close_notify alert, with the TCP connection open. *)
   | Empty_records of int
   (** That many empty application-data records, in one write. *)
+  | Split_record of string * int
+  (** Two records of these bytes: the first and that many bytes of the second
+      in one write, the rest 500 ms later. *)
 
 let write socket s =
   try ignore (Unix.write_substring socket s 0 (String.length s) : int) with
@@ -71,6 +74,18 @@ let send_stray socket state = function
     let state, data = records state [] n in
     write socket data;
     state
+  | Split_record (s, cut) ->
+    let encrypt state =
+      match Tls.Engine.send_application_data state [ s ] with
+      | Some result -> result
+      | None -> failwith "Ache_test_tls_stray: the session is not ready"
+    in
+    let state, first = encrypt state in
+    let state, second = encrypt state in
+    write socket (first ^ String.sub second 0 cut);
+    Unix.sleepf 0.5;
+    write socket (String.sub second cut (String.length second - cut));
+    state
 
 (* For each of [strays] in turn: accepts a connection, answers the first request
    with [200 ok], sends the stray 50 ms later, and answers a second request with
@@ -119,6 +134,9 @@ let start config strays =
         ~finally:(fun () -> Unix.close listening)
         (fun () -> List.map serve strays)) )
 
+(* Over 2 KiB: the TLS clients pass such a record through a reused buffer. *)
+let empty_lines = String.concat "" (List.init 1500 (fun _ -> "\r\n"))
+
 (* The name of each case, its stray, and the outcome of the second request that
    the client must see. *)
 let cases =
@@ -136,6 +154,16 @@ let cases =
   ; "an empty line", Data "\r\n", "200 real"
   ; ( "32 KiB of empty records: records across two 16 KiB reads"
     , Empty_records 1500
+    , "200 real" )
+  ; ( "an empty line, then one in two TCP writes: a read waits on part of a \
+       record"
+    , Split_record ("\r\n", 8)
+    , "200 real" )
+  ; ( "3 KiB of empty lines, then 3 KiB more cut inside the record header"
+    , Split_record (empty_lines, 3)
+    , "200 real" )
+  ; ( "3 KiB of empty lines, then 3 KiB more cut inside the record"
+    , Split_record (empty_lines, 2000)
     , "200 real" )
   ]
 

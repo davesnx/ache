@@ -331,6 +331,10 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - The `ache-eio-tls` server gives the TLS engine one whole record at a time
   from its own input buffer, instead of a new 16 KiB string per read. A
   64 KiB POST echo costs 28 % fewer user instructions per request.
+- The `ache-lwt-tls` and `ache-miou-tls` servers and clients, and the
+  `ache-eio-tls` client, do the same, and read at most 2^14 + 261 bytes at
+  a time. A 64 KiB POST echo costs 26 % (Lwt) and 29 % (Miou) fewer user
+  instructions per request.
 - The `ache-eio-tls` server decrypts each TLS record into a buffer of the
   connection and encrypts responses into its output buffer, up to 4 records
   per TCP write, instead of a new string per record. A 64 KiB POST echo
