@@ -357,6 +357,43 @@ let test_send_into_refused () =
     (Tls_session.send_into fresh [ iovec "x" ] buffer ~off:0 ~len:room
     = `Not_ready)
 
+let test_send_into_empty () =
+  let client, server = connected () in
+  let buffer = Ache.Bigstring.create room in
+  List.iter
+    (fun iovecs ->
+       Alcotest.(check bool)
+         "nothing sent"
+         true
+         (Tls_session.send_into server iovecs buffer ~off:0 ~len:room
+         = `Records (0, 0)))
+    [ []; [ iovec "" ] ];
+  let wire = send_all server [ "after" ] in
+  ignore
+    (ok (Tls_session.feed_record client wire ~off:0 ~len:(String.length wire)));
+  let got, _, _ = read_all client ~chunk:16 in
+  Alcotest.(check string) "the next record decrypts" "after" got
+
+let test_refused_after_failure () =
+  let client, server = connected () in
+  let good = send_all server [ "good" ] in
+  let bad = Bytes.of_string good in
+  let last = Bytes.length bad - 1 in
+  Bytes.set_uint8 bad last (Bytes.get_uint8 bad last lxor 1);
+  let bad = Bytes.to_string bad in
+  (match Tls_session.feed_record client bad ~off:0 ~len:(String.length bad) with
+  | Ok _ -> Alcotest.fail "a corrupt record was accepted"
+  | Error _ -> ());
+  (match
+     Tls_session.feed_record client good ~off:0 ~len:(String.length good)
+   with
+  | Ok _ -> Alcotest.fail "feed_record after a failure"
+  | Error _ -> ());
+  (match Tls_session.feed client good with
+  | Ok _ -> Alcotest.fail "feed after a failure"
+  | Error _ -> ());
+  Alcotest.(check bool) "no data" false (Tls_session.buffered client)
+
 let () =
   Alcotest.run
     "tls_session"
@@ -389,5 +426,10 @@ let () =
             `Quick
             test_feed_while_buffered
         ; Alcotest.test_case "send_into refused" `Quick test_send_into_refused
+        ; Alcotest.test_case "send_into of 0 bytes" `Quick test_send_into_empty
+        ; Alcotest.test_case
+            "records refused after a failure"
+            `Quick
+            test_refused_after_failure
         ] )
     ]

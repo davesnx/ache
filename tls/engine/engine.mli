@@ -143,6 +143,9 @@ val handle_record :
     application data it holds is written to [plain] from offset 0, and
     [`Data n] is its length. The state keeps no reference to [buf] or [plain],
     so both may be reused after the call; any call may write into [plain].
+    When the result is [Error], [plain] holds no byte that the record
+    decrypted to, and the connection is over: send the [`Response] and give no further
+    record to [state].
 
     @raise Invalid_argument
       if the bytes are not one complete record, if part of a record given to
@@ -172,10 +175,12 @@ val send_application_data_into :
     {!send_application_data} for [buf] from [off], [len] bytes, but writes the
     records into [out] at [pos] and is [Some (tls', n)] for the [n] bytes
     written. The state keeps no reference to [buf]. With at most 2^14 bytes of
-    data, 2^14 + 261 bytes of [out] are enough for any cipher suite.
+    data, 2^14 + 261 bytes of [out] are enough for any cipher suite. [buf]
+    and [out] must not share memory: the records would be corrupt.
 
-    @raise Invalid_argument if the slice is not in [buf], or if [out] from
-    [pos] is too small for the records. *)
+    @raise Invalid_argument
+      if the slice is not in [buf], if [buf] is [out], or if [out] from [pos]
+      is too small for the records. *)
 
 val send_close_notify : state -> state * string
 (** [send_close_notify tls] is [tls' * out] where [tls'] is the new

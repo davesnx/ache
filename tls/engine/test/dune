@@ -150,4 +150,10 @@
  (package ache-tls)
  (modules into)
  (deps server.key server.pem)
- (libraries ache-tls pair alcotest mirage-crypto-rng.unix))
+ (libraries
+  ache-tls
+  pair
+  alcotest
+  mirage-crypto
+  mirage-crypto-rng
+  mirage-crypto-rng.unix))

@@ -8,6 +8,7 @@ type t =
   ; mutable close_notify_received : bool
   ; mutable tcp_eof : bool
   ; mutable close_notify_sent : bool
+  ; mutable failure : Tls.Engine.failure option
   }
 
 let create state =
@@ -20,6 +21,7 @@ let create state =
   ; close_notify_received = false
   ; tcp_eof = false
   ; close_notify_sent = false
+  ; failure = None
   }
 
 let state t = t.state
@@ -28,20 +30,26 @@ let abort t =
   t.close_notify_sent <- true;
   t.tcp_eof <- true
 
+let fail t failure response =
+  abort t;
+  t.failure <- Some failure;
+  Error (failure, response)
+
 (* Decisions 0030 and 0031: Tls keeps a reference to [raw] for a partial record,
    so callers must not write it again. *)
 let feed t raw =
-  match Tls.Engine.handle_tls t.state raw with
-  | Ok (state, eof, `Response response, `Data data) ->
-    t.state <- state;
-    if Option.is_some eof then t.close_notify_received <- true;
-    (match data with
-    | Some data when String.length data > 0 -> Queue.push data t.plain
-    | Some _ | None -> ());
-    Ok response
-  | Error (failure, `Response response) ->
-    abort t;
-    Error (failure, response)
+  match t.failure with
+  | Some failure -> Error (failure, "")
+  | None ->
+    (match Tls.Engine.handle_tls t.state raw with
+    | Ok (state, eof, `Response response, `Data data) ->
+      t.state <- state;
+      if Option.is_some eof then t.close_notify_received <- true;
+      (match data with
+      | Some data when String.length data > 0 -> Queue.push data t.plain
+      | Some _ | None -> ());
+      Ok response
+    | Error (failure, `Response response) -> fail t failure response)
 
 let buffered t =
   t.decrypted_off < t.decrypted_end || not (Queue.is_empty t.plain)
@@ -53,24 +61,25 @@ let max_payload = 0x4000 + 0x800
 let feed_record t buf ~off ~len =
   if buffered t
   then invalid_arg "Tls_session.feed_record: decrypted data is not read yet";
-  let payload = len - 5 in
-  if
-    len > 0
-    && String.get_uint8 buf off = 23
-    && Bytes.length t.decrypted < payload
-  then
-    t.decrypted <-
-      Bytes.create (if payload > 0x800 then max_payload else payload);
-  match Tls.Engine.handle_record t.state buf ~off ~len t.decrypted with
-  | Ok (state, eof, `Response response, `Data n) ->
-    t.state <- state;
-    if Option.is_some eof then t.close_notify_received <- true;
-    t.decrypted_off <- 0;
-    t.decrypted_end <- n;
-    Ok response
-  | Error (failure, `Response response) ->
-    abort t;
-    Error (failure, response)
+  match t.failure with
+  | Some failure -> Error (failure, "")
+  | None ->
+    let payload = len - 5 in
+    if
+      len > 0
+      && String.get_uint8 buf off = 23
+      && Bytes.length t.decrypted < payload
+    then
+      t.decrypted <-
+        Bytes.create (if payload > 0x800 then max_payload else payload);
+    (match Tls.Engine.handle_record t.state buf ~off ~len t.decrypted with
+    | Ok (state, eof, `Response response, `Data n) ->
+      t.state <- state;
+      if Option.is_some eof then t.close_notify_received <- true;
+      t.decrypted_off <- 0;
+      t.decrypted_end <- n;
+      Ok response
+    | Error (failure, `Response response) -> fail t failure response)
 
 let set_tcp_eof t = t.tcp_eof <- true
 let ended t = t.close_notify_received || t.tcp_eof
@@ -248,52 +257,55 @@ let send_into t iovecs buffer ~off ~len =
     if len < record_room
     then invalid_arg "Tls_session.send_into: less than 2^14 + 261 bytes";
     let length = Int.min record_size (Ache.IOVec.lengthv iovecs) in
-    let slot = Domain.DLS.get staging in
-    let staged =
-      match Atomic.exchange slot no_staging with
-      | staged when staged != no_staging -> staged
-      | _ ->
-        { data = Bytes.create record_size; wire = Bytes.create record_room }
-    in
-    let { data; wire } = staged in
-    let rec fill pos = function
-      | { Ache.IOVec.buffer = src; off = src_off; len = src_len } :: rest
-        when pos < length ->
-        let n = Int.min src_len (length - pos) in
-        Ache.Bigstring.unsafe_blit_to_bytes
-          src
-          ~src_off
-          data
-          ~dst_off:pos
-          ~len:n;
-        fill (pos + n) rest
-      | _ -> ()
-    in
-    fill 0 iovecs;
-    let sent =
-      Tls.Engine.send_application_data_into
-        t.state
-        (Bytes.unsafe_to_string data)
-        ~off:0
-        ~len:length
-        wire
-        0
-    in
-    let result =
-      match sent with
-      | None -> `Not_ready
-      | Some (state, n) ->
-        t.state <- state;
-        Ache.Bigstring.blit_from_string
-          (Bytes.unsafe_to_string wire)
-          ~src_off:0
-          buffer
-          ~dst_off:off
-          ~len:n;
-        `Records (length, n)
-    in
-    Atomic.set slot staged;
-    result)
+    if length = 0
+    then `Records (0, 0)
+    else
+      let slot = Domain.DLS.get staging in
+      let staged =
+        match Atomic.exchange slot no_staging with
+        | staged when staged != no_staging -> staged
+        | _ ->
+          { data = Bytes.create record_size; wire = Bytes.create record_room }
+      in
+      let { data; wire } = staged in
+      let rec fill pos = function
+        | { Ache.IOVec.buffer = src; off = src_off; len = src_len } :: rest
+          when pos < length ->
+          let n = Int.min src_len (length - pos) in
+          Ache.Bigstring.unsafe_blit_to_bytes
+            src
+            ~src_off
+            data
+            ~dst_off:pos
+            ~len:n;
+          fill (pos + n) rest
+        | _ -> ()
+      in
+      fill 0 iovecs;
+      let sent =
+        Tls.Engine.send_application_data_into
+          t.state
+          (Bytes.unsafe_to_string data)
+          ~off:0
+          ~len:length
+          wire
+          0
+      in
+      let result =
+        match sent with
+        | None -> `Not_ready
+        | Some (state, n) ->
+          t.state <- state;
+          Ache.Bigstring.blit_from_string
+            (Bytes.unsafe_to_string wire)
+            ~src_off:0
+            buffer
+            ~dst_off:off
+            ~len:n;
+          `Records (length, n)
+      in
+      Atomic.set slot staged;
+      result)
 
 let close_notify t =
   if t.close_notify_sent

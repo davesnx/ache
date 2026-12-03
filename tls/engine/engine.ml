@@ -943,7 +943,6 @@ let handle_tls state buf =
 let handle_record state buf ~off ~len into =
   if String.length state.fragment > state.fragment_off
   then invalid_arg "Tls.Engine.handle_record: part of a record is buffered";
-  if Tracing.enabled () then Tracing.cs ~tag:"wire-in" (String.sub buf off len);
   let parsed =
     if len < 5 || off < 0 || off + len > String.length buf
     then None
@@ -955,6 +954,8 @@ let handle_record state buf ~off ~len into =
         Some (Error (`Fatal e))
       | Ok _ | Error _ -> None
   in
+  if Option.is_some parsed && Tracing.enabled ()
+  then Tracing.cs ~tag:"wire-in" (String.sub buf off len);
   match parsed with
   | None -> invalid_arg "Tls.Engine.handle_record: not one complete record"
   | Some (Ok (hdr, _, plen))
@@ -967,7 +968,9 @@ let handle_record state buf ~off ~len into =
     finish
       state
       (match handle_raw_record ~into state (hdr, buf, poff, plen) with
-      | Error e -> Error e
+      | Error e ->
+        Bytes.fill into.plain 0 (Int.min plen (Bytes.length into.plain)) '\000';
+        Error e
       | Ok (state', out_records, data) ->
         let n =
           match data with
@@ -1166,6 +1169,8 @@ let send_application_data_into st buf ~off ~len dst dst_off =
   let room = Bytes.length dst - dst_off in
   if dst_off < 0 || room < 0
   then invalid_arg "Tls.Engine.send_application_data_into: bad offset";
+  if Bytes.unsafe_of_string buf == dst
+  then invalid_arg "Tls.Engine.send_application_data_into: [buf] is [out]";
   let too_small () =
     invalid_arg "Tls.Engine.send_application_data_into: the buffer is too small"
   in

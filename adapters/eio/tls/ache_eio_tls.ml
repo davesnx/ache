@@ -493,7 +493,9 @@ module Server_flow = struct
 
   let rec send_data t bufs =
     if t.broken then raise End_of_file;
-    if t.writing
+    if Cstruct.lenv bufs = 0
+    then 0
+    else if t.writing
     then (
       await_writer t;
       send_data t bufs)
