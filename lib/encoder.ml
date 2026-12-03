@@ -219,12 +219,25 @@ let free_bytes_in_buffer t =
   let buf_len = Bigstring.length t.buffer in
   buf_len - t.write_pos
 
+let[@inline never] invalid_range op ~off ~len ~size =
+  invalid_arg
+    (Printf.sprintf
+       "Encoder.%s: range { off = %d; len = %d } outside %d bytes"
+       op
+       off
+       len
+       size)
+
+let[@inline] check_range op ~off ~len ~size =
+  if off < 0 || len < 0 || size - off < len
+  then invalid_range op ~off ~len ~size
+
 let schedule_bigstring t ?(off = 0) ?len a =
   writable_exn t;
+  let size = Bigstring.length a in
+  let len = match len with None -> size - off | Some len -> len in
+  check_range "schedule_bigstring" ~off ~len ~size;
   flush_buffer t;
-  let len =
-    match len with None -> Bigstring.length a - off | Some len -> len
-  in
   if len > 0 then schedule_iovec t ~off ~len a
 
 (* The size up to which a full buffer is replaced by a larger one. The
@@ -276,7 +289,9 @@ let schedule_copy t buffer ~len =
 
 let write_string t ?(off = 0) ?len a =
   writable_exn t;
-  let len = match len with None -> String.length a - off | Some len -> len in
+  let size = String.length a in
+  let len = match len with None -> size - off | Some len -> len in
+  check_range "write_string" ~off ~len ~size;
   if free_bytes_in_buffer t < len && oversized t len
   then begin
     let copy = Bigstring.create len in
@@ -296,9 +311,9 @@ let write_string t ?(off = 0) ?len a =
 
 let write_bigstring t ?(off = 0) ?len a =
   writable_exn t;
-  let len =
-    match len with None -> Bigstring.length a - off | Some len -> len
-  in
+  let size = Bigstring.length a in
+  let len = match len with None -> size - off | Some len -> len in
+  check_range "write_bigstring" ~off ~len ~size;
   if free_bytes_in_buffer t < len && oversized t len
   then begin
     let copy = Bigstring.create len in
@@ -453,6 +468,6 @@ let drain =
       shift_internal t len ~reason:Drain;
       loop t (len + acc)
     | `Close -> acc
-    | `Yield -> loop t acc
+    | `Yield -> if has_pending_output t then loop t acc else acc
   in
   fun t -> loop t 0

@@ -90,6 +90,10 @@
    (and
     (>= 1.0.0)
     :with-test))
+  (asn1-combinators
+   (and
+    (>= 0.3.1)
+    :with-test))
   (kdf
    (>= 1.0.0))
   (digestif

@@ -511,14 +511,14 @@ let non_overlapping cs =
     |> List.map X509.Certificate.hostnames
   in
   let rec check = function
-    | [] -> ()
+    | [] -> Ok ()
     | s :: ss ->
       if
         not
           (List.for_all
              (fun ss' -> X509.Host.Set.is_empty (X509.Host.Set.inter s ss'))
              ss)
-      then invalid_arg "overlapping names in certificates"
+      then Error (`Msg "overlapping names in certificates")
       else check ss
   in
   check namessets
@@ -604,27 +604,34 @@ let validate_server config =
           (rsa_cert && keytype = `RSA) || (ec_cert && keytype = `EC))
       config.ciphers
   in
-  (match config.own_certificates with
-  | `Multiple cs | `Multiple_default (_, cs) ->
-    let add k v acc =
-      match PK.find_opt k acc with
-      | None -> PK.add k [ v ] acc
-      | Some r -> PK.add k (v :: r) acc
-    in
-    let pk =
-      List.fold_left
-        (fun acc cs ->
-           match snd cs with
-           | `RSA _ -> add `RSA cs acc
-           | `ED25519 _ -> add `ED25519 cs acc
-           | `P256 _ -> add `P256 cs acc
-           | `P384 _ -> add `P384 cs acc
-           | `P521 _ -> add `P521 cs acc)
-        PK.empty
-        cs
-    in
-    PK.iter (fun _ chains -> non_overlapping chains) pk
-  | _ -> ());
+  let* () =
+    match config.own_certificates with
+    | `Multiple cs | `Multiple_default (_, cs) ->
+      let add k v acc =
+        match PK.find_opt k acc with
+        | None -> PK.add k [ v ] acc
+        | Some r -> PK.add k (v :: r) acc
+      in
+      let pk =
+        List.fold_left
+          (fun acc cs ->
+             match snd cs with
+             | `RSA _ -> add `RSA cs acc
+             | `ED25519 _ -> add `ED25519 cs acc
+             | `P256 _ -> add `P256 cs acc
+             | `P384 _ -> add `P384 cs acc
+             | `P521 _ -> add `P521 cs acc)
+          PK.empty
+          cs
+      in
+      PK.fold
+        (fun _ chains acc ->
+           let* () = acc in
+           non_overlapping chains)
+        pk
+        (Ok ())
+    | _ -> Ok ()
+  in
   Ok { config with ciphers }
 
 let validate_keys_sig_algs config =
