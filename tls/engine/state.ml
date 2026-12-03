@@ -253,6 +253,11 @@ type handshake_state =
   ; config : Config.config (* given config *)
   ; hs_fragment : string
     (* handshake messages can be fragmented, leftover from before *)
+  ; hs_pending : string list
+    (* later fragments of the message in hs_fragment, newest first; empty unless
+       hs_fragment holds a complete header *)
+  ; hs_pending_length : int
+  ; hs_pending_unjoined : int
   }
 
 (* connection state: initially None, after handshake a crypto context *)
