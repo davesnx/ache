@@ -78,3 +78,14 @@ value ache_eio_tls_ktls_send(value fd, value type, value data, value off,
   caml_unix_error(ENOSYS, "sendmsg", Nothing);
 #endif
 }
+
+value ache_eio_tls_cork(value fd, value on) {
+#ifdef __linux__
+  int v = Bool_val(on);
+  if (setsockopt(Int_val(fd), SOL_TCP, TCP_CORK, &v, sizeof v) < 0)
+    caml_uerror("setsockopt TCP_CORK", Nothing);
+#else
+  (void)fd; (void)on;
+#endif
+  return Val_unit;
+}

@@ -10,6 +10,7 @@ let skip_with_ktls () = if ktls then Alcotest.skip ()
 external tcp_ulp : Unix.file_descr -> string = "ache_eio_tls_test_tcp_ulp"
 external tls_tx : Unix.file_descr -> bool = "ache_eio_tls_test_tls_tx"
 external set_tls_tx : Unix.file_descr -> bool = "ache_eio_tls_test_set_tls_tx"
+external tcp_cork : Unix.file_descr -> bool = "ache_eio_tls_test_tcp_cork"
 
 let kernel_tls =
   lazy
@@ -1392,16 +1393,19 @@ let with_ktls_server f =
   with_server ~ktls:true ~wrap (fun env connect ->
     Eio.Switch.run (fun sw ->
       let raw = raw_client (connect sw) in
-      let ulp () =
+      let server_fd f () =
         match !server with
-        | Some fd ->
-          Eio_unix.Fd.use_exn "getsockopt" fd (fun fd -> tcp_ulp fd, tls_tx fd)
+        | Some fd -> Eio_unix.Fd.use_exn "getsockopt" fd f
         | None -> Alcotest.fail "the server socket has no file descriptor"
       in
-      f env raw ulp))
+      f
+        env
+        raw
+        (server_fd (fun fd -> tcp_ulp fd, tls_tx fd))
+        (server_fd tcp_cork)))
 
 let test_ktls_send () =
-  with_ktls_server (fun _ raw ulp ->
+  with_ktls_server (fun _ raw ulp _ ->
     Eio.Flow.copy_string
       "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n"
       raw.tls;
@@ -1428,8 +1432,18 @@ let test_ktls_send () =
     Alcotest.(check bool) "close_notify" true (eof = `Close_notify));
   check_no_handler_error ()
 
+let test_ktls_uncorked () =
+  with_ktls_server (fun _ raw _ corked ->
+    Eio.Flow.copy_string "GET /big HTTP/1.1\r\nhost: localhost\r\n\r\n" raw.tls;
+    let rec head () = if Eio.Buf_read.line raw.reader <> "" then head () in
+    head ();
+    for _ = 1 to big_chunks do
+      ignore (Eio.Buf_read.take 65536 raw.reader : string)
+    done;
+    Alcotest.(check bool) "TCP_CORK after the response" false (corked ()))
+
 let test_ktls_key_update_closes () =
-  with_ktls_server (fun _ raw ulp ->
+  with_ktls_server (fun _ raw ulp _ ->
     Eio.Flow.copy_string
       "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n"
       raw.tls;
@@ -1656,6 +1670,10 @@ let () =
             "the kernel encrypts responses and close_notify"
             `Quick
             test_ktls_send
+        ; Alcotest.test_case
+            "a large response leaves the socket uncorked"
+            `Quick
+            test_ktls_uncorked
         ; Alcotest.test_case
             "a key update request closes the connection"
             `Quick
