@@ -10,7 +10,8 @@ module Client_flow = struct
     { tcp : flow
     ; fd : Eio_unix.Fd.t option (* non-blocking *)
     ; session : Tls_session.t
-    ; input : Cstruct.t
+    ; read : Cstruct.t
+    ; input : Tls_input.t
     ; output : string Queue.t
     ; mutable writing : bool
     ; written : Eio.Condition.t
@@ -44,8 +45,7 @@ module Client_flow = struct
   let send_ignoring_errors t data =
     try send t data with Eio.Cancel.Cancelled _ as exn -> raise exn | _ -> ()
 
-  let feed t raw =
-    match Tls_session.feed t.session raw with
+  let feed t = function
     | Ok response -> Option.iter (send_ignoring_errors t) response
     | Error (failure, response) ->
       send_ignoring_errors t response;
@@ -55,19 +55,21 @@ module Client_flow = struct
         | failure -> Tls_eio.Tls_failure failure)
 
   let pull t =
-    match Eio.Flow.single_read t.tcp t.input with
-    | n -> feed t (Cstruct.to_string t.input ~off:0 ~len:n)
+    match Eio.Flow.single_read t.tcp t.read with
+    | n -> feed t (Tls_input.received t.input t.session n)
     | exception (End_of_file | Eio.Io (Eio.Net.E (Connection_reset _), _)) ->
       Tls_session.set_tcp_eof t.session
 
   let ended t = Tls_session.ended t.session
 
   let handshake ~fd tcp state ~init =
+    let input = Tls_input.create () in
     let t =
       { tcp
       ; fd
       ; session = Tls_session.create state
-      ; input = Cstruct.create 0x4000
+      ; read = Cstruct.of_bigarray (Tls_input.read_buffer input)
+      ; input
       ; output = Queue.create ()
       ; writing = false
       ; written = Eio.Condition.create ()
@@ -90,7 +92,7 @@ module Client_flow = struct
      reads returned are looked at. *)
   let input_waiting t () =
     let poll =
-      Tls_session.poll t.session ~ready:(fun () -> true) ~feed:(feed t)
+      Tls_input.poll t.input t.session ~ready:(fun () -> true) ~feed:(feed t)
     in
     match
       Option.iter (fun fd -> Eio_unix.Fd.use fd ~if_closed:ignore poll) t.fd

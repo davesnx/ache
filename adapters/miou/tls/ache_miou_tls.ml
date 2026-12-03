@@ -4,7 +4,7 @@ exception Write_timeout
 type socket =
   { fd : Miou_unix.file_descr
   ; session : Tls_session.t
-  ; input : bytes
+  ; input : Tls_input.t
   ; output : string Queue.t
   ; mutable writing : bool
   ; mutable released : unit Miou.Computation.t option
@@ -15,7 +15,7 @@ type socket =
 let create fd state =
   { fd
   ; session = Tls_session.create state
-  ; input = Bytes.create 0x4000
+  ; input = Tls_input.create ()
   ; output = Queue.create ()
   ; writing = false
   ; released = None
@@ -89,8 +89,7 @@ let send_bounded t data =
       queue data
     | exception Unix.Unix_error _ -> ()
 
-let feed t raw =
-  match Tls_session.feed t.session raw with
+let feed t = function
   | Ok response -> Option.iter (send_bounded t) response
   | Error (failure, response) ->
     send_bounded t response;
@@ -100,10 +99,16 @@ let feed t raw =
       | failure -> Tls_miou_unix.Tls_failure failure)
 
 let pull t =
-  match Miou_unix.read t.fd t.input with
+  match
+    Miou_unix.read_bigstring
+      t.fd
+      (Tls_input.read_buffer t.input)
+      ~off:0
+      ~len:Tls_input.read_size
+  with
   | 0 | (exception Unix.Unix_error ((ECONNRESET | ENOTCONN), _, _)) ->
     Tls_session.set_tcp_eof t.session
-  | n -> feed t (Bytes.sub_string t.input 0 n)
+  | n -> feed t (Tls_input.received t.input t.session n)
 
 let ended t = Tls_session.ended t.session
 
@@ -139,7 +144,7 @@ let input_waiting t =
     | [], _, _ -> false
     | _ :: _, _, _ -> true
   in
-  match Tls_session.poll t.session ~ready ~feed:(feed t) fd with
+  match Tls_input.poll t.input t.session ~ready ~feed:(feed t) fd with
   | () | (exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) ->
     Tls_session.waiting t.session
   | exception
