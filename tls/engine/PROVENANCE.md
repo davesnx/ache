@@ -52,3 +52,16 @@ Changes made in ache:
   `kdf.hkdf` and Digestif. Test: `test/handshake13.ml`, whose expected
   output comes from the engine before this change, run with both SHA-256
   paths.
+- Records into the caller's buffers (task 138): `Engine.handle_record`
+  decrypts one complete record into a buffer the caller gives, and
+  `Engine.send_application_data_into` encrypts into the caller's output
+  buffer; `handle_tls` and `send_application_data` are unchanged. Test:
+  `test/into.ml`.
+- Fixed the TLS 1.0 client handshake: a client whose highest version is
+  TLS 1.0 sends `TLS_EMPTY_RENEGOTIATION_INFO_SCSV` in place of the
+  `renegotiation_info` extension, and refused the server's
+  `renegotiation_info` answer with `Unsupported_extension`
+  (`handshake_client.ml`, `common_server_hello_validation`). RFC 5746
+  section 3.4 gives the SCSV the meaning of an empty extension, so the
+  answer is now accepted. The bug is in upstream 2.1.5. Test: the TLS 1.0
+  suite of `test/into.ml`.

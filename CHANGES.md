@@ -405,6 +405,10 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - `ache-lwt-tls` and the client of `ache-eio-tls` drive `Tls.Engine`
   themselves, as `ache-miou-tls` does, instead of `Tls_lwt.Unix` and
   `Tls_eio`.
+- TLS clients that allow at most TLS 1.0 complete the handshake. They
+  refused the server's `renegotiation_info` extension, the answer to the
+  `TLS_EMPTY_RENEGOTIATION_INFO_SCSV` they send, with an
+  `unsupported_extension` alert.
 
 httpun history
 ==============
