@@ -162,7 +162,7 @@ module Server_flow = struct
     ; window : Cstruct.t
     ; mutable filled : int
     ; mutable spare : Bytes.t
-    ; output : Cstruct.t
+    ; mutable output : Cstruct.t
     ; records : string Queue.t
     ; mutable ktls : Eio_unix.Fd.t option
     ; mutable writing : bool
@@ -377,32 +377,44 @@ module Server_flow = struct
     | rev ->
       ignoring_errors (fun () -> bounded t (fun () -> send t (concat rev)))
 
+  let fail t responses (failure, alert) =
+    if not t.broken
+    then (
+      Queue.push (concat (alert :: responses)) t.records;
+      t.broken <- true;
+      ignoring_errors (fun () -> bounded t (fun () -> flush t)));
+    raise
+      (match failure with
+      | `Alert alert -> Tls_eio.Tls_alert alert
+      | failure -> Tls_eio.Tls_failure failure)
+
   let feed t responses raw =
     match Tls_session.feed t.session raw with
     | Ok None -> responses
     | Ok (Some data) -> data :: responses
-    | Error (failure, alert) ->
-      if not t.broken
-      then (
-        Queue.push (concat (alert :: responses)) t.records;
-        t.broken <- true;
-        ignoring_errors (fun () -> bounded t (fun () -> flush t)));
-      raise
-        (match failure with
-        | `Alert alert -> Tls_eio.Tls_alert alert
-        | failure -> Tls_eio.Tls_failure failure)
+    | Error e -> fail t responses e
 
-  (* Tls.Engine.handle_tls keeps the string it is given only when it ends inside
-     a record (engine.ml, [fragment]); every record it handles is copied out
-     (decrypt, [String.sub]). Complete records can then share one buffer, where
-     a fresh string per read would be allocated in the major heap. *)
-  let record t off len =
-    if len <= 0x800
-    then Cstruct.to_string t.input ~off ~len
+  (* Decision 0030: [Tls.Engine.handle_record] keeps no reference to the record
+     and decrypts its data into the session's buffer, so one buffer serves all
+     records. While that data is not read, a further record of the same read
+     goes through [Tls_session.feed] as a fresh string. *)
+  let feed_record t responses off len =
+    if Tls_session.buffered t.session
+    then feed t responses (Cstruct.to_string t.input ~off ~len)
     else (
-      if Bytes.length t.spare <> len then t.spare <- Bytes.create len;
+      if Bytes.length t.spare < len
+      then t.spare <- Bytes.create (if len > 0x800 then input_size else len);
       Cstruct.blit_to_bytes t.input off t.spare 0 len;
-      Bytes.unsafe_to_string t.spare)
+      match
+        Tls_session.feed_record
+          t.session
+          (Bytes.unsafe_to_string t.spare)
+          ~off:0
+          ~len
+      with
+      | Ok None -> responses
+      | Ok (Some data) -> data :: responses
+      | Error e -> fail t responses e)
 
   let rec feed_records t responses off =
     let left = t.filled - off in
@@ -420,7 +432,7 @@ module Server_flow = struct
       then (
         respond t responses;
         off)
-      else feed_records t (feed t responses (record t off len)) (off + len)
+      else feed_records t (feed_record t responses off len) (off + len)
 
   (* At most [buffer_size] bytes per read (decision 0030); the rest of [input]
      holds a TLS 1.2 record larger than that. *)
@@ -483,13 +495,62 @@ module Server_flow = struct
       pull t;
       single_read t buf
 
-  let max_write = 4 * 0x4000
-
   let rec take n = function
     | [] -> []
     | buf :: rest ->
       let len = Cstruct.length buf in
       if len >= n then [ Cstruct.sub buf 0 n ] else buf :: take (n - len) rest
+
+  (* Records are encrypted while this fiber holds the writer slot, so the
+     records the engine made before go out first. One TCP write per record cost
+     13 % more kernel instructions than this on 64 KiB responses. *)
+  let max_records = 4
+
+  let rec send_data t bufs =
+    if t.broken then raise End_of_file;
+    if Cstruct.lenv bufs = 0
+    then 0
+    else if t.writing
+    then (
+      await_writer t;
+      send_data t bufs)
+    else
+      exclusive t (fun () ->
+        drain t;
+        if
+          Cstruct.length t.output < max_records * buffer_size
+          && Cstruct.lenv bufs > 0x4000
+        then t.output <- Cstruct.create (max_records * buffer_size);
+        let rec fill bufs pos taken =
+          match
+            Tls_session.send_into
+              t.session
+              (List.map
+                 (fun ({ buffer; off; len } : Cstruct.t) ->
+                    { Ache.IOVec.buffer; off; len })
+                 (take 0x4000 bufs))
+              t.output.buffer
+              ~off:(t.output.off + pos)
+              ~len:(Cstruct.length t.output - pos)
+          with
+          | `Closed -> raise End_of_file
+          | `Not_ready ->
+            invalid_arg "Ache_eio_tls: the TLS session is not ready"
+          | `Records (length, n) ->
+            let bufs = Cstruct.shiftv bufs length
+            and pos = pos + n
+            and taken = taken + length in
+            if
+              Cstruct.lenv bufs > 0
+              && Cstruct.length t.output - pos >= buffer_size
+            then fill bufs pos taken
+            else pos, taken
+        in
+        let n, length = fill bufs 0 0 in
+        (try Eio.Flow.write t.tcp [ Cstruct.sub t.output 0 n ] with
+        | exn -> break t exn);
+        drain t;
+        length)
 
   let single_write t bufs =
     match t.ktls with
@@ -499,20 +560,7 @@ module Server_flow = struct
       then send_corked t fd bufs
       else send_plain t bufs;
       Cstruct.lenv bufs
-    | None ->
-      (match
-         Tls_session.send
-           t.session
-           (List.map
-              (fun ({ buffer; off; len } : Cstruct.t) ->
-                 { Ache.IOVec.buffer; off; len })
-              (take max_write bufs))
-       with
-      | `Closed -> raise End_of_file
-      | `Not_ready -> invalid_arg "Ache_eio_tls: the TLS session is not ready"
-      | `Records (length, data) ->
-        send t data;
-        length)
+    | None -> send_data t bufs
 
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
 
