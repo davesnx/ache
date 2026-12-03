@@ -64,6 +64,65 @@ let load_server_certificate () =
   | Error (`Msg m), _ -> invalid_arg ("can't parse certificate " ^ m)
   | _, Error (`Msg m) -> invalid_arg ("can't parse private key " ^ m)
 
+let handle st input =
+  match Tls.Engine.handle_tls st input with
+  | Ok (st, _, `Response resp, `Data _) -> st, resp
+  | Error (f, _) ->
+    Alcotest.failf "handle_tls: %s" (Tls.Engine.string_of_failure f)
+
+let handshake server (client, hello) =
+  let rec go server client to_server n =
+    if n = 0 then Alcotest.fail "handshake does not finish";
+    let server, to_client =
+      match to_server with None -> server, None | Some m -> handle server m
+    in
+    let client, to_server =
+      match to_client with None -> client, None | Some m -> handle client m
+    in
+    if
+      Tls.Engine.handshake_in_progress client
+      || Tls.Engine.handshake_in_progress server
+      || to_server <> None
+    then go server client to_server (n - 1)
+    else server, client
+  in
+  go server client (Some hello) 10
+
+let epoch st =
+  match Tls.Engine.epoch st with
+  | Ok e -> e
+  | Error () -> Alcotest.fail "no epoch after handshake"
+
+let resumes_tls12 ~first_name ~second_name =
+  let version = `TLS_1_2, `TLS_1_2 in
+  let cache = ref [] in
+  let server () =
+    Tls.Engine.server
+      (Result.get_ok
+         (Tls.Config.server
+            ~version
+            ~certificates:(load_server_certificate ())
+            ~session_cache:(fun id -> List.assoc_opt id !cache)
+            ()))
+  and client ?cached_session name =
+    let authenticator ?ip:_ ~host:_ _ = Ok None in
+    Tls.Engine.client
+      (Result.get_ok
+         (Tls.Config.client
+            ~version
+            ~authenticator
+            ~peer_name:(Domain_name.host_exn (Domain_name.of_string_exn name))
+            ?cached_session
+            ()))
+  in
+  let server1, client1 = handshake (server ()) (client first_name) in
+  let server_epoch = epoch server1 in
+  cache := [ server_epoch.session_id, server_epoch ];
+  let server2, _ =
+    handshake (server ()) (client ~cached_session:(epoch client1) second_name)
+  in
+  String.equal (epoch server2).session_id server_epoch.session_id
+
 let tls12_ticket =
   let psk =
     { Tls.Core.identifier = "ticket"
@@ -276,6 +335,23 @@ let self_signed_chain key name =
 
 let tests =
   [ Alcotest.test_case
+      "TLS 1.2 server resumes a cached session for the same server name"
+      `Quick
+      (fun () ->
+         Alcotest.(check bool)
+           "resumed"
+           true
+           (resumes_tls12 ~first_name:"a.example" ~second_name:"a.example"))
+  ; Alcotest.test_case
+      "TLS 1.2 server does not resume a cached session for another server name \
+       (RFC 6066 3)"
+      `Quick
+      (fun () ->
+         Alcotest.(check bool)
+           "resumed"
+           false
+           (resumes_tls12 ~first_name:"a.example" ~second_name:"b.example"))
+  ; Alcotest.test_case
       "client config with a cached ticket from a TLS 1.2 session fails, does \
        not raise"
       `Quick
