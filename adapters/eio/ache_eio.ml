@@ -386,7 +386,7 @@ module IO_loop = struct
          let deadline =
            match write_timeout with
            | Some limit when deadlines.write = Float.infinity ->
-             Float.min deadline (now +. limit)
+             Float.min deadline (Float.max (now +. limit) (Float.succ now))
            | Some _ | None -> deadline
          in
          deadlines.watchdog <- deadline;

@@ -3796,6 +3796,25 @@ let test_idle_deadline_after_write_timeout () =
     Eio.Stream.take connections_done);
   Alcotest.(check int) "no error" 0 (List.length !server_errors)
 
+(* At 1e9 s, [now +. 1e-9] rounds to [now]. SIGALRM ends the process if the
+   watchdog never yields. *)
+let test_tiny_write_timeout () =
+  let clock = Eio_mock.Clock.make () in
+  Eio_mock.Clock.set_time clock 1e9;
+  let (_ : int) = Unix.alarm 5 in
+  with_server ~clock ~idle_timeout:1. ~write_timeout:1e-9 (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
+    Eio.Flow.copy_string get_hello socket;
+    Alcotest.(check string)
+      "response"
+      "HTTP/1.1 200 OK"
+      (Eio.Buf_read.line reader);
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done);
+  let (_ : int) = Unix.alarm 0 in
+  ()
+
 module Small_flow = struct
   type t = { inner : Eio.Flow.two_way_ty Eio.Resource.t }
 
@@ -4305,6 +4324,9 @@ let () =
         ; ( "an idle deadline later than write_timeout is kept"
           , `Quick
           , test_idle_deadline_after_write_timeout )
+        ; ( "a write_timeout smaller than the clock's resolution does not spin"
+          , `Quick
+          , test_tiny_write_timeout )
         ; ( "a flow that reads and writes a few bytes per call"
           , `Quick
           , test_small_flow ?write_timeout:None )

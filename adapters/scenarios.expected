@@ -117,6 +117,7 @@ a slow error_handler does not delay another idle timeout	miou
 a timeout must be positive	lwt
 a write that starts late in the idle period is closed after write_timeout	eio
 a write to a closed peer does not raise SIGPIPE	miou
+a write_timeout smaller than the clock's resolution does not spin	eio
 after a head timeout, input is dropped until the linger ends	eio
 an idle WebSocket closes with 1001	eio,lwt
 an idle WebSocket gets close 1001 after idle_timeout	miou
