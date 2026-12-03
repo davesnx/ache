@@ -2854,6 +2854,52 @@ let test_server_run_error_handler_exception () =
     Lwt.wakeup stop_now ();
     server)
 
+module Read_raises = struct
+  include Echo
+
+  let read _ _ ~off:_ ~len:_ = failwith "read"
+  let report_exn _ _ = failwith "boom"
+end
+
+module Write_raises = struct
+  include Echo
+
+  let report_write_result _ _ = failwith "write"
+  let report_exn _ _ = failwith "boom"
+end
+
+let test_server_run_upgraded_report_exn_exception engine () =
+  let stop, stop_now = Lwt.wait () in
+  let listening, listen = Lwt.wait () in
+  let failed, fail = Lwt.wait () in
+  let request_handler (_ : Unix.sockaddr) reqd =
+    Request_descriptor.respond_with_upgrade reqd Headers.empty (engine ())
+  in
+  run (fun () ->
+    let server =
+      Ache_lwt.Server.run
+        ~date:false
+        ~stop
+        ~on_listen:(Lwt.wakeup listen)
+        ~on_error:(fun exn -> Lwt.wakeup_later fail exn)
+        ~request_handler
+        ~error_handler
+        (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+    in
+    listening >>= connect_to >>= fun socket ->
+    write_all
+      socket
+      "CONNECT localhost:443 HTTP/1.1\r\nhost: localhost:443\r\n\r\nx"
+    >>= fun () ->
+    failed >>= fun exn ->
+    Alcotest.(check string)
+      "on_error gets the report_exn exception"
+      (Printexc.to_string (Failure "boom"))
+      (Printexc.to_string exn);
+    Lwt_unix.close socket >>= fun () ->
+    Lwt.wakeup stop_now ();
+    server)
+
 let test_connection_handler_resolves_after_error_handler_exception () =
   let server, client = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
   let error_handler (_ : Unix.sockaddr) ?request:_ _ _ = failwith "boom" in
@@ -3875,6 +3921,15 @@ let () =
         ; ( "Server.run gives an error_handler exception to on_error"
           , `Quick
           , test_server_run_error_handler_exception )
+        ; ( "Server.run gives on_error what report_exn raises after a read fails"
+          , `Quick
+          , test_server_run_upgraded_report_exn_exception (fun () ->
+              Runtime.make (module Read_raises) (Echo.create (fun _ _ -> ()))) )
+        ; ( "Server.run gives on_error what report_exn raises after a write \
+             fails"
+          , `Quick
+          , test_server_run_upgraded_report_exn_exception (fun () ->
+              Runtime.make (module Write_raises) (Echo.create Echo.send)) )
         ; ( "the connection handler resolves when error_handler raises"
           , `Quick
           , test_connection_handler_resolves_after_error_handler_exception )
