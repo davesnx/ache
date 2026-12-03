@@ -53,3 +53,15 @@ value ache_eio_tls_test_set_tls_tx(value fd) {
   return Val_false;
 #endif
 }
+
+value ache_eio_tls_test_tcp_cork(value fd) {
+#ifdef __linux__
+  int on = 0;
+  socklen_t len = sizeof on;
+  if (getsockopt(Int_val(fd), SOL_TCP, TCP_CORK, &on, &len) == 0)
+    return Val_bool(on);
+#else
+  (void)fd;
+#endif
+  return Val_false;
+}
