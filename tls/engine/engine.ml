@@ -975,7 +975,11 @@ let client config =
         Handshake_crypto13.(derive (empty cipher) psk.secret)
       in
       let binder_key =
-        Handshake_crypto13.derive_secret early_secret "res binder" ""
+        Handshake_crypto13.(
+          derive_secret
+            early_secret
+            "res binder"
+            (Transcript.init early_secret.hash))
       in
 
       let hash =
@@ -996,7 +1000,11 @@ let client config =
       let binders_len = binders_len incomplete_psks in
       let ch_part = String.(sub ch'_raw 0 (length ch'_raw - binders_len)) in
       let binder =
-        Handshake_crypto13.finished early_secret.hash binder_key ch_part
+        Handshake_crypto13.(
+          finished
+            early_secret.hash
+            binder_key
+            (Transcript.of_string early_secret.hash ch_part))
       in
       let blen = String.length binder in
       let prefix = Bytes.create 3 in
