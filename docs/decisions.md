@@ -398,6 +398,16 @@ user). If the engine starts keeping a reference to a complete record's
 string, the reused buffer is overwritten under it and the Eio TLS test
 "POST echo of 200 kB" fails with a corrupt body.
 
+Amended 2026-12-03: `Server_flow.pull` reads at most 2^14 + 261 bytes at a
+time (the largest TLS 1.3 record, tls-eio's read size); the rest of its
+input buffer, up to 2^14 + 2053 bytes, only completes a larger TLS 1.2
+record. Reason: "a write cancelled behind a key update" failed 11 of 30
+isolated macOS runs with reads of up to 2^14 + 2053 bytes, and 0 of 30 with
+this limit (main before the record framing: 1 of 60). On macOS a key update
+costs the engine about 2 ms, against about 4 µs on Linux, so the test's
+timing depends on how many key updates one read holds; the exact mechanism
+is not proven.
+
 ## 0031 — ache keeps ocaml-tls and mirage-crypto's ciphers as its own code (2026-12-02)
 
 Supersedes the pin of decision 0030. The new package `ache-tls` holds

@@ -146,11 +146,20 @@ end
    tls-eio 2.1.5 reads TCP 4 KiB at a time and writes through
    [Eio.Flow.copy_string], which eio 1.7 splits into 4 KiB writes. *)
 module Server_flow = struct
+  (* The largest TLS 1.2 record: a 5-byte header and up to 2^14 + 2048 bytes
+     (RFC 5246 §6.2.3). *)
+  let input_size = 5 + 0x4000 + 0x800
+
+  (* A TLS 1.3 record: a 5-byte header and up to 2^14 + 256 bytes (RFC 8446
+     §5.2). *)
+  let buffer_size = 5 + 0x4000 + 0x100
+
   type t =
     { tcp : flow
     ; mutable bound : (unit -> unit) -> unit
     ; session : Tls_session.t
     ; input : Cstruct.t
+    ; window : Cstruct.t
     ; mutable filled : int
     ; mutable spare : Bytes.t
     ; output : Cstruct.t
@@ -398,12 +407,16 @@ module Server_flow = struct
         off)
       else feed_records t (feed t responses (record t off len)) (off + len)
 
+  (* At most [buffer_size] bytes per read (decision 0030); the rest of [input]
+     holds a TLS 1.2 record larger than that. *)
   let pull t =
     match
       Eio.Flow.single_read
         t.tcp
         (if t.filled = 0
-         then t.input
+         then t.window
+         else if t.filled < buffer_size
+         then Cstruct.sub t.input t.filled (buffer_size - t.filled)
          else Cstruct.sub t.input t.filled (Cstruct.length t.input - t.filled))
     with
     | n ->
@@ -415,20 +428,14 @@ module Server_flow = struct
     | exception (End_of_file | Eio.Io (Eio.Net.E (Connection_reset _), _)) ->
       Tls_session.set_tcp_eof t.session
 
-  (* The largest TLS 1.2 record: a 5-byte header and up to 2^14 + 2048 bytes
-     (RFC 5246 §6.2.3). *)
-  let input_size = 5 + 0x4000 + 0x800
-
-  (* A TLS 1.3 record: a 5-byte header and up to 2^14 + 256 bytes (RFC 8446
-     §5.2). *)
-  let buffer_size = 5 + 0x4000 + 0x100
-
   let handshake ~bound ~ktls tcp config =
+    let input = Cstruct.create input_size in
     let t =
       { tcp
       ; bound = (fun f -> f ())
       ; session = Tls_session.create (Tls.Engine.server config)
-      ; input = Cstruct.create input_size
+      ; input
+      ; window = Cstruct.sub input 0 buffer_size
       ; filled = 0
       ; spare = Bytes.empty
       ; output = Cstruct.create buffer_size
