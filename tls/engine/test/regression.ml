@@ -62,6 +62,34 @@ let hello_retry_request selected_group =
     st
     (Tls.Writer.assemble_hdr `TLS_1_2 (Tls.Packet.HANDSHAKE, hrr))
 
+let self_signed_chain key name =
+  let dn =
+    X509.Distinguished_name.
+      [ Relative_distinguished_name.singleton (CN (Common_name.v name)) ]
+  in
+  let extensions =
+    X509.Extension.(
+      singleton
+        Subject_alt_name
+        (false, X509.General_name.(singleton DNS [ name ])))
+  in
+  let valid_until = Option.get (Ptime.of_float_s 4102444800.) in
+  match
+    X509.Signing_request.sign
+      (Result.get_ok (X509.Signing_request.create dn key))
+      ~valid_from:Ptime.epoch
+      ~valid_until
+      ~extensions
+      key
+      dn
+  with
+  | Ok cert -> [ cert ], key
+  | Error e ->
+    Alcotest.failf
+      "can't sign certificate: %a"
+      X509.Validation.pp_signature_error
+      e
+
 let tests =
   [ Alcotest.test_case
       "client hello with duplicate supported_versions extensions fails, does \
@@ -104,4 +132,26 @@ let tests =
          | Error (f, _) ->
            Alcotest.fail
              ("rejected HelloRetryRequest: " ^ Tls.Engine.string_of_failure f))
+  ; Alcotest.test_case
+      "server config with overlapping certificate names is an error, does not \
+       raise"
+      `Quick
+      (fun () ->
+         let key =
+           match X509.Private_key.decode_pem (string_of_file "server.key") with
+           | Ok key -> key
+           | Error (`Msg m) -> Alcotest.fail ("can't parse private key " ^ m)
+         in
+         let certificates =
+           `Multiple
+             [ self_signed_chain key "example.com"
+             ; self_signed_chain key "example.com"
+             ]
+         in
+         match Tls.Config.server ~certificates () with
+         | Error (`Msg _) -> ()
+         | Ok _ -> Alcotest.fail "accepted overlapping certificate names"
+         | exception exn ->
+           Alcotest.fail
+             ("exception escaped Tls.Config.server: " ^ Printexc.to_string exn))
   ]

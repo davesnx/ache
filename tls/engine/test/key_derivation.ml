@@ -794,6 +794,53 @@ let wire_signature () =
   | Error e ->
     Alcotest.fail ("trace-verification failed " ^ Tls.Engine.string_of_failure e)
 
+let pkcs1_certificate_verify_rejected context_string () =
+  let module H = (val Digestif.module_of_hash' hash) in
+  let tbs = H.(to_raw_string (digest_string log)) in
+  let signed = Tls.Handshake_common.to_sign_1_3 (Some context_string) ^ tbs in
+  let sig_algs = Tls.Config.default_signature_algorithms in
+  Alcotest.(check bool)
+    "defaults offer RSA_PKCS1_SHA256"
+    true
+    (List.mem `RSA_PKCS1_SHA256 sig_algs);
+  let data =
+    match
+      Tls.Handshake_common.signature
+        `TLS_1_2
+        signed
+        (Some [ `RSA_PKCS1_SHA256 ])
+        [ `RSA_PKCS1_SHA256 ]
+        (`RSA private_key)
+    with
+    | Ok data -> data
+    | Error e ->
+      Alcotest.fail ("signing failed " ^ Tls.Engine.string_of_failure e)
+  in
+  (match
+     Tls.Handshake_common.verify_digitally_signed
+       `TLS_1_2
+       sig_algs
+       data
+       signed
+       cert
+   with
+  | Ok () -> ()
+  | Error e ->
+    Alcotest.fail ("PKCS1 signature invalid " ^ Tls.Engine.string_of_failure e));
+  match
+    Tls.Handshake_common.verify_digitally_signed
+      `TLS_1_3
+      ~context_string
+      sig_algs
+      data
+      tbs
+      cert
+  with
+  | Error (`Error (`NoConfiguredSignatureAlgorithm _)) -> ()
+  | Error e ->
+    Alcotest.fail ("unexpected failure " ^ Tls.Engine.string_of_failure e)
+  | Ok () -> Alcotest.fail "TLS 1.3 CertificateVerify accepted RSA_PKCS1_SHA256"
+
 let res_secret_00 =
   Ohex.decode
     {|
@@ -967,6 +1014,12 @@ let tests =
   ; "processed payload", `Quick, processed_payload
   ; "self signature", `Quick, self_signature
   ; "wire signature", `Quick, wire_signature
+  ; ( "server PKCS1 CertificateVerify rejected"
+    , `Quick
+    , pkcs1_certificate_verify_rejected "TLS 1.3, server CertificateVerify" )
+  ; ( "client PKCS1 CertificateVerify rejected"
+    , `Quick
+    , pkcs1_certificate_verify_rejected "TLS 1.3, client CertificateVerify" )
   ; "res secret", `Quick, res_secret
   ; "early resumed", `Quick, early1
   ; "binder", `Quick, binder

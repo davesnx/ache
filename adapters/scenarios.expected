@@ -111,6 +111,7 @@ a session exception closes with 1011 and goes to the handler	eio
 a session that returns closes with 1000	eio
 a slow error_handler does not delay another idle timeout	miou
 a timeout must be positive	lwt
+a write to a closed peer does not raise SIGPIPE	miou
 after a head timeout, input is dropped until the linger ends	eio
 an idle WebSocket closes with 1001	eio,lwt
 an idle WebSocket gets close 1001 after idle_timeout	miou
