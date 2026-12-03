@@ -55,3 +55,7 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   `xor_into` (`misc.c`, `misc_sse.c`) write to `dst` through `memcpy`, not
   through a `uint32_t *` or `uint64_t *` cast: TLS records are encrypted at
   an odd offset, and an unaligned store is undefined behavior in C.
+- `Uncommon.invalid_arg` formats with `Format.kasprintf`, not the shared
+  `Format.str_formatter`, so a message raised on any domain but the first
+  keeps its text. The ChaCha20 AEAD key and nonce error message states the
+  supported lengths and the given ones in the right order.
