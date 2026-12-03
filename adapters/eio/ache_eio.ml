@@ -151,6 +151,10 @@ module IO_loop = struct
     | Some time -> Time.current time
     | None -> Float.infinity
 
+  (* [now +. limit] rounds to [now] when [limit] is below the clock's
+     resolution: a deadline that has already passed when it is set. *)
+  let[@inline] after now limit = Float.max (now +. limit) (Float.succ now)
+
   (* A socket shuts down with the system call: eio_linux hands a shutdown to an
      io_uring worker thread, which costs more than the shutdown itself. *)
   let shutdown flow fd cmd =
@@ -386,7 +390,7 @@ module IO_loop = struct
          let deadline =
            match write_timeout with
            | Some limit when deadlines.write = Float.infinity ->
-             Float.min deadline (Float.max (now +. limit) (Float.succ now))
+             Float.min deadline (after now limit)
            | Some _ | None -> deadline
          in
          deadlines.watchdog <- deadline;
@@ -456,12 +460,12 @@ module IO_loop = struct
       then
         if progress + n >= progress_bytes
         then (
-          set_write deadlines wake (now time +. limit);
+          set_write deadlines wake (after (now time) limit);
           write_timed limit (Cstruct.shiftv bufs n) (len - n) 0)
         else write_timed limit (Cstruct.shiftv bufs n) (len - n) (progress + n)
     in
     let write_timed limit bufs len =
-      set_write deadlines wake (now time +. limit);
+      set_write deadlines wake (after (now time) limit);
       match write_timed limit bufs len 0 with
       | () -> deadlines.write <- Float.infinity
       | exception exn ->

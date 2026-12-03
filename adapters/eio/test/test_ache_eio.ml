@@ -3813,6 +3813,7 @@ let test_tiny_write_timeout () =
   let clock = Eio_mock.Clock.make () in
   Eio_mock.Clock.set_time clock 1e9;
   let (_ : int) = Unix.alarm 5 in
+  Fun.protect ~finally:(fun () -> ignore (Unix.alarm 0 : int)) @@ fun () ->
   with_server ~clock ~idle_timeout:1. ~write_timeout:1e-9 (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
     let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
@@ -3822,9 +3823,7 @@ let test_tiny_write_timeout () =
       "HTTP/1.1 200 OK"
       (Eio.Buf_read.line reader);
     Eio.Flow.close socket;
-    Eio.Stream.take connections_done);
-  let (_ : int) = Unix.alarm 0 in
-  ()
+    Eio.Stream.take connections_done)
 
 module Small_flow = struct
   type t = { inner : Eio.Flow.two_way_ty Eio.Resource.t }
