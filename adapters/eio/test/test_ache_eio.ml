@@ -2123,13 +2123,21 @@ let domain_handler (_ : Eio.Net.Sockaddr.stream) reqd =
        `OK)
     body
 
-let test_server_run_domains minor_heap_words () =
-  let minor_heap_size =
-    Option.value minor_heap_words ~default:default_minor_heap_size
-  in
+let test_server_run_domains
+      ~domains
+      ?caller_minor_heap
+      ?minor_heap_words
+      ~minor_heap_size
+      ()
+  =
   Fun.protect ~finally:(fun () ->
     Gc.set { (Gc.get ()) with minor_heap_size = default_minor_heap_size })
   @@ fun () ->
+  Gc.set
+    { (Gc.get ()) with
+      minor_heap_size =
+        Option.value caller_minor_heap ~default:default_minor_heap_size
+    };
   Eio_main.run (fun env ->
     let net = Eio.Stdenv.net env in
     let listening, on_listen = Eio.Promise.create () in
@@ -2138,7 +2146,7 @@ let test_server_run_domains minor_heap_words () =
         (fun () ->
            Ache_eio.Server.run
              ~date:false
-             ~domains:2
+             ~domains
              ?minor_heap_words
              ~on_listen:(Eio.Promise.resolve on_listen)
              ~on_error:raise
@@ -2166,10 +2174,13 @@ let test_server_run_domains minor_heap_words () =
            batch ();
            if kernel_spreads_connections
            then (
-             while Hashtbl.length seen < 2 do
+             while Hashtbl.length seen < domains do
                batch ()
              done;
-             Alcotest.(check int) "domains that served" 2 (Hashtbl.length seen)))))
+             Alcotest.(check int)
+               "domains that served"
+               domains
+               (Hashtbl.length seen)))))
 
 let test_server_run_minor_heap_bounds () =
   let max = 1 lsl 28 in
@@ -4225,10 +4236,19 @@ let () =
           , test_run_server )
         ; ( "Server.run with 2 domains serves, from both on Linux"
           , `Quick
-          , test_server_run_domains None )
+          , fun () ->
+              test_server_run_domains
+                ~domains:2
+                ~minor_heap_size:(Int.max default_minor_heap_size (1024 * 1024))
+                () )
         ; ( "Server.run ~minor_heap_words sets it in each domain"
           , `Quick
-          , test_server_run_domains (Some (1024 * 1024)) )
+          , fun () ->
+              test_server_run_domains
+                ~domains:2
+                ~minor_heap_words:(512 * 1024)
+                ~minor_heap_size:(512 * 1024)
+                () )
         ; ( "Server.run ~minor_heap_words rejects 0 and more than 2^28"
           , `Quick
           , test_server_run_minor_heap_bounds )
@@ -4520,5 +4540,30 @@ let () =
         ; ( "bytes sent before a delayed 101 reach the new protocol"
           , `Quick
           , test_upgrade_with_read_pending )
+        ] )
+    ; ( "minor heap"
+      , [ ( "Server.run with 6 domains gives each 1.5M words"
+          , `Quick
+          , fun () ->
+              test_server_run_domains
+                ~domains:6
+                ~minor_heap_size:
+                  (Int.max default_minor_heap_size (6 * 256 * 1024))
+                () )
+        ; ( "Server.run with 1 domain keeps the minor heap"
+          , `Quick
+          , fun () ->
+              test_server_run_domains
+                ~domains:1
+                ~minor_heap_size:default_minor_heap_size
+                () )
+        ; ( "Server.run does not shrink the minor heap of the caller"
+          , `Quick
+          , fun () ->
+              test_server_run_domains
+                ~domains:2
+                ~caller_minor_heap:(8 * 1024 * 1024)
+                ~minor_heap_size:(8 * 1024 * 1024)
+                () )
         ] )
     ]

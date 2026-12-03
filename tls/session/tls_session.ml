@@ -30,7 +30,7 @@ let feed t raw =
     t.state <- state;
     if Option.is_some eof then t.close_notify_received <- true;
     (match data with
-    | Some data when data <> "" -> Queue.push data t.plain
+    | Some data when String.length data > 0 -> Queue.push data t.plain
     | Some _ | None -> ());
     Ok response
   | Error (failure, `Response response) ->
@@ -51,7 +51,7 @@ let status t ~close_delimited =
 
 let read t buffer ~off ~len =
   let chunk = Queue.peek t.plain in
-  let n = min len (String.length chunk - t.plain_off) in
+  let n = Int.min len (String.length chunk - t.plain_off) in
   Ache.Bigstring.blit_from_string
     chunk
     ~src_off:t.plain_off
@@ -109,7 +109,7 @@ let coalesce free length iovecs =
     | [] -> [], 0
     | _ when pos = size -> iovecs, src_off
     | { Ache.IOVec.buffer; off; len } :: rest ->
-      let n = min (len - src_off) (size - pos) in
+      let n = Int.min (len - src_off) (size - pos) in
       Ache.Bigstring.unsafe_blit_to_bytes
         buffer
         ~src_off:(off + src_off)

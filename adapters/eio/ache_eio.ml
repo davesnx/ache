@@ -1193,6 +1193,7 @@ module Server = struct
     if domains < 1
     then invalid_arg "Ache_eio.Server.run: domains must be at least 1";
     Common.check_minor_heap_words ~caller:"Ache_eio.Server.run" minor_heap_words;
+    let set_minor_heap = Common.minor_heap_setter ~domains minor_heap_words in
     let handler =
       create_connection_handler
         ?config
@@ -1230,9 +1231,7 @@ module Server = struct
         (addr :> Eio.Net.Sockaddr.stream)
     in
     let serve ~sw socket =
-      Option.iter
-        (fun n -> Gc.set { (Gc.get ()) with minor_heap_size = n })
-        minor_heap_words;
+      set_minor_heap ();
       let rec accept () =
         (match Eio.Net.accept_fork ~sw socket ~on_error handler with
         | () -> ()

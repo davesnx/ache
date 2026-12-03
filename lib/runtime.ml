@@ -120,15 +120,30 @@ module Buffer = struct
     ; mutable len : int
     ; mutable cap : int
     ; mutable unread : bool
+    ; mutable first_k : int -> unit
+    ; first_k_read : int -> unit
     }
 
-  let create size =
-    let buffer = Bigstring.create size in
-    { buffer; off = 0; len = 0; cap = size; unread = false }
+  let no_k (_ : int) = ()
 
-  let acquire size =
-    let buffer = Buffer_pool.take size in
-    { buffer; off = 0; len = 0; cap = size; unread = false }
+  let make buffer size =
+    let rec t =
+      { buffer
+      ; off = 0
+      ; len = 0
+      ; cap = size
+      ; unread = false
+      ; first_k = no_k
+      ; first_k_read =
+          (fun n ->
+            t.len <- t.len + n;
+            t.first_k n)
+      }
+    in
+    t
+
+  let create size = make (Bigstring.create size) size
+  let acquire size = make (Buffer_pool.take size) size
 
   (* [t] keeps no bytes and no room: a read into it after [release] reads
      nothing. *)
@@ -139,6 +154,7 @@ module Buffer = struct
     t.len <- 0;
     t.cap <- 0;
     t.unread <- false;
+    t.first_k <- no_k;
     Buffer_pool.give buffer
 
   let compress t =
@@ -165,7 +181,11 @@ module Buffer = struct
     compress t;
     let off = t.off + t.len in
     let len = t.cap - t.len - t.off in
-    f t.buffer ~off ~len (fun n ->
-      t.len <- t.len + n;
-      k n)
+    if t.first_k == no_k then t.first_k <- k;
+    if t.first_k == k
+    then f t.buffer ~off ~len t.first_k_read
+    else
+      f t.buffer ~off ~len (fun n ->
+        t.len <- t.len + n;
+        k n)
 end

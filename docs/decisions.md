@@ -381,6 +381,33 @@ Rules that follow from it:
   published while it is there: first upstream ocaml-tls releases the series
   and the packages depend on that release, or ache vendors the changes.
 
+Amended 2026-12-02: the vendored engine of 0031 keeps a reference to the
+string given to `Tls.Engine.handle_tls` only when that string ends inside a
+record (`tls/engine/engine.ml`, `handle_tls`: `fragment` is the input when
+bytes are left over, `""` otherwise). Every record it handles is copied out:
+decrypt reads it into a scratch buffer and returns a new string, and the
+other paths use `String.sub`. So a caller may give `handle_tls` a reused
+buffer when the string holds only complete records. ache-eio-tls's server
+does this (`Server_flow.pull`): it keeps a partial record in its own input
+buffer and passes one complete record at a time, through one reused buffer
+for records over 2 KiB; any other input is still a fresh string. Reason: a
+fresh 16 KiB string per read went to the major heap and drove a major cycle
+about every 20 requests on 64 KiB TLS echo; the reused buffer gives −28 %
+user instructions there, for +127 minor words per request (accepted by the
+user). If the engine starts keeping a reference to a complete record's
+string, the reused buffer is overwritten under it and the Eio TLS test
+"POST echo of 200 kB" fails with a corrupt body.
+
+Amended 2026-12-03: `Server_flow.pull` reads at most 2^14 + 261 bytes at a
+time (the largest TLS 1.3 record, tls-eio's read size); the rest of its
+input buffer, up to 2^14 + 2053 bytes, only completes a larger TLS 1.2
+record. Reason: "a write cancelled behind a key update" failed 11 of 30
+isolated macOS runs with reads of up to 2^14 + 2053 bytes, and 0 of 30 with
+this limit (main before the record framing: 1 of 60). On macOS a key update
+costs the engine about 2 ms, against about 4 µs on Linux, so the test's
+timing depends on how many key updates one read holds; the exact mechanism
+is not proven.
+
 ## 0031 — ache keeps ocaml-tls and mirage-crypto's ciphers as its own code (2026-12-02)
 
 Supersedes the pin of decision 0030. The new package `ache-tls` holds
@@ -422,3 +449,37 @@ servers of benchmarks/vs that run httpun-lwt-unix and httpcats. A separate
 dune project for tls/ or benchmarks/vs also avoids the conflict, but tls/
 tests and benchmarks/vs use the private library `ache_test_certs`, and a
 nested project does not read the root `.ocamlformat`.
+
+## 0033 — Server.run grows the minor heap with several domains (2026-12-02, amended 2026-12-03)
+
+With more than one domain and no `?minor_heap_words`, `Ache_eio.Server.run`
+and `Ache_miou.Server.run` set each serving domain's minor heap to the
+larger of `clamp(256k * domains, 1M, 2M)` words and the calling domain's
+size. They never shrink a minor
+heap set with `OCAMLRUNPARAM` or `Gc.set`. With one domain the GC settings
+are unchanged, and an explicit `?minor_heap_words` still sets that size.
+
+Reason: in OCaml 5 every minor collection stops all domains. With the
+runtime's 256k words, user instructions per keep-alive request grow with
+the domain count: eio +23 % at 8 domains and +141 % at 64, miou +15 % and
++457 %, TLS +439 % (eio) and +579 % (miou) at 64. With 4M words they stay
+within 2 % from 1 to 64 domains, and no measured row costs more (task 116,
+.workplace/docs/scaling-64 and minor-heap). Cost: about 31 MiB more
+resident memory per domain under load (245 MiB at 8 domains, 1.9 GiB at
+64). One domain stays unchanged: the gain there is 2 to 17 % for the same
+memory. `?domains` defaults to `Domain.recommended_domain_count ()`, so
+without options this applies on every multi-core host (about 2 GiB more on
+64 cores); the user chose this over growing the heap only for an explicit
+`?domains`, or under a cap on the total.
+
+Amendment (2026-12-03): the size depends on the domain count instead of a
+fixed 4M words, which the user chose over 4M, opt-in only, and one smaller
+fixed size. Measured with 256k to 4M words at 2 to 64 domains, eio and
+miou, plain and TLS, keep-alive `/fixed/5`, median of 3
+(.workplace/docs/minor-heap-by-domains): 1M words costs within 3 % of 4M
+up to 4 domains and up to 8 % more from 8; 2M words costs within 1.3 % of
+4M at every count. The rule gives 1M at 2 to 4 domains and 2M from 8, at
+most 2.9 % above 4M, and halves the extra memory: about 15 MiB more
+resident memory per domain under load (0.9 GiB at 64 domains, against
+1.9 GiB with 4M words). Not measured: 1 domain, `Connection: close`, and
+5 to 7 domains (1.25M to 1.75M words).

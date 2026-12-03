@@ -15,6 +15,22 @@ let check_minor_heap_words ~caller = function
          max_minor_heap_words)
   | Some _ | None -> ()
 
+(* Decision 0033: 1M words costs within 3 % of 4M up to 4 domains, 2M within 1.3
+   % up to 64 domains. *)
+let default_minor_heap_words ~domains =
+  Int.min (1 lsl 21) (Int.max (1 lsl 20) (domains lsl 18))
+
+let minor_heap_setter ~domains = function
+  | Some n -> fun () -> Gc.set { (Gc.get ()) with minor_heap_size = n }
+  | None when domains > 1 ->
+    let n =
+      Int.max (default_minor_heap_words ~domains) (Gc.get ()).minor_heap_size
+    in
+    fun () ->
+      if (Gc.get ()).minor_heap_size < n
+      then Gc.set { (Gc.get ()) with minor_heap_size = n }
+  | None -> ignore
+
 (* Bytes other than empty lines, or the end of input, that wait on [fd]. On a
    blocking [fd] without input, [recv] waits. [fd] must not be read by another
    thread. *)

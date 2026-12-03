@@ -1,6 +1,33 @@
 open Ache
 open Ache_test_tls_suite
 
+let ktls = Sys.getenv_opt "ACHE_TEST_KTLS" = Some "1"
+
+(* With the send direction in the kernel, Linux 6.12 cannot answer a key update
+   request: the connection closes (see test_ktls_key_update_closes). *)
+let skip_with_ktls () = if ktls then Alcotest.skip ()
+
+external tcp_ulp : Unix.file_descr -> string = "ache_eio_tls_test_tcp_ulp"
+external tls_tx : Unix.file_descr -> bool = "ache_eio_tls_test_tls_tx"
+external set_tls_tx : Unix.file_descr -> bool = "ache_eio_tls_test_set_tls_tx"
+
+let kernel_tls =
+  lazy
+    (let listener = Unix.socket PF_INET SOCK_STREAM 0 in
+     let client = Unix.socket PF_INET SOCK_STREAM 0 in
+     Fun.protect
+       ~finally:(fun () ->
+         Unix.close listener;
+         Unix.close client)
+       (fun () ->
+          Unix.bind listener (ADDR_INET (Unix.inet_addr_loopback, 0));
+          Unix.listen listener 1;
+          Unix.connect client (Unix.getsockname listener);
+          let server, _ = Unix.accept listener in
+          Fun.protect
+            ~finally:(fun () -> Unix.close server)
+            (fun () -> set_tls_tx server)))
+
 let stream_closed : unit Eio.Promise.u option ref = ref None
 let big_chunks = 256
 let paused_release : unit Eio.Promise.t option ref = ref None
@@ -232,6 +259,7 @@ let with_server
       ?(wrap = Fun.id)
       ?listening
       ?connecting
+      ?(ktls = ktls)
       f
   =
   reset ();
@@ -241,6 +269,7 @@ let with_server
     let handler =
       Ache_eio_tls.Server.create_connection_handler
         ~date:false
+        ~ktls
         ?clock
         ~idle_timeout
         ~head_timeout
@@ -473,6 +502,7 @@ let test_timeout_check_timing () =
                 ~write_timeout:None
                 ~stop:(Eio.Promise.create_resolved ())
                 ~grace:1.
+                ~ktls:false
                 ~tls:server_config
                 ~request_handler
                 ~error_handler
@@ -581,6 +611,7 @@ let test_cancel_connection_fiber () =
            (fun () ->
               Ache_eio_tls.Server.create_connection_handler
                 ~date:false
+                ~ktls
                 ~tls:server_config
                 ~request_handler
                 ~error_handler
@@ -718,6 +749,7 @@ let with_stop_server f =
       sw
       (Ache_eio_tls.Server.create_connection_handler
          ~date:false
+         ~ktls
          ~clock
          ~stop
          ~grace:1.0
@@ -795,6 +827,7 @@ let test_write_timeout () =
   check_no_handler_error ()
 
 let test_key_update_during_response () =
+  skip_with_ktls ();
   with_server (fun env connect ->
     Eio.Switch.run (fun sw ->
       let raw = raw_client (connect sw) in
@@ -854,6 +887,7 @@ let engine_handshake socket =
 
 let test_key_update_answers_not_read () =
   skip_on_macos ();
+  skip_with_ktls ();
   let write_timeout = 0.3 in
   let run = key_updates_run () in
   let server = ref None in
@@ -1003,6 +1037,7 @@ let test_close_notify_blocked () =
 
 let test_key_update_answers_read_slowly () =
   skip_on_macos ();
+  skip_with_ktls ();
   let run = key_updates_run () in
   let server = ref None in
   let wrap handler socket addr =
@@ -1108,6 +1143,7 @@ let test_write_cancelled_behind_key_update () =
            Unix.setsockopt_int fd SO_RCVBUF 32768);
          Ache_eio_tls.Server.create_connection_handler
            ~date:false
+           ~ktls
            ~idle_timeout:None
            ~head_timeout:None
            ~body_timeout:None
@@ -1216,6 +1252,199 @@ let test_write_cancelled_behind_key_update () =
            0
            !records_after_close_notify));
   paused_release := None
+
+let engine_response socket state =
+  let buf = Cstruct.create 65536 in
+  let data = Buffer.create 256 in
+  let rec loop state =
+    match Eio.Flow.single_read socket buf with
+    | n ->
+      (match
+         Tls.Engine.handle_tls state (Cstruct.to_string buf ~off:0 ~len:n)
+       with
+      | Ok (state, eof, _, `Data d) ->
+        Option.iter (Buffer.add_string data) d;
+        if Option.is_some eof then `Close_notify else loop state
+      | Error (failure, _) -> `Failure failure)
+    | exception (End_of_file | Eio.Io _) -> `Eof
+  in
+  let ending = loop state in
+  Buffer.contents data, ending
+
+let pp_ending ppf = function
+  | `Close_notify -> Fmt.string ppf "close_notify"
+  | `Eof -> Fmt.string ppf "end of TCP"
+  | `Failure f -> Tls.Engine.pp_failure ppf f
+
+let with_engine_client f =
+  with_server (fun env connect ->
+    Eio.Switch.run (fun sw ->
+      let socket = connect sw in
+      with_unix_fd socket (fun fd -> Unix.setsockopt fd TCP_NODELAY true);
+      let state = engine_handshake socket in
+      let clock = Eio.Stdenv.clock env in
+      Eio.Time.with_timeout_exn clock 2.0 (fun () -> f clock socket state)))
+
+let hello_request state =
+  Option.get
+    (Tls.Engine.send_application_data
+       state
+       [ "GET /hello HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n" ])
+
+let check_hello (data, ending) =
+  if
+    not
+      (String.ends_with ~suffix:"\r\n\r\n/hello" data && ending = `Close_notify)
+  then Alcotest.failf "response %S, then %a" data pp_ending ending
+
+let test_record_length_over_limit () =
+  with_engine_client (fun _ socket state ->
+    Eio.Flow.copy_string "\x17\x03\x03\xff\xff" socket;
+    match engine_response socket state with
+    | "", `Failure (`Alert Tls.Packet.RECORD_OVERFLOW) -> ()
+    | data, ending ->
+      Alcotest.failf "response %S, then %a" data pp_ending ending)
+
+let test_request_one_byte_at_a_time () =
+  with_engine_client (fun clock socket state ->
+    let state, request = hello_request state in
+    String.iter
+      (fun c ->
+         Eio.Flow.copy_string (String.make 1 c) socket;
+         Eio.Time.sleep clock 0.001)
+      request;
+    check_hello (engine_response socket state));
+  check_no_handler_error ()
+
+let test_read_ends_in_record_header () =
+  with_engine_client (fun clock socket state ->
+    let state, request = hello_request state in
+    Eio.Flow.copy_string (String.sub request 0 3) socket;
+    Eio.Time.sleep clock 0.05;
+    Eio.Flow.copy_string
+      (String.sub request 3 (String.length request - 3))
+      socket;
+    check_hello (engine_response socket state));
+  check_no_handler_error ()
+
+let test_eof_inside_record () =
+  with_engine_client (fun _ socket state ->
+    let state, request = hello_request state in
+    Eio.Flow.copy_string
+      (String.sub request 0 (String.length request / 2))
+      socket;
+    Eio.Flow.shutdown socket `Send;
+    match engine_response socket state with
+    | "", `Close_notify -> ()
+    | data, ending ->
+      Alcotest.failf "response %S, then %a" data pp_ending ending);
+  check_no_handler_error ()
+
+let malformed_records =
+  [ "length 0xffff", "\x17\x03\x03\xff\xff", 0
+  ; "length 2^14 + 2049", "\x17\x03\x03\x48\x01", 0
+  ; "length 2^14 + 2048, garbage", "\x17\x03\x03\x48\x00", 0x4800
+  ; "length 1", "\x17\x03\x03\x00\x01", 1
+  ; "length 0", "\x17\x03\x03\x00\x00", 0
+  ]
+
+let malformed_outcomes () =
+  List.map
+    (fun (name, header, body) ->
+       let outcome = ref "" in
+       with_engine_client (fun _ socket state ->
+         Eio.Flow.copy_string (header ^ String.make body '\x00') socket;
+         let data, ending = engine_response socket state in
+         outcome := Fmt.str "%s: %S, then %a" name data pp_ending ending);
+       !outcome)
+    malformed_records
+
+let test_malformed_records () =
+  Alcotest.(check (list string))
+    "outcomes"
+    [ "length 0xffff: \"\", then alert record overflow"
+    ; "length 2^14 + 2049: \"\", then alert record overflow"
+    ; "length 2^14 + 2048, garbage: \"\", then alert bad record mac"
+    ; "length 1: \"\", then alert bad record mac"
+    ; "length 0: \"\", then alert bad record mac"
+    ]
+    (malformed_outcomes ())
+
+let read_response raw =
+  let rec head length =
+    match Eio.Buf_read.line raw.reader with
+    | "" -> length
+    | line ->
+      (match String.split_on_char ':' (String.lowercase_ascii line) with
+      | [ "content-length"; n ] -> head (int_of_string (String.trim n))
+      | _ -> head length)
+  in
+  let length = head 0 in
+  Eio.Buf_read.take length raw.reader
+
+let with_ktls_server f =
+  if not (Lazy.force kernel_tls) then Alcotest.skip ();
+  let server = ref None in
+  let wrap handler socket addr =
+    server := Eio_unix.Resource.fd_opt socket;
+    handler socket addr
+  in
+  with_server ~ktls:true ~wrap (fun env connect ->
+    Eio.Switch.run (fun sw ->
+      let raw = raw_client (connect sw) in
+      let ulp () =
+        match !server with
+        | Some fd ->
+          Eio_unix.Fd.use_exn "getsockopt" fd (fun fd -> tcp_ulp fd, tls_tx fd)
+        | None -> Alcotest.fail "the server socket has no file descriptor"
+      in
+      f env raw ulp))
+
+let test_ktls_send () =
+  with_ktls_server (fun _ raw ulp ->
+    Eio.Flow.copy_string
+      "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n"
+      raw.tls;
+    Alcotest.(check string) "GET" "/hello" (read_response raw);
+    Alcotest.(check (pair string bool))
+      "kernel TLS on the server socket"
+      ("tls", true)
+      (ulp ());
+    let payload = String.init 200_000 (fun i -> Char.chr (97 + (i mod 26))) in
+    Eio.Flow.copy_string
+      (Printf.sprintf
+         "POST /echo HTTP/1.1\r\n\
+          host: localhost\r\n\
+          content-length: %d\r\n\
+          connection: close\r\n\
+          \r\n\
+          %s"
+         (String.length payload)
+         payload)
+      raw.tls;
+    Alcotest.(check string) "POST echo" payload (read_response raw);
+    let rest, eof = raw_read_until_eof raw in
+    Alcotest.(check string) "after the response" "" rest;
+    Alcotest.(check bool) "close_notify" true (eof = `Close_notify));
+  check_no_handler_error ()
+
+let test_ktls_key_update_closes () =
+  with_ktls_server (fun _ raw ulp ->
+    Eio.Flow.copy_string
+      "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n"
+      raw.tls;
+    Alcotest.(check string) "GET" "/hello" (read_response raw);
+    Alcotest.(check (pair string bool))
+      "kernel TLS on the server socket"
+      ("tls", true)
+      (ulp ());
+    Tls_eio.key_update ~request:true raw.tls;
+    Eio.Flow.copy_string
+      "GET /again HTTP/1.1\r\nhost: localhost\r\n\r\n"
+      raw.tls;
+    let rest, eof = raw_read_until_eof raw in
+    Alcotest.(check string) "no response" "" rest;
+    Alcotest.(check bool) "no close_notify" true (eof = `Tcp_eof))
 
 let () =
   (* On OCaml 5.5, the first Eio_main.run of a process opens a pipe pair that
@@ -1399,6 +1628,38 @@ let () =
             "a write cancelled behind a key update answer"
             `Quick
             test_write_cancelled_behind_key_update
+        ] )
+    ; ( "framing"
+      , [ Alcotest.test_case
+            "a record length over 2^14 + 2048 is a record_overflow"
+            `Quick
+            test_record_length_over_limit
+        ; Alcotest.test_case
+            "malformed record lengths: the alerts of ocaml-tls"
+            `Quick
+            test_malformed_records
+        ; Alcotest.test_case
+            "a request one byte at a time"
+            `Quick
+            test_request_one_byte_at_a_time
+        ; Alcotest.test_case
+            "a read that ends inside a record header"
+            `Quick
+            test_read_ends_in_record_header
+        ; Alcotest.test_case
+            "the end of TCP inside a record"
+            `Quick
+            test_eof_inside_record
+        ] )
+    ; ( "ktls"
+      , [ Alcotest.test_case
+            "the kernel encrypts responses and close_notify"
+            `Quick
+            test_ktls_send
+        ; Alcotest.test_case
+            "a key update request closes the connection"
+            `Quick
+            test_ktls_key_update_closes
         ] )
     ; ( "stop"
       , [ Alcotest.test_case

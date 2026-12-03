@@ -3141,58 +3141,71 @@ let domain_handler (_ : Unix.sockaddr) reqd =
        `OK)
     body
 
-let test_server_run_domains minor_heap_words () =
-  let minor_heap_size =
-    Option.value minor_heap_words ~default:default_minor_heap_size
-  in
+let test_server_run_domains
+      ~domains
+      ?caller_minor_heap
+      ?minor_heap_words
+      ~minor_heap_size
+      ()
+  =
   Fun.protect ~finally:(fun () ->
     Gc.set { (Gc.get ()) with minor_heap_size = default_minor_heap_size })
   @@ fun () ->
+  Gc.set
+    { (Gc.get ()) with
+      minor_heap_size =
+        Option.value caller_minor_heap ~default:default_minor_heap_size
+    };
   server_errors := [];
-  Miou_unix.run ~domains:1 (fun () ->
-    let listening = Miou.Computation.create () in
-    let server =
-      Miou.async (fun () ->
-        Ache_miou.Server.run
-          ~date:false
-          ~domains:2
-          ?minor_heap_words
-          ~on_listen:(resolve listening)
-          ~on_error:raise
-          ~request_handler:domain_handler
-          ~error_handler
-          (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))
-    in
-    Fun.protect
-      ~finally:(fun () -> Miou.cancel server)
-      (fun () ->
-         with_timeout 10.0 (fun () ->
-           let addr = await listening in
-           let seen = Hashtbl.create 2 in
-           let get () =
-             let socket = connect addr in
-             Fun.protect
-               ~finally:(fun () -> Miou_unix.close socket)
-               (fun () ->
-                  send socket get_close;
-                  read_all socket)
-           in
-           let batch () =
-             List.iter
-               (fun response ->
-                  check_domain_response
-                    ~minor_heap_size
-                    seen
-                    (Result.get_ok response))
-               (Miou.await_all (List.init 16 (fun _ -> Miou.async get)))
-           in
-           batch ();
-           if kernel_spreads_connections
-           then (
-             while Hashtbl.length seen < 2 do
-               batch ()
-             done;
-             Alcotest.(check int) "domains that served" 2 (Hashtbl.length seen)))))
+  Miou_unix.run
+    ~domains:(Int.max 1 (domains - 1))
+    (fun () ->
+       let listening = Miou.Computation.create () in
+       let server =
+         Miou.async (fun () ->
+           Ache_miou.Server.run
+             ~date:false
+             ~domains
+             ?minor_heap_words
+             ~on_listen:(resolve listening)
+             ~on_error:raise
+             ~request_handler:domain_handler
+             ~error_handler
+             (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))
+       in
+       Fun.protect
+         ~finally:(fun () -> Miou.cancel server)
+         (fun () ->
+            with_timeout 10.0 (fun () ->
+              let addr = await listening in
+              let seen = Hashtbl.create 2 in
+              let get () =
+                let socket = connect addr in
+                Fun.protect
+                  ~finally:(fun () -> Miou_unix.close socket)
+                  (fun () ->
+                     send socket get_close;
+                     read_all socket)
+              in
+              let batch () =
+                List.iter
+                  (fun response ->
+                     check_domain_response
+                       ~minor_heap_size
+                       seen
+                       (Result.get_ok response))
+                  (Miou.await_all (List.init 16 (fun _ -> Miou.async get)))
+              in
+              batch ();
+              if kernel_spreads_connections
+              then (
+                while Hashtbl.length seen < domains do
+                  batch ()
+                done;
+                Alcotest.(check int)
+                  "domains that served"
+                  domains
+                  (Hashtbl.length seen)))))
 
 let test_server_run_minor_heap_bounds () =
   let max = 1 lsl 28 in
@@ -4461,10 +4474,19 @@ let () =
           , test_report_exn_raises )
         ; ( "Server.run with 2 domains serves, from both on Linux"
           , `Quick
-          , test_server_run_domains None )
+          , fun () ->
+              test_server_run_domains
+                ~domains:2
+                ~minor_heap_size:(Int.max default_minor_heap_size (1024 * 1024))
+                () )
         ; ( "Server.run ~minor_heap_words sets it in each domain"
           , `Quick
-          , test_server_run_domains (Some (1024 * 1024)) )
+          , fun () ->
+              test_server_run_domains
+                ~domains:2
+                ~minor_heap_words:(512 * 1024)
+                ~minor_heap_size:(512 * 1024)
+                () )
         ; ( "Server.run ~minor_heap_words rejects 0 and more than 2^28"
           , `Quick
           , test_server_run_minor_heap_bounds )
@@ -4659,5 +4681,30 @@ let () =
         ; ( "keep-alive connections closed while idle do not pile up timers"
           , `Quick
           , test_idle_connection_timers_bounded )
+        ] )
+    ; ( "minor heap"
+      , [ ( "Server.run with 6 domains gives each 1.5M words"
+          , `Quick
+          , fun () ->
+              test_server_run_domains
+                ~domains:6
+                ~minor_heap_size:
+                  (Int.max default_minor_heap_size (6 * 256 * 1024))
+                () )
+        ; ( "Server.run with 1 domain keeps the minor heap"
+          , `Quick
+          , fun () ->
+              test_server_run_domains
+                ~domains:1
+                ~minor_heap_size:default_minor_heap_size
+                () )
+        ; ( "Server.run does not shrink the minor heap of the caller"
+          , `Quick
+          , fun () ->
+              test_server_run_domains
+                ~domains:2
+                ~caller_minor_heap:(8 * 1024 * 1024)
+                ~minor_heap_size:(8 * 1024 * 1024)
+                () )
         ] )
     ]

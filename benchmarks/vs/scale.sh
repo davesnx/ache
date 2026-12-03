@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Cost and throughput of one ache server per request, over 1, 2, 4, 8 domains.
 #
-#   benchmarks/vs/scale.sh SERVER [--timeouts on|off] PATH CONN [DOMAINS...]
+#   benchmarks/vs/scale.sh SERVER [--timeouts on|off] [--tls] PATH CONN [DOMAINS...]
 #
 # SERVER is eio or miou (server_ache_<SERVER>.exe, which serves with
 # Server.run ~domains). PATH is a route of vs.ml, such as /fixed/5. CONN is
 # keep-alive or close; close adds "Connection: close" to each request.
+# --tls serves HTTPS with server_ache_<SERVER>_tls.exe, which listens on
+# each domain as Server.run does.
 # DOMAINS defaults to 1 2 4 8.
 #
 # For each domain count N, the script starts the server with --domains N,
@@ -25,12 +27,18 @@
 #                   client is the limit
 #   user_instr      user instructions per request, all threads
 #   kernel_instr    kernel instructions per request
+#   user_cycles     user cycles per request, all threads
+#   kernel_cycles   kernel cycles per request
 #   minor_words     minor words per request (Gc.quick_stat, all domains)
 #   promoted_words  promoted words per request
 #   minor_gcs       minor collections per 1000 requests (each one stops every
 #                   domain)
 #   major_gcs       major cycles per million requests
 #   spread          requests of each domain in the window, in % of the total
+#   load            1-minute load average of the host at the end of the window
+#   rss_mib         resident memory of the server at the end of the window
+#   host_busy       busy CPUs of the whole host over the window, this run's
+#                   server and wrk included
 #
 # Compare instructions and words; req/s and utilisation are noisy on a shared
 # host. OCAMLRUNPARAM reaches the server, for example s=4M for a larger minor
@@ -43,6 +51,8 @@
 #   DURATION     seconds of the measured wrk run (10); the window is 2 s less
 #   DUNE         dune command (dune); run under `opam exec --` or an opam env
 #   NO_BUILD=1   use the server already built in _build/default
+#   MINOR_HEAP_WORDS  pass --minor-heap-words to the server: the
+#                minor_heap_words of Server.run
 #
 # Needs wrk, perf (perf_event_paranoid <= 1 for instructions:k), taskset and
 # curl. `benchmarks/vs/cost.sh idle RANGE N` picks idle CPUs.
@@ -73,10 +83,20 @@ expand_cpus() {
 server=$1
 shift
 timeouts=on
-if [ "$1" = --timeouts ]; then
-  timeouts=${2:-}
-  shift 2
-fi
+tls=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --timeouts)
+      timeouts=${2:-}
+      shift 2
+      ;;
+    --tls)
+      tls=1
+      shift
+      ;;
+    *) break ;;
+  esac
+done
 [ $# -ge 2 ] || usage
 path=$1
 conn=$2
@@ -107,10 +127,10 @@ window=$((duration - 2))
 }
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-exe=$root/_build/default/benchmarks/vs/server_ache_$server.exe
+exe=$root/_build/default/benchmarks/vs/server_ache_$server${tls:+_tls}.exe
 if [ "${NO_BUILD:-}" != 1 ]; then
   (cd "$root" && ${DUNE:-dune} build --root . --profile release \
-    "benchmarks/vs/server_ache_$server.exe") || exit 1
+    "benchmarks/vs/${exe##*/}") || exit 1
 fi
 [ -x "$exe" ] || {
   echo "scale.sh: $exe is not built" >&2
@@ -125,7 +145,16 @@ if [ "$nofile" = unlimited ] || [ "$nofile" -gt 65536 ]; then
   ulimit -n 65536
 fi
 
-url=http://127.0.0.1:$port$path
+# ocaml-tls rejects an IP address in SNI (RFC 6066 §3), which wrk sends for
+# 127.0.0.1.
+if [ -n "$tls" ]; then
+  origin=https://localhost:$port
+else
+  origin=http://127.0.0.1:$port
+fi
+url=$origin$path
+heap=()
+[ -n "${MINOR_HEAP_WORDS:-}" ] && heap=(--minor-heap-words "$MINOR_HEAP_WORDS")
 tmp=$(mktemp -d)
 server_pid=
 wrk_pid=
@@ -164,26 +193,31 @@ counters() {
   exit 1
 }
 
+# Busy and total ticks of all CPUs.
+host_ticks() { awk '/^cpu / { t = 0; for (i = 2; i <= NF; i++) t += $i; printf "%.0f %.0f\n", t - $5 - $6, t }' /proc/stat; }
+
 # utime + stime of process $1 in clock ticks.
 cpu_ticks() { awk '{ print $14 + $15 }' "/proc/$1/stat"; }
 
 run() {
-  local n=$1 cpus threads conns first second user kernel req_s
+  local n=$1 cpus threads conns first second user kernel req_s load rss
+  local user_cycles kernel_cycles
+  local host_busy_before host_total_before host_busy_after host_total_after
   local wrk_before wrk_after server_before server_after
   cpus=$(printf '%s\n' "${server_cpus[@]:0:n}" | paste -sd,)
   threads=$((4 * n < wrk_cpu_count ? 4 * n : wrk_cpu_count))
   conns=$((64 * n))
-  if curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$port/"; then
+  if curl -sk -o /dev/null --max-time 1 "$origin/"; then
     echo "scale.sh: something already listens on port $port" >&2
     exit 1
   fi
   : >"$tmp/server.err"
   taskset -c "$cpus" "$exe" --port "$port" --timeouts "$timeouts" \
-    --domains "$n" 2>"$tmp/server.err" &
+    --domains "$n" "${heap[@]}" 2>"$tmp/server.err" &
   server_pid=$!
   local ready=
   for _ in $(seq 100); do
-    if curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$port/fixed/0"; then
+    if curl -sk -o /dev/null --max-time 1 "$origin/fixed/0"; then
       ready=1
       break
     fi
@@ -204,9 +238,13 @@ run() {
   wrk_before=$(cpu_ticks "$wrk_pid")
   server_before=$(cpu_ticks "$server_pid")
   kill -USR1 "$server_pid"
-  perf stat -x, -o "$tmp/perf.out" -e instructions:u,instructions:k \
+  read -r host_busy_before host_total_before < <(host_ticks)
+  perf stat -x, -o "$tmp/perf.out" -e instructions:u,instructions:k,cycles:u,cycles:k \
     -p "$server_pid" -- sleep "$window" || exit 1
   kill -USR1 "$server_pid"
+  load=$(cut -d' ' -f1 /proc/loadavg)
+  rss=$(awk '/^VmRSS:/ { printf "%.0f", $2 / 1024 }' "/proc/$server_pid/status")
+  read -r host_busy_after host_total_after < <(host_ticks)
   wrk_after=$(cpu_ticks "$wrk_pid")
   server_after=$(cpu_ticks "$server_pid")
   wait "$wrk_pid"
@@ -216,11 +254,15 @@ run() {
   second=$(counters 2) || exit 1
   user=$(awk -F, '$3 ~ /^instructions:u/ { print $1 }' "$tmp/perf.out")
   kernel=$(awk -F, '$3 ~ /^instructions:k/ { print $1 }' "$tmp/perf.out")
+  user_cycles=$(awk -F, '$3 ~ /^cycles:u/ { print $1 }' "$tmp/perf.out")
+  kernel_cycles=$(awk -F, '$3 ~ /^cycles:k/ { print $1 }' "$tmp/perf.out")
   req_s=$(awk '/^Requests\/sec:/ { printf "%.0f", $2 }' "$tmp/wrk.out")
   awk -v n="$n" -v req_s="$req_s" -v user="$user" -v kernel="$kernel" \
+    -v user_cycles="$user_cycles" -v kernel_cycles="$kernel_cycles" \
     -v server_ticks="$((server_after - server_before))" -v window="$window" -v threads="$threads" \
     -v wrk_ticks="$((wrk_after - wrk_before))" -v hz="$(getconf CLK_TCK)" \
-    -v first="$first" -v second="$second" \
+    -v first="$first" -v second="$second" -v loadavg="$load" -v rss="$rss" \
+    -v host_busy="$(((host_busy_after - host_busy_before) * $(getconf _NPROCESSORS_ONLN) / (host_total_after - host_total_before)))" \
     'function get(line, key,   i, f, kv) {
        split(line, f, " ")
        for (i in f) {
@@ -239,17 +281,18 @@ run() {
        printf "domains=%d req_s=%s req_s_domain=%.0f", n, req_s, req_s / n
        printf " server_util=%.2f wrk_util=%.2f", server_ticks / hz / window / n, wrk_ticks / hz / window / threads
        printf " user_instr=%.0f kernel_instr=%.0f", user / reqs, kernel / reqs
+       printf " user_cycles=%.0f kernel_cycles=%.0f", user_cycles / reqs, kernel_cycles / reqs
        printf " minor_words=%.1f promoted_words=%.2f", (get(second, "minor_words") - get(first, "minor_words")) / reqs, (get(second, "promoted_words") - get(first, "promoted_words")) / reqs
        printf " minor_gcs=%.2f", 1000 * (get(second, "minor_collections") - get(first, "minor_collections")) / reqs
        printf " major_gcs=%.1f", 1e6 * (get(second, "major_collections") - get(first, "major_collections")) / reqs
-       printf " requests=%d spread=%s\n", reqs, spread
+       printf " requests=%d spread=%s rss_mib=%s load=%s host_busy=%s\n", reqs, spread, rss, loadavg, host_busy
      }' || exit 1
   grep -E 'Socket errors|Non-2xx' "$tmp/wrk.out" >&2
   stop_server
   grep -v '^vs-counters ' "$tmp/server.err" >&2
 }
 
-echo "server=$server timeouts=$timeouts path=$path conn=$conn"
+echo "server=$server${tls:+ tls=on} timeouts=$timeouts path=$path conn=$conn${MINOR_HEAP_WORDS:+ minor_heap_words=$MINOR_HEAP_WORDS}"
 for n in "${domain_counts[@]}"; do
   run "$n"
 done
