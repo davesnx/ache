@@ -342,6 +342,14 @@ end
     A [stop] that is never resolved holds no memory for connections that
     ended.
 
+    When [error_handler] raises, the connection keeps the first such
+    exception, and {!Server.run} gives it to [on_error] when the connection
+    ends. An exception that the connection gets from the core while it
+    reports an error is kept in the same way. The promise of
+    [create_connection_handler] still resolves, so that
+    [Lwt_io.establish_server_with_client_socket] does not pass the exception
+    to [Lwt.async_exception_hook], which by default exits the process.
+
     Closing (lingering close, RFC 9112 9.6): once the last response is
     written the connection calls [shutdown_send]. When it stops reading
     while the client may still be sending

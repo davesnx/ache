@@ -8,7 +8,8 @@ Keep-Alive hint	miou
 None turns every timeout off	lwt
 Server.run accepts nothing before on_listen returns	eio,miou
 Server.run cancelled after on_listen closes its socket	miou
-Server.run gives an error_handler exception to on_error	eio,miou
+Server.run gives on_error what report_exn raises after a read fails	lwt
+Server.run gives on_error what report_exn raises after a write fails	lwt
 Server.run keeps serving after EMFILE on accept	miou
 Server.run keeps serving after accept errors	eio
 Server.run on_listen gives the port that port 0 got	lwt
@@ -115,6 +116,7 @@ a session that returns closes with 1000	eio
 a slow error_handler does not delay another idle timeout	miou
 a timeout must be positive	lwt
 a write that starts late in the idle period is closed after write_timeout	eio
+a write to a closed peer does not raise SIGPIPE	miou
 after a head timeout, input is dropped until the linger ends	eio
 an idle WebSocket closes with 1001	eio,lwt
 an idle WebSocket gets close 1001 after idle_timeout	miou
@@ -188,6 +190,7 @@ stop keeps it from expiring	lwt
 the body clock restarts for each request	miou
 the client closes a connection past its reuse deadline	lwt
 the client closes the connection at the reuse deadline	eio
+the connection handler resolves when error_handler raises	lwt
 the head timer ends with the connection	lwt
 the linger ends at idle_timeout though the client sends	lwt
 the linger ends at the client's end of input	lwt

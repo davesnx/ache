@@ -1309,8 +1309,66 @@ let unaligned_dst =
       ~msg:"xor unaligned dst"
       (Uncommon.xor msg other)
       (Bytes.sub_string dst off len)
+  and gcm off () =
+    let key = AES.GCM.of_secret (String.make 16 '\x01')
+    and nonce = String.make 12 '\x02' in
+    let dst = Bytes.make (off + len + AES.GCM.tag_size) '\x00' in
+    AES.GCM.authenticate_encrypt_into
+      ~key
+      ~nonce
+      msg
+      ~src_off:0
+      dst
+      ~dst_off:off
+      ~tag_off:(off + len)
+      len;
+    assert_oct_equal
+      ~msg:"AES-GCM unaligned dst"
+      (AES.GCM.authenticate_encrypt ~key ~nonce msg)
+      (Bytes.sub_string dst off (len + AES.GCM.tag_size))
+  and aes_ctr off () =
+    let key = AES.CTR.of_secret (String.make 16 '\x01')
+    and ctr = AES.CTR.ctr_of_octets (String.make 16 '\xff') in
+    let dst = Bytes.make (off + len) '\x00' in
+    AES.CTR.stream_into ~key ~ctr dst ~off len;
+    assert_oct_equal
+      ~msg:"AES-CTR unaligned dst"
+      (AES.CTR.stream ~key ~ctr len)
+      (Bytes.sub_string dst off len)
+  and des_ctr off () =
+    let key = DES.CTR.of_secret (String.make 24 '\x01')
+    and ctr = DES.CTR.ctr_of_octets (String.make 8 '\x02') in
+    let dst = Bytes.make (off + len) '\x00' in
+    DES.CTR.stream_into ~key ~ctr dst ~off len;
+    assert_oct_equal
+      ~msg:"3DES-CTR unaligned dst"
+      (DES.CTR.stream ~key ~ctr len)
+      (Bytes.sub_string dst off len)
   in
-  List.concat_map (fun off -> [ chacha off; xor off ]) [ 1; 3; 5 ]
+  List.concat_map
+    (fun off -> [ chacha off; xor off; gcm off; aes_ctr off; des_ctr off ])
+    [ 1; 3; 5 ]
+
+let invalid_arg_messages =
+  let raises msg f () =
+    Alcotest.check_raises msg (Invalid_argument msg) (fun () -> ignore (f ()))
+  in
+  let aes_key_length () = AES.GCM.of_secret "short" in
+  let aes = "Tls_crypto: AES.of_secret: key length 5" in
+  let other_domain () =
+    Domain.join (Domain.spawn (raises aes aes_key_length));
+    raises aes aes_key_length ()
+  and chacha_key_nonce () =
+    let key = Chacha20.of_secret (String.make 16 '\x00')
+    and nonce = String.make 12 '\x00' in
+    raises
+      "Tls_crypto: ChaCha20: invalid key and nonce length. Supported are: key \
+       32 bytes with nonce 12 bytes, or key 16 or 32 bytes with nonce 8 bytes. \
+       Provided: key 16 bytes and nonce 12 bytes"
+      (fun () -> Chacha20.authenticate_encrypt ~key ~nonce "")
+      ()
+  in
+  [ other_domain; chacha_key_nonce ]
 
 let suite =
   [ "3DES-ECB", numbered des_ecb_cases
@@ -1329,4 +1387,5 @@ let suite =
   ; "empty", [ Alcotest.test_case "empty" `Quick empty_cases ]
   ; "AEAD-forged-tag", numbered aead_forged_tag
   ; "unaligned dst", numbered unaligned_dst
+  ; "invalid_arg messages", numbered invalid_arg_messages
   ]
