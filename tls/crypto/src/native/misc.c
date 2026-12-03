@@ -3,14 +3,22 @@
 static inline void xor_into (const uint8_t *src, uint8_t *dst, size_t n) {
 /* see issue #70 #81 for alignment considerations (memcpy used below) */
 #ifdef ARCH_64BIT
-  uint64_t s;
-  for (; n >= 8; n -= 8, src += 8, dst += 8)
-    *(uint64_t*) dst ^= *(uint64_t*)memcpy(&s, src, 8);
+  uint64_t s, d;
+  for (; n >= 8; n -= 8, src += 8, dst += 8) {
+    memcpy(&s, src, 8);
+    memcpy(&d, dst, 8);
+    d ^= s;
+    memcpy(dst, &d, 8);
+  }
 #endif
 
-  uint32_t t;
-  for (; n >= 4; n -= 4, src += 4, dst += 4)
-    *(uint32_t*) dst ^= *(uint32_t*)memcpy(&t, src, 4);
+  uint32_t t, u;
+  for (; n >= 4; n -= 4, src += 4, dst += 4) {
+    memcpy(&t, src, 4);
+    memcpy(&u, dst, 4);
+    u ^= t;
+    memcpy(dst, &u, 4);
+  }
 
   for (; n --; ++ src, ++ dst) *dst = *src ^ *dst;
 }

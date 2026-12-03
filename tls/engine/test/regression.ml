@@ -64,6 +64,175 @@ let load_server_certificate () =
   | Error (`Msg m), _ -> invalid_arg ("can't parse certificate " ^ m)
   | _, Error (`Msg m) -> invalid_arg ("can't parse private key " ^ m)
 
+let tls13 = `TLS_1_3, `TLS_1_3
+
+let ticket_cache ?(timestamp = fun () -> Ptime.epoch) ~lookup ~granted () =
+  { Tls.Config.lookup; ticket_granted = granted; lifetime = 300l; timestamp }
+
+let rec pump server client to_server to_client sent n =
+  if n = 0 then Alcotest.fail "handshake does not finish";
+  let step st = function
+    | None -> st, None
+    | Some m ->
+      (match Tls.Engine.handle_tls st m with
+      | Ok (st, _, `Response r, _) -> st, r
+      | Error (f, _) -> Alcotest.fail (Tls.Engine.string_of_failure f))
+  in
+  let server, to_client' = step server to_server in
+  let client, to_server' = step client to_client in
+  let sent = Option.fold ~none:sent ~some:(fun m -> m :: sent) to_server' in
+  match to_server', to_client' with
+  | None, None -> client, List.rev sent
+  | _ -> pump server client to_server' to_client' sent (n - 1)
+
+let client_hello_ticket_ages sent =
+  let rec records buf off acc =
+    if off >= String.length buf
+    then acc
+    else
+      match Tls.Reader.parse_record buf off with
+      | Ok (`Record (({ Tls.Core.content_type = HANDSHAKE; _ }, payload), next))
+        ->
+        (match Tls.Reader.parse_handshake payload with
+        | Ok (ClientHello ch) ->
+          (match
+             List.find_map
+               (function
+                 | `PreSharedKeys [ ((_, age), _) ] -> Some age | _ -> None)
+               ch.extensions
+           with
+          | Some age -> records buf next (age :: acc)
+          | None -> Alcotest.fail "client hello without one pre_shared_key")
+        | _ -> records buf next acc)
+      | Ok (`Record (_, next)) -> records buf next acc
+      | _ -> Alcotest.fail "client sent a broken record"
+  in
+  List.rev (List.fold_left (fun acc buf -> records buf 0 acc) [] sent)
+
+let resumed_handshake ~server_groups ~hello_retry () =
+  let certificates = load_server_certificate () in
+  let server_tickets = Hashtbl.create 1 in
+  let server_cache =
+    ticket_cache
+      ~lookup:(Hashtbl.find_opt server_tickets)
+      ~granted:(fun psk epoch ->
+        Hashtbl.replace server_tickets psk.Tls.Core.identifier (psk, epoch))
+      ()
+  in
+  let client_now = ref Ptime.epoch in
+  let client_ticket = ref None in
+  let client_cache =
+    ticket_cache
+      ~timestamp:(fun () -> !client_now)
+      ~lookup:(fun _ -> None)
+      ~granted:(fun psk epoch -> client_ticket := Some (psk, epoch))
+      ()
+  in
+  let authenticator ?ip:_ ~host:_ _ = Ok None in
+  let connect ?cached_ticket ?groups () =
+    let server =
+      Tls.Engine.server
+        (Result.get_ok
+           (Tls.Config.server
+              ~version:tls13
+              ~certificates
+              ~ticket_cache:server_cache
+              ?groups
+              ()))
+    and client, hello =
+      Tls.Engine.client
+        (Result.get_ok
+           (Tls.Config.client
+              ~version:tls13
+              ~authenticator
+              ~ticket_cache:client_cache
+              ~groups:[ `X25519; `P384; `P256 ]
+              ?cached_ticket
+              ()))
+    in
+    if Option.is_some cached_ticket
+    then client_now := Option.get (Ptime.of_float_s 5.);
+    let client, sent = pump server client (Some hello) None [ hello ] 10 in
+    match Tls.Engine.epoch client with
+    | Ok epoch -> epoch, sent
+    | Error () -> Alcotest.fail "client has no epoch"
+  in
+  let full, _ = connect () in
+  Alcotest.(check bool)
+    "full handshake receives the certificate"
+    true
+    (full.Tls.Core.received_certificates <> []);
+  let cached_ticket =
+    match !client_ticket with
+    | Some t -> t
+    | None -> Alcotest.fail "no ticket issued"
+  in
+  let resumed, sent = connect ~cached_ticket ?groups:server_groups () in
+  Alcotest.(check int)
+    "resumed handshake receives no certificate"
+    0
+    (List.length resumed.Tls.Core.received_certificates);
+  let obfuscation = (fst cached_ticket).Tls.Core.obfuscation in
+  Alcotest.(check (list int32))
+    "each client hello sends the ticket age at its own time"
+    (obfuscation
+    :: (if hello_retry then [ Int32.add obfuscation 5000l ] else []))
+    (client_hello_ticket_ages sent)
+
+let hello_retry_request selected_group =
+  let authenticator ?ip:_ ~host:_ _ = Ok None in
+  let cfg = Result.get_ok (Tls.Config.client ~authenticator ()) in
+  let st, client_hello = Tls.Engine.client cfg in
+  let sessionid =
+    match
+      Tls.Reader.parse_handshake
+        (String.sub client_hello 5 (String.length client_hello - 5))
+    with
+    | Ok (Tls.Core.ClientHello ch) -> ch.sessionid
+    | _ -> Alcotest.fail "client did not send a ClientHello"
+  in
+  let hrr =
+    Tls.Writer.assemble_handshake
+      (Tls.Core.HelloRetryRequest
+         { retry_version = `TLS_1_3
+         ; ciphersuite = `AES_128_GCM_SHA256
+         ; sessionid
+         ; selected_group
+         ; extensions = []
+         })
+  in
+  Tls.Engine.handle_tls
+    st
+    (Tls.Writer.assemble_hdr `TLS_1_2 (Tls.Packet.HANDSHAKE, hrr))
+
+let self_signed_chain key name =
+  let dn =
+    X509.Distinguished_name.
+      [ Relative_distinguished_name.singleton (CN (Common_name.v name)) ]
+  in
+  let extensions =
+    X509.Extension.(
+      singleton
+        Subject_alt_name
+        (false, X509.General_name.(singleton DNS [ name ])))
+  in
+  let valid_until = Option.get (Ptime.of_float_s 4102444800.) in
+  match
+    X509.Signing_request.sign
+      (Result.get_ok (X509.Signing_request.create dn key))
+      ~valid_from:Ptime.epoch
+      ~valid_until
+      ~extensions
+      key
+      dn
+  with
+  | Ok cert -> [ cert ], key
+  | Error e ->
+    Alcotest.failf
+      "can't sign certificate: %a"
+      X509.Validation.pp_signature_error
+      e
+
 let tests =
   [ Alcotest.test_case
       "client hello with duplicate supported_versions extensions fails, does \
@@ -165,4 +334,57 @@ let tests =
          Printf.printf "state reachable words: %d\n" words;
          if words * (Sys.word_size / 8) >= 1 lsl 20
          then Alcotest.failf "state holds %d words for a 256 KiB message" words)
+  ; Alcotest.test_case
+      "TLS 1.3 resumption without HelloRetryRequest"
+      `Quick
+      (resumed_handshake ~server_groups:None ~hello_retry:false)
+  ; Alcotest.test_case
+      "TLS 1.3 resumption after HelloRetryRequest puts the PSK last with a \
+       fresh binder and ticket age"
+      `Quick
+      (resumed_handshake ~server_groups:(Some [ `P256 ]) ~hello_retry:true)
+  ; Alcotest.test_case
+      "hello retry request for a group the client sent a key share for fails \
+       (RFC 8446 4.1.4)"
+      `Quick
+      (fun () ->
+         match hello_retry_request `X25519 with
+         | Error (`Fatal (`Handshake (`Message _)), _) -> ()
+         | Error (f, _) ->
+           Alcotest.fail
+             ("unexpected failure: " ^ Tls.Engine.string_of_failure f)
+         | Ok _ ->
+           Alcotest.fail
+             "accepted HelloRetryRequest for a group with a key share")
+  ; Alcotest.test_case
+      "hello retry request for an offered group without a key share is accepted"
+      `Quick
+      (fun () ->
+         match hello_retry_request `P256 with
+         | Ok _ -> ()
+         | Error (f, _) ->
+           Alcotest.fail
+             ("rejected HelloRetryRequest: " ^ Tls.Engine.string_of_failure f))
+  ; Alcotest.test_case
+      "server config with overlapping certificate names is an error, does not \
+       raise"
+      `Quick
+      (fun () ->
+         let key =
+           match X509.Private_key.decode_pem (string_of_file "server.key") with
+           | Ok key -> key
+           | Error (`Msg m) -> Alcotest.fail ("can't parse private key " ^ m)
+         in
+         let certificates =
+           `Multiple
+             [ self_signed_chain key "example.com"
+             ; self_signed_chain key "example.com"
+             ]
+         in
+         match Tls.Config.server ~certificates () with
+         | Error (`Msg _) -> ()
+         | Ok _ -> Alcotest.fail "accepted overlapping certificate names"
+         | exception exn ->
+           Alcotest.fail
+             ("exception escaped Tls.Config.server: " ^ Printexc.to_string exn))
   ]

@@ -50,10 +50,10 @@ type hs_log = string list
 
 type dh_secret =
   [ `Finite_field of Mirage_crypto_pk.Dh.secret
-  | `P256 of Mirage_crypto_ec.P256.Dh.secret
-  | `P384 of Mirage_crypto_ec.P384.Dh.secret
-  | `P521 of Mirage_crypto_ec.P521.Dh.secret
-  | `X25519 of Mirage_crypto_ec.X25519.secret
+  | `P256 of Tls_ec.P256.Dh.secret
+  | `P384 of Tls_ec.P384.Dh.secret
+  | `P521 of Tls_ec.P521.Dh.secret
+  | `X25519 of Tls_ec.X25519.secret
   ]
 
 (* a collection of client and server verify bytes for renegotiation *)
@@ -160,6 +160,10 @@ type client_handshake_state =
       * hs_log (* finished expected with a hmac over all handshake packets *)
   | Established (* handshake successfully completed *)
 
+type transcript =
+  | Transcript_sha256 of Tls_crypto.SHA256.ctx
+  | Transcript_sha384 of Digestif.SHA384.ctx
+
 type kdf =
   { secret : string
   ; cipher : Ciphersuite.ciphersuite13
@@ -186,40 +190,52 @@ type client13_handshake_state =
       * (group * dh_secret) list
       * string (* this is for CH1 ~> HRR ~> CH2 <~ WAIT SH *)
   | AwaitServerEncryptedExtensions13 of
-      session_data13 * string * string * string
+      session_data13 * string * string * transcript
   | AwaitServerCertificateRequestOrCertificate13 of
-      session_data13 * string * string * string
+      session_data13 * string * string * transcript
   | AwaitServerCertificate13 of
       session_data13
       * string
       * string
       * signature_algorithm list option
-      * string
+      * transcript
   | AwaitServerCertificateVerify13 of
       session_data13
       * string
       * string
       * signature_algorithm list option
-      * string
+      * transcript
   | AwaitServerFinished13 of
       session_data13
       * string
       * string
       * signature_algorithm list option
-      * string
+      * transcript
   | Established13
 
 type server13_handshake_state =
   | AwaitClientHelloHRR13
     (* if we sent out HRR (also to-be-used for tls13-only) *)
   | AwaitClientCertificate13 of
-      session_data13 * string * crypto_context * session_ticket option * string
+      session_data13
+      * string
+      * crypto_context
+      * session_ticket option
+      * transcript
   | AwaitClientCertificateVerify13 of
-      session_data13 * string * crypto_context * session_ticket option * string
+      session_data13
+      * string
+      * crypto_context
+      * session_ticket option
+      * transcript
   | AwaitClientFinished13 of
-      string * crypto_context * session_ticket option * string
+      string * crypto_context * session_ticket option * transcript
   | AwaitEndOfEarlyData13 of
-      string * crypto_context * crypto_context * session_ticket option * string
+      string
+      * crypto_context
+      * crypto_context
+      * session_ticket option
+      * transcript
   | Established13
 
 type handshake_machina_state =
