@@ -53,6 +53,10 @@
 #   NO_BUILD=1   use the server already built in _build/default
 #   MINOR_HEAP_WORDS  pass --minor-heap-words to the server: the
 #                minor_heap_words of Server.run
+#   PER_PROCESS  domains per server process: N domains run as N / PER_PROCESS
+#                processes of PER_PROCESS domains each, on the same port
+#                (SO_REUSEPORT), each pinned to its own share of the CPUs.
+#                Counters are summed over the processes. Unset: one process.
 #
 # Needs wrk, perf (perf_event_paranoid <= 1 for instructions:k), taskset and
 # curl. `benchmarks/vs/cost.sh idle RANGE N` picks idle CPUs.
@@ -156,17 +160,17 @@ url=$origin$path
 heap=()
 [ -n "${MINOR_HEAP_WORDS:-}" ] && heap=(--minor-heap-words "$MINOR_HEAP_WORDS")
 tmp=$(mktemp -d)
-server_pid=
+server_pids=()
 wrk_pid=
 # shellcheck disable=SC2317 # called by the EXIT trap and between runs
 stop_server() {
   [ -n "$wrk_pid" ] && kill "$wrk_pid" 2>/dev/null
   wrk_pid=
-  if [ -n "$server_pid" ]; then
-    kill "$server_pid" 2>/dev/null
-    wait "$server_pid" 2>/dev/null
+  if [ ${#server_pids[@]} -gt 0 ]; then
+    kill "${server_pids[@]}" 2>/dev/null
+    wait "${server_pids[@]}" 2>/dev/null
   fi
-  server_pid=
+  server_pids=()
 }
 # shellcheck disable=SC2317
 cleanup() {
@@ -179,54 +183,83 @@ trap 'exit 130' INT TERM
 header=()
 [ "$conn" = close ] && header=(-H "Connection: close")
 
-# Waits for the counters line number $1 and prints it.
+# Waits for the counters line number $1 of every server process and prints
+# their sum: numbers added, per_domain lists joined.
 counters() {
-  for _ in $(seq 50); do
-    line=$(grep '^vs-counters ' "$tmp/server.err" | sed -n "$1p")
-    [ -n "$line" ] && {
-      echo "$line"
-      return
+  local i lines line
+  lines=
+  for ((i = 0; i < ${#server_pids[@]}; i++)); do
+    line=
+    for _ in $(seq 50); do
+      line=$(grep '^vs-counters ' "$tmp/server.$i.err" | sed -n "$1p")
+      [ -n "$line" ] && break
+      sleep 0.1
+    done
+    [ -n "$line" ] || {
+      echo "scale.sh: no counters from server process $i" >&2
+      exit 1
     }
-    sleep 0.1
+    lines+="$line"$'\n'
   done
-  echo "scale.sh: no counters from the server" >&2
-  exit 1
+  printf '%s' "$lines" | awk '{
+      for (i = 2; i <= NF; i++) {
+        split($i, kv, "=")
+        if (!(kv[1] in sum)) { keys[++k] = kv[1]; sum[kv[1]] = (kv[1] == "per_domain") ? kv[2] : 0 }
+        else if (kv[1] == "per_domain") { sum[kv[1]] = sum[kv[1]] "/" kv[2]; continue }
+        if (kv[1] != "per_domain") sum[kv[1]] += kv[2]
+      }
+    }
+    END {
+      printf "vs-counters"
+      for (j = 1; j <= k; j++) printf (keys[j] == "per_domain" ? " %s=%s" : " %s=%.0f"), keys[j], sum[keys[j]]
+      printf "\n"
+    }'
 }
 
 # Busy and total ticks of all CPUs.
 host_ticks() { awk '/^cpu / { t = 0; for (i = 2; i <= NF; i++) t += $i; printf "%.0f %.0f\n", t - $5 - $6, t }' /proc/stat; }
 
-# utime + stime of process $1 in clock ticks.
-cpu_ticks() { awk '{ print $14 + $15 }' "/proc/$1/stat"; }
+# utime + stime of the processes in clock ticks.
+cpu_ticks() { for p in "$@"; do cat "/proc/$p/stat"; done | awk '{ t += $14 + $15 } END { print t }'; }
 
 run() {
-  local n=$1 cpus threads conns first second user kernel req_s load rss
+  local n=$1 threads conns first second user kernel req_s load rss
   local user_cycles kernel_cycles
   local host_busy_before host_total_before host_busy_after host_total_after
   local wrk_before wrk_after server_before server_after
-  cpus=$(printf '%s\n' "${server_cpus[@]:0:n}" | paste -sd,)
   threads=$((4 * n < wrk_cpu_count ? 4 * n : wrk_cpu_count))
   conns=$((64 * n))
   if curl -sk -o /dev/null --max-time 1 "$origin/"; then
     echo "scale.sh: something already listens on port $port" >&2
     exit 1
   fi
-  : >"$tmp/server.err"
-  taskset -c "$cpus" "$exe" --port "$port" --timeouts "$timeouts" \
-    --domains "$n" "${heap[@]}" 2>"$tmp/server.err" &
-  server_pid=$!
+  local per=${PER_PROCESS:-$n} i alive pid_list
+  if [ $((n % per)) != 0 ]; then
+    echo "scale.sh: PER_PROCESS=$per does not divide $n domains" >&2
+    exit 2
+  fi
+  for ((i = 0; i < n / per; i++)); do
+    taskset -c "$(printf '%s\n' "${server_cpus[@]:i*per:per}" | paste -sd,)" \
+      "$exe" --port "$port" --timeouts "$timeouts" \
+      --domains "$per" "${heap[@]}" 2>"$tmp/server.$i.err" &
+    server_pids+=($!)
+  done
+  pid_list=$(printf '%s\n' "${server_pids[@]}" | paste -sd,)
   local ready=
-  for _ in $(seq 100); do
-    if curl -sk -o /dev/null --max-time 1 "$origin/fixed/0"; then
+  for _ in $(seq 300); do
+    if [ "$(ss -Hltn "sport = :$port" | wc -l)" -ge "$n" ] &&
+      curl -sk -o /dev/null --max-time 1 "$origin/fixed/0"; then
       ready=1
       break
     fi
-    kill -0 "$server_pid" 2>/dev/null || break
+    alive=1
+    for i in "${server_pids[@]}"; do kill -0 "$i" 2>/dev/null || alive=; done
+    [ -n "$alive" ] || break
     sleep 0.1
   done
   [ -n "$ready" ] || {
     echo "scale.sh: the server did not start" >&2
-    cat "$tmp/server.err" >&2
+    cat "$tmp"/server.*.err >&2
     exit 1
   }
   taskset -c "$WRK_CPUS" wrk -t"$threads" -c"$conns" -d2 "${header[@]}" \
@@ -236,17 +269,18 @@ run() {
   wrk_pid=$!
   sleep 1
   wrk_before=$(cpu_ticks "$wrk_pid")
-  server_before=$(cpu_ticks "$server_pid")
-  kill -USR1 "$server_pid"
+  server_before=$(cpu_ticks "${server_pids[@]}")
+  kill -USR1 "${server_pids[@]}"
   read -r host_busy_before host_total_before < <(host_ticks)
   perf stat -x, -o "$tmp/perf.out" -e instructions:u,instructions:k,cycles:u,cycles:k \
-    -p "$server_pid" -- sleep "$window" || exit 1
-  kill -USR1 "$server_pid"
+    -p "$pid_list" -- sleep "$window" || exit 1
+  kill -USR1 "${server_pids[@]}"
   load=$(cut -d' ' -f1 /proc/loadavg)
-  rss=$(awk '/^VmRSS:/ { printf "%.0f", $2 / 1024 }' "/proc/$server_pid/status")
+  rss=$(for i in "${server_pids[@]}"; do cat "/proc/$i/status"; done |
+    awk '/^VmRSS:/ { t += $2 } END { printf "%.0f", t / 1024 }')
   read -r host_busy_after host_total_after < <(host_ticks)
   wrk_after=$(cpu_ticks "$wrk_pid")
-  server_after=$(cpu_ticks "$server_pid")
+  server_after=$(cpu_ticks "${server_pids[@]}")
   wait "$wrk_pid"
   wrk_pid=
 
@@ -289,10 +323,11 @@ run() {
      }' || exit 1
   grep -E 'Socket errors|Non-2xx' "$tmp/wrk.out" >&2
   stop_server
-  grep -v '^vs-counters ' "$tmp/server.err" >&2
+  cat "$tmp"/server.*.err | grep -v '^vs-counters ' >&2
+  rm -f "$tmp"/server.*.err
 }
 
-echo "server=$server${tls:+ tls=on} timeouts=$timeouts path=$path conn=$conn${MINOR_HEAP_WORDS:+ minor_heap_words=$MINOR_HEAP_WORDS}"
+echo "server=$server${tls:+ tls=on}${PER_PROCESS:+ per_process=$PER_PROCESS} timeouts=$timeouts path=$path conn=$conn${MINOR_HEAP_WORDS:+ minor_heap_words=$MINOR_HEAP_WORDS}"
 for n in "${domain_counts[@]}"; do
   run "$n"
 done
