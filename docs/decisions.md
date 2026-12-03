@@ -483,3 +483,14 @@ most 2.9 % above 4M, and halves the extra memory: about 15 MiB more
 resident memory per domain under load (0.9 GiB at 64 domains, against
 1.9 GiB with 4M words). Not measured: 1 domain, `Connection: close`, and
 5 to 7 domains (1.25M to 1.75M words).
+
+## 0034 — ache-tls is 64-bit only and does not build with MSVC (2026-12-03)
+
+The elliptic-curve C code in `tls/ec/src/native/` keeps only the 64-bit
+fiat-crypto field code and tables; the `*_32.h` files (about 144k lines)
+are deleted, and each stub stops with `#error` on a 32-bit or MSVC
+compiler. `ache-tls.opam` says
+`available: arch != "x86_32" & arch != "arm32" & os != "win32"`.
+Reason: as in 0027, OCaml 5 has no 32-bit native backend, ache tests only
+64-bit macOS and Linux, and the 32-bit path (also the MSVC path, which has
+no 128-bit integers) was never built or tested here.

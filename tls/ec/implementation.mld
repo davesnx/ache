@@ -5,7 +5,7 @@ The goal of this document is to describe how the library is implemented.
 {2 Field operations}
 
 These are implemented in [Field_element], which is a binding over
-[p256_{32,64}.h]. These are files extracted from Coq code in
+[p256_64.h]. These are files extracted from Coq code in
 {{:https://github.com/mit-plv/fiat-crypto}this repository}.
 
 This module uses
@@ -62,7 +62,7 @@ ladder, Daniel J. Bernstein and Tanja Lange}
 For the special case of base scalar multiplication (where the generator point of
 the curve specifically is multiplied by a scalar), instead an algorithm
 (implemented by hand in C) using pre-computed tables of point doubling is used
-(tables are in `native/p*_tables_32|64.c`).
+(tables are in `native/p*_tables_64.h`).
 
 The key for this algorithm being constant-time is the function selecting values
 from the tables, which conceals what value it selects by exploring the whole

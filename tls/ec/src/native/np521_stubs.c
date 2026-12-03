@@ -1,19 +1,13 @@
 #include "mirage_crypto.h"
 
-/* Microsoft compiler does not support 128-bit integers. Drop down to
- * 32-bit for MSVC.
- */
-#if defined(ARCH_64BIT) && !defined(_MSC_VER)
+#if !defined(ARCH_64BIT) || defined(_MSC_VER)
+#error "ache-tls needs a 64-bit, non-MSVC C compiler"
+#endif
+
 #include "np521_64.h"
 #define LIMBS 9
 #define WORD uint64_t
 #define WORDSIZE 64
-#else
-#include "np521_32.h"
-#define LIMBS 17
-#define WORD uint32_t
-#define WORDSIZE 32
-#endif
 
 #define LEN_PRIME 521
 #define CURVE_DESCRIPTION fiat_np521

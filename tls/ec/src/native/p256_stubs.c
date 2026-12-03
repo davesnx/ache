@@ -1,21 +1,14 @@
 #include "mirage_crypto.h"
 
-/* Microsoft compiler does not support 128-bit integers. Drop down to
- * 32-bit for MSVC.
- */
-#if defined(ARCH_64BIT) && !defined(_MSC_VER)
+#if !defined(ARCH_64BIT) || defined(_MSC_VER)
+#error "ache-tls needs a 64-bit, non-MSVC C compiler"
+#endif
+
 #include "p256_64.h"
 #define LIMBS 4
 #define WORD uint64_t
 #define WORDSIZE 64
 #include "p256_tables_64.h"
-#else
-#include "p256_32.h"
-#define LIMBS 8
-#define WORD uint32_t
-#define WORDSIZE 32
-#include "p256_tables_32.h"
-#endif
 
 #include "mont_mulx.h"
 #if defined(HAVE_MONT_MULX) && LIMBS == 4

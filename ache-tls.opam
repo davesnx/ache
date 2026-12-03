@@ -54,4 +54,5 @@ build: [
   ]
 ]
 dev-repo: "git+https://github.com/davesnx/ache.git"
+available: arch != "x86_32" & arch != "arm32" & os != "win32"
 x-maintenance-intent: ["(latest)"]
