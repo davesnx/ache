@@ -436,7 +436,10 @@ let with_server
       ~finally:(fun () ->
         server_addr := None;
         Miou.cancel server;
-        Miou_unix.close listening)
+        Miou_unix.close listening;
+        client_connects := 0;
+        server_accepts := 0;
+        server_sockets := [])
       (fun () -> with_timeout 10.0 (fun () -> f addr)))
 
 let connect addr =
@@ -3329,11 +3332,32 @@ let test_server_run_clock () =
   server_errors := [];
   Miou_unix.run ~domains:0 (fun () ->
     let clock, advance = manual_clock () in
+    (* With the idle timeout off, the server's first sleep on [clock] is for the
+       head deadline, set when it has read the first bytes. *)
+    let armed = ref false in
+    let clock =
+      { clock with
+        Ache_miou.Clock.sleep =
+          (fun seconds ->
+            armed := true;
+            clock.sleep seconds)
+      }
+    in
+    let rec wait_armed until =
+      if not !armed
+      then
+        if Unix.gettimeofday () > until
+        then Alcotest.fail "no deadline on the clock after 5 s"
+        else (
+          Miou_unix.sleep 0.001;
+          wait_armed until)
+    in
     let listening = Miou.Computation.create () in
     let server =
       Miou.async (fun () ->
         Ache_miou.Server.run
           ~clock
+          ~idle_timeout:None
           ~head_timeout:(Some 30.)
           ~date:false
           ~domains:1
@@ -3352,6 +3376,7 @@ let test_server_run_clock () =
              ~finally:(fun () -> Miou_unix.close socket)
              (fun () ->
                 send socket "GET /hello HTTP/1.1\r\nHo";
+                wait_armed (Unix.gettimeofday () +. 5.);
                 settle ();
                 Alcotest.(check bool) "open before" false (readable socket);
                 advance 30.;
