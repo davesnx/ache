@@ -7,6 +7,7 @@ type socket =
   ; input : bytes
   ; output : string Queue.t
   ; mutable writing : bool
+  ; mutable released : unit Miou.Computation.t option
   ; mutable close_delimited : bool
   ; mutable bound : (unit -> unit) -> unit
   }
@@ -17,9 +18,17 @@ let create fd state =
   ; input = Bytes.create 0x4000
   ; output = Queue.create ()
   ; writing = false
+  ; released = None
   ; close_delimited = false
   ; bound = (fun f -> f ())
   }
+
+let release t =
+  t.writing <- false;
+  Option.iter
+    (fun released -> ignore (Miou.Computation.try_return released () : bool))
+    t.released;
+  t.released <- None
 
 let rec drain t =
   if (not t.writing) && not (Queue.is_empty t.output)
@@ -27,15 +36,32 @@ let rec drain t =
     t.writing <- true;
     match Miou_unix.write t.fd (Queue.pop t.output) with
     | () ->
-      t.writing <- false;
+      release t;
       drain t
     | exception exn ->
-      t.writing <- false;
+      release t;
       raise exn)
+
+let rec flush t =
+  drain t;
+  if t.writing
+  then (
+    let released =
+      match t.released with
+      | Some released -> released
+      | None ->
+        let released = Miou.Computation.create () in
+        t.released <- Some released;
+        released
+    in
+    ignore
+      (Miou.Computation.await released
+       : (unit, exn * Printexc.raw_backtrace) result);
+    flush t)
 
 let send t data =
   Queue.push data t.output;
-  drain t
+  flush t
 
 (* The record goes into [output] before any wait, so that records go out in the
    order the engine made them. *)
@@ -150,7 +176,14 @@ module Io = struct
   let shutdown t command =
     (match command with
     | Unix.SHUTDOWN_SEND ->
-      Option.iter (send_bounded t) (Tls_session.close_notify t.session)
+      Option.iter
+        (fun data -> Queue.push data t.output)
+        (Tls_session.close_notify t.session);
+      (match t.bound (fun () -> try flush t with Unix.Unix_error _ -> ()) with
+      | () -> ()
+      | exception Write_timeout ->
+        Tls_session.abort t.session;
+        Queue.clear t.output)
     | SHUTDOWN_ALL ->
       (* The connection is stopped at once, maybe because a write is stuck: send
          close_notify only if it does not wait. *)

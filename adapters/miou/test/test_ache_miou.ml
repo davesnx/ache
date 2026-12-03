@@ -3308,6 +3308,34 @@ let test_server_run_clock () =
                   "HTTP/1.1 408 Request Timeout"
                   (status_line (read_all socket))))))
 
+let sigpipe_server_env = "ACHE_MIOU_TEST_SIGPIPE_SERVER"
+
+let sigpipe_server () =
+  Sys.set_signal Sys.sigpipe Sys.Signal_default;
+  match
+    on_socketpair (fun client ->
+      send client "GET /hello HTTP/1.1\r\nhost: x\r\n\r\n";
+      Unix.shutdown (Miou_unix.to_file_descr client) Unix.SHUTDOWN_ALL)
+  with
+  | Ok () -> ()
+  | Error exn -> raise exn
+
+let test_write_to_closed_peer_without_sigpipe_handler () =
+  let child =
+    Unix.create_process_env
+      Sys.executable_name
+      [| Sys.executable_name |]
+      (Array.append (Unix.environment ()) [| sigpipe_server_env ^ "=1" |])
+      Unix.stdin
+      Unix.stdout
+      Unix.stderr
+  in
+  match snd (Unix.waitpid [] child) with
+  | WEXITED 0 -> ()
+  | WSIGNALED n when n = Sys.sigpipe -> Alcotest.fail "killed by SIGPIPE"
+  | WEXITED n -> Alcotest.failf "exit %d" n
+  | WSIGNALED n | WSTOPPED n -> Alcotest.failf "signal %d" n
+
 let accept_error_server_env = "ACHE_MIOU_TEST_ACCEPT_ERROR_SERVER"
 
 let accept_error_server () =
@@ -4283,6 +4311,11 @@ let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   Option.iter
     (fun _ ->
+       sigpipe_server ();
+       exit 0)
+    (Sys.getenv_opt sigpipe_server_env);
+  Option.iter
+    (fun _ ->
        accept_error_server ();
        exit 0)
     (Sys.getenv_opt accept_error_server_env);
@@ -4445,6 +4478,9 @@ let () =
         ; ( "Server.run keeps serving after EMFILE on accept"
           , `Quick
           , test_server_run_accept_error )
+        ; ( "a write to a closed peer does not raise SIGPIPE"
+          , `Quick
+          , test_write_to_closed_peer_without_sigpipe_handler )
         ; ( "Server.run raises before on_listen when a domain cannot start"
           , `Quick
           , test_server_run_domain_start_error )

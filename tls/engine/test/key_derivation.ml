@@ -138,7 +138,10 @@ let derive_c_hs_traffic () =
   | None -> Alcotest.fail "expected my secret"
   | Some t ->
     let c_hs_traffic =
-      Tls.Handshake_crypto13.derive_secret t "c hs traffic" log
+      Tls.Handshake_crypto13.derive_secret
+        t
+        "c hs traffic"
+        (Tls.Handshake_crypto13.Transcript.of_string hash log)
     in
     Alcotest.check cs __LOC__ c_hs_traffic_secret c_hs_traffic;
     let key, iv = Tls.Handshake_crypto13.traffic_key cipher c_hs_traffic in
@@ -200,7 +203,10 @@ let derive_s_hs_traffic () =
   | None -> Alcotest.fail "expected my secret"
   | Some t ->
     let s_hs_traffic =
-      Tls.Handshake_crypto13.derive_secret t "s hs traffic" log
+      Tls.Handshake_crypto13.derive_secret
+        t
+        "s hs traffic"
+        (Tls.Handshake_crypto13.Transcript.of_string hash log)
     in
     Alcotest.check cs __LOC__ s_hs_traffic_secret s_hs_traffic;
     let key, iv = Tls.Handshake_crypto13.traffic_key cipher s_hs_traffic in
@@ -317,14 +323,20 @@ let derive_finished () =
   | None -> Alcotest.fail "expected some secret"
   | Some t ->
     let s_hs_traffic =
-      Tls.Handshake_crypto13.derive_secret t "s hs traffic" (ch ^ sh)
+      Tls.Handshake_crypto13.derive_secret
+        t
+        "s hs traffic"
+        (Tls.Handshake_crypto13.Transcript.of_string hash (ch ^ sh))
     in
     Alcotest.check cs __LOC__ s_hs_traffic_secret s_hs_traffic;
     Alcotest.check
       cs
       __LOC__
       finished_key
-      (Tls.Handshake_crypto13.finished t.hash s_hs_traffic log)
+      (Tls.Handshake_crypto13.finished
+         t.hash
+         s_hs_traffic
+         (Tls.Handshake_crypto13.Transcript.of_string hash log))
 
 let finished =
   Ohex.decode
@@ -448,14 +460,20 @@ let derive_traffic_keys () =
   | None -> Alcotest.fail "expected some secret"
   | Some t ->
     let c_ap_traffic' =
-      Tls.Handshake_crypto13.derive_secret t "c ap traffic" log
+      Tls.Handshake_crypto13.derive_secret
+        t
+        "c ap traffic"
+        (Tls.Handshake_crypto13.Transcript.of_string hash log)
     in
     Alcotest.check cs __LOC__ c_ap_traffic c_ap_traffic';
     let key, iv = Tls.Handshake_crypto13.traffic_key cipher c_ap_traffic' in
     Alcotest.check cs __LOC__ app_read_key key;
     Alcotest.check cs __LOC__ app_read_iv iv;
     let s_ap_traffic' =
-      Tls.Handshake_crypto13.derive_secret t "s ap traffic" log
+      Tls.Handshake_crypto13.derive_secret
+        t
+        "s ap traffic"
+        (Tls.Handshake_crypto13.Transcript.of_string hash log)
     in
     Alcotest.check cs __LOC__ s_ap_traffic s_ap_traffic';
     let key, iv = Tls.Handshake_crypto13.traffic_key cipher s_ap_traffic' in
@@ -667,7 +685,9 @@ let resumption () =
       cs
       __LOC__
       res_master
-      (Tls.Handshake_crypto13.resumption s log)
+      (Tls.Handshake_crypto13.resumption
+         s
+         (Tls.Handshake_crypto13.Transcript.of_string hash log))
 
 let private_key =
   let _modulus =
@@ -794,6 +814,53 @@ let wire_signature () =
   | Error e ->
     Alcotest.fail ("trace-verification failed " ^ Tls.Engine.string_of_failure e)
 
+let pkcs1_certificate_verify_rejected context_string () =
+  let module H = (val Digestif.module_of_hash' hash) in
+  let tbs = H.(to_raw_string (digest_string log)) in
+  let signed = Tls.Handshake_common.to_sign_1_3 (Some context_string) ^ tbs in
+  let sig_algs = Tls.Config.default_signature_algorithms in
+  Alcotest.(check bool)
+    "defaults offer RSA_PKCS1_SHA256"
+    true
+    (List.mem `RSA_PKCS1_SHA256 sig_algs);
+  let data =
+    match
+      Tls.Handshake_common.signature
+        `TLS_1_2
+        signed
+        (Some [ `RSA_PKCS1_SHA256 ])
+        [ `RSA_PKCS1_SHA256 ]
+        (`RSA private_key)
+    with
+    | Ok data -> data
+    | Error e ->
+      Alcotest.fail ("signing failed " ^ Tls.Engine.string_of_failure e)
+  in
+  (match
+     Tls.Handshake_common.verify_digitally_signed
+       `TLS_1_2
+       sig_algs
+       data
+       signed
+       cert
+   with
+  | Ok () -> ()
+  | Error e ->
+    Alcotest.fail ("PKCS1 signature invalid " ^ Tls.Engine.string_of_failure e));
+  match
+    Tls.Handshake_common.verify_digitally_signed
+      `TLS_1_3
+      ~context_string
+      sig_algs
+      data
+      tbs
+      cert
+  with
+  | Error (`Error (`NoConfiguredSignatureAlgorithm _)) -> ()
+  | Error e ->
+    Alcotest.fail ("unexpected failure " ^ Tls.Engine.string_of_failure e)
+  | Ok () -> Alcotest.fail "TLS 1.3 CertificateVerify accepted RSA_PKCS1_SHA256"
+
 let res_secret_00 =
   Ohex.decode
     {|
@@ -892,7 +959,10 @@ let binder () =
       cs
       __LOC__
       prk
-      (Tls.Handshake_crypto13.derive_secret s "res binder" "");
+      (Tls.Handshake_crypto13.derive_secret
+         s
+         "res binder"
+         (Tls.Handshake_crypto13.Transcript.of_string hash ""));
     let finished =
       Ohex.decode
         "3a dd 4f b2 d8 fd f8 22 a0 ca 3c f7 67 8e f5 e8 8d ae 99 01 41 c5 92 \
@@ -902,7 +972,10 @@ let binder () =
       cs
       __LOC__
       finished
-      (Tls.Handshake_crypto13.finished hash prk ch_res_prefix)
+      (Tls.Handshake_crypto13.finished
+         hash
+         prk
+         (Tls.Handshake_crypto13.Transcript.of_string hash ch_res_prefix))
 
 let x25519 () =
   let c_priv =
@@ -931,15 +1004,15 @@ c9 82 88 76 11 20 95 fe  66 76 2b db f7 c6 72 e1
 |}
   in
   let check_pub pr pu =
-    match Mirage_crypto_ec.X25519.secret_of_octets pr with
+    match Tls_ec.X25519.secret_of_octets pr with
     | Ok (_, pub) -> Alcotest.check cs __LOC__ pu pub
     | Error _ -> Alcotest.fail "couldn't decode DH secret"
   in
   let check_one p ks =
-    match Mirage_crypto_ec.X25519.secret_of_octets p with
+    match Tls_ec.X25519.secret_of_octets p with
     | Error _ -> Alcotest.fail "couldn't decode DH secret"
     | Ok (priv, _) ->
-      (match Mirage_crypto_ec.X25519.key_exchange priv ks with
+      (match Tls_ec.X25519.key_exchange priv ks with
       | Ok shared -> Alcotest.check cs __LOC__ ikm shared
       | Error _ -> Alcotest.fail "bad kex")
   in
@@ -967,6 +1040,12 @@ let tests =
   ; "processed payload", `Quick, processed_payload
   ; "self signature", `Quick, self_signature
   ; "wire signature", `Quick, wire_signature
+  ; ( "server PKCS1 CertificateVerify rejected"
+    , `Quick
+    , pkcs1_certificate_verify_rejected "TLS 1.3, server CertificateVerify" )
+  ; ( "client PKCS1 CertificateVerify rejected"
+    , `Quick
+    , pkcs1_certificate_verify_rejected "TLS 1.3, client CertificateVerify" )
   ; "res secret", `Quick, res_secret
   ; "early resumed", `Quick, early1
   ; "binder", `Quick, binder

@@ -10,6 +10,7 @@
   cipher_stream
   native
   poly1305
+  sha256
   uncommon)
  (foreign_stubs
   (language c)
@@ -23,6 +24,7 @@
    ghash_pclmul
    ghash_ctmul
    gcm_fast
+   sha256
    des_generic
    chacha
    poly1305-donna)

@@ -371,7 +371,7 @@ let answer_server_key_exchange_DHE state (session : session_data) kex raw log =
   in
 
   let* pms, kex =
-    let open Mirage_crypto_ec in
+    let open Tls_ec in
     let map_ecdh_error =
       Result.map_error (fun e -> `Fatal (`Handshake (`BadECDH e)))
     in

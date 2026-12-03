@@ -173,6 +173,42 @@ let test_bytes () =
     true
     (String.equal (Buffer.contents expected) (Buffer.contents written))
 
+let test_drain_open () =
+  let t = Encoder.create 16 in
+  Alcotest.(check int) "empty" 0 (Encoder.drain t);
+  Encoder.write_string t "abc";
+  Encoder.yield t;
+  Alcotest.(check int) "yielded" 3 (Encoder.drain t);
+  Alcotest.(check bool) "open" false (Encoder.is_closed t);
+  Alcotest.(check bool) "nothing pending" false (Encoder.has_pending_output t)
+
+let test_range () =
+  let raises name f =
+    match f () with
+    | () -> Alcotest.failf "%s: expected Invalid_argument" name
+    | exception Invalid_argument _ -> ()
+  in
+  let b = bigstring_of_string "abc" in
+  List.iter
+    (fun (name, off, len) ->
+       let t = Encoder.create 16 in
+       raises ("write_string " ^ name) (fun () ->
+         Encoder.write_string t ?off ?len "abc");
+       raises ("write_bigstring " ^ name) (fun () ->
+         Encoder.write_bigstring t ?off ?len b);
+       raises ("schedule_bigstring " ^ name) (fun () ->
+         Encoder.schedule_bigstring t ?off ?len b);
+       Alcotest.(check bool)
+         (name ^ ": nothing written")
+         false
+         (Encoder.has_pending_output t))
+    [ "negative off", Some (-1), None
+    ; "off past the end", Some 4, None
+    ; "negative len", None, Some (-1)
+    ; "len past the end", Some 2, Some 2
+    ; "len overflows off + len", Some 1, Some max_int
+    ]
+
 let tests =
   [ "repeated large writes reuse one buffer", `Quick, test_reuse
   ; ( "a string over the cap gets its own buffer"
@@ -184,4 +220,6 @@ let tests =
         Encoder.write_bigstring t (bigstring_of_string s)) )
   ; "growth stops at the cap", `Quick, test_cap
   ; "output bytes are the written bytes", `Quick, test_bytes
+  ; "drain returns on an open encoder", `Quick, test_drain_open
+  ; "a range outside the source raises", `Quick, test_range
   ]
