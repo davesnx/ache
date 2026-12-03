@@ -61,6 +61,9 @@ let new_state config role =
     ; machina = handshake_state
     ; config
     ; hs_fragment = ""
+    ; hs_pending = []
+    ; hs_pending_length = 0
+    ; hs_pending_unjoined = 0
     }
   in
   { handshake
@@ -515,6 +518,14 @@ and handle_handshake = function
 
 let non_empty cs = if String.length cs = 0 then None else Some cs
 
+(* Go crypto/tls maxHandshakeCertificateMsg (src/crypto/tls/common.go). *)
+let max_handshake_length = 262144
+let pending_join_count = 256
+
+let rec join_newest n acc = function
+  | fragment :: rest when n > 0 -> join_newest (n - 1) (fragment :: acc) rest
+  | rest -> String.concat "" acc :: rest
+
 let handle_packet hs buf = function
   (* RFC 5246 -- 6.2.1.: Implementations MUST NOT send zero-length fragments of
      Handshake, Alert, or ChangeCipherSpec content types. Zero-length fragments
@@ -534,9 +545,45 @@ let handle_packet hs buf = function
   | Packet.CHANGE_CIPHER_SPEC ->
     let* hs, items = handle_change_cipher_spec hs.machina hs buf in
     Ok (hs, items, None, false)
+  | Packet.HANDSHAKE
+    when String.length hs.hs_fragment >= 4
+         && String.length hs.hs_fragment
+            + hs.hs_pending_length
+            + String.length buf
+            < 4 + Packet.get_uint24_len ~off:1 hs.hs_fragment ->
+    let hs_pending, hs_pending_unjoined =
+      if hs.hs_pending_unjoined + 1 < pending_join_count
+      then buf :: hs.hs_pending, hs.hs_pending_unjoined + 1
+      else join_newest (pending_join_count - 1) [ buf ] hs.hs_pending, 0
+    in
+    Ok
+      ( { hs with
+          hs_pending
+        ; hs_pending_length = hs.hs_pending_length + String.length buf
+        ; hs_pending_unjoined
+        }
+      , []
+      , None
+      , false )
   | Packet.HANDSHAKE ->
-    let hss, hs_fragment = separate_handshakes (hs.hs_fragment ^ buf) in
-    let hs = { hs with hs_fragment } in
+    let hss, hs_fragment =
+      separate_handshakes
+        (String.concat "" (hs.hs_fragment :: List.rev (buf :: hs.hs_pending)))
+    in
+    let* () =
+      guard
+        (String.length hs_fragment < 4
+        || Packet.get_uint24_len ~off:1 hs_fragment <= max_handshake_length)
+        (`Fatal (`Handshake (`Message "handshake message too large")))
+    in
+    let hs =
+      { hs with
+        hs_fragment
+      ; hs_pending = []
+      ; hs_pending_length = 0
+      ; hs_pending_unjoined = 0
+      }
+    in
     let* hs, items =
       List.fold_left
         (fun acc raw ->
@@ -991,63 +1038,22 @@ let client config =
     | Some (psk, epoch), Some cache ->
       let kex = `PskKeyExchangeModes [ Packet.PSK_KE_DHE ] in
       (* what next!? *)
-      let now = cache.Config.timestamp () in
       (* TODO check lifetime! *)
-      let obf_age =
-        let span = Ptime.Span.to_float_s (Ptime.diff now psk.issued_at) in
-        (* _in milliseconds_ *)
-        let ms = int_of_float (span *. 1000.) in
-        Int32.add psk.obfuscation (Int32.of_int ms)
-      in
+      let obf_age = Handshake_common.obfuscated_ticket_age cache psk in
       let cipher =
         match Ciphersuite.ciphersuite_to_ciphersuite13 epoch.ciphersuite with
         | None -> assert false
         | Some c -> c
       in
-      (* if all goes well, we can compute the binder key and embed into ch! *)
-      let early_secret =
-        Handshake_crypto13.(derive (empty cipher) psk.secret)
+      let client_hello', raw =
+        Handshake_client13.add_pre_shared_key
+          ~prefix:""
+          psk
+          cipher
+          obf_age
+          { client_hello with extensions = client_hello.extensions @ [ kex ] }
       in
-      let binder_key =
-        Handshake_crypto13.derive_secret early_secret "res binder" ""
-      in
-
-      let hash =
-        let module H =
-          (val Digestif.module_of_hash' (Ciphersuite.hash13 cipher))
-        in
-        String.make H.digest_size '\x00'
-      in
-      let incomplete_psks = [ (psk.identifier, obf_age), hash ] in
-      let ch' =
-        { client_hello with
-          extensions =
-            client_hello.extensions @ [ kex; `PreSharedKeys incomplete_psks ]
-        }
-      in
-      let ch'_raw = Writer.assemble_handshake (ClientHello ch') in
-
-      let binders_len = binders_len incomplete_psks in
-      let ch_part = String.(sub ch'_raw 0 (length ch'_raw - binders_len)) in
-      let binder =
-        Handshake_crypto13.finished early_secret.hash binder_key ch_part
-      in
-      let blen = String.length binder in
-      let prefix = Bytes.create 3 in
-      Bytes.set_uint16_be prefix 0 (blen + 1);
-      Bytes.set_uint8 prefix 2 blen;
-      let raw =
-        String.concat "" [ ch_part; Bytes.unsafe_to_string prefix; binder ]
-      in
-
-      let psks = [ (psk.identifier, obf_age), binder ] in
-      let client_hello' =
-        { client_hello with
-          extensions = client_hello.extensions @ [ kex; `PreSharedKeys psks ]
-        }
-      in
-      let ch' = ClientHello client_hello' in
-      client_hello', ch', raw
+      client_hello', ClientHello client_hello', raw
   in
 
   let machina = AwaitServerHello (client_hello, secrets, [ raw ]) in

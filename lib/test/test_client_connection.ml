@@ -2345,6 +2345,30 @@ let test_stray_bytes_after_response () =
       , [ []; [ "Connection_closed" ]; [ "Connection_closed" ] ] )
     ]
 
+let test_pipelined_error_handler_raises () =
+  let config = { Config.default with max_pipelined_requests = 2 } in
+  let t = create ~config () in
+  let a = send t "/a" in
+  Alcotest.(check string) "first request" (get "/a") (drain_output t);
+  report_write_result t `Closed;
+  let writer =
+    request
+      t
+      ~flush_headers_immediately:true
+      (Request.create `GET "/b")
+      ~error_handler:(fun _ -> failwith "error handler")
+      ~response_handler:(fun _ _ -> ())
+  in
+  Body.Writer.close writer;
+  Alcotest.check_raises
+    "next_write_operation raises"
+    (Failure "error handler")
+    (fun () ->
+       ignore
+         (next_write_operation t
+          : [ `Write of Bigstring.t IOVec.t list | `Yield | `Close of int ]));
+  Alcotest.(check (list string)) "a has no error" [] a.errors
+
 let reuse_tests =
   [ "no pipelining by default", `Quick, test_no_pipelining_by_default
   ; ( "max_pipelined_requests limits pending responses"
@@ -2362,6 +2386,9 @@ let reuse_tests =
   ; ( "an Upgrade request is never written while a response is pending"
     , `Quick
     , test_no_pipelining_of_upgrade )
+  ; ( "a pipelined request's error handler exception reaches the caller"
+    , `Quick
+    , test_pipelined_error_handler_raises )
   ; ( "204 or 304 with a length or a coding closes the connection"
     , `Quick
     , test_no_content_with_framing_closes )

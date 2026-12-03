@@ -171,6 +171,25 @@ module IO_loop = struct
       | Eio.Cancel.Cancelled _ as exn -> raise exn
       | _ -> ())
 
+  type flow =
+    | Flow :
+        'f
+        * (module Eio.Flow.Pi.SOURCE with type t = 'f)
+        * (module Eio.Flow.Pi.SINK with type t = 'f)
+        -> flow
+
+  let single_read (Flow (flow, (module Source), _)) buf =
+    let got = Source.single_read flow buf in
+    assert (got > 0 && got <= Cstruct.length buf);
+    got
+
+  let single_write (Flow (flow, _, (module Sink))) bufs =
+    Sink.single_write flow bufs
+
+  let rec write flow = function
+    | [] -> ()
+    | bufs -> write flow (Cstruct.shiftv bufs (single_write flow bufs))
+
   let start : type t.
     (module Ache.Runtime.ENGINE with type t = t)
     -> read_buffer:Buffer.t
@@ -198,9 +217,15 @@ module IO_loop = struct
      ?(on_read = fun _ ~off:_ ~len:_ -> ())
      t
      socket ->
-    let interruptible = Option.is_some read_closed in
-    let read_closed, resolve_read_closed =
-      match read_closed with Some p -> p | None -> Promise.create ()
+    let read_ended = ref false in
+    let is_read_closed () =
+      match read_closed with
+      | Some (p, _) -> Promise.is_resolved p
+      | None -> !read_ended
+    and close_read () =
+      match read_closed with
+      | Some (_, u) -> ignore (Promise.try_resolve u () : bool)
+      | None -> read_ended := true
     and receive_shut = ref false
     and send_shut = ref false
     and failed = ref false
@@ -208,7 +233,15 @@ module IO_loop = struct
     and loop_cancel = ref None
     and write_cancel = ref None
     and unreported = ref None
-    and fd = Eio_unix.Resource.fd_opt socket in
+    and fd = Eio_unix.Resource.fd_opt socket
+    and flow =
+      match socket with
+      | Eio.Resource.T (flow, ops) ->
+        Flow
+          ( flow
+          , Eio.Resource.get ops Eio.Flow.Pi.Source
+          , Eio.Resource.get ops Eio.Flow.Pi.Sink )
+    in
     let read_bytes = ref 0
     and read_cstruct = ref Cstruct.empty in
     let read_into buf ~off ~len k =
@@ -221,7 +254,7 @@ module IO_loop = struct
           read_cstruct := cstruct;
           cstruct
       in
-      let n = Eio.Flow.single_read socket cstruct in
+      let n = single_read flow cstruct in
       on_read buf ~off ~len:n;
       read_bytes := n;
       k n
@@ -344,11 +377,20 @@ module IO_loop = struct
     and watch time = if !stopped then `Stop_daemon else watch_once time
     and watch_once time =
       let deadline = Float.min deadlines.read deadlines.write in
-      deadlines.watchdog <- deadline;
       (if deadline = Float.infinity
-       then sleep Fiber.await_cancel
+       then (
+         deadlines.watchdog <- deadline;
+         sleep Fiber.await_cancel)
        else
-         let seconds = deadline -. time.Time.now () in
+         let now = time.Time.now () in
+         let deadline =
+           match write_timeout with
+           | Some limit when deadlines.write = Float.infinity ->
+             Float.min deadline (Float.max (now +. limit) (Float.succ now))
+           | Some _ | None -> deadline
+         in
+         deadlines.watchdog <- deadline;
+         let seconds = deadline -. now in
          if seconds > 0.
          then
            sleep (fun () ->
@@ -406,8 +448,8 @@ module IO_loop = struct
     let max_write = if Option.is_some fd then max_int else max_timed_write in
     let rec write_timed limit bufs len progress =
       let n =
-        Eio.Flow.single_write
-          socket
+        single_write
+          flow
           (if len <= max_write then bufs else take max_write bufs)
       in
       if n < len
@@ -431,7 +473,7 @@ module IO_loop = struct
       and cstructs = iovecs_to_cstructs iovecs in
       match
         match write_timeout with
-        | None -> Eio.Flow.write socket cstructs
+        | None -> write flow cstructs
         | Some limit -> write_timed limit cstructs lenv
       with
       | () -> `Ok lenv
@@ -446,30 +488,34 @@ module IO_loop = struct
        wait for it: tls-eio keeps a cancelled read as a permanent error. *)
     let pending_read = ref false
     and read_requested = ref false
-    and read_result = ref None
-    and request_read = Eio.Condition.create ()
-    and read_ready = Eio.Condition.create () in
-    if interruptible
-    then (
-      Fiber.fork_daemon ~sw (fun () ->
-        let requested () = if !read_requested then Some () else None in
-        let rec reader () =
-          if not !read_requested
-          then Eio.Condition.loop_no_mutex request_read requested;
-          read_requested := false;
-          (read_result :=
-             match read read_into read_bytes read_buffer with
-             | n -> Some (Ok n)
-             | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
-             | exception exn -> Some (Error exn));
+    and read_result = ref None in
+    let reader =
+      match read_closed with
+      | None -> None
+      | Some (read_closed, _) ->
+        let request_read = Eio.Condition.create ()
+        and read_ready = Eio.Condition.create () in
+        Fiber.fork_daemon ~sw (fun () ->
+          let requested () = if !read_requested then Some () else None in
+          let rec reader () =
+            if not !read_requested
+            then Eio.Condition.loop_no_mutex request_read requested;
+            read_requested := false;
+            (read_result :=
+               match read read_into read_bytes read_buffer with
+               | n -> Some (Ok n)
+               | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
+               | exception exn -> Some (Error exn));
+            Eio.Condition.broadcast read_ready;
+            reader ()
+          in
+          reader ());
+        Fiber.fork_daemon ~sw (fun () ->
+          Promise.await read_closed;
           Eio.Condition.broadcast read_ready;
-          reader ()
-        in
-        reader ());
-      Fiber.fork_daemon ~sw (fun () ->
-        Promise.await read_closed;
-        Eio.Condition.broadcast read_ready;
-        `Stop_daemon));
+          `Stop_daemon);
+        Some (request_read, read_ready)
+    in
     Option.iter
       (fun interrupt ->
          interrupt :=
@@ -493,17 +539,17 @@ module IO_loop = struct
       interrupt;
     let read_loop =
       (* Waits for the reader fiber's result. *)
-      let await_read () =
+      let await_read (request_read, read_ready) =
         if Option.is_none !read_result
         then (
-          if Promise.is_resolved read_closed then raise End_of_file;
+          if is_read_closed () then raise End_of_file;
           if not !pending_read
           then (
             pending_read := true;
             read_requested := true;
             Eio.Condition.broadcast request_read);
           Eio.Condition.loop_no_mutex read_ready (fun () ->
-            if Option.is_some !read_result || Promise.is_resolved read_closed
+            if Option.is_some !read_result || is_read_closed ()
             then Some ()
             else None));
         match !read_result with
@@ -514,9 +560,9 @@ module IO_loop = struct
           (match result with Ok n -> n | Error exn -> raise exn)
       in
       let read_input () =
-        if interruptible
-        then await_read ()
-        else read read_into read_bytes read_buffer
+        match reader with
+        | Some reader -> await_read reader
+        | None -> read read_into read_bytes read_buffer
       in
       let drop () =
         let (_ : int) = Buffer.get read_buffer ~f:(fun _ ~off:_ ~len -> len) in
@@ -628,11 +674,11 @@ module IO_loop = struct
             Promise.await p;
             read_loop_step ()
           | `Close ->
-            if not (Promise.is_resolved read_closed)
+            if not (is_read_closed ())
             then (
               if lingers () then linger ();
               shutdown_once `Receive;
-              ignore (Promise.try_resolve resolve_read_closed () : bool))
+              close_read ())
         in
         match cancellable read_cancel read_loop_step with
         | () -> ()
@@ -642,7 +688,7 @@ module IO_loop = struct
           if report_exn exn
           then (
             shutdown_once `Receive;
-            ignore (Promise.try_resolve resolve_read_closed () : bool))
+            close_read ())
     in
     let write_loop () =
       (* One waiter for all the yields of the connection: a promise each time

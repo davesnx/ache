@@ -79,7 +79,10 @@ val of_bigstring : bigstring -> t
 
     A write that does not fit and is larger than both 64 KiB and the current
     buffer is copied into a buffer of its own, scheduled like
-    {!schedule_bigstring}; the serializer keeps its current buffer. *)
+    {!schedule_bigstring}; the serializer keeps its current buffer.
+
+    In this section and in {!schedule_bigstring}, a range [?off]/[?len]
+    outside the source raises [Invalid_argument]. *)
 
 val write_string : t -> ?off:int -> ?len:int -> string -> unit
 (** [write_string t ?off ?len str] copies [str] into the serializer's
@@ -203,7 +206,8 @@ val shift : t -> int -> unit
 val drain : t -> int
 (** [drain t] removes all pending writes from [t], returning the number of
     bytes that were enqueued to be written and freeing any scheduled
-    buffers in the process. *)
+    buffers in the process. On an open [t], it returns once nothing is
+    pending. *)
 
 (** {2 Running}
 

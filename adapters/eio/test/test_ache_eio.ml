@@ -1488,12 +1488,28 @@ let test_default_timeouts () =
              Eio.Flow.close client)))
   in
   run "" (fun clock client ->
-    advance clock;
+    let closed = ref false in
+    let output =
+      Eio.Fiber.first
+        (fun () ->
+           let output = read_all client in
+           closed := true;
+           output)
+        (fun () ->
+           Eio_mock.Clock.set_time clock 60.5;
+           !real_sleep 0.05;
+           Alcotest.(check bool) "idle: open at 60.5" false !closed;
+           let rec loop () =
+             advance clock;
+             loop ()
+           in
+           loop ())
+    in
     Alcotest.(check (float 0.))
       "idle: 1 s after the hint"
       61.
       (Eio.Time.now clock);
-    Alcotest.(check string) "idle: closed" "" (read_all client));
+    Alcotest.(check string) "idle: closed" "" output);
   run "GET /hello HTTP/1.1\r\nHo" (fun clock client ->
     advance clock;
     Alcotest.(check (float 0.)) "head" 30. (Eio.Time.now clock);
@@ -3694,7 +3710,7 @@ let test_write_timeout () =
    socket buffers and waits. A buffer with a set size does not grow: Linux
    autotuning can grow it to tcp_wmem or tcp_rmem max, which can take the whole
    response. *)
-let test_large_write_timeout () =
+let test_large_write_timeout ?idle_timeout ?(start = 0.) () =
   let clock = Eio_mock.Clock.make () in
   let server_socket = ref None in
   let flow socket =
@@ -3722,29 +3738,144 @@ let test_large_write_timeout () =
       !real_sleep 0.01;
       until_blocked ~polls:(if writable then 0 else polls + 1))
   in
-  with_server ~flow ~clock ~write_timeout:0.3 (fun ~sw ~net:_ addr ->
-    let fd = Unix.socket ~cloexec:true PF_INET SOCK_STREAM 0 in
-    Unix.setsockopt_int fd SO_RCVBUF 65536;
-    Unix.connect fd (Eio_unix.Net.sockaddr_to_unix addr);
-    let socket = Eio_unix.Net.import_socket_stream ~sw ~close_unix:true fd in
-    Eio.Flow.copy_string "GET /big HTTP/1.1\r\nhost: localhost\r\n\r\n" socket;
-    until_blocked ~polls:0;
-    advance clock;
-    Alcotest.(check (float 0.))
-      "fired at the write timeout"
-      0.3
-      (Eio.Time.now clock);
-    (* Late kernel work can still move bytes after the probe: each move restarts
-       the write clock. *)
+  with_server
+    ~flow
+    ~clock
+    ?idle_timeout
+    ~write_timeout:0.3
+    (fun ~sw ~net:_ addr ->
+       let fd = Unix.socket ~cloexec:true PF_INET SOCK_STREAM 0 in
+       Unix.setsockopt_int fd SO_RCVBUF 65536;
+       Unix.connect fd (Eio_unix.Net.sockaddr_to_unix addr);
+       let socket = Eio_unix.Net.import_socket_stream ~sw ~close_unix:true fd in
+       !real_sleep 0.01;
+       Eio_mock.Clock.set_time clock start;
+       !real_sleep 0.01;
+       Eio.Flow.copy_string
+         "GET /big HTTP/1.1\r\nhost: localhost\r\n\r\n"
+         socket;
+       until_blocked ~polls:0;
+       advance clock;
+       Alcotest.(check (float 1e-9))
+         "fired at the write timeout"
+         (start +. 0.3)
+         (Eio.Time.now clock);
+       (* Late kernel work can still move bytes after the probe: each move
+          restarts the write clock. *)
+       Eio.Fiber.first
+         (fun () -> Eio.Stream.take connections_done)
+         (fun () ->
+            while true do
+              advance clock
+            done);
+       if Eio.Time.now clock > start +. 1.5
+       then Alcotest.failf "closed at %.3f s" (Eio.Time.now clock);
+       Eio.Flow.close socket)
+
+let test_idle_deadline_after_write_timeout () =
+  let clock = Eio_mock.Clock.make () in
+  with_server ~clock ~idle_timeout:1. ~write_timeout:0.5 (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
+    Eio.Flow.copy_string get_hello socket;
+    let response =
+      "HTTP/1.1 200 OK\r\n\
+       content-length: 11\r\n\
+       Keep-Alive: timeout=1\r\n\
+       \r\n\
+       hello world"
+    in
+    Alcotest.(check string)
+      "response"
+      response
+      (Eio.Buf_read.take (String.length response) reader);
     Eio.Fiber.first
-      (fun () -> Eio.Stream.take connections_done)
+      (fun () ->
+         Alcotest.(check bool)
+           "closed"
+           true
+           (Eio.Buf_read.at_end_of_input reader))
       (fun () ->
          while true do
            advance clock
          done);
-    if Eio.Time.now clock > 1.5
-    then Alcotest.failf "closed at %.3f s" (Eio.Time.now clock);
-    Eio.Flow.close socket)
+    Alcotest.(check (float 0.))
+      "closed at the idle deadline"
+      2.
+      (Eio.Time.now clock);
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done);
+  Alcotest.(check int) "no error" 0 (List.length !server_errors)
+
+(* At 1e9 s, [now +. 1e-9] rounds to [now]. SIGALRM ends the process if the
+   watchdog never yields. *)
+let test_tiny_write_timeout () =
+  let clock = Eio_mock.Clock.make () in
+  Eio_mock.Clock.set_time clock 1e9;
+  let (_ : int) = Unix.alarm 5 in
+  with_server ~clock ~idle_timeout:1. ~write_timeout:1e-9 (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
+    Eio.Flow.copy_string get_hello socket;
+    Alcotest.(check string)
+      "response"
+      "HTTP/1.1 200 OK"
+      (Eio.Buf_read.line reader);
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done);
+  let (_ : int) = Unix.alarm 0 in
+  ()
+
+module Small_flow = struct
+  type t = { inner : Eio.Flow.two_way_ty Eio.Resource.t }
+
+  let read_methods = []
+
+  let single_read t buf =
+    Eio.Flow.single_read
+      t.inner
+      (Cstruct.sub buf 0 (min 3 (Cstruct.length buf)))
+
+  let single_write t = function
+    | [] -> 0
+    | buf :: _ ->
+      Eio.Flow.single_write
+        t.inner
+        [ Cstruct.sub buf 0 (min 5 (Cstruct.length buf)) ]
+
+  let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
+  let shutdown t cmd = Eio.Flow.shutdown t.inner cmd
+
+  let wrap socket =
+    Eio.Resource.T
+      ( { inner = (socket :> Eio.Flow.two_way_ty Eio.Resource.t) }
+      , Eio.Flow.Pi.two_way
+          (module struct
+            type nonrec t = t
+
+            let read_methods = read_methods
+            let single_read = single_read
+            let single_write = single_write
+            let copy = copy
+            let shutdown = shutdown
+          end) )
+end
+
+let test_small_flow ?write_timeout () =
+  with_server ~flow:Small_flow.wrap ?write_timeout (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
+    for _ = 1 to 2 do
+      Eio.Flow.copy_string get_hello socket;
+      Alcotest.(check string)
+        "response"
+        hello_response
+        (Eio.Buf_read.take (String.length hello_response) reader)
+    done;
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done);
+  Alcotest.(check int) "two requests" 2 !requests_seen;
+  Alcotest.(check int) "no error" 0 (List.length !server_errors)
 
 let test_slow_handler_not_timed_out () =
   later_reqd := None;
@@ -4201,7 +4332,27 @@ let () =
         ; ( "a client that stops reading 1 MiB writes is closed after \
              write_timeout"
           , `Quick
-          , test_large_write_timeout )
+          , test_large_write_timeout ?idle_timeout:None ?start:None )
+        ; ( "a client that stops reading 1 MiB writes is closed after \
+             write_timeout, idle_timeout longer"
+          , `Quick
+          , test_large_write_timeout ~idle_timeout:10. ?start:None )
+        ; ( "a write that starts late in the idle period is closed after \
+             write_timeout"
+          , `Quick
+          , test_large_write_timeout ~idle_timeout:10. ~start:5. )
+        ; ( "an idle deadline later than write_timeout is kept"
+          , `Quick
+          , test_idle_deadline_after_write_timeout )
+        ; ( "a write_timeout smaller than the clock's resolution does not spin"
+          , `Quick
+          , test_tiny_write_timeout )
+        ; ( "a flow that reads and writes a few bytes per call"
+          , `Quick
+          , test_small_flow ?write_timeout:None )
+        ; ( "a flow that reads and writes a few bytes per call, write_timeout"
+          , `Quick
+          , test_small_flow ~write_timeout:10. )
         ; ( "a slow handler that reads no body is not timed out"
           , `Quick
           , test_slow_handler_not_timed_out )
