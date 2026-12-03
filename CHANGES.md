@@ -341,6 +341,10 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   costs about 50 % fewer user and 36 % fewer kernel instructions per
   request, a 64 KiB response 55 % and 48 % fewer. `Tls.Engine` adds
   `handle_record` and `send_application_data_into` for this.
+- The `ache-lwt-tls` and `ache-miou-tls` servers and clients, and the
+  `ache-eio-tls` client, do the same, with up to 5 records per TCP write. A
+  64 KiB POST echo costs 47 % fewer user instructions per request, a 64 KiB
+  response 52 % (Lwt and Miou).
 - The servers of `ache-eio-tls`, `ache-lwt-tls` and `ache-miou-tls` bound
   with `?write_timeout` their answers to a client's TLS key updates, and
   also their alerts and close_notify. A client that sent key updates and

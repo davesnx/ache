@@ -9,6 +9,8 @@ type socket =
   { fd : Lwt_unix.file_descr
   ; session : Tls_session.t
   ; input : Tls_input.t
+  ; output : Tls_output.t
+  ; answers_out : string Queue.t
   ; writing : Lwt_mutex.t
   ; mutable close_delimited : bool
   ; mutable broken : bool
@@ -23,6 +25,8 @@ let create fd state =
   { fd
   ; session = Tls_session.create state
   ; input = Tls_input.create ()
+  ; output = Tls_output.create ()
+  ; answers_out = Queue.create ()
   ; writing = Lwt_mutex.create ()
   ; close_delimited = false
   ; broken = false
@@ -50,25 +54,55 @@ let progress t n =
       Ache_lwt.Timeout.set timeout)
   | Some _ | None -> ()
 
-(* Records go out in the order the engine made them: [send] takes the lock in
-   the same step as the engine call that made [data]. *)
-let send t data =
+let write_string t data =
+  let rec write off =
+    if off = String.length data
+    then Lwt.return_unit
+    else
+      Lwt_unix.write_string t.fd data off (String.length data - off)
+      >>= fun n ->
+      progress t n;
+      write (off + n)
+  in
+  write 0
+
+let write_output t len =
+  let buffer = Tls_output.buffer t.output in
+  let rec write off =
+    if off = len
+    then Lwt.return_unit
+    else
+      Lwt_bytes.write t.fd buffer off (len - off) >>= fun n ->
+      progress t n;
+      write (off + n)
+  in
+  write 0
+
+let rec drain t =
+  match Queue.take_opt t.answers_out with
+  | None -> Lwt.return_unit
+  | Some data -> write_string t data >>= fun () -> drain t
+
+(* Records go out in the order the engine made them: an answer of the engine
+   goes into [answers_out] in the same step as the engine call that made it, and
+   the holder of [writing] writes those answers before it encrypts. *)
+let exclusive t f =
   Lwt_mutex.with_lock t.writing (fun () ->
-    let rec write off =
-      if off = String.length data
-      then Lwt.return_unit
-      else
-        Lwt_unix.write_string t.fd data off (String.length data - off)
-        >>= fun n ->
-        progress t n;
-        write (off + n)
-    in
-    if t.broken then Lwt.fail End_of_file else write 0)
+    if t.broken
+    then (
+      Queue.clear t.answers_out;
+      Lwt.fail End_of_file)
+    else drain t >>= f)
+
+let send t data =
+  Queue.push data t.answers_out;
+  exclusive t Lwt.return
 
 let break t =
   if not t.broken
   then (
     t.broken <- true;
+    Queue.clear t.answers_out;
     Tls_session.abort t.session;
     if Lwt_unix.state t.fd = Lwt_unix.Opened
     then try Lwt_unix.shutdown t.fd SHUTDOWN_ALL with Unix.Unix_error _ -> ())
@@ -199,18 +233,19 @@ module Io = struct
     | `Need_input -> pull t >>= fun () -> read t buffer ~off ~len
 
   let writev t iovecs =
-    match Tls_session.send t.session iovecs with
-    | `Closed -> Lwt.return `Closed
-    | `Not_ready ->
-      Lwt.fail_invalid_arg "Ache_lwt_tls: the TLS session is not ready"
-    | `Records (length, data) ->
-      Lwt.catch
-        (fun () -> send t data >|= fun () -> `Ok length)
-        (function
-          | End_of_file
-          | Unix.Unix_error ((EBADF | EPIPE | ECONNRESET | ENOTCONN), _, _) ->
-            Lwt.return `Closed
-          | exn -> Lwt.fail exn)
+    Lwt.catch
+      (fun () ->
+         exclusive t (fun () ->
+           match Tls_output.encrypt t.output t.session iovecs with
+           | `Closed -> Lwt.return `Closed
+           | `Not_ready ->
+             Lwt.fail_invalid_arg "Ache_lwt_tls: the TLS session is not ready"
+           | `Records (length, n) -> write_output t n >|= fun () -> `Ok length))
+      (function
+        | End_of_file
+        | Unix.Unix_error ((EBADF | EPIPE | ECONNRESET | ENOTCONN), _, _) ->
+          Lwt.return `Closed
+        | exn -> Lwt.fail exn)
 
   let shutdown_receive t =
     if Lwt_unix.state t.fd <> Lwt_unix.Closed

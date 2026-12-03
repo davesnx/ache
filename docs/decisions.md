@@ -434,6 +434,20 @@ them a 64 KiB TLS echo costs about half the user instructions per request
 and a 64 KiB TLS response 55 % fewer. One TCP write per record cost 13 %
 more kernel instructions than 4 records per write.
 
+Amended 2026-12-03 (task 143): ache-lwt-tls and ache-miou-tls, server and
+client, and the ache-eio-tls client do the same through
+`adapters/common/tls_input.ml` and `tls_output.ml`. A complete record goes
+to `Tls_session.feed_record` straight from the input buffer, since the engine
+keeps no reference to it; while decrypted data is unread, it goes to `feed`
+as before. Writes are encrypted with `send_application_data_into` into a
+buffer of the connection, sized for the records of the write, at most 5
+(about 83 KB), while the writer slot is held and after the engine's queued
+answers are written. Reason: Lwt and Miou TLS 64 KiB echo −47 % and 64 KiB
+response −52 % user instructions per request, every TLS row with fewer minor
+words. With at most 4 records, the last bytes of a 64 KiB response and its
+head went in a second TCP write: 2 writes per response, +30 % kernel
+instructions and +17 % minor words on Lwt.
+
 ## 0031 — ache keeps ocaml-tls and mirage-crypto's ciphers as its own code (2026-12-02)
 
 Supersedes the pin of decision 0030. The new package `ache-tls` holds
