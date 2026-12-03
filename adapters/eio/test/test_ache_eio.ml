@@ -4109,16 +4109,15 @@ let () =
           , fun () ->
               test_server_run_domains
                 ~domains:2
-                ~minor_heap_size:
-                  (Int.max default_minor_heap_size (4 * 1024 * 1024))
+                ~minor_heap_size:(Int.max default_minor_heap_size (1024 * 1024))
                 () )
         ; ( "Server.run ~minor_heap_words sets it in each domain"
           , `Quick
           , fun () ->
               test_server_run_domains
                 ~domains:2
-                ~minor_heap_words:(1024 * 1024)
-                ~minor_heap_size:(1024 * 1024)
+                ~minor_heap_words:(512 * 1024)
+                ~minor_heap_size:(512 * 1024)
                 () )
         ; ( "Server.run ~minor_heap_words rejects 0 and more than 2^28"
           , `Quick
@@ -4393,7 +4392,14 @@ let () =
           , test_upgrade_with_read_pending )
         ] )
     ; ( "minor heap"
-      , [ ( "Server.run with 1 domain keeps the minor heap"
+      , [ ( "Server.run with 6 domains gives each 1.5M words"
+          , `Quick
+          , fun () ->
+              test_server_run_domains
+                ~domains:6
+                ~minor_heap_size:(6 * 256 * 1024)
+                () )
+        ; ( "Server.run with 1 domain keeps the minor heap"
           , `Quick
           , fun () ->
               test_server_run_domains

@@ -227,12 +227,13 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   connection without close_notify. On a 64 KiB POST echo, user plus kernel
   instructions per request fall 26 %; on a 5-byte response they rise 2 %.
 - `ache-eio`, `ache-miou`: with several domains, `Server.run` grows the
-  minor heap of each domain that it serves on to 4M words (32 MiB per
-  domain on 64-bit), or to the calling domain's size if that is larger; it
-  never shrinks a minor heap. Every minor collection stops all domains: with
-  the runtime's 256k words, a keep-alive request cost 141% (eio) to 457%
-  (miou) more user instructions at 64 domains than at 1; with 4M words, 1-2%
-  more. With one domain, `run` does not change the GC settings.
+  minor heap of each domain that it serves on to 256k words times the
+  number of domains, at least 1M and at most 2M words (16 MiB per domain on
+  64-bit), or to the calling domain's size if that is larger; it never
+  shrinks a minor heap. Every minor collection stops all domains: with the
+  runtime's 256k words, a keep-alive request cost 141% (eio) to 457% (miou)
+  more user instructions at 64 domains than at 1; with these sizes, at most
+  3% more than with 4M words, from 2 to 64 domains. With one domain, `run` does not change the GC settings.
   `?minor_heap_words` sets another size in each domain. It raises
   `Invalid_argument` outside 1 to 2^28 words (OCaml 4.14's
   `Minor_heap_max`). A smaller size can still fail: the runtime reserves

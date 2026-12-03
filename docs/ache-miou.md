@@ -199,12 +199,15 @@ instructions at 8 domains than at 1 in ache's benchmark, and 457% more at 64
 domains. With a minor heap of 4M words, it costs 1% more at 64 domains.
 
 So with several domains, `run` grows the minor heap of each domain that it
-serves on, the calling domain too, to 4M words before it accepts. When the
-calling domain already has a larger minor heap, from `OCAMLRUNPARAM=s=...`
-or `Gc.set`, every domain gets that size: `run` never shrinks a minor heap.
-4M words take 32 MiB per domain on 64-bit: under load, about 31 MiB more
-resident memory per domain than the default (245 MiB at 8 domains). With one
-domain, `run` does not change the GC settings.
+serves on, the calling domain too, before it accepts: to 256k words times the
+number of domains, at least 1M and at most 2M words. So 2 to 4 domains get
+1M words, and 8 or more get 2M. In ache's benchmark these sizes cost at most
+3% more than 4M words, from 2 to 64 domains. When the calling domain already
+has a larger minor heap, from `OCAMLRUNPARAM=s=...` or `Gc.set`, every
+domain gets that size: `run` never shrinks a minor heap. 2M words take
+16 MiB per domain on 64-bit: under load, about 15 MiB more resident memory
+per domain than the default (0.9 GiB at 64 domains). With one domain, `run`
+does not change the GC settings.
 
 `~minor_heap_words` sets another size, smaller or larger, in each domain
 that `run` serves on, with one domain too:

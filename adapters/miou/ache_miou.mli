@@ -128,11 +128,14 @@ module Server : sig
       457% more at 64; with a minor heap of 4M words it costs 1% more at
       64 domains. So when [domains] is more than 1 and [minor_heap_words] is
       not given, each domain that [run] serves on, the calling domain too,
-      grows its minor heap before it accepts to 4M words (4194304), or to
-      the size of the calling domain if that is larger: [run] never shrinks
-      a minor heap set with [OCAMLRUNPARAM=s=...] or [Gc.set]. 4M words
-      take 32 MiB per domain on 64-bit, about 31 MiB more resident memory
-      per domain than the default under load (245 MiB at 8 domains). With
+      grows its minor heap before it accepts to 256k words times
+      [domains], at least 1M (1048576) and at most 2M (2097152) words, or
+      to the size of the calling domain if that is larger: [run] never
+      shrinks a minor heap set with [OCAMLRUNPARAM=s=...] or [Gc.set]. In
+      ache's benchmark these sizes cost at most 3% more than 4M words, from
+      2 to 64 domains. 2M words take 16 MiB per domain on 64-bit, about
+      15 MiB more resident memory per domain than the default under load
+      (0.9 GiB at 64 domains). With
       one domain and without [minor_heap_words], [run] does not change the
       GC settings. When [minor_heap_words] is given, each domain sets its
       minor heap to that many words, smaller or larger. Domains keep these

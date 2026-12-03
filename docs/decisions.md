@@ -440,11 +440,12 @@ dune project for tls/ or benchmarks/vs also avoids the conflict, but tls/
 tests and benchmarks/vs use the private library `ache_test_certs`, and a
 nested project does not read the root `.ocamlformat`.
 
-## 0033 — Server.run grows the minor heap to 4M words with several domains (2026-12-02)
+## 0033 — Server.run grows the minor heap with several domains (2026-12-02, amended 2026-12-03)
 
 With more than one domain and no `?minor_heap_words`, `Ache_eio.Server.run`
 and `Ache_miou.Server.run` set each serving domain's minor heap to the
-larger of 4M words and the calling domain's size. They never shrink a minor
+larger of `clamp(256k * domains, 1M, 2M)` words and the calling domain's
+size. They never shrink a minor
 heap set with `OCAMLRUNPARAM` or `Gc.set`. With one domain the GC settings
 are unchanged, and an explicit `?minor_heap_words` still sets that size.
 
@@ -460,3 +461,15 @@ memory. `?domains` defaults to `Domain.recommended_domain_count ()`, so
 without options this applies on every multi-core host (about 2 GiB more on
 64 cores); the user chose this over growing the heap only for an explicit
 `?domains`, or under a cap on the total.
+
+Amendment (2026-12-03): the size depends on the domain count instead of a
+fixed 4M words, which the user chose over 4M, opt-in only, and one smaller
+fixed size. Measured with 256k to 4M words at 2 to 64 domains, eio and
+miou, plain and TLS, keep-alive `/fixed/5`, median of 3
+(.workplace/docs/minor-heap-by-domains): 1M words costs within 3 % of 4M
+up to 4 domains and up to 8 % more from 8; 2M words costs within 1.3 % of
+4M at every count. The rule gives 1M at 2 to 4 domains and 2M from 8, at
+most 2.9 % above 4M, and halves the extra memory: about 15 MiB more
+resident memory per domain under load (0.9 GiB at 64 domains, against
+1.9 GiB with 4M words). Not measured: 1 domain, `Connection: close`, and
+5 to 7 domains (1.25M to 1.75M words).
