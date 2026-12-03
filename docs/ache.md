@@ -16,7 +16,7 @@ Status: experimental. The API can change before 1.0.
 - Strict parsing: requests that can cause request smuggling get an error
   response (see [Requests the server rejects](#requests-the-server-rejects)).
 - No dependencies: the core package `ache` needs only OCaml.
-- Runtimes for Eio, Lwt and Miou, each with TLS through ocaml-tls.
+- Runtimes for Eio, Lwt and Miou, each with TLS through `ache-tls`.
 - A WebSocket server (RFC 6455) for text and binary messages, on every
   runtime (see
   [WebSocket](#websocket)).
@@ -47,12 +47,11 @@ ache needs OCaml 5.3 or later.
 
 ## TLS
 
-TLS uses [ocaml-tls](https://github.com/mirleft/ocaml-tls), kept as ache
-code in the `ache-tls` package with the symmetric ciphers of
+TLS uses the `ache-tls` package, which also holds the symmetric ciphers of
 [mirage-crypto](https://github.com/mirage/mirage-crypto) (decision 0031):
 `ache-eio-tls` runs `ache-eio` over `Tls_eio`, `ache-lwt-tls` runs
 `ache-lwt` over `Tls_lwt`, and `ache-miou-tls` runs `ache-miou` over the
-protocol engine of ocaml-tls (`Tls.Engine`), with the exceptions of
+protocol engine of `ache-tls` (`Tls.Engine`), with the exceptions of
 `Tls_miou_unix`. The runtime package installs `Tls_eio` and `X509_eio`
 (`ache-eio-tls.tls-eio`), `Tls_lwt` and `X509_lwt` (`ache-lwt-tls.tls-lwt`),
 or `Tls_miou_unix` (`ache-miou-tls.tls-miou-unix`). OpenSSL (`lwt_ssl`) is
@@ -62,9 +61,9 @@ The module `Tls` comes from `ache-tls`, not from the `tls` package of opam,
 so a program cannot link `ache-tls` (or any `ache-*-tls` package) together
 with `tls`, `tls-eio`, `tls-lwt`, `tls-miou-unix` or a library that needs
 them: both define `Tls`. Certificates still come from the `x509` package of
-opam, and random numbers from `mirage-crypto-rng`. `ache-tls` keeps the
-licenses of ocaml-tls (BSD-2-Clause) and mirage-crypto (ISC, and the notices
-of its C files) and installs them with its documentation.
+opam, and random numbers from `mirage-crypto-rng`. `ache-tls` installs the
+licenses of the code it holds (BSD-2-Clause, and ISC with the notices of the
+mirage-crypto C files) with its documentation.
 
 AES-GCM, the cipher of most TLS connections, has two faster paths in
 `ache-tls` on x86-64: VAES with AVX-512, and AES-NI with PCLMULQDQ. The
@@ -118,7 +117,7 @@ check.
 Timeouts: the TLS handshake must be complete within the smaller of
 `?idle_timeout` and `?head_timeout` (30 s by default). With both off, the
 handshake has no time limit. A client that sends plain HTTP to a
-TLS port gets no answer, because ocaml-tls waits for the rest of what it
+TLS port gets no answer, because `ache-tls` waits for the rest of what it
 reads as a TLS record, so without a timeout the connection stays open until
 the client closes it.
 
@@ -771,7 +770,7 @@ runtimes.
 ## Limits
 
 - HTTP/1.0 and HTTP/1.1 only. There is no HTTP/2 or HTTP/3.
-- TLS is ocaml-tls only (see [TLS](#tls)): there is no OpenSSL runtime.
+- TLS is `ache-tls` only (see [TLS](#tls)): there is no OpenSSL runtime.
 - Trailer fields named in Go's `badTrailer` list are dropped on receipt
   and refused on send. The server sends trailer fields only to a request
   with `TE: trailers` (see [Trailers](#trailers)).
