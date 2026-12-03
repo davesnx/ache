@@ -32,13 +32,8 @@ let pp_string_words ~wordsize fmt str =
   fprintf fmt "@[<2>{@\n";
   for i = 0 to limbs - 1 do
     let index = i * (wordsize / 8) in
-    (if wordsize = 64
-     then
-       let w = Bytes.get_int64_le bytes index in
-       fprintf fmt "%#016Lx" w
-     else
-       let w = Bytes.get_int32_le bytes index in
-       fprintf fmt "%#08lx" w);
+    (let w = Bytes.get_int64_le bytes index in
+     fprintf fmt "%#016Lx" w);
     if i < limbs - 1 then printf ",@ " else printf ""
   done;
   fprintf fmt "@]@,}"
@@ -71,19 +66,11 @@ let print_toplevel name wordsize (module P : Tls_ec.Dh_dsa) =
   assert (wordsize = Sys.word_size);
   check_shape tables;
   print_header name;
-  if wordsize = 64
-  then
-    printf
-      "@[<v>#ifndef ARCH_64BIT@,\
-       #error \"Cannot use 64-bit tables on a 32-bit architecture\"@,\
-       #endif@,\
-       @]"
-  else
-    printf
-      "@[<v>#ifdef ARCH_64BIT@,\
-       #error \"Cannot use 32-bit tables on a 64-bit architecture\"@,\
-       #endif@,\
-       @]";
+  printf
+    "@[<v>#ifndef ARCH_64BIT@,\
+     #error \"Cannot use 64-bit tables on a 32-bit architecture\"@,\
+     #endif@,\
+     @]";
   print_tables ~wordsize tables
 
 let curves =
@@ -95,7 +82,7 @@ let curves =
 
 let usage () =
   printf
-    "Usage: gen_tables [%a] [64 | 32]@."
+    "Usage: gen_tables [%a] [64]@."
     (pp_print_list
        ~pp_sep:(fun fmt () -> pp_print_string fmt " | ")
        pp_print_string)

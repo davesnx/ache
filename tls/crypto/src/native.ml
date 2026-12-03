@@ -65,6 +65,34 @@ end
 module Chacha = struct
   external round : int -> bytes -> bytes -> int -> unit = "ache_mc_chacha_round"
   [@@noalloc]
+
+  external aead_enc :
+     string
+    -> string
+    -> string
+    -> string
+    -> int
+    -> bytes
+    -> int
+    -> int
+    -> int
+    -> unit
+    = "ache_mc_chacha20_poly1305_enc_bc" "ache_mc_chacha20_poly1305_enc"
+  [@@noalloc]
+
+  external aead_dec :
+     string
+    -> string
+    -> string
+    -> string
+    -> int
+    -> int
+    -> bytes
+    -> int
+    -> int
+    -> bool
+    = "ache_mc_chacha20_poly1305_dec_bc" "ache_mc_chacha20_poly1305_dec"
+  [@@noalloc]
 end
 
 module Poly1305 = struct

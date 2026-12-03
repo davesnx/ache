@@ -12,8 +12,8 @@ elliptic curve tests of `tests/`: `test_ec.ml`, `test_ec_wycheproof.ml`,
 `x25519_test.json`, `eddsa_test.json`). `tests/ecdh_secp224r1_test.json` is
 not copied: no upstream test reads it, and the library has no P-224.
 
-License: MIT for mirage-crypto-ec and for the fiat-crypto files `*_32.h` and
-`*_64.h`; ISC for the BoringSSL code in `curve25519_stubs.c`,
+License: MIT for mirage-crypto-ec and for the fiat-crypto files `*_64.h`;
+ISC for the BoringSSL code in `curve25519_stubs.c`,
 `curve25519_tables.h` and `point_operations.h`. Both are in LICENSE.md
 (`licenses/LICENSE.md.mirage-crypto-ec` upstream). `src/native/README.md`
 names the fiat-crypto commit of `inversion_template.h`.
@@ -29,7 +29,7 @@ mirage-crypto-ec of opam (used by x509 and ache-tls.engine):
   the C flags come from `tls/crypto/config/cfg.exe`. `c_flags` in the dev
   profile add `cflags_warn.sexp` to `:standard` instead of replacing it.
 - The unused functor parameter of `K_gen` is `_` (warning 67).
-- The precomputed tables `p*_tables_{32,64}.h` stay checked in, as upstream;
+- The precomputed tables `p*_tables_64.h` stay checked in, as upstream;
   `gen_tables/gen_tables.exe` prints them (`gen_tables.exe p256 64`).
 - The tests use `Tls_ec` in place of `Mirage_crypto_ec`. `test_ec.ml` has
   its own `of_hex` in place of `Test_common`. `wycheproof.ml` reads the JSON
@@ -52,9 +52,9 @@ mirage-crypto-ec of opam (used by x509 and ache-tls.engine):
   The divstep inversion is replaced by these Fermat chains, so the
   generated functions that only it used are removed by hand (C warnings
   are errors, and these static functions became unused):
-  - `p256_64.h`, `p256_32.h`: `fiat_p256_opp`, `fiat_p256_msat`,
+  - `p256_64.h`: `fiat_p256_opp`, `fiat_p256_msat`,
     `fiat_p256_divstep_precomp`, `fiat_p256_divstep`.
-  - `np256_64.h`, `np256_32.h`: `fiat_np256_opp`, `fiat_np256_msat`,
+  - `np256_64.h`: `fiat_np256_opp`, `fiat_np256_msat`,
     `fiat_np256_divstep_precomp`, `fiat_np256_divstep`,
     `fiat_np256_selectznz`.
   The header comments still show the original fiat-crypto command. P-384
@@ -129,3 +129,9 @@ mirage-crypto-ec of opam (used by x509 and ache-tls.engine):
   `ACHE_TLS_CRYPTO_EC=generic`.
 - `bench/bench_ec.ml` is written for ache: it runs one operation N times
   with this library or opam's mirage-crypto-ec, for `perf stat`.
+- The 32-bit code is removed: the fiat-crypto files `*_32.h`, the tables
+  `p*_tables_32.h`, the 32-bit branches of `curve25519_stubs.c` and
+  `curve25519_tables.h`, and the 32-bit output of `gen_tables.ml`. ache
+  needs OCaml 5 on a 64-bit platform and does not support MSVC. Each
+  `*_stubs.c` includes its `*_64.h` file and fails to compile with
+  `#error` when `ARCH_64BIT` is not defined or `_MSC_VER` is defined.

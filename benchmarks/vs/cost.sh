@@ -4,7 +4,9 @@
 #   benchmarks/vs/cost.sh SERVER [OPTION...] PATH CONN
 #   benchmarks/vs/cost.sh idle RANGE N
 #
-# SERVER is lwt, eio or miou (server_ache_<SERVER>.exe). PATH is a route of
+# SERVER is lwt, eio or miou (server_ache_<SERVER>.exe), or a control server:
+# httpun_eio, httpun_lwt or httpaf_lwt (server_<SERVER>.exe, without --tls or
+# --ws). PATH is a route of
 # vs.ml, such as /fixed/5 or /close/12288. CONN is keep-alive or close; close
 # adds "Connection: close" to each request, so wrk opens a connection per
 # request.
@@ -38,9 +40,14 @@
 #   req_s           wrk's requests per second over the whole run
 #   user_instr      user instructions per request (instructions:u)
 #   kernel_instr    kernel instructions per request (instructions:k)
+#   user_cycles     user cycles per request (cycles:u; 0 with callgrind)
+#   kernel_cycles   kernel cycles per request (cycles:k; 0 with callgrind)
 #   minor_words     minor words allocated per request
 #   promoted_words  words promoted to the major heap per request
 #   requests        requests the server started in the window
+#   write_calls     write system calls per request (syscw of /proc/PID/io:
+#                   write and writev; 0 for io_uring writes, as on Eio)
+#   break_count     with BREAK_AT, calls per request of that function
 #
 # req/s is noisy on a shared host; compare instructions and words.
 #
@@ -69,6 +76,10 @@
 #               branch stacks (perf record -e instructions:u -c 20000
 #               -j any_call,u); read it with
 #               perf script -F ip,sym,brstacksym -i file
+#   BREAK_AT    symbol of the server executable, such as
+#               ocaml_uring_submit_writev_native: count its calls with a
+#               hardware breakpoint in the perf stat window (break_count).
+#               The debug exceptions add kernel instructions.
 #   PERF_PERIOD instructions between two PERF_RECORD samples (20000); keep
 #               the sample rate under kernel.perf_event_max_sample_rate, or
 #               throttling places the samples after kernel entries
@@ -163,7 +174,11 @@ done
 [ $# -eq 2 ] || usage
 path=$1
 conn=$2
-case $server in lwt | eio | miou) ;; *) usage ;; esac
+case $server in
+  lwt | eio | miou) exe_name=server_ache_$server ;;
+  httpun_eio | httpun_lwt | httpaf_lwt) exe_name=server_$server ;;
+  *) usage ;;
+esac
 case $timeouts in on | off) ;; *) usage ;; esac
 case $conn in keep-alive | close) ;; *) usage ;; esac
 case $path in /*) ;; *) usage ;; esac
@@ -171,6 +186,7 @@ case $profile in host | curl | browser) ;; *) usage ;; esac
 [ -z "$method" ] && method=${body:+POST}
 [ -n "$chunk" ] && [ -z "$body" ] && usage
 [ "$pipeline" -ge 1 ] || usage
+if [ "$exe_name" = "server_$server" ] && [ -n "$tls$ws" ]; then usage; fi
 if [ -n "$ws" ] && { [ "$conn" != keep-alive ] || [ -n "$tls" ]; }; then
   usage
 fi
@@ -211,7 +227,7 @@ fi
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 vs=$root/_build/default/benchmarks/vs
-exe=$vs/server_ache_$server${tls:+_tls}.exe
+exe=$vs/$exe_name${tls:+_tls}.exe
 targets=("benchmarks/vs/${exe##*/}")
 [ -n "$ws" ] && targets+=(benchmarks/vs/ws_load.exe)
 if [ "${NO_BUILD:-}" != 1 ]; then
@@ -400,11 +416,25 @@ counters() {
 field() { echo "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
 delta() { echo $(($(field "$second" "$1") - $(field "$first" "$1"))); }
 
+syscw() { awk '$1 == "syscw:" { print $2 }' "/proc/$server_pid/io"; }
+events=instructions:u,instructions:k,cycles:u,cycles:k
+if [ -n "${BREAK_AT:-}" ]; then
+  offset=$(nm "$exe" | awk -v s="$BREAK_AT" '$3 == s { print $1; exit }')
+  base=$(awk -v e="$exe" '$6 == e && $3 == "00000000" {
+    split($1, a, "-"); print a[1]; exit }' "/proc/$server_pid/maps")
+  if [ -z "$offset" ] || [ -z "$base" ]; then
+    echo "cost.sh: no symbol $BREAK_AT in $exe" >&2
+    exit 1
+  fi
+  events+=$(printf ',mem:0x%x:x' $((0x$base + 0x$offset)))
+fi
+
 run_wrk 2 >"$tmp/warmup.out" 2>&1
 run_wrk "$duration" >"$tmp/wrk.out" 2>&1 &
 wrk_pid=$!
 sleep 1
 kill -USR1 "$server_pid"
+syscw_first=$(syscw)
 record_pid=
 if [ -n "${PERF_RECORD:-}" ]; then
   perf record -q -o "$PERF_RECORD" -e instructions:u -c "$perf_period" \
@@ -415,10 +445,11 @@ fi
 if [ "$counter" = callgrind ]; then
   sleep "$window"
 else
-  perf stat -x, -o "$tmp/perf.out" -e instructions:u,instructions:k \
+  perf stat -x, -o "$tmp/perf.out" -e "$events" \
     -p "$server_pid" -- sleep "$window"
 fi
 kill -USR1 "$server_pid"
+syscw_second=$(syscw)
 if [ -n "$record_pid" ] && ! wait "$record_pid"; then
   echo "cost.sh: perf record failed:" >&2
   cat "$tmp/record.err" >&2
@@ -444,9 +475,14 @@ if [ "$counter" = callgrind ]; then
     exit 1
   fi
   kernel=0
+  user_cycles=0
+  kernel_cycles=0
 else
   user=$(awk -F, '$3 ~ /^instructions:u/ { print $1 }' "$tmp/perf.out")
   kernel=$(awk -F, '$3 ~ /^instructions:k/ { print $1 }' "$tmp/perf.out")
+  user_cycles=$(awk -F, '$3 ~ /^cycles:u/ { print $1 }' "$tmp/perf.out")
+  kernel_cycles=$(awk -F, '$3 ~ /^cycles:k/ { print $1 }' "$tmp/perf.out")
+  breaks=$(awk -F, '$3 ~ /^mem:/ { print $1 }' "$tmp/perf.out")
 fi
 req_s=$(awk '/^Requests\/sec:/ { printf "%.0f", $2 }' "$tmp/wrk.out")
 
@@ -463,11 +499,17 @@ awk -v server="$server" -v timeouts="$timeouts" -v path="$path" \
   -v promoted="$(delta promoted_words)" \
   -v minor_gcs="$(delta minor_collections)" \
   -v major_gcs="$(delta major_collections)" \
+  -v user_cycles="$user_cycles" -v kernel_cycles="$kernel_cycles" \
+  -v writes=$((syscw_second - syscw_first)) -v breaks="${breaks:-}" \
   'BEGIN {
     printf "server=%s timeouts=%s path=%s conn=%s req_s=%s", server, timeouts, path, conn, req_s
     printf " user_instr=%.0f kernel_instr=%.0f", user / n, kernel / n
     printf " minor_words=%.1f promoted_words=%.2f", minor / n, promoted / n
-    printf " requests=%d minor_gcs=%d major_gcs=%d\n", n, minor_gcs, major_gcs
+    printf " requests=%d minor_gcs=%d major_gcs=%d", n, minor_gcs, major_gcs
+    printf " user_cycles=%.0f kernel_cycles=%.0f", user_cycles / n, kernel_cycles / n
+    printf " write_calls=%.3f", writes / n
+    if (breaks != "") printf " break_count=%.3f", breaks / n
+    printf "\n"
   }'
 
 # wrk errors and anything else the server wrote to stderr.

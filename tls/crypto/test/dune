@@ -51,6 +51,41 @@
    (run %{exe:test_gcm_diff.exe}))))
 
 (executable
+ (name test_chacha_diff)
+ (modules test_chacha_diff)
+ (foreign_stubs
+  (language c)
+  (names chacha_cpu))
+ (libraries tls_crypto mirage-crypto))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_CHACHA
+   generic
+   (run %{exe:test_chacha_diff.exe}))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_CHACHA
+   avx2
+   (run %{exe:test_chacha_diff.exe}))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_CHACHA
+   avx512
+   (run %{exe:test_chacha_diff.exe}))))
+
+(executable
  (name test_sha256)
  (modules test_sha256)
  (libraries tls_crypto digestif ohex))
