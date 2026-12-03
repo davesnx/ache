@@ -27,6 +27,7 @@
    sha256
    des_generic
    chacha
+   chacha20_poly1305
    poly1305-donna)
   (flags
    (:standard)
