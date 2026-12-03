@@ -55,6 +55,11 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   `xor_into` (`misc.c`, `misc_sse.c`) write to `dst` through `memcpy`, not
   through a `uint32_t *` or `uint64_t *` cast: TLS records are encrypted at
   an odd offset, and an unaligned store is undefined behavior in C.
+- The generic GHASH key table (`ghash_generic.c`) is read and written
+  through a `__uint128_t` type with 8-byte alignment, the alignment of OCaml
+  bytes, and blocks of the input are loaded through `memcpy`. The AES-CTR and
+  GCM counter functions (`misc.c`, `misc_sse.c`) write each counter block
+  through `memcpy`.
 - SHA-256, written for ache (not from mirage-crypto, task 134):
   `src/sha256.ml` (`Tls_crypto.SHA256`: a persistent running hash, HMAC,
   HKDF) on the block function of `src/native/sha256.c`, portable C or the
