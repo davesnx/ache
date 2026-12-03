@@ -595,7 +595,7 @@ let verify_digitally_signed
     in
     let* () =
       guard
-        (List.mem sig_alg sig_algs)
+        (tls13_sigalg sig_alg && List.mem sig_alg sig_algs)
         (`Error (`NoConfiguredSignatureAlgorithm sig_algs))
     in
     let hash = hash_of_signature_algorithm sig_alg

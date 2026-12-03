@@ -65,3 +65,7 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   `-DACCELERATE`, only the portable code is compiled. `test/test_sha256.ml`
   checks FIPS 180-4, RFC 4231 and RFC 5869 vectors and compares with
   Digestif on random input of 0 to 10000 bytes, once for each path.
+- `Uncommon.invalid_arg` formats with `Format.kasprintf`, not the shared
+  `Format.str_formatter`, so a message raised on any domain but the first
+  keeps its text. The ChaCha20 AEAD key and nonce error message states the
+  supported lengths and the given ones in the right order.
