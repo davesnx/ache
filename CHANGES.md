@@ -246,6 +246,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 
 ### Changed
 
+- `ache-tls`: on a CPU without AES instructions that ache uses (arm64), the
+  default cipher lists put ChaCha20-Poly1305 first. The portable AES uses
+  lookup tables and is not constant-time.
 - Server and client timeouts use a monotonic clock (`CLOCK_MONOTONIC`), not
   the wall clock, on every runtime, so a step of the wall clock no longer
   ends connections early. On ache-miou, and on ache-lwt without the libev
