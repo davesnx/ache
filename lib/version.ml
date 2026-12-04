@@ -61,6 +61,6 @@ let of_string = function
   | "HTTP/1.0" -> { major = 1; minor = 0 }
   | s ->
     (try Scanf.sscanf s "HTTP/%d.%d" (fun major minor -> { major; minor }) with
-    | _ -> raise (Failure "Version.of_string"))
+    | _ -> invalid_arg "Version.of_string")
 
 let pp_hum fmt t = Format.fprintf fmt "HTTP/%d.%d" t.major t.minor
