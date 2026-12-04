@@ -131,7 +131,6 @@ module Server : sig
     -> ?date:bool
     -> ?stop:unit Eio.Promise.t
     -> ?grace:float
-    -> ?ktls:bool
     -> ?on_handshake_error:(Eio.Net.Sockaddr.stream -> exn -> unit)
     -> tls:Tls.Config.server
     -> request_handler:
@@ -170,20 +169,9 @@ module Server : sig
       [on_handshake_error] does nothing. An exception from it goes out of
       the handler. The caller closes the flow.
 
-      With [~ktls:true] (default [false]), after the handshake the Linux
-      kernel encrypts what the connection sends (kernel TLS, [TLS_TX]):
-      responses go to the socket without a copy into TLS records. It needs a
-      socket with a file descriptor, TLS 1.2 or 1.3 and an AES-GCM or
-      ChaCha20-Poly1305 cipher that the kernel supports; otherwise, or when the kernel refuses the
-      keys, ocaml-tls encrypts as without the flag. Decryption stays in
-      ocaml-tls. A Linux kernel that cannot change the keys of a kTLS socket
-      (6.12 cannot) cannot answer a TLS 1.3 KeyUpdate that requests an
-      update, or a TLS 1.2 renegotiation: the connection is then closed,
-      without [close_notify].
-
       Raises [Invalid_argument]
         in the cases of {!Ache_eio.module-Server.create_connection_handler}: when
-        [~error_handler] is applied if all twelve optional arguments are given
+        [~error_handler] is applied if all eleven optional arguments are given
         too, and otherwise when the handler is applied to a flow, before the
         handshake. *)
 end

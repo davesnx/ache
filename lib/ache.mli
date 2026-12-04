@@ -473,6 +473,10 @@ module Config : sig
               [16384]. A larger request head gets a [501], [414] or [431]
               response, see {!Server_connection.create}. A larger trailer
               section ends the body with [on_error]. *)
+    ; max_header_fields : int
+      (** Server: the most field lines in a request head. A request with more
+          gets a [431] response. Folded lines, response heads and trailer
+          sections are not counted. Default is [100]. *)
     ; proxy : bool
     ; max_pending_output : int
       (** Server: while more response bytes than this wait to be written, the
@@ -497,9 +501,7 @@ module Config : sig
       (** Server: with [Some n], the [n]-th request on a connection is the
           last one. Its response gets [Connection: close], and the connection
           closes after it (as after {!Server_connection.drain}). Default is
-          [None]: no limit.
-          {!Server_connection.create} raises [Invalid_argument] when [n] is
-          less than 1. *)
+          [None]: no limit. *)
     ; auto_continue : bool
       (** Server: when [true], the first {!Body.Reader.schedule_read} on the
           body of an HTTP/1.1 request with [Expect: 100-continue] sends
@@ -510,6 +512,11 @@ module Config : sig
           HTTP/1.0 request, or one that the handler answers without reading
           its body gets no [100 Continue]. Default is [false]. *)
     }
+  (** {!Server_connection.create} and {!Client_connection.create} raise
+      [Invalid_argument], with the name of the field, when [read_buffer_size],
+      [max_header_size], [max_header_fields], [max_pipelined_requests] or the
+      [n] of [max_requests_per_connection] is less than 1, or when another
+      [int] field is negative. *)
 
   val default : t
   (** [default] is a configuration record with all parameters set to their
@@ -593,7 +600,8 @@ module Server_connection : sig
       - [`Uri_too_long] (414): a request-target that reaches
         [Config.max_header_size] before the end of the request line.
       - [`Request_header_fields_too_large] (431): a head that reaches
-        [Config.max_header_size] after the request line.
+        [Config.max_header_size] after the request line, or that has more
+        than [Config.max_header_fields] field lines.
       - [`Http_version_not_supported] (505): a major version other than 1.
       - [`Request_timeout] (408): a head that is not complete when the
         runtime's head timeout expires (see {!read_timeout}).
@@ -1404,6 +1412,7 @@ module Ache_private : sig
 
       val request :
          max_header_size:int
+        -> max_header_fields:int
         -> (Request.t -> Body.Reader.t -> unit)
         -> request
 

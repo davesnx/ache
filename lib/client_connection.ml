@@ -73,6 +73,7 @@ let yield_writer t k =
 let wakeup_writer t = Writer.wakeup t.writer
 
 let create ?(config = Config.default) () =
+  Config.validate ~caller:"Client_connection" config;
   let request_queue = Queue.create () in
   { config
   ; reader =
