@@ -575,6 +575,6 @@ This reverses a working decision of 2026-12-02 that kept only
 parse costs about 30 ns and 10 minor words per field, in a straight line, so
 the worst head costs less per byte than a stream of minimal requests. That
 holds for the parser, but each field stays in `Headers.t` for the life of
-the request, and a handler lookup is linear in the fields: a lookup that
-misses on 2,328 fields of the same name length cost about 65 µs. The limit
+the request, and a handler lookup is linear in the fields: 12 lookups that
+miss on 2,328 fields of the same name length cost about 65 µs more. The limit
 bounds what one request makes every handler pay, as hyper and ax do.
