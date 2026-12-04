@@ -35,8 +35,7 @@ module Writer = Serialize.Writer
 type request_handler = Request_descriptor.t -> unit
 
 type error =
-  [ `Bad_gateway
-  | `Bad_request of string
+  [ `Bad_request of string
   | `Not_implemented
   | `Http_version_not_supported
   | `Uri_too_long

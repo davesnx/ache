@@ -105,7 +105,6 @@ let error_name : Server_connection.error -> string = function
   | `Not_implemented -> "501"
   | `Http_version_not_supported -> "505"
   | `Uri_too_long -> "414"
-  | `Bad_gateway -> "502"
   | `Internal_server_error -> "500"
   | `Request_header_fields_too_large -> "431"
   | `Request_timeout -> "408"

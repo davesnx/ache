@@ -34,7 +34,6 @@ type error =
   | `Not_implemented
   | `Http_version_not_supported
   | `Uri_too_long
-  | `Bad_gateway
   | `Internal_server_error
   | `Request_header_fields_too_large
   | `Request_timeout
@@ -48,7 +47,7 @@ let error_status : error -> Status.t = function
   | `Exn _ -> `Internal_server_error
   | `Bad_request _ -> `Bad_request
   | ( `Not_implemented | `Http_version_not_supported | `Uri_too_long
-    | `Bad_gateway | `Internal_server_error | `Request_header_fields_too_large
+    | `Internal_server_error | `Request_header_fields_too_large
     | `Request_timeout ) as status ->
     (status :> Status.t)
 

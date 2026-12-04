@@ -19,7 +19,6 @@ let request_error_pp_hum fmt = function
   | `Http_version_not_supported ->
     Format.fprintf fmt "Http_version_not_supported"
   | `Uri_too_long -> Format.fprintf fmt "Uri_too_long"
-  | `Bad_gateway -> Format.fprintf fmt "Bad_gateway"
   | `Internal_server_error -> Format.fprintf fmt "Internal_server_error"
   | `Request_header_fields_too_large ->
     Format.fprintf fmt "Request_header_fields_too_large"
@@ -4128,7 +4127,6 @@ let test_error_status () =
     ; "Not_implemented", `Not_implemented, 501
     ; "Http_version_not_supported", `Http_version_not_supported, 505
     ; "Uri_too_long", `Uri_too_long, 414
-    ; "Bad_gateway", `Bad_gateway, 502
     ; "Internal_server_error", `Internal_server_error, 500
     ; "Request_header_fields_too_large", `Request_header_fields_too_large, 431
     ; "Request_timeout", `Request_timeout, 408
