@@ -141,7 +141,10 @@
   domain-name
   (cstruct
    (>= 6.0.1))
-  eio
+  (eio
+   (and
+    (>= 1.2)
+    (< 2.0)))
   ipaddr
   (x509
    (>= 1.2.0))
@@ -183,7 +186,9 @@
   (ache
    (= :version))
   (miou
-   (>= 0.10.0))
+   (and
+    (>= 0.10.0)
+    (< 0.11.0)))
   (alcotest :with-test)))
 
 (package
@@ -249,7 +254,9 @@
   domain-name
   ipaddr
   (miou
-   (>= 0.10.0))
+   (and
+    (>= 0.10.0)
+    (< 0.11.0)))
   (x509
    (>= 1.2.0))
   (ptime :with-test)

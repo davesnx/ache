@@ -24,7 +24,7 @@ depends: [
   "ache-tls" {= version}
   "domain-name"
   "ipaddr"
-  "miou" {>= "0.10.0"}
+  "miou" {>= "0.10.0" & < "0.11.0"}
   "x509" {>= "1.2.0"}
   "ptime" {with-test}
   "mirage-crypto-rng" {with-test}
