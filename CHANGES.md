@@ -66,6 +66,12 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   1: a request is written after the previous response is complete. A
   non-idempotent request, or one that may switch protocols, is never
   written while another response is pending. Set the limit to pipeline.
+- `Server_connection.create` and `Client_connection.create` raise
+  `Invalid_argument` for a `Config.t` that cannot work: `read_buffer_size`,
+  `max_header_size`, `max_pipelined_requests` or
+  `max_requests_per_connection` below 1, or another size or limit below 0.
+  A `max_header_size` of 0 answered every request with 501, and a negative
+  `max_pending_output` stopped all responses.
 - `ache-miou`, `ache-miou-tls`: the server timeouts are on by default and
   take a `float option`: `?idle_timeout` (60 s), `?head_timeout` (30 s),
   and the new `?body_timeout` (60 s, request body progress) and
@@ -133,6 +139,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   turns it off.
 - `Config.max_pending_output` (64 KiB): while more response bytes wait to
   be written, the server reads no new request.
+- `Config.max_header_fields` (100): a request head with more field lines
+  gets a 431 response.
 - `Server.run` in `ache-eio` and `ache-miou`: one accept loop for each
   domain, each on its own `SO_REUSEPORT` socket, with no state shared
   between domains.

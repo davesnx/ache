@@ -52,6 +52,7 @@ module Reader : sig
 
   val request :
      max_header_size:int
+    -> max_header_fields:int
     -> (Request.t -> Body.Reader.t -> unit)
     -> request
   (** After a request that may switch protocols (CONNECT, or an [Upgrade]
