@@ -487,8 +487,9 @@ at once:
  connection task: starts sessions, runs timeout actions, may lead the ticker
   ├─ read task  ── Miou_unix.read into the read buffer
   │  writes ───── one sendmsg for all buffers, in the connection task
-  ├─ write task ── from the first write that would wait (and always on
-  │                Make (Io), such as ache-miou-tls)
+  ├─ write task ── from the first write that would wait or may call the
+  │                application (always on Make (Io), such as
+  │                ache-miou-tls)
   ├─ timeout action task (while the action of a deadline runs)
   ├─ ticker task (while this connection leads the timers of its domain)
   ├─ stop task (with ?stop)
