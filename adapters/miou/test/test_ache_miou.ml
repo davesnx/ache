@@ -1438,6 +1438,21 @@ let on_socketpair ?(cancel = false) client_side =
              Miou.cancel handler;
              raise exn)))
 
+(* A connection cancelled from outside, while its read waits, gives its read
+   buffer back too. *)
+let test_buffer_pool_cancelled () =
+  let pooled () =
+    Ache.Ache_private.Buffer_pool.pooled Config.default.read_buffer_size
+  in
+  let before = pooled () in
+  let (_ : (unit, exn) result) =
+    on_socketpair ~cancel:true (fun _ ->
+      for _ = 1 to 10 do
+        Miou.yield ()
+      done)
+  in
+  Alcotest.(check int) "read buffer given back" (Int.max before 1) (pooled ())
+
 let test_websocket_session_exception () =
   match
     on_socketpair (fun client ->
@@ -4515,6 +4530,9 @@ let () =
         ; ( "a closed connection gives its buffers to the pool"
           , `Quick
           , test_buffer_pool )
+        ; ( "a cancelled connection gives its read buffer back"
+          , `Quick
+          , test_buffer_pool_cancelled )
         ; ( "CONNECT tunnel gets the bytes sent with the head"
           , `Quick
           , test_connect_tunnel_bytes_after_head )

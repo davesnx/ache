@@ -1298,39 +1298,50 @@ struct
           | Some _ | None -> false
         in
         let read_buffer = Buffer.acquire config.read_buffer_size in
-        IO_loop.start
-          (module Observed)
-          ~read_buffer
-          ~read_closed
-          ~clock
-          ~interruptible:false
-          ~timeout:{ IO_loop.timed; deadline; ended; expire }
-          ~linger:(fun () -> Ache.Server_connection.lingers connection)
-          ?write_timeout
-          ~write_calls_back:Ache.Ache_private.Server_connection.write_calls_back
-          ~interrupt
-          ~sessions
-          ~main:sessions.added
-          ?graceful:
-            (Option.map
-               (fun stop ->
-                  { IO_loop.stop
-                  ; grace
-                  ; drain = (fun () -> Ache.Server_connection.drain connection)
-                  })
-               stop)
-          ~stopped:(Miou.Computation.create ())
-          connection
-          socket;
-        (* [IO_loop.start] returns once its tasks ended or were cancelled (a
-           cancelled task does not run again): no read or write runs, and none
-           starts. The application keeps no bytes of the read buffer (the parser
-           and [Ache.Websocket] copy them), unless it took over the connection
-           with a protocol of its own. *)
-        (match Ache.Server_connection.upgrade_state connection with
-        | `None | `Websocket -> Buffer.release read_buffer
-        | `Other -> ());
-        Ache.Ache_private.Server_connection.release connection;
+        (* [IO_loop.start] returns or raises once its tasks ended or were
+           cancelled (a cancelled task does not run again): no read or write
+           runs, and none starts. The application keeps no bytes of the read
+           buffer (the parser and [Ache.Websocket] copy them), unless it took
+           over the connection with a protocol of its own. *)
+        let release () =
+          (match Ache.Server_connection.upgrade_state connection with
+          | `None | `Websocket -> Buffer.release read_buffer
+          | `Other -> ());
+          Ache.Ache_private.Server_connection.release connection
+        in
+        (match
+           IO_loop.start
+             (module Observed)
+             ~read_buffer
+             ~read_closed
+             ~clock
+             ~interruptible:false
+             ~timeout:{ IO_loop.timed; deadline; ended; expire }
+             ~linger:(fun () -> Ache.Server_connection.lingers connection)
+             ?write_timeout
+             ~write_calls_back:
+               Ache.Ache_private.Server_connection.write_calls_back
+             ~interrupt
+             ~sessions
+             ~main:sessions.added
+             ?graceful:
+               (Option.map
+                  (fun stop ->
+                     { IO_loop.stop
+                     ; grace
+                     ; drain =
+                         (fun () -> Ache.Server_connection.drain connection)
+                     })
+                  stop)
+             ~stopped:(Miou.Computation.create ())
+             connection
+             socket
+         with
+        | () -> release ()
+        | exception exn ->
+          let bt = Printexc.get_raw_backtrace () in
+          release ();
+          Printexc.raise_with_backtrace exn bt);
         Option.iter
           (fun (exn, bt) -> Printexc.raise_with_backtrace exn bt)
           !error_handler_failure

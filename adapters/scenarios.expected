@@ -81,6 +81,7 @@ a body that trickles in times out	eio
 a body timeout fires while the request's handler blocks	miou
 a body trickle times out though each gap is shorter	lwt
 a body with 2048 bytes per wait is not timed out	eio
+a cancelled connection gives its read buffer back	eio,miou
 a client that sends after a 408 reads it, then the end of input	lwt
 a client that stops reading 1 MiB writes is closed after write_timeout	eio
 a client that stops reading 1 MiB writes is closed after write_timeout, idle_timeout longer	eio
