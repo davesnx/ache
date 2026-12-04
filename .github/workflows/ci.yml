@@ -84,6 +84,32 @@ jobs:
       - name: Save dune cache
         uses: ml-in-barcelona/gh-ci-action/dune-cache/save@2fe3c2cc9a4be30de32a4f137656792682924faa # v1.2.0
 
+  lower-bounds:
+    name: Lower bounds
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup OCaml
+        uses: ocaml/setup-ocaml@93303b622b2522e4411e295f9e77411a24912ac7 # v3.9.0
+        with:
+          ocaml-compiler: 5.3.0
+          opam-disable-sandboxing: true
+          cache: false
+
+      - name: Install the lowest allowed dependencies
+        env:
+          OPAMCRITERIA: '+removed,+count[version-lag,solution]'
+          OPAMEXTERNALSOLVER: builtin-0install
+        run: |
+          opam install . --deps-only --with-test
+          opam list --installed
+
+      - name: Build and test
+        timeout-minutes: 20
+        run: opam exec -- dune build -p ache,ache-eio,ache-eio-tls,ache-lwt,ache-lwt-tls,ache-miou,ache-miou-tls,ache-tls @install @runtest
+
   docs:
     name: Build documentation
     needs: build

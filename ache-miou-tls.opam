@@ -28,7 +28,7 @@ depends: [
   "x509" {>= "1.2.0"}
   "ptime" {with-test}
   "mirage-crypto-rng" {with-test}
-  "alcotest" {with-test}
+  "alcotest" {>= "1.7.0" & with-test}
   "odoc" {with-doc}
 ]
 build: [

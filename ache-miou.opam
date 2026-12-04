@@ -19,7 +19,7 @@ depends: [
   "ocaml" {>= "5.3"}
   "ache" {= version}
   "miou" {>= "0.10.0" & < "0.11.0"}
-  "alcotest" {with-test}
+  "alcotest" {>= "1.7.0" & with-test}
   "odoc" {with-doc}
 ]
 build: [

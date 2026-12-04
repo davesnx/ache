@@ -27,8 +27,8 @@ depends: [
   "lwt" {>= "5.7.0"}
   "x509" {>= "1.2.0"}
   "ptime" {>= "1.2.0"}
-  "mirage-crypto-rng" {>= "1.2.0"}
-  "alcotest" {with-test}
+  "mirage-crypto-rng" {>= "2.4.1"}
+  "alcotest" {>= "1.7.0" & with-test}
   "odoc" {with-doc}
 ]
 build: [
