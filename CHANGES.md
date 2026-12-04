@@ -218,15 +218,6 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `TE: trailers`. Framing, routing and authentication fields (Go's
   `badTrailer` list) are dropped when received and raise `Invalid_argument`
   when sent. Trailers were read and discarded.
-- `ache-eio-tls`: `Server.create_connection_handler ?ktls` (default
-  `false`). When it is `true`, on Linux, with AES-GCM or
-  ChaCha20-Poly1305 and TLS 1.2 or 1.3, the server gives its send keys to
-  the kernel after the handshake (kernel TLS) and writes plaintext; it
-  falls back to encryption in OCaml when the kernel refuses (a cipher the
-  kernel lacks, no `tls` module, macOS). Linux cannot change
-  these keys: a client's key update, or a TLS 1.2 renegotiation, closes the
-  connection without close_notify. On a 64 KiB POST echo, user plus kernel
-  instructions per request fall 26 %; on a 5-byte response they rise 2 %.
 - `ache-eio`, `ache-miou`: with several domains, `Server.run` grows the
   minor heap of each domain that it serves on to 256k words times the
   number of domains, at least 1M and at most 2M words (16 MiB per domain on

@@ -1,9 +1,6 @@
 (test
  (name test_ache_eio_tls)
  (package ache-eio-tls)
- (foreign_stubs
-  (language c)
-  (names ktls_test_stubs))
  (libraries
   ache
   ache-eio
