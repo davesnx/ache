@@ -276,6 +276,7 @@ let with_server
         ~head_timeout
         ~body_timeout
         ~write_timeout
+        ~on_handshake_error
         ~tls:server_config
         ~request_handler
         ~error_handler
@@ -475,9 +476,10 @@ let test_handshake_no_timeout () =
 let test_untrusted_certificate () =
   test_untrusted_certificate ();
   Alcotest.(check int)
-    "handshake error given to on_error"
+    "handshake error given to on_handshake_error"
     1
-    (List.length !handler_errors)
+    (List.length !handshake_errors);
+  check_no_handler_error ()
 
 let test_timeout_check_timing () =
   let raises f =
@@ -515,6 +517,7 @@ let test_timeout_check_timing () =
                 ~stop:(Eio.Promise.create_resolved ())
                 ~grace:1.
                 ~ktls:false
+                ~on_handshake_error
                 ~tls:server_config
                 ~request_handler
                 ~error_handler
@@ -534,9 +537,10 @@ let test_plain_text_client_waits () =
       let elapsed = Eio.Time.now (Eio.Stdenv.clock env) -. since in
       Alcotest.(check bool) "closed by the handshake limit" true (elapsed < 2.0)));
   Alcotest.(check bool)
-    "Timeout given to on_error"
+    "Timeout given to on_handshake_error"
     true
-    (List.mem Eio.Time.Timeout !handler_errors)
+    (List.mem Eio.Time.Timeout !handshake_errors);
+  check_no_handler_error ()
 
 let test_handshake_timeout () =
   with_server ~timeouts:true ~idle_timeout:0.2 (fun env connect ->

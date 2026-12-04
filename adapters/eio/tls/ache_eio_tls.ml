@@ -699,6 +699,8 @@ module Server = struct
         ?stop
         ?grace
         ?(ktls = false)
+        ?(on_handshake_error =
+          fun (_ : Eio.Net.Sockaddr.stream) (_ : exn) -> ())
         ~tls
         ~request_handler
         ~error_handler
@@ -746,15 +748,22 @@ module Server = struct
           Server_flow.handshake ~bound ~ktls (tcp :> flow) tls)
       in
       let flow =
-        match stop with
-        | None -> Some (handshake ())
-        | Some stop when Eio.Promise.is_resolved stop -> None
-        | Some stop ->
-          Eio.Fiber.first
-            (fun () -> Some (handshake ()))
-            (fun () ->
-               Eio.Promise.await stop;
-               None)
+        match
+          match stop with
+          | None -> Some (handshake ())
+          | Some stop when Eio.Promise.is_resolved stop -> None
+          | Some stop ->
+            Eio.Fiber.first
+              (fun () -> Some (handshake ()))
+              (fun () ->
+                 Eio.Promise.await stop;
+                 None)
+        with
+        | flow -> flow
+        | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
+        | exception exn ->
+          on_handshake_error client_addr exn;
+          None
       in
       Option.iter
         (fun flow ->

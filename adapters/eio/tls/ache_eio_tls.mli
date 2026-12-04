@@ -132,6 +132,7 @@ module Server : sig
     -> ?stop:unit Eio.Promise.t
     -> ?grace:float
     -> ?ktls:bool
+    -> ?on_handshake_error:(Eio.Net.Sockaddr.stream -> exn -> unit)
     -> tls:Tls.Config.server
     -> request_handler:
          (Eio.Net.Sockaddr.stream -> Ache.Request_descriptor.t -> unit)
@@ -161,10 +162,13 @@ module Server : sig
       restart on progress, as it does for responses: these records must be
       written in full within [write_timeout].
 
-      When the handshake fails, it raises the exception of [tls-eio]
-      ([End_of_file], [Tls_eio.Tls_alert], [Tls_eio.Tls_failure], an
-      [Eio.Io] error) or [Eio.Time.Timeout]; [run_server] gives it to
-      [on_error] and serves the other connections. The caller closes the flow.
+      When the handshake fails or takes too long,
+      [on_handshake_error addr exn] is called with the exception of
+      [tls-eio] ([End_of_file], [Tls_eio.Tls_alert], [Tls_eio.Tls_failure],
+      an [Eio.Io] error) or [Eio.Time.Timeout], and the handler returns. A
+      handshake stopped by [stop] is not reported. The default
+      [on_handshake_error] does nothing. An exception from it goes out of
+      the handler. The caller closes the flow.
 
       With [~ktls:true] (default [false]), after the handshake the Linux
       kernel encrypts what the connection sends (kernel TLS, [TLS_TX]):
@@ -179,7 +183,7 @@ module Server : sig
 
       @raise Invalid_argument
         in the cases of {!Ache_eio.Server.create_connection_handler}: when
-        [~error_handler] is applied if all eleven optional arguments are given
+        [~error_handler] is applied if all twelve optional arguments are given
         too, and otherwise when the handler is applied to a flow, before the
         handshake. *)
 end

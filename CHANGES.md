@@ -24,6 +24,10 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `grace` cancels the session when the grace ends. A session exception
   fails the connection (`Server.run` gives it to `on_error`), no longer
   `Lwt.async_exception_hook`.
+- `Ache_eio_tls.Server.create_connection_handler` takes
+  `?on_handshake_error`, as on Lwt and Miou: a failed handshake calls it and
+  the handler returns, where it raised to `run_server`'s `on_error` before.
+  The default does nothing.
 - `Websocket.close` on `ache-eio`, `ache-lwt` and `ache-miou` takes the code
   as `~code`, as `Ache.Websocket.close` does.
 - `Ache_lwt.IO` needs `shutdown_send`. The Lwt server now lingers before it

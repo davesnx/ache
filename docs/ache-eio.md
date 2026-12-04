@@ -698,8 +698,10 @@ To make the test certificates, and for the TLS notes, see
 [TLS in ache.md](ache.md#tls).
 
 An Eio server. The handler does the handshake in the connection fiber; when
-it fails, it raises and `run_server` gives the exception to `on_error`. The
-time limit of the handshake is under [Timeouts](#timeouts).
+it fails, it calls `?on_handshake_error` with the client address and the
+exception (`Eio.Time.Timeout` when the handshake takes too long), then
+returns, as on Lwt and Miou. The time limit of the handshake is under
+[Timeouts](#timeouts).
 
 <!-- example: examples/eio/eio_tls_hello_server.ml -->
 ```ocaml
