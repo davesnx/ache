@@ -68,7 +68,6 @@ type t =
   ; mutable persistent : bool
   ; mutable response_state : Response_state.t
   ; mutable error_code : [ `Ok | error ]
-  ; proxy : bool
   ; date : (unit -> string) option
   ; keep_alive : string
   ; mutable seen : int
@@ -102,7 +101,6 @@ let create
       ~reader
       ~writer
       ~response_body_buffer
-      ~proxy
       ~max_discard_body
       ~date
       ~keep_alive
@@ -127,7 +125,6 @@ let create
          else Message.at_least_v1_1 request.version)
     ; response_state = Waiting
     ; error_code = `Ok
-    ; proxy
     ; date
     ; keep_alive
     ; seen
@@ -179,7 +176,6 @@ let frame ~fn ~length t (response : Response.t) =
          respond_with_upgrade for 101");
   Response.frame
     ~fn
-    ~proxy:t.proxy
     ~request_method:t.request.meth
     ~request_version:t.request.version
     ~persistent:(keeps_connection t)

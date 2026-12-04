@@ -210,7 +210,6 @@ let create
           ~reader:t.reader
           ~writer
           ~response_body_buffer
-          ~proxy:config.proxy
           ~max_discard_body:config.max_discard_body
           ~date
           ~keep_alive
@@ -293,7 +292,6 @@ let set_error_and_handle ?request t error =
              in
              Response.frame
                ~fn:"ache.Server_connection.error_handler"
-               ~proxy:t.config.proxy
                ~request_method
                ~request_version
                ~persistent:false

@@ -38,6 +38,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   input over them. Copy bytes to keep them. This is httpun's rule; earlier
   ache never reused them and allocated a buffer per read of a body.
 - `Reqd` is `Request_descriptor`.
+- `Config.proxy` and the `?proxy` argument of `Request.persistent_connection`
+  and `Response.persistent_connection` are removed: they changed nothing.
+  `Response.body_length ?proxy` stays.
 - The default server error handler sends `500` as the body of the response
   to a request handler exception, not the exception text. To send or log the
   text, give an `error_handler`.

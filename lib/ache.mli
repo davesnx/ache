@@ -241,11 +241,10 @@ module Request : sig
       See {{:https://tools.ietf.org/html/rfc7230#section-3.3.3} RFC7230§3.3.3}
       for more details. *)
 
-  val persistent_connection : ?proxy:bool -> t -> bool
-  (** [persistent_connection ?proxy t] indicates whether the connection for [t]
-      can be reused for multiple requests and responses. If the calling code
-      is acting as a proxy, it should pass [~proxy:true]. Connection options
-      are read case-insensitively from every member of every Connection field
+  val persistent_connection : t -> bool
+  (** [persistent_connection t] indicates whether the connection for [t] can
+      be reused for multiple requests and responses. Connection options are
+      read case-insensitively from every member of every Connection field
       line.
 
       See {{:https://tools.ietf.org/html/rfc7230#section-6.3} RFC7230§6.3} for
@@ -306,11 +305,10 @@ module Response : sig
       See {{:https://www.rfc-editor.org/rfc/rfc9112#section-6.3} RFC 9112§6.3}
       for more details. *)
 
-  val persistent_connection : ?proxy:bool -> t -> bool
-  (** [persistent_connection ?proxy t] indicates whether the connection for [t]
-      can be reused for multiple requests and responses. If the calling code
-      is acting as a proxy, it should pass [~proxy:true]. Connection options
-      are read case-insensitively from every member of every Connection field
+  val persistent_connection : t -> bool
+  (** [persistent_connection t] indicates whether the connection for [t] can
+      be reused for multiple requests and responses. Connection options are
+      read case-insensitively from every member of every Connection field
       line.
 
       See {{:https://tools.ietf.org/html/rfc7230#section-6.3} RFC7230§6.3} for
@@ -477,7 +475,6 @@ module Config : sig
       (** Server: the most field lines in a request head. A request with more
           gets a [431] response. Folded lines, response heads and trailer
           sections are not counted. Default is [100]. *)
-    ; proxy : bool
     ; max_pending_output : int
       (** Server: while more response bytes than this wait to be written, the
           connection reads and dispatches no new request. A client that
