@@ -666,8 +666,6 @@ let test_buffer_pool () =
       (read - 1, write)
       (pooled ()))
 
-(* A connection cancelled from outside, while its read waits, gives its read
-   buffer back too. *)
 let test_buffer_pool_cancelled () =
   let pooled () =
     Ache.Ache_private.Buffer_pool.pooled Config.default.read_buffer_size

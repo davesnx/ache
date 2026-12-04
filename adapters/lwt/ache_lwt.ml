@@ -608,8 +608,6 @@ module Timeout = struct
       Lwt.protected p
 end
 
-(* The WebSocket sessions of one server connection, which waits for them
-   (decision 0005). *)
 module Sessions = struct
   type t =
     { mutable running : unit Lwt.t list
@@ -625,8 +623,6 @@ module Sessions = struct
     ; failed = ignore
     }
 
-  (* Lwt carries it into the callbacks that a request handler registers, as
-     Eio's fiber key does: [upgrade] can be called after the handler waited. *)
   let current : t Lwt.key = Lwt.new_key ()
 
   let add t session =
@@ -640,7 +636,6 @@ module Sessions = struct
     then Lwt.return_unit
     else Lwt_condition.wait t.changed >>= fun () -> wait t
 
-  (* A session that ignores [Lwt.cancel] is no longer waited for. *)
   let abort t =
     t.aborted <- true;
     List.iter Lwt.cancel t.running;

@@ -31,8 +31,6 @@ let open_fds () = Array.length (Sys.readdir "/dev/fd")
 let echo_upgrade () =
   Runtime.make (module Echo) (Echo.create (fun t s -> Echo.send t s))
 
-(* More than the 5 records (80 KiB) that one TLS write takes, in bytes that show
-   a reordering. *)
 let big_body = String.init 300_000 (fun i -> Char.chr (i mod 251))
 
 (* A chunked response of many small buffers, each its own iovec. *)

@@ -1102,9 +1102,6 @@ let with_fd flow f =
     (fun fd -> Eio_unix.Fd.use_exn "setsockopt" fd f)
     (Eio_unix.Resource.fd_opt flow)
 
-(* A TCP flow in memory. Writes wait while [blocked] and give their bytes to
-   [on_write]; reads return at once what [push] queued, without a yield. So the
-   test decides which fiber of the client runs when. *)
 module Gated = struct
   type t =
     { mutable input : string
@@ -1164,12 +1161,6 @@ let push (t : Gated.t) data =
   t.input <- t.input ^ data;
   Eio.Condition.broadcast t.readable
 
-(* The client's reader holds the writer slot to send its answer to a first key
-   update, and waits on the socket. A body write comes meanwhile. Then the
-   socket takes bytes, and the reader at once reads a second key update and
-   sends its answer. The body's records must use the keys that this second
-   answer announces: a client that encrypted them before it took the slot sends
-   them with the keys of the first update, after the second answer. *)
 let test_client_write_order_after_key_updates () =
   let until what f =
     let rec go tries =
@@ -1244,7 +1235,6 @@ let test_client_write_order_after_key_updates () =
           "the server decrypts every record"
           None
           (Option.map Printexc.to_string !server_failed);
-        (* Ends the client's fibers. *)
         raise Exit)
     with
     | () -> ()
