@@ -1097,10 +1097,13 @@ module Client_connection : sig
       Raises [Invalid_argument], naming the offending field, when the head of
       [req] is invalid, before the request is queued: a method or field name that is not a token (RFC 9110
       §9.1, §5.1), a field value with CR, LF or NUL (§5.5), a request target
-      with CR, LF, NUL or space, more than one [Host] field (§7.2), both
-      [Content-Length] and [Transfer-Encoding], a [Content-Length] that is
-      not one repeated [1*DIGIT] value, or a [Transfer-Encoding] whose last
-      coding is not [chunked] (RFC 9112 §6). *)
+      with CR, LF, NUL or space, a request target that does not fit the
+      method (RFC 9112 §3.2: origin or absolute form, [authority] for
+      [CONNECT], [*] for [OPTIONS]), no [Host] field in an HTTP/1.1 request
+      or more than one [Host] field (RFC 9110 §7.2), [Transfer-Encoding] in
+      an HTTP/1.0 request, both [Content-Length] and [Transfer-Encoding], a
+      [Content-Length] that is not one repeated [1*DIGIT] value, or a
+      [Transfer-Encoding] whose last coding is not [chunked] (RFC 9112 §6). *)
 
   val next_read_operation : t -> [ `Read | `Yield | `Close ]
   (** [next_read_operation t] returns a value describing the next operation that

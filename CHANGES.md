@@ -109,6 +109,12 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - `Body.Writer.close` has the type `?trailers:Headers.t -> t -> unit`. A call
   compiles as before; a module that gives it where a `t -> unit` value is
   expected must apply it (`fun w -> Body.Writer.close w`).
+- Client: `Client_connection.request` raises `Invalid_argument` for a
+  request target that does not fit the method (an empty target, `GET a`,
+  `CONNECT /`; RFC 9112 §3.2), an HTTP/1.1 request without `Host`
+  (RFC 9110 §7.2), and an HTTP/1.0 request with `Transfer-Encoding`. They
+  were written, and a server answers them with 400. Add `Host` to each
+  HTTP/1.1 request.
 
 ### New
 

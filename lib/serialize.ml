@@ -147,13 +147,24 @@ let check_request_head { Request.meth; target; headers; _ } =
   then invalid_argf "ache: invalid request target %S" target;
   check_headers headers
 
-(* RFC 9110 §7.2: one Host field. RFC 9112 §6.1-6.3: a body length the recipient
-   can read. *)
-let check_request ({ Request.headers; _ } as request) =
+(* RFC 9112 §3.2: a target that fits the method, and one Host field in an
+   HTTP/1.1 request (RFC 9110 §7.2). RFC 9112 §6.1-6.3: a body length the
+   recipient can read. *)
+let check_request ({ Request.meth; target; version; headers } as request) =
   check_request_head request;
+  if not (Request.target_fits_method meth target)
+  then
+    invalid_argf
+      "ache: request target %S does not fit %s"
+      target
+      (Method.to_string meth);
+  let http_1_1 = Message.at_least_v1_1 version in
   (match Headers.get_multi headers "host" with
   | _ :: _ :: _ -> invalid_arg "ache: more than one host field"
+  | [] when http_1_1 -> invalid_arg "ache: no host field in an HTTP/1.1 request"
   | [] | [ _ ] -> ());
+  if (not http_1_1) && Headers.mem headers "transfer-encoding"
+  then invalid_arg "ache: transfer-encoding in an HTTP/1.0 request";
   match Request.body_length request with
   | `Fixed _ | `Chunked -> ()
   | `Error `Bad_request ->

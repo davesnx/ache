@@ -19,6 +19,18 @@ module Response = struct
   let equal x y = x = y
 end
 
+module Request = struct
+  include Request
+
+  let create ?version ?(headers = Headers.empty) meth target =
+    let headers =
+      if Headers.mem headers "host"
+      then headers
+      else Headers.of_list (("host", "a") :: Headers.to_list headers)
+    in
+    create ?version ~headers meth target
+end
+
 module Alcotest = struct
   include Alcotest
 
@@ -1670,7 +1682,7 @@ let test_dont_flush_headers_immediately () =
   Body.Writer.close body;
 
   (* Request line + body batched together. *)
-  write_string t "GET / HTTP/1.1\r\ncontent-length: 5\r\n\r\nHello";
+  write_string t "GET / HTTP/1.1\r\nhost: a\r\ncontent-length: 5\r\n\r\nHello";
 
   read_response t response;
   read_string t "d\r\nHello, world!\r\n0\r\n\r\n"
@@ -1977,7 +1989,7 @@ let test_client_connect () =
     (Request.create
        ~headers:(Headers.of_list [ "host", "example.com:80" ])
        `CONNECT
-       "/")
+       "example.com:80")
     (Response.create `OK)
 
 let test_invalid_request_head_writes_nothing () =
@@ -2066,7 +2078,7 @@ let check_exchange msg ?(statuses = []) ?(body = "") ?(errors = []) ex =
   Alcotest.(check string) (msg ^ ": body") body ex.body;
   Alcotest.(check (list string)) (msg ^ ": errors") errors ex.errors
 
-let get target = Printf.sprintf "GET %s HTTP/1.1\r\n\r\n" target
+let get target = Printf.sprintf "GET %s HTTP/1.1\r\nhost: a\r\n\r\n" target
 
 let ok body =
   Printf.sprintf
@@ -2155,7 +2167,7 @@ let test_no_pipelining_of_non_idempotent () =
   check_exchange "GET" ~statuses:[ 200 ] ~body:"r1" a;
   Alcotest.(check string)
     "the POST, alone"
-    "POST /b HTTP/1.1\r\ncontent-length: 3\r\n\r\nabc"
+    "POST /b HTTP/1.1\r\nhost: a\r\ncontent-length: 3\r\n\r\nabc"
     (drain_output t);
   respond t (ok "r2");
   check_exchange "POST" ~statuses:[ 200 ] ~body:"r2" b;
@@ -2177,7 +2189,11 @@ let test_no_pipelining_of_upgrade () =
   check_exchange "GET" ~statuses:[ 200 ] ~body:"r1" a;
   Alcotest.(check string)
     "the Upgrade request after the response"
-    "GET /b HTTP/1.1\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n"
+    "GET /b HTTP/1.1\r\n\
+     host: a\r\n\
+     connection: upgrade\r\n\
+     upgrade: websocket\r\n\
+     \r\n"
     (drain_output t)
 
 let test_no_content_with_framing_closes () =
@@ -2247,6 +2263,36 @@ let test_request_framing_rejected () =
          (drain_output t);
        respond t (ok "r");
        check_exchange "next request" ~statuses:[ 200 ] ~body:"r" ex)
+    cases
+
+let test_invalid_request_rejected () =
+  let host = Headers.of_list [ "host", "a" ] in
+  let cases =
+    [ ( Request.create ~headers:host `GET ""
+      , Invalid_argument "ache: request target \"\" does not fit GET" )
+    ; ( Request.create ~headers:host `GET "a"
+      , Invalid_argument "ache: request target \"a\" does not fit GET" )
+    ; ( Request.create ~headers:host `CONNECT "/"
+      , Invalid_argument "ache: request target \"/\" does not fit CONNECT" )
+    ; ( Request.create
+          ~version:Version.v1_0
+          ~headers:(Headers.of_list [ "transfer-encoding", "chunked" ])
+          `POST
+          "/"
+      , Invalid_argument "ache: transfer-encoding in an HTTP/1.0 request" )
+    ; ( Ache.Request.create `GET "/"
+      , Invalid_argument "ache: no host field in an HTTP/1.1 request" )
+    ]
+  in
+  List.iter
+    (fun ((req : Request.t), exn) ->
+       let t = create () in
+       Alcotest.check_raises req.target exn (fun () ->
+         ignore
+           (request t req ~error_handler:ignore ~response_handler:(fun _ _ ->
+              ())
+            : Body.Writer.t));
+       Alcotest.(check string) "nothing written" "" (drain_output t))
     cases
 
 let test_stray_bytes_when_idle () =
@@ -2395,6 +2441,7 @@ let reuse_tests =
   ; ( "two Host fields or bad framing raise Invalid_argument"
     , `Quick
     , test_request_framing_rejected )
+  ; "invalid request rejected", `Quick, test_invalid_request_rejected
   ; ( "response bytes on an idle connection close it"
     , `Quick
     , test_stray_bytes_when_idle )
