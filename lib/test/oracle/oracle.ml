@@ -144,8 +144,10 @@ module Run (Parser : module type of Ache_private.Parse) = struct
       match kind with
       | Request ->
         let r =
-          Parser.Reader.request ~max_header_size:limit (fun request body ->
-            collect (request_to_string request) body)
+          Parser.Reader.request
+            ~max_header_size:limit
+            ~max_header_fields:Ache.Config.default.max_header_fields
+            (fun request body -> collect (request_to_string request) body)
         in
         ( Parser.Reader.read_with_more r
         , fun () ->
