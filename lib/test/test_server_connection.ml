@@ -1028,7 +1028,12 @@ let test_respond_with_upgrade () =
   let upgraded = { Upgraded.driven = false } in
   let t = create ~error_handler (upgrade_handler upgraded) in
   check_upgrade_state "no upgrade before a request" `None t;
-  read_request t (Request.create `GET "/");
+  read_request
+    t
+    (Request.create
+       ~headers:(Headers.of_list [ "connection", "upgrade"; "upgrade", "x" ])
+       `GET
+       "/");
   Alcotest.(check bool) "Not upgraded before the response" false upgraded.driven;
   check_upgrade_state "no upgrade before the 101 is written" `None t;
   write_response
@@ -1042,7 +1047,12 @@ let test_respond_with_upgrade () =
 let test_upgrade_write_closed () =
   let upgraded = { Upgraded.driven = false } in
   let t = create ~error_handler (upgrade_handler upgraded) in
-  read_request t (Request.create `GET "/");
+  read_request
+    t
+    (Request.create
+       ~headers:(Headers.of_list [ "connection", "upgrade"; "upgrade", "x" ])
+       `GET
+       "/");
   write_eof t;
   Alcotest.(check bool) "Upgraded protocol was not called" false upgraded.driven;
   check_upgrade_state "not upgraded when the 101 is not written" `None t;
@@ -3561,7 +3571,10 @@ let test_respond_after_upgrade_before_flush () =
         Headers.empty
         (Ache.Runtime.make (module Recorder) { Recorder.got = ""; eof = false }))
   in
-  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  Raw.feed
+    ~chunk:max_int
+    t
+    "GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n";
   let reqd = Option.get !reqd in
   Alcotest.(check (option int))
     "response is the 101"
@@ -4323,7 +4336,14 @@ let test_upgrade_failure_messages () =
       attempt (fun () ->
         Request_descriptor.respond_with_upgrade reqd Headers.empty (impl ())))
   in
-  Raw.feed ~chunk:max_int t2 "GET /twice HTTP/1.1\r\nHost: a\r\n\r\n";
+  Raw.feed
+    ~chunk:max_int
+    t2
+    "GET /twice HTTP/1.1\r\n\
+     Host: a\r\n\
+     Connection: upgrade\r\n\
+     Upgrade: x\r\n\
+     \r\n";
   Alcotest.(check (list string))
     "messages name respond_with_upgrade"
     [ "ache.Request_descriptor.respond_with_upgrade: invalid state, currently \
@@ -4812,6 +4832,55 @@ let test_on_read_bytes_valid_until_return () =
   Alcotest.(check int) "three reads" 3 !calls;
   check_first "a later read overwrote it" "cccc"
 
+let test_upgrade_needs_upgrade_field () =
+  let impl () =
+    Ache.Runtime.make (module Recorder) { Recorder.got = ""; eof = false }
+  in
+  let raised = ref [] in
+  let t =
+    Raw.create (fun reqd ->
+      (match
+         Request_descriptor.respond_with_upgrade reqd Headers.empty (impl ())
+       with
+      | () -> ()
+      | exception Invalid_argument msg -> raised := msg :: !raised);
+      Request_descriptor.respond_with_string reqd (Response.create `OK) "")
+  in
+  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  ignore (Raw.write_all t);
+  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: x\r\n\r\n";
+  ignore (Raw.write_all t);
+  Raw.feed
+    ~chunk:max_int
+    t
+    "GET / HTTP/1.0\r\n\
+     Connection: upgrade, keep-alive\r\n\
+     Upgrade: websocket\r\n\
+     \r\n";
+  ignore (Raw.write_all t);
+  Alcotest.(check string)
+    "200 to each"
+    "HTTP/1.1 200 OK\r\n\
+     content-length: 0\r\n\
+     \r\n\
+     HTTP/1.1 200 OK\r\n\
+     content-length: 0\r\n\
+     \r\n\
+     HTTP/1.1 200 OK\r\n\
+     content-length: 0\r\n\
+     connection: keep-alive\r\n\
+     \r\n"
+    (Raw.take_output t);
+  Alcotest.(check (list string))
+    "no 101"
+    [ "ache.Request_descriptor.respond_with_upgrade: the request has no \
+       Upgrade field and upgrade option"
+    ; "ache.Request_descriptor.respond_with_upgrade: the request has no \
+       Upgrade field and upgrade option"
+    ; "ache.Request_descriptor.respond_with_upgrade: 101 to an HTTP/1.0 request"
+    ]
+    (List.rev !raised)
+
 let test_connect_upgrade_status () =
   let impl () =
     Ache.Runtime.make (module Recorder) { Recorder.got = ""; eof = false }
@@ -4861,6 +4930,31 @@ let test_connect_upgrade_status () =
        transfer-encoding in a 1xx, a 204, or a 2xx to CONNECT"
     ]
     (List.rev !raised)
+
+let test_no_body_by_code () =
+  let t =
+    Raw.create (fun reqd ->
+      let code =
+        match (Request_descriptor.request reqd).target with
+        | "/204" -> 204
+        | _ -> 304
+      in
+      Request_descriptor.respond_with_string
+        reqd
+        (Response.create (`Code code))
+        "body")
+  in
+  Raw.feed ~chunk:max_int t "GET /204 HTTP/1.1\r\nHost: a\r\n\r\n";
+  ignore (Raw.write_all t);
+  Raw.feed ~chunk:max_int t "GET /304 HTTP/1.1\r\nHost: a\r\n\r\n";
+  ignore (Raw.write_all t);
+  Alcotest.(check string)
+    "no body"
+    "HTTP/1.1 204 Non-standard status code\r\n\
+     \r\n\
+     HTTP/1.1 304 Non-standard status code\r\n\
+     \r\n"
+    (Raw.take_output t)
 
 let fixed_date = "Sun, 06 Nov 1994 08:49:37 GMT"
 
@@ -5326,6 +5420,7 @@ let tests =
   ; "put continuations", `Quick, test_buffer_put_continuations
   ; "lingers", `Quick, test_lingers
   ; "shutdown reader closed", `Quick, test_reader_is_closed_after_eof
+  ; "204 and 304 as `Code have no body", `Quick, test_no_body_by_code
   ; "Date from the application kept", `Quick, test_date_kept_from_application
   ; "no Date on 1xx", `Quick, test_date_not_on_informational
   ; "Date on an error response", `Quick, test_date_on_error_response
@@ -5595,6 +5690,9 @@ let tests =
     , `Quick
     , test_report_exn_while_error_handler_pending )
   ; "tunnel response after EOF", `Quick, test_tunnel_after_eof
+  ; ( "respond_with_upgrade needs an HTTP/1.1 Upgrade request"
+    , `Quick
+    , test_upgrade_needs_upgrade_field )
   ; ( "respond_with_upgrade failures name it"
     , `Quick
     , test_upgrade_failure_messages )

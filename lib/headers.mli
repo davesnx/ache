@@ -74,7 +74,11 @@ val to_list : t -> (name * value) list
 val to_rev_list : t -> (name * value) list
 val add : t -> name -> value -> t
 val add_unless_exists : t -> name -> value -> t
+
 val add_list : t -> (name * value) list -> t
+(** [add_list t fields] adds [fields] after the fields of [t], in the order
+    of the list. *)
+
 val add_multi : t -> (name * value list) list -> t
 val remove : t -> name -> t
 val replace : t -> name -> value -> t

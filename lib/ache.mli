@@ -397,7 +397,8 @@ module Request_descriptor : sig
         (RFC 9110 §8.6);
       - an invalid head, naming the offending field: a field name that is
         not a token (RFC 9110 §5.1), a field value with CR, LF or NUL (§5.5),
-        or a reason phrase with CR, LF or NUL.
+        a reason phrase with CR, LF or NUL, or a status code outside
+        100..999 (§15).
 
       When the connection can no longer write, for example because the peer
       closed it, the [respond_with_*] functions do not raise: the response is
@@ -450,9 +451,12 @@ module Request_descriptor : sig
       writes.
 
       @raise Invalid_argument
-        if [status] is given for a request that is not [CONNECT], or, for a
-        [CONNECT] request, if [headers] has [Content-Length] or
-        [Transfer-Encoding] or an invalid field. *)
+        if [status] is given for a request that is not [CONNECT]; for a
+        request that is not [CONNECT], if it is HTTP/1.0 (RFC 9110 §15.2) or
+        lacks an [Upgrade] field or the [upgrade] option of [Connection]
+        (§7.8); or, for a [CONNECT] request, if
+        [headers] has [Content-Length] or [Transfer-Encoding] or an invalid
+        field. *)
 
   (** {3 Exception Handling} *)
 
@@ -1099,15 +1103,20 @@ module Client_connection : sig
 
       Response bytes that arrive when no request waits for a response close the
       connection, also before their head is complete. Empty lines before a
-      response are discarded.
+      response are discarded. A [101] response to a request without an
+      [Upgrade] field and the [upgrade] option of [Connection] (RFC 9110
+      §7.8) gets [`Malformed_response] and closes the connection.
 
       Raises [Invalid_argument], naming the offending field, when the head of
       [req] is invalid, before the request is queued: a method or field name that is not a token (RFC 9110
       §9.1, §5.1), a field value with CR, LF or NUL (§5.5), a request target
-      with CR, LF, NUL or space, more than one [Host] field (§7.2), both
-      [Content-Length] and [Transfer-Encoding], a [Content-Length] that is
-      not one repeated [1*DIGIT] value, or a [Transfer-Encoding] whose last
-      coding is not [chunked] (RFC 9112 §6). *)
+      with CR, LF, NUL or space, a request target that does not fit the
+      method (RFC 9112 §3.2: origin or absolute form, [authority] for
+      [CONNECT], [*] for [OPTIONS]), no [Host] field in an HTTP/1.1 request
+      or more than one [Host] field (RFC 9110 §7.2), [Transfer-Encoding] in
+      an HTTP/1.0 request, both [Content-Length] and [Transfer-Encoding], a
+      [Content-Length] that is not one repeated [1*DIGIT] value, or a
+      [Transfer-Encoding] whose last coding is not [chunked] (RFC 9112 §6). *)
 
   val next_read_operation : t -> [ `Read | `Yield | `Close ]
   (** [next_read_operation t] returns a value describing the next operation that
