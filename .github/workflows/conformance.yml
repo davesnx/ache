@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+  pull_request:
   workflow_dispatch:
 
 env:
@@ -23,7 +24,7 @@ defaults:
 
 jobs:
   conformance:
-    name: h1spec conformance (${{ matrix.runtime }})
+    name: Conformance (${{ matrix.runtime }})
     runs-on: ubuntu-latest
 
     strategy:
@@ -60,10 +61,18 @@ jobs:
           RUNTIME: ${{ matrix.runtime }}
           H1SPEC: ${{ github.workspace }}/_h1spec/http_test.ts
 
+      - name: Run Autobahn
+        timeout-minutes: 10
+        run: opam exec -- sh conformance/autobahn.sh
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: h1spec-${{ matrix.runtime }}
-          path: h1spec-${{ matrix.runtime }}.txt
+          name: conformance-${{ matrix.runtime }}
+          path: |
+            h1spec-${{ matrix.runtime }}.txt
+            _build/autobahn/${{ matrix.runtime }}
           if-no-files-found: ignore
