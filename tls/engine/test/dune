@@ -157,3 +157,20 @@
   mirage-crypto
   mirage-crypto-rng
   mirage-crypto-rng.unix))
+
+(test
+ (name default_ciphers)
+ (package ache-tls)
+ (modules default_ciphers)
+ (deps server.key server.pem)
+ (libraries ache-tls tls_crypto pair alcotest fmt mirage-crypto-rng.unix))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (deps server.key server.pem)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_GCM
+   generic
+   (run %{exe:default_ciphers.exe}))))

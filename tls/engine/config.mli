@@ -151,7 +151,10 @@ module Ciphers : sig
   (** {1 Cipher selection} *)
 
   val default : ciphersuite list
-  (** [default] is a list of ciphersuites this library uses by default. *)
+  (** [default] is a list of ciphersuites this library uses by default, in
+      order of preference. AES-GCM comes first when the CPU has AES
+      instructions that this library uses. Otherwise ChaCha20-Poly1305 comes
+      first: the portable AES uses lookup tables and is not constant-time. *)
 
   val supported : ciphersuite list
   (** [supported] is a list of ciphersuites this library supports
