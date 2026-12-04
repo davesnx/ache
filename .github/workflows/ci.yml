@@ -124,6 +124,6 @@ jobs:
       - name: Release
         uses: davesnx/dune-release-action@14a2841a755ed4ded8047b83f21a28d8424ad9ea # v0.8.0
         with:
-          packages: 'ache,ache-eio,ache-eio-tls,ache-lwt,ache-lwt-tls,ache-miou,ache-miou-tls'
+          packages: 'ache,ache-eio,ache-eio-tls,ache-lwt,ache-lwt-tls,ache-miou,ache-miou-tls,ache-tls'
           changelog: './CHANGES.md'
           github-token: ${{ secrets.GH_TOKEN }}
