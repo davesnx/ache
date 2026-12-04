@@ -45,13 +45,22 @@ type t =
   }
 
 val v1_0 : t
+(** HTTP/1.0. *)
+
 val v1_1 : t
+(** HTTP/1.1. *)
+
 val compare : t -> t -> int
+(** [compare a b] orders versions by major, then minor number. *)
+
 val to_string : t -> string
+(** [to_string t] is [HTTP/major.minor]. *)
 
 val of_string : string -> t
 (** [of_string s] reads [s] as [HTTP/major.minor], with one digit each
     (RFC 9112 §2.3). It raises [Invalid_argument] if [s] does not have that
     form. *)
 
-val pp_hum : Format.formatter -> t -> unit [@@ocaml.toplevel_printer]
+val pp_hum : Format.formatter -> t -> unit
+[@@ocaml.toplevel_printer]
+(** [pp_hum] prints [HTTP/major.minor]. *)

@@ -29,6 +29,9 @@
   EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
   ----------------------------------------------------------------------------*)
 
+(** A slice of a buffer: [len] bytes of [buffer] from [off]. A runtime writes
+    the slices of a [`Write] operation in order. *)
+
 type 'a t = 'a Encoder.iovec =
   { buffer : 'a
   ; off : int
@@ -36,7 +39,20 @@ type 'a t = 'a Encoder.iovec =
   }
 
 val length : _ t -> int
+(** [length t] is [t.len]. *)
+
 val lengthv : _ t list -> int
+(** [lengthv ts] is the sum of the lengths of [ts]. *)
+
 val shift : 'a t -> int -> 'a t
+(** [shift t n] is [t] without its first [n] bytes. [n] must be at most
+    [t.len]. *)
+
 val shiftv : 'a t list -> int -> 'a t list
-val pp_hum : Format.formatter -> _ t -> unit [@@ocaml.toplevel_printer]
+(** [shiftv ts n] is [ts] without their first [n] bytes: slices that are
+    written completely are dropped, and the first one that is not is shifted.
+    [n] must be between 0 and [lengthv ts]. *)
+
+val pp_hum : Format.formatter -> _ t -> unit
+[@@ocaml.toplevel_printer]
+(** [pp_hum] prints [off] and [len], not the buffer. *)

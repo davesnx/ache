@@ -17,9 +17,17 @@ val empty : t
 (** A buffer of length 0. *)
 
 external length : t -> int = "%caml_ba_dim_1"
+(** [length t] is the number of bytes of [t]. *)
+
 external get : t -> int -> char = "%caml_ba_ref_1"
+(** [get t i] is the byte [i] of [t]. Raises [Invalid_argument] if [i] is
+    outside [t]. *)
+
 external unsafe_get : t -> int -> char = "%caml_ba_unsafe_ref_1"
+(** [unsafe_get] is {!get} without the bounds check. *)
+
 external unsafe_set : t -> int -> char -> unit = "%caml_ba_unsafe_set_1"
+(** [unsafe_set t i c] writes [c] at byte [i] of [t], without a bounds check. *)
 
 external unsafe_get_int32_ne : t -> int -> int32 = "%caml_bigstring_get32u"
 (** Reads 4 bytes in native byte order. *)
@@ -63,6 +71,7 @@ external unsafe_blit_from_string :
   -> unit
   = "ache_bigstring_blit_from_string_byte" "ache_bigstring_blit_from_string"
 [@@noalloc]
+(** Copies [len] bytes of a string, without a bounds check. *)
 
 external unsafe_blit_to_bytes :
    t
@@ -73,6 +82,7 @@ external unsafe_blit_to_bytes :
   -> unit
   = "ache_bigstring_blit_to_bytes_byte" "ache_bigstring_blit_to_bytes"
 [@@noalloc]
+(** Copies [len] bytes to a [bytes], without a bounds check. *)
 
 val blit : t -> src_off:int -> t -> dst_off:int -> len:int -> unit
 (** Copies [len] bytes. The two ranges can overlap. *)
@@ -84,6 +94,7 @@ val blit_from_string :
   -> dst_off:int
   -> len:int
   -> unit
+(** Copies [len] bytes of a string. *)
 
 val substring : t -> off:int -> len:int -> string
 (** A copy of [len] bytes from [off]. *)

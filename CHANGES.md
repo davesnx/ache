@@ -266,6 +266,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 
 ### Changed
 
+- `Ache.Ache_private` is documented as outside the public API: semantic
+  versioning does not cover it.
 - Server and client timeouts use a monotonic clock (`CLOCK_MONOTONIC`), not
   the wall clock, on every runtime, so a step of the wall clock no longer
   ends connections early. On ache-miou, and on ache-lwt without the libev

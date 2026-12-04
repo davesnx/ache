@@ -54,25 +54,53 @@ module Runtime : sig
     type t
 
     val next_read_operation : t -> [ `Read | `Yield | `Close ]
+    (** What the runtime does next on the read side: read input and give
+        it to {!read}, wait for {!yield_reader}, or close the read side. *)
+
     val read : t -> Bigstring.t -> off:int -> len:int -> int
+    (** [read t bs ~off ~len] gives [t] the [len] input bytes of [bs] from
+        [off], and is the number of bytes that [t] consumed. The runtime
+        gives the bytes that were not consumed again, with more input. *)
+
     val read_eof : t -> Bigstring.t -> off:int -> len:int -> int
+    (** [read_eof] is {!read} for the last input bytes, before the end of
+        input. *)
+
     val yield_reader : t -> (unit -> unit) -> unit
+    (** [yield_reader t k] makes [t] call [k] when the read side can
+        progress after a [`Yield]. *)
 
     val next_write_operation :
        t
       -> [ `Write of Bigstring.t Iovec.t list | `Yield | `Close of int ]
+    (** What the runtime does next on the write side: write the slices and
+        call {!report_write_result}, wait for {!yield_writer}, or close the
+        write side. *)
 
     val report_write_result : t -> [ `Ok of int | `Closed ] -> unit
+    (** [report_write_result t r] tells [t] how many bytes of the last
+        [`Write] were written, or that the output is closed. *)
+
     val yield_writer : t -> (unit -> unit) -> unit
+    (** [yield_writer t k] makes [t] call [k] when the write side can
+        progress after a [`Yield]. *)
+
     val report_exn : t -> exn -> unit
+    (** [report_exn t exn] tells [t] that handling it raised [exn]. *)
+
     val is_closed : t -> bool
+    (** [is_closed t] is [true] when [t] reads and writes nothing more. *)
+
     val shutdown : t -> unit
+    (** [shutdown t] closes both sides of [t] at once. *)
   end
 
   type impl
   (** A value of some type together with its {!ENGINE} implementation. *)
 
   val make : (module ENGINE with type t = 't) -> 't -> impl
+  (** [make (module E) t] is [t] with its implementation [E], for example
+      to give to {!Request_descriptor.respond_with_upgrade}. *)
 end
 
 (** {2 Message Body} *)
@@ -218,6 +246,9 @@ module Request : sig
     -> Method.t
     -> string
     -> t
+  (** [create ?version ?headers meth target] is a request for [target], such
+      as ["/index.html"]. It does not check the request; the functions that
+      write it do. *)
 
   module Body_length : sig
     type t =
@@ -227,6 +258,7 @@ module Request : sig
       ]
 
     val pp_hum : Format.formatter -> t -> unit
+    (** [pp_hum] prints a body length for debugging. *)
   end
 
   val body_length : t -> Body_length.t
@@ -250,7 +282,9 @@ module Request : sig
       See {{:https://tools.ietf.org/html/rfc7230#section-6.3} RFC7230§6.3} for
       more details. *)
 
-  val pp_hum : Format.formatter -> t -> unit [@@ocaml.toplevel_printer]
+  val pp_hum : Format.formatter -> t -> unit
+  [@@ocaml.toplevel_printer]
+  (** [pp_hum] prints a request for debugging. *)
 end
 
 (** Response
@@ -285,6 +319,7 @@ module Response : sig
       ]
 
     val pp_hum : Format.formatter -> t -> unit
+    (** [pp_hum] prints a body length for debugging. *)
   end
 
   val body_length :
@@ -314,7 +349,9 @@ module Response : sig
       See {{:https://tools.ietf.org/html/rfc7230#section-6.3} RFC7230§6.3} for
       more details. *)
 
-  val pp_hum : Format.formatter -> t -> unit [@@ocaml.toplevel_printer]
+  val pp_hum : Format.formatter -> t -> unit
+  [@@ocaml.toplevel_printer]
+  (** [pp_hum] prints a response for debugging. *)
 end
 
 (** {2 Request Descriptor} *)
@@ -333,9 +370,18 @@ module Request_descriptor : sig
     ]
 
   val request : t -> Request.t
+  (** [request t] is the request that [t] answers. *)
+
   val request_body : t -> Body.Reader.t
+  (** [request_body t] is the body of [request t]. *)
+
   val response : t -> Response.t option
+  (** [response t] is the final response that was started for [t], as
+      framed by ache, or [None] before one starts. *)
+
   val response_exn : t -> Response.t
+  (** [response_exn t] is [response t] without the option. It raises
+      [Failure] if no response has started. *)
 
   (** {3 Responding}
 
@@ -405,7 +451,12 @@ module Request_descriptor : sig
       written yet are dropped and every pending flush gets [`Closed]. *)
 
   val respond_with_string : t -> Response.t -> string -> unit
+  (** [respond_with_string t response body] sends [response] with [body]. *)
+
   val respond_with_bigstring : t -> Response.t -> Bigstring.t -> unit
+  (** [respond_with_bigstring t response body] sends [response] with [body]
+      without a copy: do not change [body] until the connection has written
+      it. *)
 
   val respond_with_streaming :
      ?flush_headers_immediately:bool
@@ -454,16 +505,37 @@ module Request_descriptor : sig
   (** {3 Exception Handling} *)
 
   val error_code : t -> error option
+  (** [error_code t] is the error that made the connection call its error
+      handler for [t], or [None]. Only an error reported before the response
+      started calls the error handler. *)
+
   val report_exn : t -> exn -> unit
+  (** [report_exn t exn] reports that handling [t] raised [exn]. The
+      connection closes after [t]. Before a response started, the error
+      handler is called with [`Exn exn] ([500] by default). After the
+      application started a streaming response, its body is closed and the
+      bytes not written yet are dropped. *)
 end
 
-(** {2 Buffer Size Configuration} *)
+(** {2 Configuration} *)
+
+(** Buffer sizes and limits of a connection, given to
+    {!Server_connection.create} and {!Client_connection.create}, or to a
+    runtime. *)
 module Config : sig
   type t =
-    { read_buffer_size : int  (** Default is [4096] *)
-    ; request_body_buffer_size : int  (** Default is [4096] *)
-    ; response_buffer_size : int  (** Default is [1024] *)
-    ; response_body_buffer_size : int  (** Default is [4096] *)
+    { read_buffer_size : int
+      (** The size of the buffer that a runtime reads into, one per
+          connection. Default is [4096]. *)
+    ; request_body_buffer_size : int
+      (** Client: the size of the buffer of each request body writer.
+          Default is [4096]. *)
+    ; response_buffer_size : int
+      (** Server: the first size of a connection's write buffer, which grows
+          when a response head does not fit. Default is [1024]. *)
+    ; response_body_buffer_size : int
+      (** Server: the size of the buffer of a response body writer, which the
+          responses of one connection share. Default is [4096]. *)
     ; max_header_size : int
       (** Largest request or response head, chunk-size line or trailer
               section, in bytes, each counted on its own. Default is
@@ -1044,6 +1116,9 @@ module Client_connection : sig
   type error_handler = error -> unit
 
   val create : ?config:Config.t -> unit -> t
+  (** [create ?config ()] is a client connection with no request yet; send
+      requests with {!request}. Raises [Invalid_argument] for an invalid
+      [config] (see {!Config.t}). *)
 
   val reuse_timeout : t -> float option
   (** [reuse_timeout t] is [Some s] when no request is in progress on [t]
@@ -1143,6 +1218,9 @@ module Client_connection : sig
         accept bytes from the write processor. }} *)
 
   val yield_reader : t -> (unit -> unit) -> unit
+  (** [yield_reader t continue] registers with the connection to call
+      [continue] when reading should resume. {!yield_reader} should be called
+      after {!next_read_operation} returns a [`Yield] value. *)
 
   val yield_writer : t -> (unit -> unit) -> unit
   (** [yield_writer t continue] registers with the connection to call
@@ -1229,6 +1307,8 @@ module Testing : sig
     -> ?error_handler:Server_connection.error_handler
     -> Server_connection.request_handler
     -> t
+  (** [create ?config ?error_handler handler] is a connection that serves
+      [handler] and has no input yet. *)
 
   val feed : t -> string -> unit
   (** [feed t input] gives [input] to the connection and runs it until it
@@ -1249,6 +1329,9 @@ end
 
 (**/**)
 
+(** Modules for ache's runtimes and tests. They are not part of the public
+    API: semantic versioning does not cover them, and any release can change
+    them. *)
 module Ache_private : sig
   module Encoder = Encoder
 

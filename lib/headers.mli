@@ -60,29 +60,83 @@
     more details. *)
 
 type t
+(** A header section: a list of fields in order. *)
+
 type name = string
+(** A field name. Compared case-insensitively. *)
+
 type value = string
+(** A field value. *)
 
 val ci_equal : string -> string -> bool
 (** Case-insensitive equality for testing header names or values *)
 
 val empty : t
+(** [empty] has no fields. *)
+
 val singleton : name * value -> t
+(** [singleton (name, value)] has one field. *)
+
 val of_list : (name * value) list -> t
+(** [of_list fields] has [fields], in the order of the list. *)
+
 val of_rev_list : (name * value) list -> t
+(** [of_rev_list fields] has [fields], last field first in the list. It does
+    not copy the list. *)
+
 val to_list : t -> (name * value) list
+(** [to_list t] is the fields of [t], in order. *)
+
 val to_rev_list : t -> (name * value) list
+(** [to_rev_list t] is the fields of [t], last field first. It does not copy
+    the list. *)
+
 val add : t -> name -> value -> t
+(** [add t name value] adds the field [name: value] after the fields of [t]. *)
+
 val add_unless_exists : t -> name -> value -> t
+(** [add_unless_exists t name value] is [add t name value] if [t] has no
+    field [name], and [t] otherwise. *)
+
 val add_list : t -> (name * value) list -> t
+
 val add_multi : t -> (name * value list) list -> t
+(** [add_multi t fields] adds, for each [(name, values)] of [fields] in
+    order, one field [name] per value, in order. *)
+
 val remove : t -> name -> t
+(** [remove t name] removes every field [name]. *)
+
 val replace : t -> name -> value -> t
+(** [replace t name value] gives [value] to the last field [name] and removes
+    the other fields [name]. If [t] has no field [name], it is [t]. *)
+
 val mem : t -> name -> bool
+(** [mem t name] is [true] if [t] has a field [name]. *)
+
 val get : t -> name -> value option
+(** [get t name] is the value of the last field [name], or [None]. Use
+    {!get_multi} for a field that can occur more than once. *)
+
 val get_exn : t -> name -> value
+(** [get_exn t name] is [get t name] without the option. It raises
+    [Not_found] if [t] has no field [name]. *)
+
 val get_multi : t -> name -> value list
+(** [get_multi t name] is the values of every field [name], in order. *)
+
 val iter : f:(name -> value -> unit) -> t -> unit
+(** [iter ~f t] calls [f name value] for each field of [t], from the last
+    field to the first. *)
+
 val fold : f:(name -> value -> 'a -> 'a) -> init:'a -> t -> 'a
+(** [fold ~f ~init t] folds [f] over the fields of [t], from the last field to
+    the first. *)
+
 val to_string : t -> string
-val pp_hum : Format.formatter -> t -> unit [@@ocaml.toplevel_printer]
+(** [to_string t] is [t] as in a message: one [name: value\r\n] line per
+    field, in order, then an empty line. *)
+
+val pp_hum : Format.formatter -> t -> unit
+[@@ocaml.toplevel_printer]
+(** [pp_hum] prints the fields in order, for debugging. *)
