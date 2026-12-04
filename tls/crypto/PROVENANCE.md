@@ -67,6 +67,12 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   bytes, and blocks of the input are loaded through `memcpy`. The AES-CTR and
   GCM counter functions (`misc.c`, `misc_sse.c`) write each counter block
   through `memcpy`.
+- The generic GHASH key table is built from the 128 values h·x^n (one
+  shift each) and XOR, not with 4096 bit-serial multiplications: the same
+  table, made in about 6 µs instead of 0.8 ms on x86-64. Every key of
+  AES-GCM, and so every TLS 1.3 key update, builds this table on CPUs
+  without PCLMULQDQ, such as aarch64. `test/test_gcm_diff.ml` fails when
+  making a key costs more than 100 µs.
 - SHA-256, written for ache (not from mirage-crypto, task 134):
   `src/sha256.ml` (`Tls_crypto.SHA256`: a persistent running hash, HMAC,
   HKDF) on the block function of `src/native/sha256.c`, portable C or the

@@ -263,8 +263,20 @@ let check_negative_length () =
            (-1)))
   then fail "unsafe_authenticate_decrypt_into accepted a negative length"
 
+let check_key_setup_cost () =
+  let n = 1000 in
+  let t0 = Sys.time () in
+  for i = 1 to n do
+    ignore
+      (Sys.opaque_identity
+         (Ours.of_secret (String.make 16 (Char.chr (i land 255)))))
+  done;
+  let us = (Sys.time () -. t0) *. 1e6 /. float_of_int n in
+  if us > 100. then fail "GCM key setup costs %.1f us per key" us
+
 let () =
   check_negative_length ();
+  check_key_setup_cost ();
   let seed =
     match Sys.getenv_opt "GCM_DIFF_SEED" with
     | Some s -> int_of_string s

@@ -61,26 +61,21 @@ static inline void __store_128_t (uint64_t s[2], __uint128_t x) {
 #define __t_size   512
 #endif
 
-static inline __uint128_t __gfmul (__uint128_t a, __uint128_t b) {
-  __uint128_t z = 0,
-              v = a;
-  for (int i = 0; i < 128; i ++) {
-    if ((uint64_t) (b >> (127 - i)) & 1)
-      z = z ^ v;
+/* m[i][j] = h * e_i * j' is linear in j, and bit k of table i holds
+ * h * x^(127 - i * __t_width - k). */
+static inline void __derive (uint64_t key[2], __table_t *m) {
+  __uint128_t v = __load_128_t (key);
+  for (int n = 0; n < 128; n ++) {
+    int p = 127 - n;
+    m[((p / __t_width) << __t_width) | (1 << (p % __t_width))] = v;
     v = (uint64_t) v & 1 ? (v >> 1) ^ r : v >> 1;
   }
-  return z;
-}
-
-// NB Exponents are reversed.
-// TODO: Fast table derivation.
-static inline void __derive (uint64_t key[2], __table_t *m) {
-  __uint128_t e = 1 << (__t_width - 1),
-              h = __load_128_t (key);
-  for (int i = 0; i < __t_tables; i ++, e <<= __t_width) {
-    __uint128_t exph = __gfmul (h, e);
-    for (int j = 0; j < (1 << __t_width); j ++)
-      m[(i << __t_width) | j] = __gfmul (exph, (__uint128_t) j << (128 - __t_width));
+  for (int i = 0; i < __t_tables; i ++) {
+    __table_t *t = m + (i << __t_width);
+    t[0] = 0;
+    for (int j = 3; j < (1 << __t_width); j ++)
+      if (j & (j - 1))
+        t[j] = t[j & (j - 1)] ^ t[j & -j];
   }
 }
 
