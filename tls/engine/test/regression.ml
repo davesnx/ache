@@ -292,10 +292,10 @@ let client_hello_ticket_ages sent =
     if off >= String.length buf
     then acc
     else
-      match Tls.Reader.parse_record buf off with
+      match Ache_tls_engine.Reader.parse_record buf off with
       | Ok (`Record (({ Tls.Core.content_type = HANDSHAKE; _ }, payload), next))
         ->
-        (match Tls.Reader.parse_handshake payload with
+        (match Ache_tls_engine.Reader.parse_handshake payload with
         | Ok (ClientHello ch) ->
           (match
              List.find_map
@@ -387,14 +387,14 @@ let hello_retry_request selected_group =
   let st, client_hello = Tls.Engine.client cfg in
   let sessionid =
     match
-      Tls.Reader.parse_handshake
+      Ache_tls_engine.Reader.parse_handshake
         (String.sub client_hello 5 (String.length client_hello - 5))
     with
     | Ok (Tls.Core.ClientHello ch) -> ch.sessionid
     | _ -> Alcotest.fail "client did not send a ClientHello"
   in
   let hrr =
-    Tls.Writer.assemble_handshake
+    Ache_tls_engine.Writer.assemble_handshake
       (Tls.Core.HelloRetryRequest
          { retry_version = `TLS_1_3
          ; ciphersuite = `AES_128_GCM_SHA256
@@ -405,7 +405,7 @@ let hello_retry_request selected_group =
   in
   Tls.Engine.handle_tls
     st
-    (Tls.Writer.assemble_hdr `TLS_1_2 (Tls.Packet.HANDSHAKE, hrr))
+    (Ache_tls_engine.Writer.assemble_hdr `TLS_1_2 (Tls.Packet.HANDSHAKE, hrr))
 
 let self_signed_chain key name =
   let dn =

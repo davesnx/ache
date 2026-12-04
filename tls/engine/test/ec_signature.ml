@@ -1,4 +1,4 @@
-module H = Tls.Handshake_common
+module H = Ache_tls_engine.Handshake_common
 
 let rng =
   Mirage_crypto_rng.create
@@ -137,21 +137,24 @@ let tls_signature key_type n () =
            let context_string = "TLS 1.3, server CertificateVerify" in
            Alcotest.(check string)
              (Printf.sprintf "TLS 1.3 %d" i)
-             (Tls.Writer.assemble_digitally_signed_1_2
+             (Ache_tls_engine.Writer.assemble_digitally_signed_1_2
                 sa
                 (reference sa (H.to_sign_1_3 (Some context_string) ^ data)))
              (engine `TLS_1_3 ~context_string data sa)
          end;
          Alcotest.(check string)
            (Printf.sprintf "TLS 1.2 %d" i)
-           (Tls.Writer.assemble_digitally_signed_1_2 sa (reference sa data))
+           (Ache_tls_engine.Writer.assemble_digitally_signed_1_2
+              sa
+              (reference sa data))
            (engine `TLS_1_2 data sa))
       (sigalgs key_type);
     List.iter
       (fun version ->
          Alcotest.(check string)
            (Printf.sprintf "TLS 1.0/1.1 %d" i)
-           (Tls.Writer.assemble_digitally_signed (x509_sign `SHA1 key data))
+           (Ache_tls_engine.Writer.assemble_digitally_signed
+              (x509_sign `SHA1 key data))
            (engine version data (List.hd (sigalgs key_type))))
       [ `TLS_1_0; `TLS_1_1 ]
   done
