@@ -806,6 +806,7 @@ let () =
             test_pipelined_connection_close
         ; case "client sends close_notify" test_client_sends_close_notify
         ; case "a handler reads ALPN and SNI" test_handler_reads_alpn_and_sni
+        ; case "one write over 5 records" test_write_over_5_records
         ; case "no record after a fatal alert" test_no_record_after_fatal_alert
         ; case
             "no record after a fatal alert in a request head"

@@ -31,6 +31,10 @@ let open_fds () = Array.length (Sys.readdir "/dev/fd")
 let echo_upgrade () =
   Runtime.make (module Echo) (Echo.create (fun t s -> Echo.send t s))
 
+(* More than the 5 records (80 KiB) that one TLS write takes, in bytes that show
+   a reordering. *)
+let big_body = String.init 300_000 (fun i -> Char.chr (i mod 251))
+
 (* A chunked response of many small buffers, each its own iovec. *)
 let stream_piece = String.make 64 'x'
 let stream_pieces = 1024
@@ -80,6 +84,16 @@ let request_handler _ reqd =
     and on_eof () = ()
     and on_error () = pending_body_failed := true in
     Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
+  | `GET, "/over-5-records" ->
+    Body.Reader.close body;
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create
+         ~headers:
+           (Headers.of_list
+              [ "content-length", string_of_int (String.length big_body) ])
+         `OK)
+      big_body
   | `GET, "/raise" -> failwith "handler failed"
   | `GET, "/stream" ->
     Body.Reader.close body;
@@ -856,6 +870,27 @@ module Make (R : RUNTIME) = struct
          let* () = raw_write raw response in
          f raw)
       client_side
+
+  let test_write_over_5_records () =
+    with_client (fun client ->
+      let* _, body = request client (get "/over-5-records") in
+      Alcotest.check body_result "response of 300 kB" (Ok big_body) body;
+      let* _, body =
+        request
+          client
+          ~body:big_body
+          (Request.create
+             ~headers:
+               (Headers.of_list
+                  [ "host", "localhost"
+                  ; "content-length", string_of_int (String.length big_body)
+                  ])
+             `POST
+             "/echo")
+      in
+      Alcotest.check body_result "request body of 300 kB" (Ok big_body) body;
+      return ());
+    check_no_handler_error ()
 
   let test_handler_reads_alpn_and_sni () =
     let ok = function Ok x -> x | Error (`Msg m) -> failwith m in
