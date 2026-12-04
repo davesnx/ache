@@ -317,6 +317,8 @@ let error_handler (_ : Eio.Net.Sockaddr.stream) ?request:_ error start_response 
 let connections_done : unit Eio.Stream.t = Eio.Stream.create max_int
 let real_sleep : (float -> unit) ref = ref (fun (_ : float) -> ())
 let real_clock : float Eio.Time.clock_ty Eio.Resource.t ref = ref (Obj.magic ())
+let server_accepts = ref 0
+let server_sockets : Eio_unix.Fd.t list ref = ref []
 
 let with_server
       ?(flow = fun socket -> (socket :> Eio.Flow.two_way_ty Eio.Resource.t))
@@ -331,6 +333,8 @@ let with_server
   =
   server_errors := [];
   requests_seen := 0;
+  server_accepts := 0;
+  server_sockets := [];
   Eio_main.run (fun env ->
     while Option.is_some (Eio.Stream.take_nonblocking connections_done) do
       ()
@@ -356,18 +360,29 @@ let with_server
               listening
               ~on_error:raise
               (fun socket addr ->
-                 Ache_eio.Server.create_connection_handler
-                   ~date
-                   ?clock
-                   ~idle_timeout
-                   ~head_timeout
-                   ~close_timeout
-                   ~body_timeout
-                   ~write_timeout
-                   ~request_handler
-                   ~error_handler
-                   (flow socket)
-                   addr;
+                 incr server_accepts;
+                 let fd =
+                   match Eio_unix.Resource.fd_opt socket with
+                   | Some fd -> fd
+                   | None -> Alcotest.fail "accepted socket without a Unix fd"
+                 in
+                 server_sockets := fd :: !server_sockets;
+                 Fun.protect
+                   ~finally:(fun () ->
+                     server_sockets := List.filter (( != ) fd) !server_sockets)
+                   (fun () ->
+                      Ache_eio.Server.create_connection_handler
+                        ~date
+                        ?clock
+                        ~idle_timeout
+                        ~head_timeout
+                        ~close_timeout
+                        ~body_timeout
+                        ~write_timeout
+                        ~request_handler
+                        ~error_handler
+                        (flow socket)
+                        addr);
                  Eio.Stream.add connections_done ());
             accept ()
           in
@@ -922,6 +937,37 @@ let test_flush_after_peer_closed () =
   stream_flush_closed := None;
   check_shutdowns ()
 
+(* Rounds, not a wall-clock limit: a stall of the whole process must not use up
+   the wait for the server's read. *)
+let settle () =
+  let unread () =
+    List.exists
+      (fun fd ->
+         Eio_unix.Fd.use_exn "settle" fd (fun fd ->
+           match Unix.select [ fd ] [] [] 0. with
+           | [], _, _ -> false
+           | _ :: _, _, _ -> true))
+      !server_sockets
+  in
+  let rec wait_accepted until =
+    if !server_accepts = 0
+    then
+      if Unix.gettimeofday () > until
+      then Alcotest.fail "settle: no connection accepted after 5 s"
+      else (
+        !real_sleep 0.001;
+        wait_accepted until)
+  in
+  let rec wait_read rounds =
+    if unread () && rounds > 0
+    then (
+      !real_sleep 0.001;
+      wait_read (rounds - 1))
+  in
+  wait_accepted (Unix.gettimeofday () +. 5.);
+  wait_read 1000;
+  !real_sleep 0.05
+
 let rec advance clock =
   if not (Eio_mock.Clock.try_advance clock)
   then (
@@ -1060,10 +1106,10 @@ let test_head_deadline () =
   with_server ~clock ~head_timeout:0.1 (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
     Eio.Flow.copy_string "GET /hello HTTP/1.1\r\n" socket;
-    !real_sleep 0.05;
+    settle ();
     Eio_mock.Clock.set_time clock 0.05;
     Eio.Flow.copy_string "a: b\r\n" socket;
-    !real_sleep 0.05;
+    settle ();
     advance clock;
     Alcotest.(check (float 0.))
       "fired at the head timeout after the first bytes"
