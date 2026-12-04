@@ -832,6 +832,7 @@ module Reader = struct
 
   type ('head, 'error) t =
     { limit : int
+    ; max_fields : int
     ; request : bool
     ; out : out
     ; on_head : ('head, 'error) t -> unit
@@ -846,6 +847,7 @@ module Reader = struct
     ; mutable failed_in : Body.Reader.t option
     ; mutable stage : stage
     ; mutable fed : int
+    ; mutable fields : int
     ; mutable excess : int
     ; mutable buffer : Bigstring.t
     ; mutable buffered : int
@@ -859,8 +861,9 @@ module Reader = struct
   type request = (Request.t, request_error) t
   type response = (Response.t, response_error) t
 
-  let create ~max_header_size ~request ~on_head ~fail =
-    { limit = Int.max 0 max_header_size
+  let create ~max_header_size ~max_fields ~request ~on_head ~fail =
+    { limit = max_header_size
+    ; max_fields
     ; request
     ; out = out ()
     ; on_head
@@ -869,6 +872,7 @@ module Reader = struct
     ; failed_in = None
     ; stage = Ended
     ; fed = 0
+    ; fields = 0
     ; excess = 0
     ; buffer = Bigstring.empty
     ; buffered = 0
@@ -927,7 +931,7 @@ module Reader = struct
             (Headers.get_multi request.headers "connection")
             "upgrade")
 
-  let request ~max_header_size handler =
+  let request ~max_header_size ~max_header_fields handler =
     let on_head t =
       let o = t.out in
       let request = request_of o in
@@ -950,8 +954,12 @@ module Reader = struct
           | `Chunked -> chunk_line t body);
         handler request body
     in
-    create ~max_header_size ~request:true ~on_head ~fail:(fun e ->
-      (e :> request_error))
+    create
+      ~max_header_size
+      ~max_fields:max_header_fields
+      ~request:true
+      ~on_head
+      ~fail:(fun e -> (e :> request_error))
 
   let response ~max_header_size request_queue =
     let on_head t =
@@ -1004,9 +1012,19 @@ module Reader = struct
               | `Close_delimited -> Body (body, Close_delimited));
             Response_descriptor.handle_response respd response body)
     in
-    create ~max_header_size ~request:false ~on_head ~fail:(function
+    create
+      ~max_header_size
+      ~max_fields:max_int
+      ~request:false
+      ~on_head
+      ~fail:(function
       | (`Parse _ | `Header_too_large) as e -> e
       | `Method_too_long | `Target_too_long -> `Header_too_large)
+
+  let too_many_fields = -3
+
+  let error t q =
+    if q = too_many_fields then `Header_too_large else `Parse t.out.error
 
   let line t bs p stop =
     let o = t.out in
@@ -1027,6 +1045,7 @@ module Reader = struct
       if q >= 0
       then (
         t.stage <- Fields;
+        t.fields <- 0;
         o.seen <- 0;
         o.host <- "");
       q
@@ -1037,7 +1056,13 @@ module Reader = struct
       let q = end_line ~eof:false o bs stop p where in
       if q >= 0 then t.stage <- Ended;
       q
-    | Fields -> field_line ~eof:false ~obs_fold:(not t.request) o bs p stop
+    | Fields ->
+      let q = field_line ~eof:false ~obs_fold:(not t.request) o bs p stop in
+      if q >= 0
+      then (
+        t.fields <- t.fields + 1;
+        if t.fields > t.max_fields then too_many_fields else q)
+      else q
     | Trailer -> field_line ~eof:false ~obs_fold:false o bs p stop
     | Chunk_size ->
       let q = chunk_size_line ~eof:false o bs p stop in
@@ -1132,7 +1157,7 @@ module Reader = struct
       failed
         t
         (if q <> partial
-         then `Parse t.out.error
+         then error t q
          else if t.fed >= t.limit
          then too_large t
          else `Parse "unexpected end of input");
@@ -1166,7 +1191,7 @@ module Reader = struct
           if nl < 0 then take else nl + 1 - off
         | _ -> take
       in
-      failed t (`Parse t.out.error);
+      failed t (error t q);
       n)
     else
       match t.stage with
@@ -1201,14 +1226,15 @@ module Reader = struct
         in
         if q <> partial
         then (
-          failed t (`Parse t.out.error);
+          failed t (error t q);
           take)
         else pending t ~take more)
       else (
         save t bs off (nl + 1 - off);
-        if line t t.buffer 0 t.buffered < 0
+        let q = line t t.buffer 0 t.buffered in
+        if q < 0
         then (
-          failed t (`Parse t.out.error);
+          failed t (error t q);
           take)
         else (
           t.buffered <- 0;

@@ -29,5 +29,7 @@
   test_websocket
   test_testing
   test_trailers
-  test_seen_fields)
+  test_seen_fields
+  test_config
+  test_alloc)
  (name test_ache))
