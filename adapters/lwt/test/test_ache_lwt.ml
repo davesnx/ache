@@ -3859,7 +3859,69 @@ let test_auto_continue_upload () =
        Alcotest.(check string) "the whole body was read" continue_final final;
        Lwt_unix.close socket)
 
+let sigpipe_server_env = "ACHE_LWT_TEST_SIGPIPE_SERVER"
+
+let sigpipe_server port =
+  Sys.set_signal Sys.sigpipe Sys.Signal_default;
+  let stop, stop_now = Lwt.wait () in
+  stream_flush_closed := Some stop_now;
+  run (fun () ->
+    Ache_lwt.Server.run
+      ~stop
+      ~on_error:ignore
+      ~request_handler
+      ~error_handler
+      (Unix.ADDR_INET (Unix.inet_addr_loopback, port)))
+
+(* The client shuts its send side, then resets the connection during a streamed
+   response. Linux gives EPIPE to a write after a reset in CLOSE_WAIT, and EPIPE
+   kills a process that does not ignore SIGPIPE. *)
+let test_server_run_ignores_sigpipe () =
+  let port = free_port () in
+  let child =
+    Unix.create_process_env
+      Sys.executable_name
+      [| Sys.executable_name |]
+      (Array.append
+         (Unix.environment ())
+         [| sigpipe_server_env ^ "=" ^ string_of_int port |])
+      Unix.stdin
+      Unix.stdout
+      Unix.stderr
+  in
+  let rec connect tries =
+    let socket = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    match
+      Unix.connect socket (Unix.ADDR_INET (Unix.inet_addr_loopback, port))
+    with
+    | () -> socket
+    | exception Unix.Unix_error (Unix.ECONNREFUSED, _, _) when tries > 0 ->
+      Unix.close socket;
+      Unix.sleepf 0.02;
+      connect (tries - 1)
+  in
+  let socket = connect 250 in
+  let request = "GET /stream HTTP/1.1\r\nhost: localhost\r\n\r\n" in
+  let (_ : int) =
+    Unix.write_substring socket request 0 (String.length request)
+  in
+  let (_ : int) = Unix.read socket (Bytes.create 4096) 0 4096 in
+  Unix.shutdown socket Unix.SHUTDOWN_SEND;
+  Unix.sleepf 0.2;
+  Unix.setsockopt_optint socket Unix.SO_LINGER (Some 0);
+  Unix.close socket;
+  match snd (Unix.waitpid [] child) with
+  | WEXITED 0 -> ()
+  | WSIGNALED n when n = Sys.sigpipe -> Alcotest.fail "killed by SIGPIPE"
+  | WEXITED n -> Alcotest.failf "exit %d" n
+  | WSIGNALED n | WSTOPPED n -> Alcotest.failf "signal %d" n
+
 let () =
+  Option.iter
+    (fun port ->
+       sigpipe_server (int_of_string port);
+       exit 0)
+    (Sys.getenv_opt sigpipe_server_env);
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   Alcotest.run
     "ache-lwt loopback"
@@ -4053,6 +4115,9 @@ let () =
           , test_drain_grace_cancels_session )
         ; "grace must be positive", `Quick, test_grace_must_be_positive
         ; "Server.run stops and drains", `Quick, test_server_run_stop
+        ; ( "Server.run: a write to a closed peer does not raise SIGPIPE"
+          , `Quick
+          , test_server_run_ignores_sigpipe )
         ; ( "Server.run stops while clients connect"
           , `Quick
           , test_server_run_stop_while_connecting )

@@ -256,6 +256,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 
 ### Changed
 
+- `Server.run` of `ache-lwt` and `ache-miou` ignores `SIGPIPE`, as
+  `Eio_main.run` does: before, a write after the client reset the
+  connection could kill a server that did not ignore it.
 - Server and client timeouts use a monotonic clock (`CLOCK_MONOTONIC`), not
   the wall clock, on every runtime, so a step of the wall clock no longer
   ends connections early. On ache-miou, and on ache-lwt without the libev

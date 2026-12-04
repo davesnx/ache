@@ -374,12 +374,12 @@ end
     [create_connection_handler] raises [Invalid_argument] when applied to a
     socket if a timeout or [grace] is not positive.
 
-    The application must ignore [SIGPIPE], for example with
-    [Sys.set_signal Sys.sigpipe Sys.Signal_ignore], before it serves
-    connections. Otherwise a write to a peer that closed the connection kills
-    the process. With [SIGPIPE] ignored, that write ends the connection and
-    pending [Body.Writer.flush] callbacks get [`Closed]. ache does not install
-    signal handlers. *)
+    {!Server.run} ignores [SIGPIPE]. Otherwise the application must ignore
+    it, for example with [Sys.set_signal Sys.sigpipe Sys.Signal_ignore],
+    before it serves connections or runs a client: a write to a peer that
+    closed the connection kills the process. With [SIGPIPE] ignored, that
+    write ends the connection and pending [Body.Writer.flush] callbacks get
+    [`Closed]. *)
 module Server : sig
   include
     Server with type socket = Lwt_unix.file_descr and type addr = Unix.sockaddr

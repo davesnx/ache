@@ -6,10 +6,11 @@ are in [ache.md](ache.md).
 ## Quick start
 
 The same server and client as in [ache-eio](ache-eio.md#quick-start), with
-`ache-lwt`. A Lwt server must ignore
-`SIGPIPE`, as the server below does, or the process exits when it writes to a
-peer that has closed the connection (ache installs no signal handlers;
-`Eio_main.run` already ignores `SIGPIPE`).
+`ache-lwt`. `Ache_lwt.Server.run` ignores `SIGPIPE`, as `Eio_main.run`
+does. A program that serves with `create_connection_handler`, as the server
+below does, or that runs a client or `ache-lwt-tls`, must ignore `SIGPIPE`
+itself, or the process exits when it writes to a peer that has closed the
+connection.
 
 <!-- example: examples/lwt/lwt_hello_server.ml -->
 ```ocaml

@@ -1,9 +1,11 @@
 (** Miou runtime for ache, on [Miou_unix] sockets.
 
-    The application must ignore [SIGPIPE], for example with
-    [Sys.set_signal Sys.sigpipe Sys.Signal_ignore], before it serves
-    connections. Otherwise a write to a peer that closed the connection kills
-    the process. ache does not install signal handlers.
+    {!Server.run} ignores [SIGPIPE]. Otherwise the application must ignore
+    it, for example with [Sys.set_signal Sys.sigpipe Sys.Signal_ignore],
+    before it serves connections or runs a client: a write to a peer that
+    closed the connection can kill the process (on Linux the writes of
+    {!Server} and {!Client} use [MSG_NOSIGNAL]; other systems and
+    [ache-miou-tls] do not).
 
     Each connection runs in the calling task or in tasks that it creates with
     [Miou.async], in the domain of the caller. Callbacks given to ache (request

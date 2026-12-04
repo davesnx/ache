@@ -1682,6 +1682,7 @@ module Server = struct
         then Miou_unix.tcpv6
         else Miou_unix.tcpv4
     in
+    Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
     let handler =
       create_connection_handler
         ?config
