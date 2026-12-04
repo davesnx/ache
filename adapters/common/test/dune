@@ -1,7 +1,9 @@
 (copy_files ../tls_input.ml)
 
-(test
- (name test_tls_input)
+(copy_files ../tls_output.ml)
+
+(tests
+ (names test_tls_input test_tls_output)
  (package ache-tls)
  (libraries
   ache

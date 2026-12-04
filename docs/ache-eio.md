@@ -214,6 +214,73 @@ and 1 KiB write buffers, so 320 KiB. With these buffers and 4M words, a
 connection that closes after one request costs 6% more at 8 domains than at
 1.
 
+### One process per core
+
+Above about 8 cores, with one connection per request or with TLS, start one
+copy of the program per core instead of one process with a domain per
+core. Each copy runs `Server.run ~domains:1` on the same port. With one
+domain, `run` still listens with `SO_REUSEPORT`, so the copies share the
+port and the kernel spreads the connections between them. This recipe is
+for Linux: on macOS and FreeBSD, one socket gets every connection (see
+above).
+
+At 8 cores, the two ways are within the measurement spread. At 64 cores,
+in ache's benchmark on one host, with a minor heap of 4M words in every
+process, cycles (user and kernel) per request were:
+
+| Traffic | 64 domains | 64 processes | Change |
+| --- | --- | --- | --- |
+| Keep-alive | 31.3k | 28.8k | -8% |
+| One request per connection | 369.1k | 121.6k | -67% |
+| TLS, keep-alive | 38.2k | 34.2k | -10% |
+| TLS, one request per connection | 1.95M | 830k | -57% |
+
+With the default minor heap, the gap was the same or larger.
+
+The domains of one process share the kernel's file descriptor table, and
+each `accept` and `close` takes its lock: with plain HTTP and one request
+per connection at 64 domains, 72% of the server's cycles went to that
+lock. A process of one domain stops only itself for a minor collection, so
+it needs no minor heap tuning, and with one domain `run` does not change
+the GC settings.
+
+The processes do not share:
+
+- In-memory state, such as caches and rate limits.
+- The TLS session cache and ticket keys. A client that resumes a session
+  can reach another process, which then does a full handshake.
+- Memory. Each process has its own heap, and its resident memory (RSS)
+  counts on its own.
+- Signals. To stop the server, signal every process. For a graceful stop,
+  each process runs its own (see [Graceful stop](#graceful-stop)).
+
+`SO_REUSEPORT` spreads connections by hash, not by load, so long
+keep-alive connections can be uneven between the processes.
+
+`ache-eio-tls` has no `Server.run`. Listen with
+`Eio.Net.listen ~reuse_port:true` and give the socket to
+`Eio.Net.run_server` with `Ache_eio_tls.Server.create_connection_handler`.
+The [TLS example](#tls) sets only `~reuse_addr`, so its copies cannot share
+a port.
+
+With the multicore example above, its second argument set to 1:
+
+```sh
+dune build examples/eio/eio_multicore_server.exe
+N=$(nproc)
+pids=
+for i in $(seq 0 $((N - 1))); do
+  taskset -c "$i" _build/default/examples/eio/eio_multicore_server.exe 8080 1 &
+  pids="$pids $!"
+done
+curl http://127.0.0.1:8080/
+kill $pids
+```
+
+`taskset -c "$i"` pins each copy to one CPU; it is optional.
+`kill $pids` sends `SIGTERM` to every copy. The example does not
+handle `SIGTERM`, so each copy stops at once.
+
 ## Timeouts
 
 The server entry points (`Server.create_connection_handler`, `Server.run`

@@ -235,6 +235,74 @@ and 1 KiB write buffers, so 320 KiB. With these buffers and 4M words, a
 connection that closes after one request costs 16-21% more at 8 domains
 than at 1, mostly in Miou's scheduler.
 
+### One process per core
+
+Above about 8 cores, with one connection per request or with TLS, start one
+copy of the program per core instead of one process with a domain per
+core. Each copy calls `Miou_unix.run ~domains:0`, so it has one domain, and
+`Server.run` on the same port. With one domain, `run` still listens with
+`SO_REUSEPORT`, so the copies share the port and the kernel spreads the
+connections between them. This recipe is for Linux: on macOS and FreeBSD,
+one socket gets every connection (see above).
+
+At 8 cores, the two ways are within the measurement spread. At 64 cores,
+in ache's benchmark on one host, with a minor heap of 4M words in every
+process, cycles (user and kernel) per request were:
+
+| Traffic | 64 domains | 64 processes | Change |
+| --- | --- | --- | --- |
+| Keep-alive | 45.5k | 37.1k | -18% |
+| One request per connection | 495.5k | 129.0k | -74% |
+| TLS, keep-alive | 48.3k | 39.5k | -18% |
+| TLS, one request per connection | 16.45M | 1.09M | -93% |
+
+With the default minor heap, the gap was the same or larger.
+
+The domains of one process share the kernel's file descriptor table, which
+each `accept` and `close` locks, and the mutex of Miou's task pool. With
+plain HTTP and one request per connection at 64 domains, 78% of the
+server's cycles went to these locks, and 86% with TLS. A process of one
+domain stops only itself for a minor collection, so it needs no minor heap tuning, and with one
+domain `run` does not change the GC settings.
+
+The processes do not share:
+
+- In-memory state, such as caches and rate limits.
+- The TLS session cache and ticket keys. A client that resumes a session
+  can reach another process, which then does a full handshake.
+- Memory. Each process has its own heap, and its resident memory (RSS)
+  counts on its own.
+- Signals. To stop the server, signal every process. For a graceful stop,
+  each process runs its own (see [Graceful stop](#graceful-stop)).
+
+`SO_REUSEPORT` spreads connections by hash, not by load, so long
+keep-alive connections can be uneven between the processes.
+
+`ache-miou-tls` has no `Server.run`. Listen with
+`Miou_unix.bind_and_listen ~reuseport:true` and give each accepted socket
+to the handler of `Ache_miou_tls.Server.create_connection_handler_with_fd`.
+The [TLS example](#tls) does not set `~reuseport`, so its copies cannot
+share a port.
+
+With the multicore example above, its second argument set to 1 (it passes
+`~domains:0` to `Miou_unix.run`):
+
+```sh
+dune build examples/miou/miou_multicore_server.exe
+N=$(nproc)
+pids=
+for i in $(seq 0 $((N - 1))); do
+  taskset -c "$i" _build/default/examples/miou/miou_multicore_server.exe 8080 1 &
+  pids="$pids $!"
+done
+curl http://127.0.0.1:8080/
+kill $pids
+```
+
+`taskset -c "$i"` pins each copy to one CPU; it is optional.
+`kill $pids` sends `SIGTERM` to every copy. The example does not
+handle `SIGTERM`, so each copy stops at once.
+
 ### Lower the open file limit
 
 Miou 0.10.2 allocates two tables of `RLIMIT_NOFILE` bytes for each domain,

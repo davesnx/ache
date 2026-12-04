@@ -1,28 +1,9 @@
-let certs = Ache_test_certs.generate ()
-let localhost = Domain_name.(host_exn (of_string_exn "localhost"))
-
-let ok = function
-  | Ok reply -> reply
-  | Error ((_ : Tls.Engine.failure), (_ : string)) ->
-    Alcotest.fail "TLS failure"
-
-let rec deliver ~into ~back data =
-  match ok (Tls_session.feed into data) with
-  | Some reply -> deliver ~into:back ~back:into reply
-  | None -> ()
+open Peers
 
 (* A TLS 1.3 client and the server's state after the handshake. Engine states
    are values, so each case starts a new server session from the same one. *)
 let client, server =
-  let state, hello =
-    Tls.Engine.client
-      (Tls.Config.peer (Ache_test_certs.client_config certs) localhost)
-  in
-  let client = Tls_session.create state
-  and server =
-    Tls_session.create (Tls.Engine.server (Ache_test_certs.server_config certs))
-  in
-  deliver ~into:server ~back:client hello;
+  let client, server = connect () in
   client, Tls_session.state server
 
 let record message =
@@ -53,15 +34,6 @@ let read input session chunk =
     ~dst_off:0
     ~len:n;
   Tls_input.received input session n
-
-let plaintext session =
-  let buffer = Ache.Bigstring.create 0x10000 in
-  let out = Buffer.create 0x2000 in
-  while Tls_session.status session ~close_delimited:false = `Data do
-    let n = Tls_session.read session buffer ~off:0 ~len:0x10000 in
-    Buffer.add_string out (Ache.Bigstring.substring buffer ~off:0 ~len:n)
-  done;
-  Buffer.contents out
 
 let check_reads name chunks =
   let session = Tls_session.create server
