@@ -126,12 +126,10 @@ val get_multi : t -> name -> value list
 (** [get_multi t name] is the values of every field [name], in order. *)
 
 val iter : f:(name -> value -> unit) -> t -> unit
-(** [iter ~f t] calls [f name value] for each field of [t], from the last
-    field to the first. *)
+(** [iter ~f t] calls [f name value] for each field of [t], in order. *)
 
 val fold : f:(name -> value -> 'a -> 'a) -> init:'a -> t -> 'a
-(** [fold ~f ~init t] folds [f] over the fields of [t], from the last field to
-    the first. *)
+(** [fold ~f ~init t] folds [f] over the fields of [t], in order. *)
 
 val to_string : t -> string
 (** [to_string t] is [t] as in a message: one [name: value\r\n] line per
