@@ -298,7 +298,10 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   time, so cancelled timers do not pile up in Miou's heap. Each connection
   runs its own timeout actions, so an `error_handler` that waits delays
   only its connection. The TLS handshake timeout does the same: `ache-lwt-tls` uses
-  `Ache_lwt.Timeout`, and `ache-miou-tls` sleeps at most 0.5 s at a time.
+  `Ache_lwt.Timeout`, and `ache-miou-tls` puts the handshake and write
+  timeouts in the heap of the domain. On HTTPS with `Connection: close`
+  (`benchmarks/vs/scale.sh`), that cuts ache-miou-tls cycles per request
+  by 9 % on one core and by 28 % with 64 processes.
 - The responses to all pipelined requests in one read go out in one write.
   `ache-miou` sends all buffers with one `sendmsg`, not one write per buffer.
 - A full write buffer is replaced by one that also holds the next write and

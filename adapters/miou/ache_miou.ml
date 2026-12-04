@@ -69,7 +69,8 @@ end
    its ticker one round of the scheduler later. The domain cannot wait for
    events meanwhile, since the leader's main task is ready to run; while leaders
    keep ending before they start a ticker, each leader that ends looks at the
-   heap.
+   heap. A [run_until] entry (a TLS handshake or write) leads in the same way,
+   from the task that waits in [run_until].
 
    A connection's key in the heap is a time at which to look at it again. A
    deadline that moves later does not change it: at the key, the connection runs
@@ -288,6 +289,75 @@ let await_stop stop =
   | Error (exn, bt) when Miou.Computation.is_running stop ->
     Printexc.raise_with_backtrace exn bt
   | Ok () | Error _ -> ()
+
+(* The deadline is an entry in the timers of the domain: [run_until] adds no
+   sleeper to Miou's timer heap, unless it is elected to run the ticker. *)
+let run_until ?stop clock at f =
+  let main = Signal.create () in
+  let timers = Timers.get clock in
+  let entry = Timers.entry main in
+  let ended = ref false
+  and stopped = ref false
+  and ticker = ref None in
+  let task =
+    Miou.async (fun () ->
+      Fun.protect ~finally:(fun () ->
+        ended := true;
+        Signal.wake main)
+      @@ f)
+  in
+  let watch =
+    Option.map
+      (fun stop ->
+         Miou.async (fun () ->
+           await_stop stop;
+           stopped := true;
+           Signal.wake main))
+      stop
+  in
+  Timers.schedule timers entry at;
+  let ready () =
+    !ended
+    || !stopped
+    || entry.due
+    || (entry.lead && (Option.is_none !ticker || entry.restart))
+  in
+  let rec wait () =
+    Signal.wait_until main ready;
+    if !ended
+    then `Ended
+    else if !stopped
+    then `Stopped
+    else if entry.due
+    then `Timeout
+    else (
+      (match !ticker with
+      | Some old ->
+        Miou.cancel old;
+        ticker := None
+      | None -> Miou.yield ());
+      if entry.lead && not (!ended || !stopped || entry.due)
+      then (
+        entry.restart <- false;
+        ticker := Some (Miou.async (Timers.tick timers)));
+      wait ())
+  in
+  let leave () =
+    entry.removed <- true;
+    Timers.remove timers entry;
+    Timers.abdicate timers entry
+  in
+  let outcome = Fun.protect ~finally:leave wait in
+  Option.iter Miou.cancel !ticker;
+  Option.iter Miou.cancel watch;
+  match outcome with
+  | `Ended ->
+    (match Miou.await task with
+    | Ok value -> `Ok value
+    | Error exn -> raise exn)
+  | (`Stopped | `Timeout) as outcome ->
+    Miou.cancel task;
+    outcome
 
 module Sessions = struct
   type t =

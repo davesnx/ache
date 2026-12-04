@@ -240,28 +240,15 @@ include
       let input_waiting = input_waiting
     end)
 
-let longest_sleep = 0.5
-
-let sleep_until at =
-  let rec loop () =
-    let left = at -. Ache.Ache_private.Clock.monotonic () in
-    if left > 0.
-    then (
-      Miou_unix.sleep (Float.min longest_sleep left);
-      loop ())
-  in
-  loop ()
-
 let within seconds f =
-  let write = Miou.async f
-  and timer =
-    Miou.async (fun () ->
-      sleep_until (Ache.Ache_private.Clock.monotonic () +. seconds);
-      raise Write_timeout)
-  in
-  match Miou.await_first [ write; timer ] with
-  | Ok () -> ()
-  | Error exn -> raise exn
+  match
+    Ache_miou.run_until
+      Ache_miou.Clock.monotonic
+      (Ache.Ache_private.Clock.monotonic () +. seconds)
+      f
+  with
+  | `Ok () -> ()
+  | `Timeout | `Stopped -> raise Write_timeout
 
 module Server = struct
   include Server
@@ -297,48 +284,31 @@ module Server = struct
         ~error_handler
     in
     fun fd client_addr ->
-      let stopped =
-        match stop with
-        | None -> []
-        | Some stop ->
-          [ Miou.async (fun () ->
-              (match Miou.Computation.await stop with
-              | Error (exn, bt) when Miou.Computation.is_running stop ->
-                Printexc.raise_with_backtrace exn bt
-              | Ok () | Error _ -> ());
-              `Stopped)
-          ]
-      in
-      let timer =
+      let at =
         match
           Ache.Ache_private.Server_timeouts.handshake_limit
             idle_timeout
             head_timeout
         with
-        | None -> []
-        | Some seconds ->
-          let at = Ache.Ache_private.Clock.monotonic () +. seconds in
-          [ Miou.async (fun () ->
-              sleep_until at;
-              `Timeout)
-          ]
+        | None -> Float.infinity
+        | Some seconds -> Ache.Ache_private.Clock.monotonic () +. seconds
       in
       match
-        Miou.await_first
-          ((Miou.async (fun () -> `Socket (server_of_fd tls fd)) :: timer)
-          @ stopped)
+        Ache_miou.run_until ?stop Ache_miou.Clock.monotonic at (fun () ->
+          server_of_fd tls fd)
       with
-      | Ok (`Socket socket) ->
+      | `Ok socket ->
         Option.iter
           (fun seconds -> socket.bound <- within seconds)
           (Option.value
              write_timeout
              ~default:Ache.Ache_private.Server_timeouts.default_write);
         handler socket client_addr
-      | Ok `Stopped -> ()
-      | Ok `Timeout ->
+      | `Stopped -> ()
+      | `Timeout ->
         on_handshake_error client_addr (Failure "TLS handshake timeout")
-      | Error exn -> on_handshake_error client_addr exn
+      | exception (Miou.Cancelled as exn) -> raise exn
+      | exception exn -> on_handshake_error client_addr exn
 end
 
 module Client = struct

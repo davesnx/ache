@@ -342,3 +342,15 @@ module Websocket : sig
         at once if [code] is not one an endpoint may send, or [reason] is not
         valid UTF-8 or longer than 123 bytes. *)
 end
+
+(**/**)
+
+val run_until :
+   ?stop:unit Miou.Computation.t
+  -> Clock.t
+  -> float
+  -> (unit -> 'a)
+  -> [ `Ok of 'a | `Stopped | `Timeout ]
+(** For [ache-miou-tls] only. *)
+
+(**/**)
