@@ -67,10 +67,11 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   non-idempotent request, or one that may switch protocols, is never
   written while another response is pending. Set the limit to pipeline.
 - `Server_connection.create` and `Client_connection.create` raise
-  `Invalid_argument` for a `Config.t` that cannot work: `read_buffer_size`,
-  `max_header_size`, `max_pipelined_requests` or
+  `Invalid_argument` for a `Config.t` that cannot work: `max_header_size`
+  below 18 (`GET / HTTP/1.0` and its empty line), `read_buffer_size`,
+  `max_header_fields`, `max_pipelined_requests` or
   `max_requests_per_connection` below 1, or another size or limit below 0.
-  A `max_header_size` of 0 answered every request with 501, and a negative
+  A `max_header_size` below 18 answered every request with 501, 414 or 431, and a negative
   `max_pending_output` stopped all responses.
 - `ache-miou`, `ache-miou-tls`: the server timeouts are on by default and
   take a `float option`: `?idle_timeout` (60 s), `?head_timeout` (30 s),

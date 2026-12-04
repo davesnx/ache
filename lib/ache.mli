@@ -513,8 +513,9 @@ module Config : sig
           its body gets no [100 Continue]. Default is [false]. *)
     }
   (** {!Server_connection.create} and {!Client_connection.create} raise
-      [Invalid_argument], with the name of the field, when [read_buffer_size],
-      [max_header_size], [max_header_fields], [max_pipelined_requests] or the
+      [Invalid_argument], with the name of the field, when [max_header_size]
+      is less than 18 (the length of [GET / HTTP/1.0\r\n\r\n]), when
+      [read_buffer_size], [max_header_fields], [max_pipelined_requests] or the
       [n] of [max_requests_per_connection] is less than 1, or when another
       [int] field is negative. *)
 
