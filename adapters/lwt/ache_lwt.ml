@@ -615,11 +615,15 @@ module Sessions = struct
     { mutable running : unit Lwt.t list
     ; mutable aborted : bool
     ; changed : unit Lwt_condition.t
-    ; failed : exn -> unit
+    ; mutable failed : exn -> unit
     }
 
-  let create ~failed =
-    { running = []; aborted = false; changed = Lwt_condition.create (); failed }
+  let create () =
+    { running = []
+    ; aborted = false
+    ; changed = Lwt_condition.create ()
+    ; failed = ignore
+    }
 
   (* Lwt carries it into the callbacks that a request handler registers, as
      Eio's fiber key does: [upgrade] can be called after the handler waited. *)
@@ -912,11 +916,13 @@ struct
            does not pay for it. *)
         mutable linger_timer : Timeout.t option
       ; mutable websocket : websocket option
-      ; (* Resolves when the socket is closed and the timers are stopped. *)
+      ; (* Resolves when the socket is closed, the timers are stopped and the
+           WebSocket sessions have ended. *)
         ended : unit Lwt.t
       ; notify_ended : unit Lwt.u
       ; mutable closing : bool
       ; mutable failure : exn option
+      ; sessions : Sessions.t
       }
 
     type connection =
@@ -953,11 +959,16 @@ struct
       if not t.closing
       then (
         t.closing <- true;
-        let closed () =
-          stop_timers t;
+        let resolve () =
           match t.failure with
           | None -> Lwt.wakeup_later t.notify_ended ()
           | Some exn -> Lwt.wakeup_later_exn t.notify_ended exn
+        in
+        let closed () =
+          stop_timers t;
+          if t.sessions.running = []
+          then resolve ()
+          else Lwt.on_termination (Sessions.wait t.sessions) resolve
         in
         match Io.close t.socket with
         | closing -> Lwt.on_termination closing closed
@@ -1292,7 +1303,7 @@ struct
               `Closed )
           ]
 
-    let drain c ~grace ~ended ~sessions =
+    let drain c ~grace ~ended =
       Ache.Server_connection.drain c.connection;
       (* A drained idle connection reads nothing more. A drain ends the reads of
          a WebSocket at once (it sends 1001 and stops reading): only an idle
@@ -1312,7 +1323,7 @@ struct
              if Lwt.is_sleeping ended
              then (
                cancel c;
-               Sessions.abort sessions))
+               Sessions.abort c.timers.sessions))
 
     let create_reporting_connection_handler
           ?(config = Ache.Config.default)
@@ -1375,11 +1386,13 @@ struct
           ; notify_ended
           ; closing = false
           ; failure = None
+          ; sessions = Sessions.create ()
           }
         in
         let record_failure exn =
           if Option.is_none timers.failure then timers.failure <- Some exn
         in
+        timers.sessions.failed <- record_failure;
         let error_handler ?request error start_response =
           try error_handler client_addr ?request error start_response with
           | exn ->
@@ -1389,8 +1402,7 @@ struct
         in
         let restart_body_clock () = restart_body_clock timers in
         let stop_head_timer () = stop_head_timer timers in
-        let sessions = Sessions.create ~failed:record_failure in
-        let current = Some sessions in
+        let current = Some timers.sessions in
         let connection =
           Ache.Server_connection.create
             ~config
@@ -1428,22 +1440,11 @@ struct
         (* [Lwt.choose] removes its callback from [stop] when [ended] resolves
            first, so a long-lived [stop] does not keep one callback for each
            connection that ended. *)
-        (* The socket closed: wait for the sessions, then report the first
-           failure, which a session may have recorded after the close. *)
-        let ended =
-          Lwt.catch (fun () -> ended) (fun (_ : exn) -> Lwt.return_unit)
-          >>= fun () ->
-          Sessions.wait sessions >>= fun () ->
-          match timers.failure with
-          | None -> Lwt.return_unit
-          | Some exn -> Lwt.fail exn
-        in
         Option.iter
           (fun stop ->
              Lwt.on_termination
                (Lwt.choose [ stop; ended ])
-               (fun () ->
-                  if Lwt.is_sleeping ended then drain c ~grace ~ended ~sessions))
+               (fun () -> if Lwt.is_sleeping ended then drain c ~grace ~ended))
           stop;
         ended
 
