@@ -4862,6 +4862,31 @@ let test_connect_upgrade_status () =
     ]
     (List.rev !raised)
 
+let test_no_body_by_code () =
+  let t =
+    Raw.create (fun reqd ->
+      let code =
+        match (Request_descriptor.request reqd).target with
+        | "/204" -> 204
+        | _ -> 304
+      in
+      Request_descriptor.respond_with_string
+        reqd
+        (Response.create (`Code code))
+        "body")
+  in
+  Raw.feed ~chunk:max_int t "GET /204 HTTP/1.1\r\nHost: a\r\n\r\n";
+  ignore (Raw.write_all t);
+  Raw.feed ~chunk:max_int t "GET /304 HTTP/1.1\r\nHost: a\r\n\r\n";
+  ignore (Raw.write_all t);
+  Alcotest.(check string)
+    "no body"
+    "HTTP/1.1 204 Non-standard status code\r\n\
+     \r\n\
+     HTTP/1.1 304 Non-standard status code\r\n\
+     \r\n"
+    (Raw.take_output t)
+
 let fixed_date = "Sun, 06 Nov 1994 08:49:37 GMT"
 
 let date_lines output =
@@ -5326,6 +5351,7 @@ let tests =
   ; "put continuations", `Quick, test_buffer_put_continuations
   ; "lingers", `Quick, test_lingers
   ; "shutdown reader closed", `Quick, test_reader_is_closed_after_eof
+  ; "204 and 304 as `Code have no body", `Quick, test_no_body_by_code
   ; "Date from the application kept", `Quick, test_date_kept_from_application
   ; "no Date on 1xx", `Quick, test_date_not_on_informational
   ; "Date on an error response", `Quick, test_date_on_error_response
