@@ -736,7 +736,9 @@ let check_connection_handed_over request' response =
 let test_client_upgrade () =
   check_connection_handed_over
     (Request.create
-       ~headers:(Headers.of_list [ "Content-Length", "0" ])
+       ~headers:
+         (Headers.of_list
+            [ "Content-Length", "0"; "Connection", "upgrade"; "Upgrade", "x" ])
        `GET
        "/")
     (Response.create `Switching_protocols)
@@ -2295,6 +2297,17 @@ let test_invalid_request_rejected () =
        Alcotest.(check string) "nothing written" "" (drain_output t))
     cases
 
+let test_unsolicited_101 () =
+  let t = create () in
+  let ex = send ~headers:[ "upgrade", "x" ] t "/" in
+  ignore (drain_output t : string);
+  respond t "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n";
+  check_exchange
+    "101 without the upgrade option"
+    ~errors:[ "Malformed_response" ]
+    ex;
+  Alcotest.(check bool) "closed" true (is_closed t)
+
 let test_stray_bytes_when_idle () =
   List.iter
     (fun stray ->
@@ -2442,6 +2455,7 @@ let reuse_tests =
     , `Quick
     , test_request_framing_rejected )
   ; "invalid request rejected", `Quick, test_invalid_request_rejected
+  ; "101 to a request without Upgrade", `Quick, test_unsolicited_101
   ; ( "response bytes on an idle connection close it"
     , `Quick
     , test_stray_bytes_when_idle )

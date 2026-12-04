@@ -438,6 +438,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   nothing, for an HTTP/1.0 request or a request without `Upgrade` and
   `Connection: upgrade` (RFC 9110 §15.2, §7.8). It sent
   `101 Switching Protocols`.
+- Client: a `101 Switching Protocols` to a request without `Upgrade` and
+  `Connection: upgrade` gets `` `Malformed_response `` and closes the
+  connection (RFC 9110 §7.8). It was taken as an upgrade.
 
 httpun history
 ==============

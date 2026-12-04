@@ -973,10 +973,16 @@ module Reader = struct
         let request = Response_descriptor.request respd in
         if response.Response.status = `Switching_protocols
         then
-          Response_descriptor.handle_response
-            respd
-            response
-            (Body.Reader.create_empty ())
+          if may_switch_protocols request
+          then
+            Response_descriptor.handle_response
+              respd
+              response
+              (Body.Reader.create_empty ())
+          else
+            t.state <-
+              Fail
+                (`Parse "101 to a request without Upgrade and upgrade option")
         else if request.meth = `CONNECT && Status.is_successful response.status
         then Response_descriptor.handle_response respd response (create_body t)
         else (

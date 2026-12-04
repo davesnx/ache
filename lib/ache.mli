@@ -1095,7 +1095,9 @@ module Client_connection : sig
 
       Response bytes that arrive when no request waits for a response close the
       connection, also before their head is complete. Empty lines before a
-      response are discarded.
+      response are discarded. A [101] response to a request without an
+      [Upgrade] field and the [upgrade] option of [Connection] (RFC 9110
+      §7.8) gets [`Malformed_response] and closes the connection.
 
       Raises [Invalid_argument], naming the offending field, when the head of
       [req] is invalid, before the request is queued: a method or field name that is not a token (RFC 9110

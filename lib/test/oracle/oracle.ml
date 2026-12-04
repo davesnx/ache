@@ -158,7 +158,12 @@ module Run (Parser : module type of Ache_private.Parse) = struct
         for _ = 1 to 3 do
           Queue.push
             (Ache_private.Response_descriptor.awaiting
-               (Request.create meth "/")
+               (Request.create
+                  ~headers:
+                    (Headers.of_list
+                       [ "connection", "upgrade"; "upgrade", "x" ])
+                  meth
+                  "/")
                (fun response body -> collect (response_to_string response) body))
             queue
         done;
