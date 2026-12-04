@@ -509,6 +509,19 @@ let test_timeout_check_timing () =
                 ~error_handler
               : _ -> _ -> unit)))))
 
+let test_zero_rtt_rejected () =
+  Eio_main.run (fun _ ->
+    Eio.Switch.run (fun sw ->
+      let flow, _peer = Eio_unix.Net.socketpair_stream ~sw () in
+      check_zero_rtt_rejected "create_connection_handler" (fun () ->
+        Ache_eio_tls.Server.create_connection_handler
+          ~date:false
+          ~tls:zero_rtt_server_config
+          ~request_handler
+          ~error_handler
+          flow
+          (`Unix "socketpair"))))
+
 let send_plain_request sw connect =
   let socket = connect sw in
   Eio.Flow.copy_string "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n" socket;
@@ -1523,6 +1536,10 @@ let () =
             "when the timeout arguments are checked"
             `Quick
             test_timeout_check_timing
+        ; Alcotest.test_case
+            "a server config with zero_rtt > 0 is rejected"
+            `Quick
+            test_zero_rtt_rejected
         ; Alcotest.test_case
             "untrusted certificate"
             `Quick

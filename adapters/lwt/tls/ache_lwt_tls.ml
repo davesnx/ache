@@ -185,8 +185,10 @@ let handshake fd state ~init =
     (fun exn -> close_fd fd >>= fun () -> Lwt.fail exn)
 
 let server_of_fd config fd =
-  Lwt.wrap (fun () -> Tls.Engine.server config) >>= fun state ->
-  handshake fd state ~init:None
+  Lwt.wrap (fun () ->
+    Tls_session.check_server_config ~caller:"Ache_lwt_tls.server_of_fd" config;
+    Tls.Engine.server config)
+  >>= fun state -> handshake fd state ~init:None
 
 type peer = Tls_session.peer
 
@@ -340,6 +342,9 @@ module Server = struct
                 "Ache_lwt_tls.Server.create_connection_handler_with_fd: a \
                  timeout must be positive")))
       [ body_timeout; write_timeout; close_timeout ];
+    Tls_session.check_server_config
+      ~caller:"Ache_lwt_tls.Server.create_connection_handler_with_fd"
+      tls;
     match stop with
     | Some stop when not (Lwt.is_sleeping stop) -> close_fd fd
     | _ ->

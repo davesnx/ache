@@ -676,6 +676,9 @@ module Server = struct
         ~request_handler
         ~error_handler
     =
+    Tls_session.check_server_config
+      ~caller:"Ache_eio_tls.Server.create_connection_handler"
+      tls;
     let handler =
       Ache_eio.Server.create_connection_handler
         ?config

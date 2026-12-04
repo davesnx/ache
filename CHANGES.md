@@ -14,6 +14,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   (`ache-miou-tls.tls-miou-unix`). Replace `tls`, `tls-eio`, `tls-lwt` and
   `tls-miou-unix` in dune `libraries` with these names. A program cannot
   link them with the `tls` packages of opam.
+- `ache-eio-tls`, `ache-lwt-tls`, `ache-miou-tls`: a server TLS
+  configuration with `zero_rtt > 0` raises `Invalid_argument`. TLS 1.3
+  early data can be replayed, and ache does not check it.
 - `ache-lwt` and `ache-lwt-tls`: the connection handler takes the socket,
   then the client address, as on Eio and Miou. Pass it to
   `Lwt_io.establish_server_with_client_socket` as

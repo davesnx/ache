@@ -57,7 +57,8 @@ type config = private
         data is not protected against replay: an attacker can send it again,
         and the server sees it again. The engine gives it to the application
         as ordinary application data, before the handshake ends. Accept it
-        only for requests that are safe to run twice. *)
+        only for requests that are safe to run twice. The ache adapters
+        reject a server configuration with [zero_rtt > 0]. *)
   ; ip : Ipaddr.t option
   }
 (** configuration parameters *)

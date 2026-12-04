@@ -160,5 +160,6 @@ module Server : sig
         in the cases of {!Ache_eio.Server.create_connection_handler}: when
         [~error_handler] is applied if all eleven optional arguments are given
         too, and otherwise when the handler is applied to a flow, before the
-        handshake. *)
+        handshake. The same if [tls] has [zero_rtt > 0]: ache does not accept
+        TLS 1.3 early data, which an attacker can replay. *)
 end
