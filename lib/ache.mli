@@ -427,7 +427,7 @@ module Request_descriptor : sig
 
       Nothing is sent to an HTTP/1.0 request (RFC 9110 §15.2).
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         if the status is not 1xx, is 101, or the response has
         [Content-Length] or [Transfer-Encoding]. *)
 
@@ -446,7 +446,7 @@ module Request_descriptor : sig
       response cannot be written, [impl] is shut down and never reads or
       writes.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         if [status] is given for a request that is not [CONNECT], or, for a
         [CONNECT] request, if [headers] has [Content-Length] or
         [Transfer-Encoding] or an invalid field. *)
@@ -716,7 +716,7 @@ module Server_connection : sig
         it. Requests that were pipelined after it are not served.
       - On a connection upgraded with {!Websocket.upgrade}, the WebSocket
         connection sends a close frame with code [1001] (going away) and
-        closes as {!Websocket.close} does. Another upgraded protocol is not
+        closes as {!val:Websocket.close} does. Another upgraded protocol is not
         told; the runtime stops it when its grace period ends.
 
       A runtime calls [drain] on each of its connections when it stops, and
@@ -835,7 +835,7 @@ end
     nothing more.
 
     The runtimes close a connection that receives nothing for their idle
-    timeout, with close code [1001] (see {!read_timeout}), and one whose
+    timeout, with close code [1001] (see {!Websocket.read_timeout}), and one whose
     writes make no progress for their write timeout. A client that never
     answers the server's close frame is cut off after their close timeout
     (10 s by default), counted from the moment the close frame is queued.
@@ -931,7 +931,7 @@ module Websocket : sig
       [Sec-WebSocket-Protocol] with a subprotocol chosen from
       {!requested_protocols}. Default empty.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         if [max_message_size] is not positive, or if [headers] has a field
         named [Upgrade], [Connection] or [Sec-WebSocket-Accept] (in any case)
         or an invalid field (a name that is not a token, a value with CR, LF
@@ -953,7 +953,7 @@ module Websocket : sig
       gone can ping it and close the connection when no pong comes in time.
       After the connection started to close, it does nothing.
 
-      @raise Invalid_argument if [payload] is longer than 125 bytes. *)
+      Raises [Invalid_argument] if [payload] is longer than 125 bytes. *)
 
   val flush : t -> ([ `Written | `Closed ] -> unit) -> unit
   (** [flush t k] calls [k `Written] when all frames queued before it are
@@ -971,7 +971,7 @@ module Websocket : sig
       [None]. [close] does nothing when the connection already started to
       close.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         if [code] is not one that an endpoint may send: [1000] to [1003],
         [1007] to [1014], or [3000] to [4999]; or if [reason] is not valid
         UTF-8 or longer than 123 bytes. *)
@@ -998,7 +998,7 @@ module Websocket : sig
       - [Some (`Idle, close)]: the connection reads frames. When nothing
         arrives for the runtime's idle timeout, [close] sends a close frame
         with code [1001] (going away) and closes the connection.
-      - [Some (`Close, abort)]: the server sent its close frame ({!close})
+      - [Some (`Close, abort)]: the server sent its close frame ({!val:close})
         and waits for the client's. The runtimes give the client their close
         timeout, counted from the moment the close frame is queued and not
         restarted by the messages that still arrive. A close after a
@@ -1178,12 +1178,13 @@ end
     {!Server_connection.report_exn}, as in the runtimes, so the error
     handler answers ([500] by default).
 
-    {!serve} and {!serve_request} give the connection all of the input and
+    {!Testing.serve} and {!Testing.serve_request} give the connection all of the input and
     the end of input, then return. They see only what the handler does
     before they return: a response that the handler gives later, for
     example when a promise resolves, is not in their result. For such a
-    handler, use {!create}, {!feed} and {!output}: run your scheduler until
-    the handler has responded, then call {!output}. The request handler
+    handler, use {!Testing.create}, {!Testing.feed} and {!Testing.output}: run
+    your scheduler until the handler has responded, then call
+    {!Testing.output}. The request handler
     must return without blocking, as with every runtime.
 
     After a protocol upgrade, the functions drive the new protocol with the
