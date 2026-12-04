@@ -397,7 +397,8 @@ module Request_descriptor : sig
         (RFC 9110 §8.6);
       - an invalid head, naming the offending field: a field name that is
         not a token (RFC 9110 §5.1), a field value with CR, LF or NUL (§5.5),
-        or a reason phrase with CR, LF or NUL.
+        a reason phrase with CR, LF or NUL, or a status code outside
+        100..999 (§15).
 
       When the connection can no longer write, for example because the peer
       closed it, the [respond_with_*] functions do not raise: the response is

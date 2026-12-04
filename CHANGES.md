@@ -423,6 +423,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - Server: a response with `` `Code 204 `` or `` `Code 304 `` has no body, as
   `` `No_content `` and `` `Not_modified `` do (RFC 9110 §15.3.5, §15.4.5).
   It was sent with its body and a `Content-Length`.
+- A response with a status code outside 100..999 (`` `Code 1000 ``,
+  `` `Code (-1) ``) raises `Invalid_argument` before anything is written.
+  It was written as `HTTP/1.1 1000`.
 
 httpun history
 ==============

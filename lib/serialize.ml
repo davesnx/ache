@@ -177,7 +177,11 @@ let write_request t ({ Request.meth; target; version; headers } as request) =
   write_crlf t;
   write_headers t headers
 
-let checked_fields_length { Response.reason; headers; _ } =
+let checked_fields_length { Response.status; reason; headers; _ } =
+  (match status with
+  | `Code code when code < 100 || code > 999 ->
+    invalid_argf "ache: invalid status code %d" code
+  | _ -> ());
   if has_non_field_char reason 0
   then invalid_argf "ache: invalid reason phrase %S" reason;
   check_fields 0 (Headers.to_rev_list headers)
