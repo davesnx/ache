@@ -63,7 +63,18 @@ let check_registered codes =
              (Response.create s)
          | _ -> Server.respond_raw s ex
        in
-       let written = Server.output (Server.run ~handler (get "/")) in
+       let written =
+         Server.output
+           (Server.run
+              ~handler
+              (get
+                 ~headers:
+                   [ "Host", "example.com"
+                   ; "Connection", "upgrade"
+                   ; "Upgrade", "x"
+                   ]
+                 "/"))
+       in
        Alcotest.(check string)
          (label ^ " status line")
          (Printf.sprintf "HTTP/1.1 %d %s" n phrase)

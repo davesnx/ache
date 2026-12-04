@@ -451,9 +451,12 @@ module Request_descriptor : sig
       writes.
 
       @raise Invalid_argument
-        if [status] is given for a request that is not [CONNECT], or, for a
-        [CONNECT] request, if [headers] has [Content-Length] or
-        [Transfer-Encoding] or an invalid field. *)
+        if [status] is given for a request that is not [CONNECT]; for a
+        request that is not [CONNECT], if it is HTTP/1.0 (RFC 9110 §15.2) or
+        lacks an [Upgrade] field or the [upgrade] option of [Connection]
+        (§7.8); or, for a [CONNECT] request, if
+        [headers] has [Content-Length] or [Transfer-Encoding] or an invalid
+        field. *)
 
   (** {3 Exception Handling} *)
 

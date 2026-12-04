@@ -434,6 +434,10 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   It was written as `HTTP/1.1 1000`.
 - `Headers.add_list` adds the fields in the order of the list, as
   `Headers.add_multi` does. It reversed them.
+- Server: `respond_with_upgrade` raises `Invalid_argument`, and sends
+  nothing, for an HTTP/1.0 request or a request without `Upgrade` and
+  `Connection: upgrade` (RFC 9110 §15.2, §7.8). It sent
+  `101 Switching Protocols`.
 
 httpun history
 ==============
