@@ -302,36 +302,12 @@ let replay () =
   | `Fatal `Bad_mac -> ()
   | f -> Alcotest.failf "unexpected failure %s" (E.string_of_failure f)
 
-let seal_13 (keys : E.Ktls.keys) inner =
-  match keys.cipher with
-  | E.Ktls.AES_128_GCM { key; salt; iv } ->
-    let module G = Mirage_crypto.AES.GCM in
-    let iv = salt ^ iv in
-    let seq = Bytes.make 12 '\000' in
-    Bytes.set_int64_be seq 4 keys.sequence;
-    let nonce =
-      String.init 12 (fun i ->
-        Char.chr (Char.code iv.[i] lxor Bytes.get_uint8 seq i))
-    in
-    let adata = Bytes.of_string "\x17\x03\x03\x00\x00" in
-    Bytes.set_uint16_be adata 3 (String.length inner + 16);
-    frame
-      23
-      (G.authenticate_encrypt
-         ~key:(G.of_secret key)
-         ~nonce
-         ~adata:(Bytes.to_string adata)
-         inner)
-  | _ -> Alcotest.fail "AES-128-GCM keys expected"
-
 let inner_types () =
   let sealed inner =
     let server, client =
       handshake ~version:(`TLS_1_3, `TLS_1_3) ~cipher:`AES_128_GCM_SHA256
     in
-    match E.Ktls.offload E.Ktls.Tx client with
-    | Ok (_, keys) -> server, seal_13 keys inner
-    | Error e -> Alcotest.failf "Ktls.offload: %a" E.Ktls.pp_error e
+    server, frame 23 (E.seal_inner_13 client inner)
   in
   let server, wire = sealed (secret 20 ^ "\x17") in
   let _, _, _, n =

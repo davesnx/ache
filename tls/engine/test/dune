@@ -51,21 +51,9 @@
  (libraries ache-tls x509 alcotest))
 
 (test
- (name ktls)
+ (name cbc_large_write)
  (package ache-tls)
- (modules ktls)
- (deps server.key server.pem)
- (libraries ache-tls pair alcotest fmt mirage-crypto mirage-crypto-rng.unix))
-
-(test
- (name ktls_layout)
- (package ache-tls)
- (build_if
-  (= %{system} linux))
- (modules ktls_layout)
- (foreign_stubs
-  (language c)
-  (names ktls_layout_stubs))
+ (modules cbc_large_write)
  (deps server.key server.pem)
  (libraries ache-tls pair alcotest mirage-crypto-rng.unix))
 
@@ -150,10 +138,4 @@
  (package ache-tls)
  (modules into)
  (deps server.key server.pem)
- (libraries
-  ache-tls
-  pair
-  alcotest
-  mirage-crypto
-  mirage-crypto-rng
-  mirage-crypto-rng.unix))
+ (libraries ache-tls pair alcotest mirage-crypto-rng mirage-crypto-rng.unix))

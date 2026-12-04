@@ -14,7 +14,6 @@ let () =
       ?close_timeout:off
       ?body_timeout:off
       ?write_timeout:off
-      ~ktls:(Sys.getenv_opt "ACHE_KTLS" = Some "1")
       ~tls
       ~request_handler:(fun _ reqd -> Vs_ache.Handler.handle reqd)
       ~error_handler:(fun _ -> Vs_ache.error_handler)
