@@ -1293,11 +1293,6 @@ struct
           | Some (phase, action)
             when (phase :> [ `None | `Idle | `Head | `Body | `Close ]) == !armed
             ->
-            (match phase with
-            | `Body ->
-              body_spent := 0.;
-              body_received := 0
-            | `Idle | `Head | `Close -> ());
             action ();
             true
           | Some _ | None -> false

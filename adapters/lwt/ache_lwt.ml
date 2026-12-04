@@ -1001,9 +1001,6 @@ struct
     let rec expire c (phase : phase) =
       let t = c.timers in
       t.armed <- None;
-      (match phase with
-      | `Body -> restart_body_clock t
-      | `Idle | `Head | `Close | `None -> ());
       let timeout = Ache.Server_connection.read_timeout c.connection in
       match timeout with
       | Some (now, action) when same_phase (now :> phase) phase ->
