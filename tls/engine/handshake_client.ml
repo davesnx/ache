@@ -105,10 +105,15 @@ let common_server_hello_validation
       (List.mem sh.ciphersuite config.ciphers)
       (`Error (`NoConfiguredCiphersuite [ sh.ciphersuite ]))
   in
+  let requested =
+    if List.mem Packet.TLS_EMPTY_RENEGOTIATION_INFO_SCSV ch.ciphersuites
+    then `SecureRenegotiation "" :: ch.extensions
+    else ch.extensions
+  in
   let* () =
     guard
       (server_hello_valid sh
-      && server_exts_subset_of_client sh.extensions ch.extensions)
+      && server_exts_subset_of_client sh.extensions requested)
       (`Fatal `Unsupported_extension)
   in
   let* () =

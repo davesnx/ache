@@ -355,9 +355,35 @@ static size_t poly_blocks_vector (int level, poly1305_state_internal_t *st, cons
 
 static int chacha_impl (void) { return chacha_level; }
 
+/* vzeroall clears zmm0-15 whole but not zmm16-31, which only AVX-512 code
+ * can use. */
+static __attribute__ ((noinline)) AVX2 void clear_vector_avx2 (void) { _mm256_zeroall (); }
+
+static __attribute__ ((noinline)) AVX512 void clear_vector_avx512 (void) {
+  _mm256_zeroall ();
+  __asm__ __volatile__ (
+    "vpxord %%zmm16, %%zmm16, %%zmm16\n\tvpxord %%zmm17, %%zmm17, %%zmm17\n\t"
+    "vpxord %%zmm18, %%zmm18, %%zmm18\n\tvpxord %%zmm19, %%zmm19, %%zmm19\n\t"
+    "vpxord %%zmm20, %%zmm20, %%zmm20\n\tvpxord %%zmm21, %%zmm21, %%zmm21\n\t"
+    "vpxord %%zmm22, %%zmm22, %%zmm22\n\tvpxord %%zmm23, %%zmm23, %%zmm23\n\t"
+    "vpxord %%zmm24, %%zmm24, %%zmm24\n\tvpxord %%zmm25, %%zmm25, %%zmm25\n\t"
+    "vpxord %%zmm26, %%zmm26, %%zmm26\n\tvpxord %%zmm27, %%zmm27, %%zmm27\n\t"
+    "vpxord %%zmm28, %%zmm28, %%zmm28\n\tvpxord %%zmm29, %%zmm29, %%zmm29\n\t"
+    "vpxord %%zmm30, %%zmm30, %%zmm30\n\tvpxord %%zmm31, %%zmm31, %%zmm31"
+    : : : "xmm16", "xmm17", "xmm18", "xmm19", "xmm20", "xmm21", "xmm22", "xmm23",
+          "xmm24", "xmm25", "xmm26", "xmm27", "xmm28", "xmm29", "xmm30", "xmm31");
+}
+
+static void clear_vector (int level) {
+  if (level > 1) clear_vector_avx512 ();
+  else if (level > 0) clear_vector_avx2 ();
+}
+
 #else
 
 static int chacha_impl (void) { return 0; }
+
+static void clear_vector (int level) { (void) level; }
 
 #endif
 
@@ -417,6 +443,7 @@ ache_mc_chacha20_poly1305_enc (value key, value nonce, value ad, value src, valu
   aead_tag (level, &s, _st_uint8 (ad), caml_string_length (ad), out, n, _bp_uint8_off (dst, tag_off));
   wipe (&s, sizeof s);
   burn_stack ();
+  clear_vector (level);
   return Val_unit;
 }
 
@@ -436,6 +463,7 @@ ache_mc_chacha20_poly1305_dec (value key, value nonce, value ad, value src, valu
   wipe (&s, sizeof s);
   wipe (tag, sizeof tag);
   burn_stack ();
+  clear_vector (level);
   return Val_bool (diff == 0);
 }
 
