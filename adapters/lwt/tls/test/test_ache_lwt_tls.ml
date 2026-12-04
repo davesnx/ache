@@ -172,6 +172,17 @@ module R = struct
     reset ();
     run (fun () -> with_listener (fun fd _ -> handler fd) f)
 
+  let serve_epoch ~tls handler fd =
+    Ache_lwt_tls.server_of_fd tls fd >>= fun socket ->
+    Ache_lwt_tls.Server.create_connection_handler
+      ~request_handler:(fun _ reqd ->
+        match Ache_lwt_tls.epoch socket with
+        | Ok epoch -> handler epoch reqd
+        | Error () -> failwith "no epoch")
+      ~error_handler
+      socket
+      (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+
   let run ?rcvbuf port f =
     run (fun () ->
       let fd = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
@@ -794,6 +805,7 @@ let () =
             "pipelined requests and connection: close"
             test_pipelined_connection_close
         ; case "client sends close_notify" test_client_sends_close_notify
+        ; case "a handler reads ALPN and SNI" test_handler_reads_alpn_and_sni
         ; case "no record after a fatal alert" test_no_record_after_fatal_alert
         ; case
             "no record after a fatal alert in a request head"

@@ -559,6 +559,14 @@ module type RUNTIME = sig
     -> ((unit -> socket io) -> unit io)
     -> unit
 
+  val serve_epoch :
+     tls:Tls.Config.server
+    -> (Tls.Core.epoch_data -> Request_descriptor.t -> unit)
+    -> socket
+    -> unit io
+  (** Does the TLS handshake on [socket] with the runtime's [epoch] API and
+      serves HTTP/1.1 on it; the request handler gets the epoch. *)
+
   val with_listener :
      (socket -> unit io)
     -> ((unit -> socket io) -> unit io)
@@ -848,6 +856,48 @@ module Make (R : RUNTIME) = struct
          let* () = raw_write raw response in
          f raw)
       client_side
+
+  let test_handler_reads_alpn_and_sni () =
+    let ok = function Ok x -> x | Error (`Msg m) -> failwith m in
+    let tls =
+      ok
+        (Tls.Config.server
+           ~certificates:(`Single ([ certs.certificate ], certs.key))
+           ~alpn_protocols:[ "h2"; "http/1.1" ]
+           ())
+    and client_tls =
+      ok
+        (Tls.Config.client
+           ~authenticator:(Ache_test_certs.authenticator certs.ca)
+           ~alpn_protocols:[ "http/1.1" ]
+           ())
+    in
+    let handler (epoch : Tls.Core.epoch_data) reqd =
+      let body =
+        Printf.sprintf
+          "alpn=%s sni=%s"
+          (Option.value epoch.alpn_protocol ~default:"-")
+          (Option.fold ~none:"-" ~some:Domain_name.to_string epoch.own_name)
+      in
+      Request_descriptor.respond_with_string
+        reqd
+        (Response.create
+           ~headers:
+             (Headers.of_list
+                [ "content-length", string_of_int (String.length body) ])
+           `OK)
+        body
+    in
+    with_listener (serve_epoch ~tls handler) (fun connect ->
+      let* socket = connect () in
+      let* client = client ~tls:client_tls socket in
+      let* _, body = request client (get "/") in
+      Alcotest.check
+        body_result
+        "the handler reads the epoch"
+        (Ok "alpn=http/1.1 sni=localhost")
+        body;
+      shutdown client)
 
   let test_client_sends_close_notify () =
     let server_saw = ref None in

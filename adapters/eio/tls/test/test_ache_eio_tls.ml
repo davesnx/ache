@@ -346,6 +346,17 @@ module R = struct
         (fun flow _ -> handler { sw; flow })
         (fun connect -> connected connect f))
 
+  let serve_epoch ~tls handler (s : socket) =
+    let socket = Ache_eio_tls.server_of_flow tls s.flow in
+    Ache_eio.Server.create_connection_handler
+      ~request_handler:(fun _ reqd ->
+        match Ache_eio_tls.epoch socket with
+        | Ok epoch -> handler epoch reqd
+        | Error () -> failwith "no epoch")
+      ~error_handler
+      socket
+      (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+
   let run ?rcvbuf:_ port f =
     Eio_main.run (fun env ->
       Eio.Switch.run (fun sw ->
@@ -1482,6 +1493,10 @@ let () =
             `Quick
             test_record_in_two_reads
         ; Alcotest.test_case "POST echo of 200 kB" `Quick test_post_echo
+        ; Alcotest.test_case
+            "a handler reads ALPN and SNI"
+            `Quick
+            test_handler_reads_alpn_and_sni
         ; Alcotest.test_case "client pipelines" `Quick test_client_pipelined
         ; Alcotest.test_case
             "pipelined requests and connection: close"

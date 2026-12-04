@@ -59,6 +59,27 @@ type peer =
     key fingerprint, or with a [Tls.Config.client] that has [~peer_name] or
     [~ip]. *)
 
+type socket =
+  [ `Ache_tls | Eio.Flow.two_way_ty | Eio.Resource.close_ty ] Eio.Resource.t
+(** A TLS session on a TCP flow, as a flow. *)
+
+val server_of_flow :
+   Tls.Config.server
+  -> [> Eio.Flow.two_way_ty | Eio.Resource.close_ty ] Eio.Resource.t
+  -> socket
+(** [server_of_flow config flow] does the server side of the TLS handshake on
+    [flow] and returns the TLS flow, for {!Ache_eio.Server.create_connection_handler}.
+    A request handler can then read {!epoch}. When the handshake fails, it
+    raises the exception of [tls-eio] ([End_of_file], [Tls_eio.Tls_alert],
+    [Tls_eio.Tls_failure], or an [Eio.Io] error). The handshake has no time
+    limit and TLS records have no write timeout: use
+    {!Server.create_connection_handler} for those, or
+    [Eio.Time.with_timeout_exn]. *)
+
+val epoch : socket -> (Tls.Core.epoch_data, unit) result
+(** The parameters of the TLS session, such as the peer certificate, the ALPN
+    protocol and the server name that the client asked for. *)
+
 module Client : sig
   type t
 

@@ -317,6 +317,17 @@ module R = struct
   let with_listener handler f =
     with_listener (fun fd _ -> handler { fd; closed = false }) f
 
+  let serve_epoch ~tls handler (s : socket) =
+    let socket = Ache_miou_tls.server_of_fd tls s.fd in
+    Ache_miou_tls.Server.create_connection_handler
+      ~request_handler:(fun _ reqd ->
+        match Ache_miou_tls.epoch socket with
+        | Ok epoch -> handler epoch reqd
+        | Error () -> failwith "no epoch")
+      ~error_handler
+      socket
+      (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+
   let run ?rcvbuf port f =
     Miou_unix.run ~domains:0 (fun () ->
       let socket = { fd = Miou_unix.tcpv4 (); closed = false } in
@@ -1059,6 +1070,7 @@ let () =
             "pipelined requests and connection: close"
             test_pipelined_connection_close
         ; case "client sends close_notify" test_client_sends_close_notify
+        ; case "a handler reads ALPN and SNI" test_handler_reads_alpn_and_sni
         ; case "no record after a fatal alert" test_no_record_after_fatal_alert
         ; case
             "no record after a fatal alert in a request head"

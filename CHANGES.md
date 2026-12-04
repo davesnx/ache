@@ -119,6 +119,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 ### New
 
 - Packages `ache-miou`, `ache-eio-tls`, `ache-lwt-tls` and `ache-miou-tls`.
+- `Ache_eio_tls.server_of_flow` and `Ache_eio_tls.epoch`, as `server_of_fd`
+  and `epoch` of `Ache_lwt_tls` and `Ache_miou_tls`: a request handler can
+  read the ALPN protocol and the server name of the TLS session.
 - `Server_connection.error_status` gives the status of the error response
   for each `Server_connection.error`.
 - `Ache_lwt.Make_with_idle_check`, `Ache_miou.Make_with_idle_check` and
