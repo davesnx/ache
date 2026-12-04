@@ -18,6 +18,12 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   then the client address, as on Eio and Miou. Pass it to
   `Lwt_io.establish_server_with_client_socket` as
   `(fun addr fd -> handler fd addr)`.
+- `Ache_lwt.Websocket.upgrade`: the connection waits for the session, as on
+  Eio and Miou (decision 0005). The promise of the connection handler
+  resolves when the socket is closed and the session has ended; a stop with
+  `grace` cancels the session when the grace ends. A session exception
+  fails the connection (`Server.run` gives it to `on_error`), no longer
+  `Lwt.async_exception_hook`.
 - `Websocket.close` on `ache-eio`, `ache-lwt` and `ache-miou` takes the code
   as `~code`, as `Ache.Websocket.close` does.
 - `Ache_lwt.IO` needs `shutdown_send`. The Lwt server now lingers before it

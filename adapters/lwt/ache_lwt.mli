@@ -155,12 +155,19 @@ module Websocket : sig
       respond, for example with [426] and [Sec-WebSocket-Version: 13] for
       [`Unsupported_version], [400] otherwise.
 
-      [session] runs like [Lwt.async]: the request handler does not wait for
-      it. When the promise of [session] resolves, or fails with {!Closed},
-      the connection closes with code [1000], unless it has already ended:
-      a session can end on a failed send. Another exception sends a close frame with code [1011],
-      then goes to [Lwt.async_exception_hook]. The default hook exits the
-      program: a server sets its own.
+      The request handler does not wait for [session]; the connection does:
+      the promise of [create_connection_handler] resolves when the socket
+      is closed and [session] has ended. A stop with [grace] cancels
+      [session] with [Lwt.cancel] when the grace ends, and the connection
+      then no longer waits for it. When the promise of [session] resolves,
+      or fails with {!Closed}, the connection closes with code [1000],
+      unless it has already ended: a session can end on a failed send.
+      Another exception sends a close frame with code [1011] and fails the
+      connection: {!Server.run} gives it to [on_error].
+
+      Called outside the request handler of a server of [Make] or
+      [ache-lwt-tls], [session] runs like [Lwt.async], and another exception
+      goes to [Lwt.async_exception_hook].
 
       Messages that arrive before {!receive} is called are queued. When 8
       messages are queued, the connection stops reading from the client

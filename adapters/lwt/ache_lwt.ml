@@ -608,6 +608,41 @@ module Timeout = struct
       Lwt.protected p
 end
 
+(* The WebSocket sessions of one server connection, which waits for them
+   (decision 0005). *)
+module Sessions = struct
+  type t =
+    { mutable running : unit Lwt.t list
+    ; mutable aborted : bool
+    ; changed : unit Lwt_condition.t
+    ; failed : exn -> unit
+    }
+
+  let create ~failed =
+    { running = []; aborted = false; changed = Lwt_condition.create (); failed }
+
+  (* Lwt carries it into the callbacks that a request handler registers, as
+     Eio's fiber key does: [upgrade] can be called after the handler waited. *)
+  let current : t Lwt.key = Lwt.new_key ()
+
+  let add t session =
+    t.running <- session :: t.running;
+    Lwt.on_termination session (fun () ->
+      t.running <- List.filter (fun p -> p != session) t.running;
+      Lwt_condition.broadcast t.changed ())
+
+  let rec wait t =
+    if t.running = [] || t.aborted
+    then Lwt.return_unit
+    else Lwt_condition.wait t.changed >>= fun () -> wait t
+
+  (* A session that ignores [Lwt.cancel] is no longer waited for. *)
+  let abort t =
+    t.aborted <- true;
+    List.iter Lwt.cancel t.running;
+    Lwt_condition.broadcast t.changed ()
+end
+
 module Websocket = struct
   type t =
     { connection : Ache.Websocket.t
@@ -708,7 +743,8 @@ module Websocket = struct
     match create ?max_message_size ?headers reqd with
     | Error _ as error -> error
     | Ok t ->
-      Lwt.async (fun () ->
+      let sessions = Lwt.get Sessions.current in
+      let running =
         Lwt.catch
           (fun () ->
              session t >|= fun () ->
@@ -719,9 +755,18 @@ module Websocket = struct
             | Closed ->
               Ache.Websocket.close t.connection ~code:1000;
               Lwt.return_unit
+            | Lwt.Canceled when Option.is_some sessions -> Lwt.return_unit
             | exn ->
               Ache.Websocket.close t.connection ~code:1011;
-              Lwt.reraise exn));
+              (match sessions with
+              | Some sessions ->
+                sessions.failed exn;
+                Lwt.return_unit
+              | None -> Lwt.reraise exn))
+      in
+      (match sessions with
+      | Some sessions -> Sessions.add sessions running
+      | None -> Lwt.async (fun () -> running));
       Ok ()
 
   let written t =
@@ -1250,7 +1295,7 @@ struct
               `Closed )
           ]
 
-    let drain c ~grace ~ended =
+    let drain c ~grace ~ended ~sessions =
       Ache.Server_connection.drain c.connection;
       (* A drained idle connection reads nothing more. A drain ends the reads of
          a WebSocket at once (it sends 1001 and stops reading): only an idle
@@ -1267,7 +1312,10 @@ struct
           (Lwt.choose [ Timeout.expired timer; ended ])
           (fun () ->
              Timeout.stop timer;
-             if Lwt.is_sleeping ended then cancel c)
+             if Lwt.is_sleeping ended
+             then (
+               cancel c;
+               Sessions.abort sessions))
 
     let create_reporting_connection_handler
           ?(config = Ache.Config.default)
@@ -1344,6 +1392,8 @@ struct
         in
         let restart_body_clock () = restart_body_clock timers in
         let stop_head_timer () = stop_head_timer timers in
+        let sessions = Sessions.create ~failed:record_failure in
+        let current = Some sessions in
         let connection =
           Ache.Server_connection.create
             ~config
@@ -1353,7 +1403,8 @@ struct
             (fun reqd ->
                stop_head_timer ();
                restart_body_clock ();
-               request_handler client_addr reqd)
+               Lwt.with_value Sessions.current current (fun () ->
+                 request_handler client_addr reqd))
         in
         let upgraded () =
           match Ache.Server_connection.upgrade_state connection with
@@ -1380,11 +1431,22 @@ struct
         (* [Lwt.choose] removes its callback from [stop] when [ended] resolves
            first, so a long-lived [stop] does not keep one callback for each
            connection that ended. *)
+        (* The socket closed: wait for the sessions, then report the first
+           failure, which a session may have recorded after the close. *)
+        let ended =
+          Lwt.catch (fun () -> ended) (fun (_ : exn) -> Lwt.return_unit)
+          >>= fun () ->
+          Sessions.wait sessions >>= fun () ->
+          match timers.failure with
+          | None -> Lwt.return_unit
+          | Some exn -> Lwt.fail exn
+        in
         Option.iter
           (fun stop ->
              Lwt.on_termination
                (Lwt.choose [ stop; ended ])
-               (fun () -> if Lwt.is_sleeping ended then drain c ~grace ~ended))
+               (fun () ->
+                  if Lwt.is_sleeping ended then drain c ~grace ~ended ~sessions))
           stop;
         ended
 

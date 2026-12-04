@@ -48,6 +48,7 @@ WebSocket close timeout: pong after close, then a silent client	miou
 WebSocket close timeout: silent client, idle timeout 30 s	miou
 WebSocket close timeout: silent client, no idle timeout	miou
 WebSocket close timeout: the client never answers	miou
+WebSocket connection waits for its session	lwt
 WebSocket echo	miou
 WebSocket echo and close	lwt
 WebSocket gets close 1001	lwt
@@ -62,6 +63,7 @@ WebSocket server close	lwt,miou
 WebSocket session cancelled with the connection	miou
 WebSocket session exception	miou
 WebSocket session exception closes 1011	lwt
+WebSocket session exception goes to Server.run on_error	lwt
 WebSocket session that returns closes 1000	lwt,miou
 WebSocket upgrade outside a server	miou
 WebSocket upgrades of two waiting handlers	miou
@@ -70,7 +72,7 @@ a WebSocket idle after blocked output closes with 1001	lwt
 a WebSocket keeps idle_timeout and the 101 has no hint	lwt
 a WebSocket read blocked by output gets idle_timeout again	eio,miou
 a WebSocket reads input that came while output blocked it	lwt
-a WebSocket session is cancelled after grace	miou
+a WebSocket session is cancelled after grace	lwt,miou
 a body sent at 2048 bytes per wait is not timed out	miou
 a body that makes progress is not timed out	lwt
 a body that trickles 1 byte at a time gets 408	miou
