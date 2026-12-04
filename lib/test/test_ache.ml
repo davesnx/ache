@@ -26,6 +26,7 @@ let () =
     ; "trailers", Test_trailers.tests
     ; "seen fields", Test_seen_fields.tests
     ; "config", Test_config.tests
+    ; "allocation", Test_alloc.tests
     ; ( "bodies"
       , [ "no body expected to complete was cut", `Quick, Helpers.no_body_cut ]
       )
