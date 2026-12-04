@@ -561,3 +561,20 @@ elapsed windows that failed on slow CI. The stub adds no dependency, where
 poll engines sleep in wall-clock time, so a backward step can still delay a
 timeout on those until the sleep ends. It needs a Windows path if Windows is
 ever supported. Accepted by the maintainer on 2026-11-30 (audit finding F15).
+
+## 0037 — A request head has at most `Config.max_header_fields` field lines (2026-12-04)
+
+`Config.max_header_fields` (default 100, as hyper; ax uses 128) limits the
+field lines of a request head. A request with more gets 431. Folded lines,
+response heads and trailer sections are not counted; `max_header_size`
+still limits their bytes. The count adds no allocation per field. Values
+below 1 are rejected at create.
+
+This reverses a working decision of 2026-12-02 that kept only
+`max_header_size` (16 KiB caps a head at about 4,000 fields), because the
+parse costs about 30 ns and 10 minor words per field, in a straight line, so
+the worst head costs less per byte than a stream of minimal requests. That
+holds for the parser, but each field stays in `Headers.t` for the life of
+the request, and a handler lookup is linear in the fields: a lookup that
+misses on 2,328 fields of the same name length cost about 65 µs. The limit
+bounds what one request makes every handler pay, as hyper and ax do.
