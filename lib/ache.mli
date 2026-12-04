@@ -37,7 +37,7 @@
 (** {2 Basic HTTP Types} *)
 
 module Bigstring : module type of Bigstring
-module IOVec : module type of IOVec
+module Iovec : module type of Iovec
 module Version : module type of Version
 module Method : module type of Method
 module Status : module type of Status
@@ -60,7 +60,7 @@ module Runtime : sig
 
     val next_write_operation :
        t
-      -> [ `Write of Bigstring.t IOVec.t list | `Yield | `Close of int ]
+      -> [ `Write of Bigstring.t Iovec.t list | `Yield | `Close of int ]
 
     val report_write_result : t -> [ `Ok of int | `Closed ] -> unit
     val yield_writer : t -> (unit -> unit) -> unit
@@ -668,7 +668,7 @@ module Server_connection : sig
 
   val next_write_operation :
      t
-    -> [ `Write of Bigstring.t IOVec.t list | `Yield | `Close of int ]
+    -> [ `Write of Bigstring.t Iovec.t list | `Yield | `Close of int ]
   (** [next_write_operation t] returns a value describing the next operation
       that the caller should conduct on behalf of the connection. *)
 
@@ -1126,7 +1126,7 @@ module Client_connection : sig
 
   val next_write_operation :
      t
-    -> [ `Write of Bigstring.t IOVec.t list | `Yield | `Close of int ]
+    -> [ `Write of Bigstring.t Iovec.t list | `Yield | `Close of int ]
   (** [next_write_operation t] returns a value describing the next operation
       that the caller should conduct on behalf of the connection. *)
 

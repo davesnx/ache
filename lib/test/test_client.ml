@@ -39,12 +39,12 @@ let rec pump ?(eof = false) t =
     match Client_connection.next_write_operation t.c with
     | `Write iovecs ->
       List.iter
-        (fun { IOVec.buffer; off; len } ->
+        (fun { Iovec.buffer; off; len } ->
            Buffer.add_string
              t.written
              (Ache.Bigstring.substring buffer ~off ~len))
         iovecs;
-      Client_connection.report_write_result t.c (`Ok (IOVec.lengthv iovecs));
+      Client_connection.report_write_result t.c (`Ok (Iovec.lengthv iovecs));
       true
     | `Yield | `Close _ -> false
   in

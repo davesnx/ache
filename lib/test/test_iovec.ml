@@ -1,5 +1,5 @@
 open Ache
-open IOVec
+open Iovec
 
 (* The length of the buffer is ignored by iovec operations *)
 let buffer = Ache.Bigstring.empty
@@ -17,8 +17,8 @@ let test_lengthv () =
 
 let test_shiftv_raises () =
   Alcotest.check_raises
-    "IOVec.shiftv: -1 is a negative number"
-    (Failure "IOVec.shiftv: -1 is a negative number")
+    "Iovec.shiftv: -1 is a negative number"
+    (Failure "Iovec.shiftv: -1 is a negative number")
     (fun () -> ignore (shiftv [] (-1)));
   let test f =
     Alcotest.check_raises

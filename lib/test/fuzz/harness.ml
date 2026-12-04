@@ -18,7 +18,7 @@ let iovecs_to_string iovecs =
   String.concat
     ""
     (List.map
-       (fun { IOVec.buffer; off; len } -> Bigstring.substring buffer ~off ~len)
+       (fun { Iovec.buffer; off; len } -> Bigstring.substring buffer ~off ~len)
        iovecs)
 
 (* The first [n] bytes of [iovecs]. *)

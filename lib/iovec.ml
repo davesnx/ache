@@ -44,7 +44,7 @@ let shift { buffer; off; len } n =
 
 let shiftv iovecs n =
   if n < 0
-  then failwith (Printf.sprintf "IOVec.shiftv: %d is a negative number" n);
+  then failwith (Printf.sprintf "Iovec.shiftv: %d is a negative number" n);
   let rec loop iovecs n =
     if n = 0
     then iovecs

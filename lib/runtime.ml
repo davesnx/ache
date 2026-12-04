@@ -40,7 +40,7 @@ module type ENGINE = sig
 
   val next_write_operation :
      t
-    -> [ `Write of Bigstring.t IOVec.t list | `Yield | `Close of int ]
+    -> [ `Write of Bigstring.t Iovec.t list | `Yield | `Close of int ]
 
   val report_write_result : t -> [ `Ok of int | `Closed ] -> unit
   val yield_writer : t -> (unit -> unit) -> unit

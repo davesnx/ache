@@ -159,7 +159,7 @@ let coalesce free length iovecs =
     match iovecs with
     | [] -> [], 0
     | _ when pos = size -> iovecs, src_off
-    | { Ache.IOVec.buffer; off; len } :: rest ->
+    | { Ache.Iovec.buffer; off; len } :: rest ->
       let n = Int.min (len - src_off) (size - pos) in
       Ache.Bigstring.unsafe_blit_to_bytes
         buffer
@@ -215,7 +215,7 @@ let send t iovecs =
   if t.close_notify_sent
   then `Closed
   else
-    let length = Ache.IOVec.lengthv iovecs in
+    let length = Ache.Iovec.lengthv iovecs in
     match send_application_data t length iovecs with
     | None -> `Not_ready
     | Some (state, data) ->
@@ -243,7 +243,7 @@ let send_into t iovecs buffer ~off ~len =
   else (
     if len < record_room
     then invalid_arg "Tls_session.send_into: less than 2^14 + 261 bytes";
-    let length = Int.min record_size (Ache.IOVec.lengthv iovecs) in
+    let length = Int.min record_size (Ache.Iovec.lengthv iovecs) in
     if length = 0
     then `Records (0, 0)
     else
@@ -256,7 +256,7 @@ let send_into t iovecs buffer ~off ~len =
       in
       let { data; wire } = staged in
       let rec fill pos = function
-        | { Ache.IOVec.buffer = src; off = src_off; len = src_len } :: rest
+        | { Ache.Iovec.buffer = src; off = src_off; len = src_len } :: rest
           when pos < length ->
           let n = Int.min src_len (length - pos) in
           Ache.Bigstring.unsafe_blit_to_bytes

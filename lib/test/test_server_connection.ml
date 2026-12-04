@@ -50,7 +50,7 @@ module Runtime : sig
 
   val do_write :
      t
-    -> (Server_connection.t -> Ache.Bigstring.t IOVec.t list -> 'a)
+    -> (Server_connection.t -> Ache.Bigstring.t Iovec.t list -> 'a)
     -> 'a
 
   val on_reader_unyield : t -> (unit -> unit) -> bool ref
@@ -5095,7 +5095,7 @@ let custom_blocks_after_first t request =
     match current_write_operation t with
     | `Write iovecs ->
       do_write t (fun conn _ ->
-        Server_connection.report_write_result conn (`Ok (IOVec.lengthv iovecs)));
+        Server_connection.report_write_result conn (`Ok (Iovec.lengthv iovecs)));
       drain ()
     | `Yield | `Close _ -> ()
   in

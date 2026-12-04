@@ -130,7 +130,7 @@ let run_server chunks =
     | `Write iovecs ->
       Server_connection.report_write_result
         (Option.get !conn)
-        (`Ok (IOVec.lengthv iovecs));
+        (`Ok (Iovec.lengthv iovecs));
       drain ()
     | `Yield | `Close _ -> ()
   in
@@ -171,7 +171,7 @@ let run_client ~meth chunks =
   let rec drain () =
     match Client_connection.next_write_operation c with
     | `Write iovecs ->
-      Client_connection.report_write_result c (`Ok (IOVec.lengthv iovecs));
+      Client_connection.report_write_result c (`Ok (Iovec.lengthv iovecs));
       drain ()
     | `Yield | `Close _ -> ()
   in
