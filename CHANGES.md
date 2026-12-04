@@ -426,6 +426,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - A response with a status code outside 100..999 (`` `Code 1000 ``,
   `` `Code (-1) ``) raises `Invalid_argument` before anything is written.
   It was written as `HTTP/1.1 1000`.
+- `Headers.add_list` adds the fields in the order of the list, as
+  `Headers.add_multi` does. It reversed them.
 
 httpun history
 ==============
