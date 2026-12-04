@@ -144,19 +144,6 @@ let has_response_byte t =
 
 let waiting t = ended t || has_response_byte t
 
-let poll t ~ready ~feed fd =
-  let buf = Bytes.create 0x4000 in
-  let rec poll () =
-    if (not (waiting t)) && ready ()
-    then
-      match Unix.read fd buf 0 (Bytes.length buf) with
-      | 0 -> set_tcp_eof t
-      | n ->
-        feed (Bytes.sub_string buf 0 n);
-        poll ()
-  in
-  poll ()
-
 (* ocaml-tls makes one record for each string it is given, so the iovecs are
    joined into strings of up to 16 KiB, the largest record. *)
 let record_size = 0x4000

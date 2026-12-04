@@ -1,8 +1,9 @@
-(* TCP input of a TLS session, given to the engine one complete record at a
-   time. Tls.Engine.handle_tls keeps the string it is given only when it ends
-   inside a record (decision 0030); every record it handles is copied out. So
-   complete records over 2 KiB share one reused buffer, where a fresh string per
-   read would be allocated in the major heap. *)
+(* TCP input of a TLS session, given to the engine one complete record at a time
+   (decision 0030). [Tls_session.feed_record] keeps no reference to the record
+   and decrypts into the session's buffer, so records go to it from [input].
+   While that data is not read, a record goes to [Tls_session.feed], which
+   copies the data out: one over 2 KiB is copied into a reused buffer, where a
+   fresh string would be allocated in the major heap. *)
 
 (* The largest TLS 1.2 record: a 5-byte header and up to 2^14 + 2048 bytes (RFC
    5246 §6.2.3). *)
@@ -48,6 +49,12 @@ let record t off len =
     Bytes.blit t.input off spare 0 len;
     Bytes.unsafe_to_string spare
 
+let feed_record t session off len =
+  if Tls_session.buffered session
+  then Tls_session.feed session (record t off len)
+  else
+    Tls_session.feed_record session (Bytes.unsafe_to_string t.input) ~off ~len
+
 let concat = function
   | [ data ] -> data
   | rev -> String.concat "" (List.rev rev)
@@ -80,11 +87,12 @@ let rec records t session off =
     t.filled <- left;
     Ok ())
   else
-    let raw =
-      if refused then Bytes.sub_string t.input off left else record t off length
-    in
-    let next = if refused then t.filled else off + length in
-    match Tls_session.feed session raw with
+    let fed =
+      if refused
+      then Tls_session.feed session (Bytes.sub_string t.input off left)
+      else feed_record t session off length
+    and next = if refused then t.filled else off + length in
+    match fed with
     | Ok None -> records t session next
     | Ok (Some data) ->
       t.responses <- data :: t.responses;
@@ -119,20 +127,14 @@ let received t session n =
        + ((Char.code (Ache.Bigstring.unsafe_get t.read 3) lsl 8)
          lor Char.code (Ache.Bigstring.unsafe_get t.read 4))
        = n
-  then
-    Tls_session.feed
-      session
-      (if n <= 0x800
-       then Ache.Bigstring.substring t.read ~off:0 ~len:n
-       else
-         let spare = spare t n in
-         Ache.Bigstring.unsafe_blit_to_bytes
-           t.read
-           ~src_off:0
-           spare
-           ~dst_off:0
-           ~len:n;
-         Bytes.unsafe_to_string spare)
+  then (
+    Ache.Bigstring.unsafe_blit_to_bytes
+      t.read
+      ~src_off:0
+      t.input
+      ~dst_off:0
+      ~len:n;
+    feed_record t session 0 n)
   else
     match append t session 0 n with
     | Ok () -> responses t

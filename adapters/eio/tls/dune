@@ -1,4 +1,4 @@
-(copy_files ../../common/tls_input.ml)
+(copy_files ../../common/tls_*.ml)
 
 (library
  (name ache_eio_tls)

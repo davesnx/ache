@@ -12,31 +12,34 @@ module Client_flow = struct
     ; session : Tls_session.t
     ; read : Cstruct.t
     ; input : Tls_input.t
+    ; records : Tls_output.t
     ; output : string Queue.t
     ; mutable writing : bool
     ; written : Eio.Condition.t
     ; mutable close_delimited : bool
     }
 
-  (* Records go out in the order the engine made them, from one fiber at a time.
-     A fiber whose records another fiber is writing waits for it. *)
-  let rec flush t =
-    if not (Queue.is_empty t.output)
-    then
-      if t.writing
-      then (
-        Eio.Condition.await_no_mutex t.written;
-        flush t)
-      else (
-        t.writing <- true;
-        Fun.protect
-          ~finally:(fun () ->
-            t.writing <- false;
-            Eio.Condition.broadcast t.written)
-          (fun () ->
-             while not (Queue.is_empty t.output) do
-               Eio.Flow.copy_string (Queue.pop t.output) t.tcp
-             done))
+  (* Records go out in the order the engine made them, from one fiber at a time:
+     the fiber that holds the writer slot writes the engine's answers before [f]
+     encrypts. A fiber whose records another fiber is writing waits for it. *)
+  let rec exclusive t f =
+    if t.writing
+    then (
+      Eio.Condition.await_no_mutex t.written;
+      exclusive t f)
+    else (
+      t.writing <- true;
+      Fun.protect
+        ~finally:(fun () ->
+          t.writing <- false;
+          Eio.Condition.broadcast t.written)
+        (fun () ->
+           while not (Queue.is_empty t.output) do
+             Eio.Flow.copy_string (Queue.pop t.output) t.tcp
+           done;
+           f ()))
+
+  let flush t = if not (Queue.is_empty t.output) then exclusive t ignore
 
   let send t data =
     Queue.push data t.output;
@@ -70,6 +73,7 @@ module Client_flow = struct
       ; session = Tls_session.create state
       ; read = Cstruct.of_bigarray (Tls_input.read_buffer input)
       ; input
+      ; records = Tls_output.create ()
       ; output = Queue.create ()
       ; writing = false
       ; written = Eio.Condition.create ()
@@ -114,19 +118,24 @@ module Client_flow = struct
       single_read t buf
 
   let single_write t bufs =
-    match
-      Tls_session.send
-        t.session
-        (List.map
-           (fun ({ buffer; off; len } : Cstruct.t) ->
-              { Ache.IOVec.buffer; off; len })
-           bufs)
-    with
-    | `Closed -> raise End_of_file
-    | `Not_ready -> invalid_arg "Ache_eio_tls: the TLS session is not ready"
-    | `Records (length, data) ->
-      send t data;
-      length
+    exclusive t (fun () ->
+      match
+        Tls_output.encrypt
+          t.records
+          t.session
+          (List.map
+             (fun ({ buffer; off; len } : Cstruct.t) ->
+                { Ache.IOVec.buffer; off; len })
+             bufs)
+      with
+      | `Closed -> raise End_of_file
+      | `Not_ready -> invalid_arg "Ache_eio_tls: the TLS session is not ready"
+      | `Records (length, 0) -> length
+      | `Records (length, n) ->
+        Eio.Flow.write
+          t.tcp
+          [ Cstruct.of_bigarray (Tls_output.buffer t.records) ~off:0 ~len:n ];
+        length)
 
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
 

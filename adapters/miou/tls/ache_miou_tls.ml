@@ -5,6 +5,7 @@ type socket =
   { fd : Miou_unix.file_descr
   ; session : Tls_session.t
   ; input : Tls_input.t
+  ; records : Tls_output.t
   ; output : string Queue.t
   ; mutable writing : bool
   ; mutable released : unit Miou.Computation.t option
@@ -16,6 +17,7 @@ let create fd state =
   { fd
   ; session = Tls_session.create state
   ; input = Tls_input.create ()
+  ; records = Tls_output.create ()
   ; output = Queue.create ()
   ; writing = false
   ; released = None
@@ -164,15 +166,37 @@ module Io = struct
       pull t;
       read t buffer ~off ~len
 
-  let writev t iovecs =
-    match Tls_session.send t.session iovecs with
+  (* [flush] returns with [output] empty and no write in progress, so the
+     records are encrypted after the engine's answers are written, in the same
+     step as they go out. *)
+  let write t iovecs =
+    flush t;
+    match Tls_output.encrypt t.records t.session iovecs with
     | `Closed -> `Closed
     | `Not_ready -> invalid_arg "Ache_miou_tls: the TLS session is not ready"
-    | `Records (length, data) ->
-      (match send t data with
-      | () -> `Ok length
-      | exception Unix.Unix_error ((EPIPE | ECONNRESET | ENOTCONN), _, _) ->
-        `Closed)
+    | `Records (length, 0) -> `Ok length
+    | `Records (length, n) ->
+      t.writing <- true;
+      (match
+         Miou_unix.write_bigstring
+           t.fd
+           ~off:0
+           ~len:n
+           (Tls_output.buffer t.records)
+       with
+      | () ->
+        release t;
+        drain t;
+        `Ok length
+      | exception exn ->
+        release t;
+        raise exn)
+
+  let writev t iovecs =
+    match write t iovecs with
+    | result -> result
+    | exception Unix.Unix_error ((EPIPE | ECONNRESET | ENOTCONN), _, _) ->
+      `Closed
 
   let shutdown_tcp t command =
     try Unix.shutdown (Miou_unix.to_file_descr t.fd) command with
