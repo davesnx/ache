@@ -91,6 +91,6 @@ val substring : t -> off:int -> len:int -> string
 val of_string : off:int -> len:int -> string -> t
 (** A new buffer with a copy of [len] bytes of the string from [off]. *)
 
-val memchr : t -> int -> char -> int -> int
-(** [memchr t off c len] is the index in [t] of the first [c] in the [len]
+val memchr : t -> off:int -> len:int -> char -> int
+(** [memchr t ~off ~len c] is the index in [t] of the first [c] in the [len]
     bytes from [off], or [-1] when there is none. *)

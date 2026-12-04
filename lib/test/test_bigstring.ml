@@ -101,14 +101,14 @@ let test_blit_to_bytes () =
 
 let test_memchr () =
   let t = B.of_string ~off:0 ~len:10 "ab\nde\n\xffhij" in
-  Alcotest.(check int) "first" 2 (B.memchr t 0 '\n' 10);
-  Alcotest.(check int) "absolute index" 5 (B.memchr t 3 '\n' 7);
-  Alcotest.(check int) "high byte" 6 (B.memchr t 1 '\xff' 9);
-  Alcotest.(check int) "not found" (-1) (B.memchr t 0 'z' 10);
-  Alcotest.(check int) "outside len" (-1) (B.memchr t 6 '\n' 4);
-  Alcotest.(check int) "before off" (-1) (B.memchr t 3 'a' 7);
-  Alcotest.(check int) "len stops search" (-1) (B.memchr t 3 '\n' 2);
-  Alcotest.(check int) "zero len" (-1) (B.memchr t 2 '\n' 0)
+  Alcotest.(check int) "first" 2 (B.memchr t ~off:0 ~len:10 '\n');
+  Alcotest.(check int) "absolute index" 5 (B.memchr t ~off:3 ~len:7 '\n');
+  Alcotest.(check int) "high byte" 6 (B.memchr t ~off:1 ~len:9 '\xff');
+  Alcotest.(check int) "not found" (-1) (B.memchr t ~off:0 ~len:10 'z');
+  Alcotest.(check int) "outside len" (-1) (B.memchr t ~off:6 ~len:4 '\n');
+  Alcotest.(check int) "before off" (-1) (B.memchr t ~off:3 ~len:7 'a');
+  Alcotest.(check int) "len stops search" (-1) (B.memchr t ~off:3 ~len:2 '\n');
+  Alcotest.(check int) "zero len" (-1) (B.memchr t ~off:2 ~len:0 '\n')
 
 let test_bounds () =
   let t = B.create 8 in
@@ -126,9 +126,11 @@ let test_bounds () =
   raises_invalid "substring" (fun () -> B.substring t ~off:7 ~len:2);
   raises_invalid "substring negative" (fun () -> B.substring t ~off:(-1) ~len:1);
   raises_invalid "of_string" (fun () -> B.of_string ~off:4 ~len:5 s);
-  raises_invalid "memchr" (fun () -> B.memchr t 4 'a' 5);
-  raises_invalid "memchr negative off" (fun () -> B.memchr t (-1) 'a' 1);
-  raises_invalid "memchr negative len" (fun () -> B.memchr t 0 'a' (-1));
+  raises_invalid "memchr" (fun () -> B.memchr t ~off:4 ~len:5 'a');
+  raises_invalid "memchr negative off" (fun () ->
+    B.memchr t ~off:(-1) ~len:1 'a');
+  raises_invalid "memchr negative len" (fun () ->
+    B.memchr t ~off:0 ~len:(-1) 'a');
   raises_invalid "get" (fun () -> B.get t 8)
 
 let tests =

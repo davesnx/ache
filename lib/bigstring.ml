@@ -98,6 +98,6 @@ let of_string ~off ~len s =
   unsafe_blit_from_string s ~src_off:off t ~dst_off:0 ~len;
   t
 
-let memchr t off c len =
+let memchr t ~off ~len c =
   check "memchr" ~len:(length t) ~off ~count:len;
   unsafe_memchr t off c len

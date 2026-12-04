@@ -47,6 +47,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `Version.of_string` raise `Invalid_argument`, not `Failure`.
   `Status.of_string` accepts exactly three ASCII digits: it read
   `"0x12c"` as 300 and `"+200"` as 200.
+- `Bigstring.memchr t ~off ~len c` takes labelled arguments, as
+  `Bigstring.substring` does. It was `memchr t off c len`.
 - The default server error handler sends `500` as the body of the response
   to a request handler exception, not the exception text. To send or log the
   text, give an `error_handler`.
