@@ -13,7 +13,7 @@ let record message =
   match
     Tls_session.send
       client
-      [ { Ache.IOVec.buffer; off = 0; len = String.length message } ]
+      [ { Ache.Iovec.buffer; off = 0; len = String.length message } ]
   with
   | `Records (_, data) -> data
   | `Closed | `Not_ready -> Alcotest.fail "client not ready"

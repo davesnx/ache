@@ -123,7 +123,7 @@ end = struct
     !result
 end
 
-module IOVec = struct
+module Iovec = struct
   let create buffer ~off ~len = { buffer; off; len }
   let length t = t.len
 
@@ -197,7 +197,7 @@ let writable_exn t = if t.closed then failwith "cannot write to closed writer"
 
 let schedule_iovec t ?(off = 0) ~len buffer =
   t.bytes_received <- t.bytes_received + len;
-  Buffers.enqueue (IOVec.create buffer ~off ~len) t.scheduled
+  Buffers.enqueue (Iovec.create buffer ~off ~len) t.scheduled
 
 let flush_buffer t =
   let len = t.write_pos - t.scheduled_pos in
@@ -382,7 +382,7 @@ let rec shift_buffers t written =
     then begin
       shift_buffers t (written - len)
     end
-    else Buffers.enqueue_front (IOVec.shift iovec written) t.scheduled
+    else Buffers.enqueue_front (Iovec.shift iovec written) t.scheduled
 
 let rec shift_flushes t ~reason =
   match Flushes.dequeue_exn t.flushed with
@@ -440,7 +440,7 @@ let serialize_to_string t =
   close t;
   match operation t with
   | `Writev iovecs ->
-    let len = IOVec.lengthv iovecs in
+    let len = Iovec.lengthv iovecs in
     let bytes = Bytes.create len in
     let pos = ref 0 in
     List.iter
@@ -464,7 +464,7 @@ let drain =
   let rec loop t acc =
     match operation t with
     | `Writev iovecs ->
-      let len = IOVec.lengthv iovecs in
+      let len = Iovec.lengthv iovecs in
       shift_internal t len ~reason:Drain;
       loop t (len + acc)
     | `Close -> acc

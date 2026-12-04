@@ -4,8 +4,8 @@ let invalid =
   let d = Config.default in
   [ "read_buffer_size", "positive", { d with read_buffer_size = 0 }
   ; "read_buffer_size", "positive", { d with read_buffer_size = -1 }
-  ; "max_header_size", "positive", { d with max_header_size = 0 }
-  ; "max_header_size", "positive", { d with max_header_size = -1 }
+  ; "max_header_size", "at least 18", { d with max_header_size = 17 }
+  ; "max_header_size", "at least 18", { d with max_header_size = -1 }
   ; "max_header_fields", "positive", { d with max_header_fields = 0 }
   ; "max_pipelined_requests", "positive", { d with max_pipelined_requests = 0 }
   ; ( "max_requests_per_connection"
@@ -81,13 +81,14 @@ let test_lowest_server () =
     out;
   let out =
     Testing.serve
-      ~config:{ Config.default with max_header_size = 1 }
-      ignore
-      "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+      ~config:{ Config.default with max_header_size = 18 }
+      (fun reqd ->
+         Request_descriptor.respond_with_string reqd (Response.create `OK) "")
+      "GET / HTTP/1.0\r\n\r\n"
   in
   Alcotest.(check string)
-    "max_header_size = 1"
-    "HTTP/1.1 501"
+    "max_header_size = 18"
+    "HTTP/1.1 200"
     (String.sub out 0 12)
 
 let test_lowest_client () =

@@ -32,17 +32,17 @@ end
 
 module Write_operation = struct
   type t =
-    [ `Write of Ache.Bigstring.t IOVec.t list
+    [ `Write of Ache.Bigstring.t Iovec.t list
     | `Yield
     | `Close of int
     ]
 
   let iovecs_to_string iovecs =
-    let len = IOVec.lengthv iovecs in
+    let len = Iovec.lengthv iovecs in
     let bytes = Bytes.create len in
     let dst_off = ref 0 in
     List.iter
-      (fun { IOVec.buffer; off = src_off; len } ->
+      (fun { Iovec.buffer; off = src_off; len } ->
          Ache.Bigstring.unsafe_blit_to_bytes
            buffer
            ~src_off

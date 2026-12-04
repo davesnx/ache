@@ -60,7 +60,13 @@ let of_string = function
   | "HTTP/1.1" -> { major = 1; minor = 1 }
   | "HTTP/1.0" -> { major = 1; minor = 0 }
   | s ->
-    (try Scanf.sscanf s "HTTP/%d.%d" (fun major minor -> { major; minor }) with
-    | _ -> raise (Failure "Version.of_string"))
+    let digit i =
+      match s.[i] with
+      | '0' .. '9' as c -> Char.code c - Char.code '0'
+      | _ -> invalid_arg "Version.of_string"
+    in
+    if String.length s = 8 && String.sub s 0 5 = "HTTP/" && s.[6] = '.'
+    then { major = digit 5; minor = digit 7 }
+    else invalid_arg "Version.of_string"
 
 let pp_hum fmt t = Format.fprintf fmt "HTTP/%d.%d" t.major t.minor

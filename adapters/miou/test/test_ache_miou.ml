@@ -1686,11 +1686,11 @@ module Failing_io = struct
     if !fail_write then failwith "write failed";
     match
       List.iter
-        (fun { IOVec.buffer; off; len } ->
+        (fun { Iovec.buffer; off; len } ->
            Miou_unix.write_bigstring socket buffer ~off ~len)
         iovecs
     with
-    | () -> `Ok (IOVec.lengthv iovecs)
+    | () -> `Ok (Iovec.lengthv iovecs)
     | exception Unix.Unix_error ((EPIPE | ECONNRESET | ENOTCONN), _, _) ->
       `Closed
 

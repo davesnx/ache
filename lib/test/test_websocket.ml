@@ -61,7 +61,7 @@ let drain c =
     | `Write iovecs ->
       let n =
         List.fold_left
-          (fun acc { IOVec.buffer; off; len } ->
+          (fun acc { Iovec.buffer; off; len } ->
              Stdlib.Buffer.add_string buf (Bigstring.substring buffer ~off ~len);
              acc + len)
           0
@@ -1154,7 +1154,7 @@ let test_queue_during_write () =
   let c = upgraded () in
   Websocket.send_text (ws c) "first";
   (match Server_connection.next_write_operation c.server with
-  | `Write [ { IOVec.buffer; off; len } ] ->
+  | `Write [ { Iovec.buffer; off; len } ] ->
     Alcotest.(check string)
       "in flight"
       "\x81\x05first"

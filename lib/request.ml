@@ -351,8 +351,8 @@ let received_body_length ~seen ~host ({ version; headers; _ } as t) =
       ~has_transfer_encoding:false
       []
 
-let persistent_connection ?proxy { version; headers; _ } =
-  Message.persistent_connection ?proxy version headers
+let persistent_connection { version; headers; _ } =
+  Message.persistent_connection version headers
 
 let pp_hum fmt { meth; target; version; headers } =
   Format.fprintf

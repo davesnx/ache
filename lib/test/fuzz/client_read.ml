@@ -21,7 +21,7 @@ let gen st =
       (match Gen.weighted st [ 6, 1; 3, 2; 1, 3 ] with
       | 1 -> [ Gen.weighted st [ 5, `GET; 2, `HEAD; 1, `CONNECT; 1, `POST ] ]
       | n -> List.init n (fun _ -> Gen.weighted st [ 3, `GET; 1, `HEAD ]))
-  ; max_header_size = Gen.weighted st [ 8, 16384; 1, Gen.range st 16 200 ]
+  ; max_header_size = Gen.weighted st [ 8, 16384; 1, Gen.range st 18 200 ]
   }
 
 let print c =

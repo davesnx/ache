@@ -116,7 +116,7 @@ module IO_loop = struct
 
   let[@tail_mod_cons] rec iovecs_to_cstructs = function
     | [] -> []
-    | { Ache.IOVec.buffer; off; len } :: iovecs ->
+    | { Ache.Iovec.buffer; off; len } :: iovecs ->
       Cstruct.of_bigarray buffer ~off ~len :: iovecs_to_cstructs iovecs
 
   let read read_into read_bytes buffer =
@@ -473,7 +473,7 @@ module IO_loop = struct
         raise exn
     in
     let writev iovecs =
-      let lenv = Ache.IOVec.lengthv iovecs
+      let lenv = Ache.Iovec.lengthv iovecs
       and cstructs = iovecs_to_cstructs iovecs in
       match
         match write_timeout with
