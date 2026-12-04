@@ -1,10 +1,10 @@
 (** Miou runtime for ache, on [Miou_unix] sockets.
 
-    {!Server.run} ignores [SIGPIPE]. Otherwise the application must ignore
+    {!module-Server.run} ignores [SIGPIPE]. Otherwise the application must ignore
     it, for example with [Sys.set_signal Sys.sigpipe Sys.Signal_ignore],
     before it serves connections or runs a client: a write to a peer that
     closed the connection can kill the process (on Linux the writes of
-    {!Server} and {!Client} use [MSG_NOSIGNAL]; other systems and
+    {!module-Server} and {!module-Client} use [MSG_NOSIGNAL]; other systems and
     [ache-miou-tls] do not).
 
     Each connection runs in the calling task or in tasks that it creates with
@@ -187,7 +187,7 @@ module Server : sig
       listen or another accept error occurs in one domain, [run] cancels all
       domains and raises the exception.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         if [domains] is less than 1 or more than the domains available, if
         [minor_heap_words] is less than 1 or more than [2^28], if [addr] is
         a Unix domain socket address, or for the reasons that
@@ -216,7 +216,7 @@ module Client : Client with type socket = Miou_unix.file_descr
     ]}
 
     The module does not depend on the socket type: it works with the servers
-    of {!Server}, of {!Make} and of [ache-miou-tls]. *)
+    of {!module-Server}, of {!Make} and of [ache-miou-tls]. *)
 module Websocket : sig
   type t
 
@@ -249,7 +249,7 @@ module Websocket : sig
       When [session] returns or raises {!Closed}, the connection closes with
       code [1000], unless it has already ended. Another exception sends a
       close frame with code [1011], and the server handler raises it when the
-      connection has ended (see {!close}) and it returns: with {!Server.run}, it goes to
+      connection has ended (see {!val-close}) and it returns: with {!module-Server.run}, it goes to
       [on_error].
 
       [upgrade] finds its connection through an effect handler around the
@@ -266,7 +266,7 @@ module Websocket : sig
       that a read already holds are still queued, so the queue can pass 8 by
       what one read buffer holds.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         for the reasons that {!Ache.Websocket.upgrade} gives, or when
         [upgrade] is not called from the request handler of a server of this
         library, while the handler runs. *)
@@ -312,7 +312,7 @@ module Websocket : sig
       for a pong.
 
       @raise Closed when the connection closes first, or closed before.
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         at once if [payload] is longer than 125 bytes. *)
 
   val client_close : t -> Ache.Websocket.close option
@@ -326,12 +326,12 @@ module Websocket : sig
 
   val close : ?reason:string -> t -> code:int -> unit
   (** [close ?reason t ~code] sends a close frame with [code] and [reason] (see
-      {!Ache.Websocket.close}). It returns when the connection has ended: the
+      {!Ache.Websocket.val-close}). It returns when the connection has ended: the
       client answered with its close frame (then in {!client_close}), closed
       the connection, or the connection failed. Messages that arrive
       meanwhile are dropped and do not extend the wait. When the client does
       neither for [close_timeout] (10 s by default, see
-      {!Server.create_connection_handler}), the connection closes without its
+      {!module-Server.create_connection_handler}), the connection closes without its
       answer: {!client_close} is [None].
 
       A session whose client sends nothing for [idle_timeout] is closed with
@@ -340,7 +340,7 @@ module Websocket : sig
       Cancelling the task that waits in [close] stops only the wait: the
       connection still closes, at the client's answer or the close timeout.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         at once if [code] is not one an endpoint may send, or [reason] is not
         valid UTF-8 or longer than 123 bytes. *)
 end

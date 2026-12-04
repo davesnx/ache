@@ -160,7 +160,7 @@ module Server : sig
       the same way. A peer that closes or resets the connection is not an
       error, and the handler returns normally.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         if a timeout or [grace] is not positive. It is raised when
         [~error_handler] is applied if all ten optional arguments are
         given too, and otherwise when the handler is applied
@@ -276,7 +276,7 @@ module Server : sig
       [EFAULT], or an operation that is not available) in one domain, [run]
       cancels all domains and raises the exception.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         if [domains] is less than 1, if [minor_heap_words] is less than 1
         or more than [2^28], or for the reasons that
         {!create_connection_handler} gives. *)
@@ -360,7 +360,7 @@ module Websocket : sig
 
       After [Ok ()], [session t] runs in a new fiber of the connection, on the
       domain that runs it, once [upgrade] has returned. The handler of
-      {!Server.create_connection_handler} returns when the connection has
+      {!module-Server.create_connection_handler} returns when the connection has
       ended and [session] has returned: it does not cancel [session] when the
       socket closes. Once the connection has ended, {!receive} returns [None]
       and the other functions return or raise {!Closed}, so a session that
@@ -379,10 +379,10 @@ module Websocket : sig
       that a read already holds are still queued, so the queue can pass 8 by
       what one read buffer holds.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         for the reasons that {!Ache.Websocket.upgrade} gives, or if it is not
         called in a request handler of
-        {!Server.create_connection_handler}, {!Server.run} or
+        {!module-Server.create_connection_handler}, {!module-Server.run} or
         [Ache_eio_tls.Server], or in a fiber forked from it. *)
 
   val send_text : t -> string -> unit
@@ -423,7 +423,7 @@ module Websocket : sig
       while you wait for a pong.
 
       @raise Closed when the connection closes first, or closed before.
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         at once if [payload] is longer than 125 bytes. *)
 
   val client_close : t -> Ache.Websocket.close option
@@ -437,18 +437,18 @@ module Websocket : sig
 
   val close : ?reason:string -> t -> code:int -> unit
   (** [close ?reason t ~code] sends a close frame with [code] and [reason] (see
-      {!Ache.Websocket.close}) and returns when the connection has ended: the
+      {!Ache.Websocket.val-close}) and returns when the connection has ended: the
       client answered with its close frame (then in {!client_close}), closed
       the connection, or the connection failed. Messages that arrive
       meanwhile are dropped. When the client does neither for [close_timeout]
-      (10 s by default, see {!Server.create_connection_handler}), the
+      (10 s by default, see {!module-Server.create_connection_handler}), the
       connection closes without its answer: [close] returns and
       {!client_close} is [None]. Messages do not extend this time.
 
       Cancelling [close] stops only the wait: the connection still closes, at
       the client's answer or the close timeout.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         at once if [code] is not one an endpoint may send, or [reason] is not
         valid UTF-8 or longer than 123 bytes. *)
 end

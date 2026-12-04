@@ -148,7 +148,7 @@ module type Server = sig
       The handler waits for [stop] in a task of the connection, so [drain]
       runs in the domain of the connection.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         if a timeout or [grace] is not positive. It is raised when
         [~error_handler] is applied if all ten optional arguments are given
         too, and otherwise when the handler is applied to a socket. *)
@@ -182,7 +182,7 @@ module type Client = sig
     -> error_handler:Ache.Client_connection.error_handler
     -> response_handler:Ache.Client_connection.response_handler
     -> Ache.Body.Writer.t
-  (** [request] is {!Ache.Client_connection.request}. For {!Ache_miou.Client},
+  (** [request] is {!Ache.Client_connection.request}. For {!Ache_miou.module-Client},
       when no request waits for a response and response bytes or the end of
       input already wait on the socket, it first closes the connection: the
       request then gets [`Connection_closed]. *)
