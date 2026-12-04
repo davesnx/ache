@@ -150,7 +150,7 @@ let response { response_state; _ } =
 let response_exn { response_state; _ } =
   match response_state with
   | Waiting ->
-    failwith "ache.Request_descriptor.response_exn: response has not started"
+    invalid_arg "Ache.Request_descriptor.response_exn: no response has started"
   | Streaming (response, _) | Fixed response | Upgrade response -> response
 
 (* Decision 0010: the connection drains at most [max_discard_body] bytes of an

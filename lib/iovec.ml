@@ -39,18 +39,19 @@ let length { len; _ } = len
 let lengthv iovs = List.fold_left (fun acc { len; _ } -> acc + len) 0 iovs
 
 let shift { buffer; off; len } n =
-  assert (n <= len);
+  if n < 0 || n > len
+  then invalid_arg (Printf.sprintf "Iovec.shift: %d is not in 0..%d" n len);
   { buffer; off = off + n; len = len - n }
 
 let shiftv iovecs n =
   if n < 0
-  then failwith (Printf.sprintf "Iovec.shiftv: %d is a negative number" n);
+  then invalid_arg (Printf.sprintf "Iovec.shiftv: %d is a negative number" n);
   let rec loop iovecs n =
     if n = 0
     then iovecs
     else
       match iovecs with
-      | [] -> failwith "shiftv: n > lengthv iovecs"
+      | [] -> invalid_arg "Iovec.shiftv: n > lengthv iovecs"
       | iovec :: iovecs ->
         let iovec_len = length iovec in
         if iovec_len <= n

@@ -54,6 +54,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - `Ache.IOVec` is `Ache.Iovec`.
 - `Headers.iter` and `Headers.fold` visit the fields in order, first to last,
   as `Headers.to_list` does. They went from the last field to the first.
+- `Iovec.shift`, `Iovec.shiftv` and `Request_descriptor.response_exn` raise
+  `Invalid_argument`, not `Assert_failure` or `Failure`. `Iovec.shift` also
+  rejects a negative count.
 - The default server error handler sends `500` as the body of the response
   to a request handler exception, not the exception text. To send or log the
   text, give an `error_handler`.

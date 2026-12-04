@@ -45,13 +45,13 @@ val lengthv : _ t list -> int
 (** [lengthv ts] is the sum of the lengths of [ts]. *)
 
 val shift : 'a t -> int -> 'a t
-(** [shift t n] is [t] without its first [n] bytes. [n] must be at most
-    [t.len]. *)
+(** [shift t n] is [t] without its first [n] bytes. It raises
+    [Invalid_argument] if [n] is not between 0 and [t.len]. *)
 
 val shiftv : 'a t list -> int -> 'a t list
 (** [shiftv ts n] is [ts] without their first [n] bytes: slices that are
     written completely are dropped, and the first one that is not is shifted.
-    [n] must be between 0 and [lengthv ts]. *)
+    It raises [Invalid_argument] if [n] is not between 0 and [lengthv ts]. *)
 
 val pp_hum : Format.formatter -> _ t -> unit
 [@@ocaml.toplevel_printer]

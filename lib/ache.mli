@@ -381,7 +381,7 @@ module Request_descriptor : sig
 
   val response_exn : t -> Response.t
   (** [response_exn t] is [response t] without the option. It raises
-      [Failure] if no response has started. *)
+      [Invalid_argument] if no response has started. *)
 
   (** {3 Responding}
 

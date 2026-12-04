@@ -2738,6 +2738,11 @@ let test_invalid_response_head_writes_nothing () =
         "no response started"
         true
         (Request_descriptor.response reqd = None);
+      Alcotest.check_raises
+        "response_exn before a response raises"
+        (Invalid_argument
+           "Ache.Request_descriptor.response_exn: no response has started")
+        (fun () -> ignore (Request_descriptor.response_exn reqd : Response.t));
       Request_descriptor.respond_with_string reqd (Response.create `OK) "")
   in
   ignore
