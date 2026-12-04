@@ -29,8 +29,8 @@
     time in the server random, requires secure renegotiation.
 
     This library consists of a core, implemented in a purely
-    functional matter ({!Engine}, this module), and effectful parts:
-    {!Tls_lwt} and {!Tls_mirage}.
+    functional matter ({!Engine}, this module), and effectful parts: the
+    ache-eio-tls, ache-lwt-tls and ache-miou-tls packages.
 
     {e %%VERSION%%} *)
 

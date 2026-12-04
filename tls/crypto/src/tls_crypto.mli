@@ -7,9 +7,9 @@
     The overarching API principle is simply mapping inputs to outputs, wherever
     feasible.
 
-    Similar algorithms in the same class (like {{!Hash}hashes} or
-    {{!Cipher_block}block ciphers}) are presented as distinct modules sharing
-    the same signature.
+    Similar algorithms in the same class (like {{!AES}AES} and {{!DES}DES}
+    block ciphers) are presented as distinct modules sharing the same
+    signature.
 
     The opam package mirage-crypto-rng provides a cryptographically secure
     pseudo-random number generator, the package mirage-crypto-pk provides
