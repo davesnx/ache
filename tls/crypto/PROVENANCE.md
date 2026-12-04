@@ -62,17 +62,20 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   `xor_into` (`misc.c`, `misc_sse.c`) write to `dst` through `memcpy`, not
   through a `uint32_t *` or `uint64_t *` cast: TLS records are encrypted at
   an odd offset, and an unaligned store is undefined behavior in C.
-- The generic GHASH key table (`ghash_generic.c`) is read and written
-  through a `__uint128_t` type with 8-byte alignment, the alignment of OCaml
-  bytes, and blocks of the input are loaded through `memcpy`. The AES-CTR and
-  GCM counter functions (`misc.c`, `misc_sse.c`) write each counter block
-  through `memcpy`.
-- The generic GHASH key table is built from the 128 values h·x^n (one
-  shift each) and XOR, not with 4096 bit-serial multiplications: the same
-  table, made in about 6 µs instead of 0.8 ms on x86-64. Every key of
-  AES-GCM, and so every TLS 1.3 key update, builds this table on CPUs
-  without PCLMULQDQ, such as aarch64. `test/test_gcm_diff.ml` fails when
-  making a key costs more than 100 µs.
+- The AES-CTR and GCM counter functions (`misc.c`, `misc_sse.c`) write each
+  counter block through `memcpy`.
+- The generic GHASH on 64-bit CPUs (`ghash_generic.c`, used without
+  PCLMULQDQ, such as on aarch64) is `br_ghash_ctmul64` of BearSSL
+  (https://www.bearssl.org/git/BearSSL, `src/hash/ghash_ctmul64.c` at commit
+  7bea48e5e850ab4cafbe68d3765cdaba13a86d6f, MIT license, LICENSE-C.md), not
+  mirage-crypto's table code. Its key is the 16 bytes of H, where the table
+  was 64 KiB in the OCaml heap for each key: TLS 1.3 key updates filled the
+  major heap (1,000 key updates allocated 24.6 million words). It runs in
+  constant time, with no table lookups that depend on secret data. On
+  x86-64, AES-GCM on the generic path is about 24% slower (AES-128, 16 KiB
+  records: 378 to 287 MB/s), and making a key costs 0.09 µs instead of
+  5 µs. `test/test_gcm_diff.ml` fails when making a key costs more than
+  100 µs.
 - SHA-256, written for ache (not from mirage-crypto, task 134):
   `src/sha256.ml` (`Tls_crypto.SHA256`: a persistent running hash, HMAC,
   HKDF) on the block function of `src/native/sha256.c`, portable C or the

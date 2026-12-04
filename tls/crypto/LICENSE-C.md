@@ -29,7 +29,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## src/native/ghash_ctmul.c
+## src/native/ghash_ctmul.c, src/native/ghash_generic.c
 
 ```
 Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>
