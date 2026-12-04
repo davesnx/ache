@@ -50,7 +50,8 @@ val compare : t -> t -> int
 val to_string : t -> string
 
 val of_string : string -> t
-(** [of_string s] reads [s] as [HTTP/major.minor]. It raises
-    [Invalid_argument] if [s] does not have that form. *)
+(** [of_string s] reads [s] as [HTTP/major.minor], with one digit each
+    (RFC 9112 §2.3). It raises [Invalid_argument] if [s] does not have that
+    form. *)
 
 val pp_hum : Format.formatter -> t -> unit [@@ocaml.toplevel_printer]

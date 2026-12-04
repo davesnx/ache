@@ -47,6 +47,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `Version.of_string` raise `Invalid_argument`, not `Failure`.
   `Status.of_string` accepts exactly three ASCII digits: it read
   `"0x12c"` as 300 and `"+200"` as 200.
+  `Version.of_string` accepts only `HTTP/` with one digit, a dot and one
+  digit (RFC 9112 §2.3): it read `"HTTP/1.1junk"` as HTTP/1.1.
 - `Bigstring.memchr t ~off ~len c` takes labelled arguments, as
   `Bigstring.substring` does. It was `memchr t off c len`.
 - `Ache.IOVec` is `Ache.Iovec`.
