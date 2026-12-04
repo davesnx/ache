@@ -59,6 +59,27 @@ type peer =
     key fingerprint, or with a [Tls.Config.client] that has [~peer_name] or
     [~ip]. *)
 
+type socket =
+  [ `Ache_tls | Eio.Flow.two_way_ty | Eio.Resource.close_ty ] Eio.Resource.t
+(** A TLS session on a TCP flow, as a flow. *)
+
+val server_of_flow :
+   Tls.Config.server
+  -> [> Eio.Flow.two_way_ty | Eio.Resource.close_ty ] Eio.Resource.t
+  -> socket
+(** [server_of_flow config flow] does the server side of the TLS handshake on
+    [flow] and returns the TLS flow, for {!Ache_eio.module-Server.create_connection_handler}.
+    A request handler can then read {!epoch}. When the handshake fails, it
+    raises the exception of [tls-eio] ([End_of_file], [Tls_eio.Tls_alert],
+    [Tls_eio.Tls_failure], or an [Eio.Io] error). The handshake has no time
+    limit and TLS records have no write timeout: use
+    {!module-Server.create_connection_handler} for those, or
+    [Eio.Time.with_timeout_exn]. *)
+
+val epoch : socket -> (Tls.Core.epoch_data, unit) result
+(** The parameters of the TLS session, such as the peer certificate, the ALPN
+    protocol and the server name that the client asked for. *)
+
 module Client : sig
   type t
 
@@ -70,7 +91,7 @@ module Client : sig
     -> [> Eio.Flow.two_way_ty | Eio.Resource.close_ty ] Eio.Resource.t
     -> t
   (** [create_connection ~sw ~tls ~peer flow] does the client side of the TLS
-      handshake on [flow] and runs {!Ache_eio.Client} on the TLS flow, which
+      handshake on [flow] and runs {!Ache_eio.module-Client} on the TLS flow, which
       it drives with [Tls.Engine]. When the handshake fails, for example
       because the certificate is not valid for [peer], it raises the
       exceptions of [tls-eio] ([Tls_eio.Tls_failure
@@ -80,7 +101,7 @@ module Client : sig
 
       On an idle connection, {!request} first reads the TLS records that wait
       on a non-blocking [flow] ([eio_posix]) and decrypts them; see
-      {!Ache_eio.Client.create_connection} for what closes the connection. *)
+      {!Ache_eio.module-Client.create_connection} for what closes the connection. *)
 
   val request :
      t
@@ -95,7 +116,7 @@ module Client : sig
 
   val upgrade : t -> Ache.Runtime.impl -> unit
   (** [request], [shutdown], [is_closed] and [upgrade] are as in
-      {!Ache_eio.Client}. *)
+      {!Ache_eio.module-Client}. *)
 end
 
 module Server : sig
@@ -110,6 +131,7 @@ module Server : sig
     -> ?date:bool
     -> ?stop:unit Eio.Promise.t
     -> ?grace:float
+    -> ?on_handshake_error:(Eio.Net.Sockaddr.stream -> exn -> unit)
     -> tls:Tls.Config.server
     -> request_handler:
          (Eio.Net.Sockaddr.stream -> Ache.Request_descriptor.t -> unit)
@@ -121,7 +143,7 @@ module Server : sig
   (** [create_connection_handler ~tls ~request_handler ~error_handler] can be
       passed to [Eio.Net.run_server]. In the connection fiber, it does the TLS
       handshake on the accepted flow and then serves HTTP/1.1 as
-      {!Ache_eio.Server.create_connection_handler} does, with the same
+      {!Ache_eio.module-Server.create_connection_handler} does, with the same
       timeouts, [date], [stop] and [grace]. A handshake in progress when [stop]
       is resolved is treated as an idle connection: it is cancelled and the
       handler returns. When [stop] is already resolved, no handshake starts.
@@ -139,14 +161,17 @@ module Server : sig
       restart on progress, as it does for responses: these records must be
       written in full within [write_timeout].
 
-      When the handshake fails, it raises the exception of [tls-eio]
-      ([End_of_file], [Tls_eio.Tls_alert], [Tls_eio.Tls_failure], an
-      [Eio.Io] error) or [Eio.Time.Timeout]; [run_server] gives it to
-      [on_error] and serves the other connections. The caller closes the flow.
+      When the handshake fails or takes too long,
+      [on_handshake_error addr exn] is called with the exception of
+      [tls-eio] ([End_of_file], [Tls_eio.Tls_alert], [Tls_eio.Tls_failure],
+      an [Eio.Io] error) or [Eio.Time.Timeout], and the handler returns. A
+      handshake stopped by [stop] is not reported. The default
+      [on_handshake_error] does nothing. An exception from it goes out of
+      the handler. The caller closes the flow.
 
-      @raise Invalid_argument
-        in the cases of {!Ache_eio.Server.create_connection_handler}: when
-        [~error_handler] is applied if all ten optional arguments are given
+      Raises [Invalid_argument]
+        in the cases of {!Ache_eio.module-Server.create_connection_handler}: when
+        [~error_handler] is applied if all eleven optional arguments are given
         too, and otherwise when the handler is applied to a flow, before the
         handshake. *)
 end

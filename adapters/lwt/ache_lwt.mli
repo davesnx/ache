@@ -114,7 +114,7 @@ module Timeout : sig
       the life of the program. [clock] (default {!Clock.monotonic}) gives the
       time of [set] and the sleep of the queue.
 
-      @raise Invalid_argument if [seconds] is not positive. *)
+      Raises [Invalid_argument] if [seconds] is not positive. *)
 
   val set : t -> unit
   (** [set t] sets the deadline of [t] to now + [seconds], also when [t] is
@@ -155,12 +155,19 @@ module Websocket : sig
       respond, for example with [426] and [Sec-WebSocket-Version: 13] for
       [`Unsupported_version], [400] otherwise.
 
-      [session] runs like [Lwt.async]: the request handler does not wait for
-      it. When the promise of [session] resolves, or fails with {!Closed},
-      the connection closes with code [1000], unless it has already ended:
-      a session can end on a failed send. Another exception sends a close frame with code [1011],
-      then goes to [Lwt.async_exception_hook]. The default hook exits the
-      program: a server sets its own.
+      The request handler does not wait for [session]; the connection does:
+      the promise of [create_connection_handler] resolves when the socket
+      is closed and [session] has ended. A stop with [grace] cancels
+      [session] with [Lwt.cancel] when the grace ends, and the connection
+      then no longer waits for it. When the promise of [session] resolves,
+      or fails with {!Closed}, the connection closes with code [1000],
+      unless it has already ended: a session can end on a failed send.
+      Another exception sends a close frame with code [1011] and fails the
+      connection: {!module-Server.run} gives it to [on_error].
+
+      Called outside the request handler of a server of [Make] or
+      [ache-lwt-tls], [session] runs like [Lwt.async], and another exception
+      goes to [Lwt.async_exception_hook].
 
       Messages that arrive before {!receive} is called are queued. When 8
       messages are queued, the connection stops reading from the client
@@ -168,7 +175,7 @@ module Websocket : sig
       that a read already holds are still queued, so the queue can pass 8 by
       what one read buffer holds.
 
-      @raise Invalid_argument for the reasons that {!Ache.Websocket.upgrade}
+      Raises [Invalid_argument] for the reasons that {!Ache.Websocket.upgrade}
       gives. *)
 
   val send_text : t -> string -> unit Lwt.t
@@ -205,7 +212,7 @@ module Websocket : sig
       seen until {!receive} takes messages: keep receiving while you wait
       for a pong.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         at once if [payload] is longer than 125 bytes. *)
 
   val client_close : t -> Ache.Websocket.close option
@@ -219,7 +226,7 @@ module Websocket : sig
 
   val close : ?reason:string -> t -> code:int -> unit Lwt.t
   (** [close ?reason t ~code] sends a close frame with [code] and [reason] (see
-      {!Ache.Websocket.close}). The promise resolves when the connection has
+      {!Ache.Websocket.val-close}). The promise resolves when the connection has
       ended: the client answered with its close frame (then in
       {!client_close}), closed the connection, or the connection failed.
       Messages that arrive meanwhile are dropped.
@@ -233,7 +240,7 @@ module Websocket : sig
       Cancelling the promise of [close] stops only the wait: the connection
       still closes, at the client's answer or the close timeout.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         at once, before it returns a promise, if [code] is not one an endpoint
         may send, or [reason] is not valid UTF-8 or longer than 123 bytes. *)
 end
@@ -301,7 +308,7 @@ end
       does not answer with its own within [close_timeout]. The connection
       closes without it. The clock starts when the server's close frame is
       queued, by {!Websocket.close}, the end of a session or
-      {!Ache.Websocket.close}. Messages that arrive meanwhile do not restart
+      {!Ache.Websocket.val-close}. Messages that arrive meanwhile do not restart
       it. The close frames of [idle_timeout] and of a drain end the
       connection at once and do not use it.
 
@@ -343,7 +350,7 @@ end
     ended.
 
     When [error_handler] raises, the connection keeps the first such
-    exception, and {!Server.run} gives it to [on_error] when the connection
+    exception, and {!module-Server.run} gives it to [on_error] when the connection
     ends. An exception that the connection gets from the core while it
     reports an error is kept in the same way. The promise of
     [create_connection_handler] still resolves, so that
@@ -358,7 +365,7 @@ end
     client did not ask for, a WebSocket closed without the client's close
     frame), it reads and drops input
     until the end of input, or until [idle_timeout]
-    ({!Server.linger_without_idle_timeout} when [None]) after
+    ({!module-Server.linger_without_idle_timeout} when [None]) after
     [shutdown_send], so that the close does not reset the connection under
     unread input and the client can read the response. Then it calls
     [shutdown_receive] and closes the socket. After the end of input, and
@@ -367,12 +374,12 @@ end
     [create_connection_handler] raises [Invalid_argument] when applied to a
     socket if a timeout or [grace] is not positive.
 
-    The application must ignore [SIGPIPE], for example with
-    [Sys.set_signal Sys.sigpipe Sys.Signal_ignore], before it serves
-    connections. Otherwise a write to a peer that closed the connection kills
-    the process. With [SIGPIPE] ignored, that write ends the connection and
-    pending [Body.Writer.flush] callbacks get [`Closed]. ache does not install
-    signal handlers. *)
+    {!module-Server.run} ignores [SIGPIPE]. Otherwise the application must ignore
+    it, for example with [Sys.set_signal Sys.sigpipe Sys.Signal_ignore],
+    before it serves connections or runs a client: a write to a peer that
+    closed the connection kills the process. With [SIGPIPE] ignored, that
+    write ends the connection and pending [Body.Writer.flush] callbacks get
+    [`Closed]. *)
 module Server : sig
   include
     Server with type socket = Lwt_unix.file_descr and type addr = Unix.sockaddr
@@ -442,7 +449,7 @@ module Server : sig
       or when [on_listen] or [on_error] raises; connections still open are
       then not waited for.
 
-      @raise Invalid_argument if a timeout or [grace] is not positive. *)
+      Raises [Invalid_argument] if a timeout or [grace] is not positive. *)
 end
 
 module Client : Client with type socket = Lwt_unix.file_descr

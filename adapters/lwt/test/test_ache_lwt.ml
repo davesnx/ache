@@ -32,6 +32,8 @@ let receive_text ws =
 
 exception Ws_session_failed
 
+let ws_hold = ref Lwt.return_unit
+
 let ws_echo ws =
   let rec loop () =
     Lwt.bind (Ache_lwt.Websocket.receive ws) (function
@@ -208,6 +210,10 @@ let request_handler (_ : Unix.sockaddr) reqd =
        Ache_lwt.Websocket.upgrade reqd (fun ws ->
          Ache_lwt.Websocket.send_text ws "hi")
      with
+    | Ok () -> ()
+    | Error _ -> Alcotest.fail "handshake rejected")
+  | `GET, "/ws-hold" ->
+    (match Ache_lwt.Websocket.upgrade reqd (fun _ -> !ws_hold) with
     | Ok () -> ()
     | Error _ -> Alcotest.fail "handshake rejected")
   | `GET, "/ws-raise" ->
@@ -1296,9 +1302,52 @@ let test_websocket_session_exception () =
          Alcotest.(check string) "then end of input" "" rest;
          Lwt_unix.close socket);
        Alcotest.(check bool)
-         "the hook got the exception"
+         "the connection reports it, not the hook"
          true
-         (!hooked = [ Ws_session_failed ]));
+         (!hooked = []));
+  check_server_sockets_closed ()
+
+let test_websocket_connection_waits_for_session () =
+  let release, released = Lwt.wait () in
+  ws_hold := release;
+  let served = ref [] in
+  let connection_handler ~request_handler ~error_handler socket addr =
+    let p =
+      Ache_lwt.Server.create_connection_handler
+        ~date:false
+        ~request_handler
+        ~error_handler
+        socket
+        addr
+    in
+    served := p :: !served;
+    p
+  in
+  Fun.protect
+    ~finally:(fun () -> ws_hold := Lwt.return_unit)
+    (fun () ->
+       with_server ~connection_handler (fun connect ->
+         connect () >>= fun socket ->
+         write_all socket (ws_handshake "/ws-hold") >>= fun () ->
+         read_head socket >>= fun head ->
+         Alcotest.(check string) "101" ws_101 head;
+         Lwt_unix.close socket >>= fun () ->
+         let rec until_closed () =
+           if
+             List.for_all
+               (fun s -> Lwt_unix.state s = Lwt_unix.Closed)
+               !server_sockets
+           then Lwt.return_unit
+           else Lwt_unix.sleep 0.01 >>= until_closed
+         in
+         until_closed () >>= fun () ->
+         Lwt_unix.sleep 0.05 >>= fun () ->
+         Alcotest.(check bool)
+           "the socket closed, the session runs: the handler waits"
+           true
+           (List.for_all Lwt.is_sleeping !served);
+         Lwt.wakeup_later released ();
+         Lwt.join !served));
   check_server_sockets_closed ()
 
 let test_websocket_session_return_closes () =
@@ -2690,6 +2739,59 @@ let test_handler_after_stop () =
   Alcotest.(check int) "request handler not called" 0 !requests_seen;
   check_server_sockets_closed ()
 
+let test_drain_grace_cancels_session () =
+  let hold = fst (Lwt.task ()) in
+  ws_hold := hold;
+  let stop, stop_now = Lwt.wait () in
+  let served = ref [] in
+  let connection_handler ~request_handler ~error_handler socket addr =
+    let p =
+      Ache_lwt.Server.create_connection_handler
+        ~date:false
+        ~stop
+        ~grace:0.2
+        ~request_handler
+        ~error_handler
+        socket
+        addr
+    in
+    served := p :: !served;
+    p
+  in
+  Fun.protect
+    ~finally:(fun () -> ws_hold := Lwt.return_unit)
+    (fun () ->
+       with_server ~connection_handler (fun connect ->
+         connect () >>= fun socket ->
+         write_all socket (ws_handshake "/ws-hold") >>= fun () ->
+         read_head socket >>= fun head ->
+         Alcotest.(check string) "101" ws_101 head;
+         Lwt.wakeup_later stop_now ();
+         read_ws_frame socket >>= fun close ->
+         Alcotest.(check (pair int string))
+           "close 1001"
+           (0x88, "\x03\xe9")
+           close;
+         Lwt_unix.shutdown socket Unix.SHUTDOWN_SEND;
+         read_all socket >>= fun rest ->
+         Alcotest.(check string) "then end of input" "" rest;
+         Alcotest.(check bool)
+           "the session runs until the grace"
+           true
+           (Lwt.is_sleeping hold);
+         Lwt.pick
+           [ (Lwt.join !served >|= fun () -> true)
+           ; (Lwt_unix.sleep 2.0 >|= fun () -> false)
+           ]
+         >>= fun ended ->
+         Alcotest.(check bool) "the connection ended" true ended;
+         Alcotest.(check bool)
+           "the grace cancelled the session"
+           true
+           (Lwt.state hold = Lwt.Fail Lwt.Canceled);
+         Lwt_unix.close socket));
+  check_server_sockets_closed ()
+
 let test_drain_websocket () =
   let ended = wait_ws_end () in
   let stop, stop_now = Lwt.wait () in
@@ -2722,6 +2824,36 @@ let free_port () =
 let connect_to addr =
   let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
   Lwt_unix.connect socket addr >|= fun () -> socket
+
+let test_server_run_websocket_session_exception () =
+  let errors = ref [] in
+  let stop, stop_now = Lwt.wait () in
+  let addr = Unix.ADDR_INET (Unix.inet_addr_loopback, free_port ()) in
+  run (fun () ->
+    let server =
+      Ache_lwt.Server.run
+        ~date:false
+        ~stop
+        ~on_error:(fun exn -> errors := exn :: !errors)
+        ~request_handler
+        ~error_handler
+        addr
+    in
+    connect_to addr >>= fun socket ->
+    write_all socket (ws_handshake "/ws-raise") >>= fun () ->
+    read_head socket >>= fun head ->
+    Alcotest.(check string) "101" ws_101 head;
+    read_ws_frame socket >>= fun close ->
+    Alcotest.(check (pair int string)) "close 1011" (0x88, "\x03\xf3") close;
+    write_all socket (ws_frame 0x8 "\x03\xf3") >>= fun () ->
+    read_all socket >>= fun (_ : string) ->
+    Lwt_unix.close socket >>= fun () ->
+    Lwt.wakeup_later stop_now ();
+    server);
+  Alcotest.(check bool)
+    "on_error gets the session's exception"
+    true
+    (!errors = [ Ws_session_failed ])
 
 let test_server_run_stop () =
   slow_reqd := None;
@@ -3727,7 +3859,69 @@ let test_auto_continue_upload () =
        Alcotest.(check string) "the whole body was read" continue_final final;
        Lwt_unix.close socket)
 
+let sigpipe_server_env = "ACHE_LWT_TEST_SIGPIPE_SERVER"
+
+let sigpipe_server port =
+  Sys.set_signal Sys.sigpipe Sys.Signal_default;
+  let stop, stop_now = Lwt.wait () in
+  stream_flush_closed := Some stop_now;
+  run (fun () ->
+    Ache_lwt.Server.run
+      ~stop
+      ~on_error:ignore
+      ~request_handler
+      ~error_handler
+      (Unix.ADDR_INET (Unix.inet_addr_loopback, port)))
+
+(* The client shuts its send side, then resets the connection during a streamed
+   response. Linux gives EPIPE to a write after a reset in CLOSE_WAIT, and EPIPE
+   kills a process that does not ignore SIGPIPE. *)
+let test_server_run_ignores_sigpipe () =
+  let port = free_port () in
+  let child =
+    Unix.create_process_env
+      Sys.executable_name
+      [| Sys.executable_name |]
+      (Array.append
+         (Unix.environment ())
+         [| sigpipe_server_env ^ "=" ^ string_of_int port |])
+      Unix.stdin
+      Unix.stdout
+      Unix.stderr
+  in
+  let rec connect tries =
+    let socket = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    match
+      Unix.connect socket (Unix.ADDR_INET (Unix.inet_addr_loopback, port))
+    with
+    | () -> socket
+    | exception Unix.Unix_error (Unix.ECONNREFUSED, _, _) when tries > 0 ->
+      Unix.close socket;
+      Unix.sleepf 0.02;
+      connect (tries - 1)
+  in
+  let socket = connect 250 in
+  let request = "GET /stream HTTP/1.1\r\nhost: localhost\r\n\r\n" in
+  let (_ : int) =
+    Unix.write_substring socket request 0 (String.length request)
+  in
+  let (_ : int) = Unix.read socket (Bytes.create 4096) 0 4096 in
+  Unix.shutdown socket Unix.SHUTDOWN_SEND;
+  Unix.sleepf 0.2;
+  Unix.setsockopt_optint socket Unix.SO_LINGER (Some 0);
+  Unix.close socket;
+  match snd (Unix.waitpid [] child) with
+  | WEXITED 0 -> ()
+  | WSIGNALED n when n = Sys.sigpipe -> Alcotest.fail "killed by SIGPIPE"
+  | WEXITED n -> Alcotest.failf "exit %d" n
+  | WSIGNALED n | WSTOPPED n -> Alcotest.failf "signal %d" n
+
 let () =
+  Option.iter
+    (fun port ->
+       sigpipe_server (int_of_string port);
+       exit 0)
+    (Sys.getenv_opt sigpipe_server_env);
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   Alcotest.run
     "ache-lwt loopback"
@@ -3791,6 +3985,12 @@ let () =
         ; ( "WebSocket session exception closes 1011"
           , `Quick
           , test_websocket_session_exception )
+        ; ( "WebSocket session exception goes to Server.run on_error"
+          , `Quick
+          , test_server_run_websocket_session_exception )
+        ; ( "WebSocket connection waits for its session"
+          , `Quick
+          , test_websocket_connection_waits_for_session )
         ; ( "WebSocket ping timeout and Closed"
           , `Quick
           , test_websocket_ping_timeout )
@@ -3910,8 +4110,14 @@ let () =
           , `Quick
           , test_handler_after_stop )
         ; "WebSocket gets close 1001", `Quick, test_drain_websocket
+        ; ( "a WebSocket session is cancelled after grace"
+          , `Quick
+          , test_drain_grace_cancels_session )
         ; "grace must be positive", `Quick, test_grace_must_be_positive
         ; "Server.run stops and drains", `Quick, test_server_run_stop
+        ; ( "Server.run: a write to a closed peer does not raise SIGPIPE"
+          , `Quick
+          , test_server_run_ignores_sigpipe )
         ; ( "Server.run stops while clients connect"
           , `Quick
           , test_server_run_stop_while_connecting )

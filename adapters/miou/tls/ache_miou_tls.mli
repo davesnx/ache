@@ -24,7 +24,7 @@
     from a [close_notify] alert (see {!Truncated}), and it closes the file
     descriptor itself. Here the caller owns the file descriptor, as with
     {!Ache_miou}: it closes it after the server handler returns or after
-    {!Client.shutdown}, and also when a handshake fails.
+    {!module-Client.shutdown}, and also when a handshake fails.
 
     ocaml-tls needs a random number generator, for example
     [Mirage_crypto_rng_unix.use_default ()] at the start of the program. The
@@ -130,7 +130,7 @@ module Server : sig
       the handler. In every case the caller closes [fd] after the handler
       returns.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         in the cases of {!create_connection_handler}, before the handshake. *)
 end
 

@@ -86,7 +86,7 @@ module type Client = sig
     -> Ache.Body.Writer.t
   (** [request] is {!Ache.Client_connection.request}. When no request waits
       for a response and response bytes already arrived (a read returned them
-      or, for {!Ache_lwt.Client}, they wait on the socket), or the end of
+      or, for {!Ache_lwt.module-Client}, they wait on the socket), or the end of
       input did, it first closes the connection: the request then gets
       [`Connection_closed]. *)
 

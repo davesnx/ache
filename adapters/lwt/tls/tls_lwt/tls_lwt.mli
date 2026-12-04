@@ -30,7 +30,7 @@ module Unix : sig
 
       Returns a TLS flow which may be fully active or half-closed.
 
-      @raise End_of_file if the peer closes before the handshake completes. *)
+      Raises [End_of_file] if the peer closes before the handshake completes. *)
 
   val server_of_channels :
      Tls.Config.server
@@ -42,7 +42,7 @@ module Unix : sig
 
       Returns a TLS flow which may be fully active or half-closed.
 
-      @raise End_of_file if the peer closes before the handshake completes. *)
+      Raises [End_of_file] if the peer closes before the handshake completes. *)
 
   val client_of_fd :
      Tls.Config.client
@@ -55,7 +55,7 @@ module Unix : sig
 
       Returns a TLS flow which may be fully active or half-closed.
 
-      @raise End_of_file if the peer closes before the handshake completes. *)
+      Raises [End_of_file] if the peer closes before the handshake completes. *)
 
   val client_of_channels :
      Tls.Config.client
@@ -69,7 +69,7 @@ module Unix : sig
 
       Returns a TLS flow which may be fully active or half-closed.
 
-      @raise End_of_file if the peer closes before the handshake completes. *)
+      Raises [End_of_file] if the peer closes before the handshake completes. *)
 
   val accept :
      Tls.Config.server

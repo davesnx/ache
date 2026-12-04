@@ -18,6 +18,16 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   then the client address, as on Eio and Miou. Pass it to
   `Lwt_io.establish_server_with_client_socket` as
   `(fun addr fd -> handler fd addr)`.
+- `Ache_lwt.Websocket.upgrade`: the connection waits for the session, as on
+  Eio and Miou (decision 0005). The promise of the connection handler
+  resolves when the socket is closed and the session has ended; a stop with
+  `grace` cancels the session when the grace ends. A session exception
+  fails the connection (`Server.run` gives it to `on_error`), no longer
+  `Lwt.async_exception_hook`.
+- `Ache_eio_tls.Server.create_connection_handler` takes
+  `?on_handshake_error`, as on Lwt and Miou: a failed handshake calls it and
+  the handler returns, where it raised to `run_server`'s `on_error` before.
+  The default does nothing.
 - `Websocket.close` on `ache-eio`, `ache-lwt` and `ache-miou` takes the code
   as `~code`, as `Ache.Websocket.close` does.
 - `Ache_lwt.IO` needs `shutdown_send`. The Lwt server now lingers before it
@@ -119,6 +129,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 ### New
 
 - Packages `ache-miou`, `ache-eio-tls`, `ache-lwt-tls` and `ache-miou-tls`.
+- `Ache_eio_tls.server_of_flow` and `Ache_eio_tls.epoch`, as `server_of_fd`
+  and `epoch` of `Ache_lwt_tls` and `Ache_miou_tls`: a request handler can
+  read the ALPN protocol and the server name of the TLS session.
 - `Server_connection.error_status` gives the status of the error response
   for each `Server_connection.error`.
 - `Ache_lwt.Make_with_idle_check`, `Ache_miou.Make_with_idle_check` and
@@ -242,6 +255,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 
 ### Changed
 
+- `Server.run` of `ache-lwt` and `ache-miou` ignores `SIGPIPE`, as
+  `Eio_main.run` does: before, a write after the client reset the
+  connection could kill a server that did not ignore it.
 - Server and client timeouts use a monotonic clock (`CLOCK_MONOTONIC`), not
   the wall clock, on every runtime, so a step of the wall clock no longer
   ends connections early. On ache-miou, and on ache-lwt without the libev

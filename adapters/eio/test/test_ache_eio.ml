@@ -666,6 +666,31 @@ let test_buffer_pool () =
       (read - 1, write)
       (pooled ()))
 
+let test_buffer_pool_cancelled () =
+  let pooled () =
+    Ache.Ache_private.Buffer_pool.pooled Config.default.read_buffer_size
+  in
+  Eio_main.run (fun _ ->
+    Eio.Switch.run (fun sw ->
+      let server, client = Eio_unix.Net.socketpair_stream ~sw () in
+      let before = pooled () in
+      Eio.Fiber.first
+        (fun () ->
+           Ache_eio.Server.create_connection_handler
+             ~request_handler
+             ~error_handler
+             server
+             (`Unix "socketpair"))
+        (fun () ->
+           for _ = 1 to 10 do
+             Eio.Fiber.yield ()
+           done);
+      Alcotest.(check int)
+        "read buffer given back"
+        (Int.max before 1)
+        (pooled ());
+      Eio.Flow.close client))
+
 let test_upgrade () =
   with_server (fun ~sw ~net addr ->
     let client =
@@ -4255,6 +4280,9 @@ let () =
         ; ( "a closed connection gives its buffers to the pool"
           , `Quick
           , test_buffer_pool )
+        ; ( "a cancelled connection gives its read buffer back"
+          , `Quick
+          , test_buffer_pool_cancelled )
         ; ( "CONNECT tunnel through respond_with_upgrade and Client.upgrade"
           , `Quick
           , test_connect_tunnel )

@@ -1438,6 +1438,19 @@ let on_socketpair ?(cancel = false) client_side =
              Miou.cancel handler;
              raise exn)))
 
+let test_buffer_pool_cancelled () =
+  let pooled () =
+    Ache.Ache_private.Buffer_pool.pooled Config.default.read_buffer_size
+  in
+  let before = pooled () in
+  let (_ : (unit, exn) result) =
+    on_socketpair ~cancel:true (fun _ ->
+      for _ = 1 to 10 do
+        Miou.yield ()
+      done)
+  in
+  Alcotest.(check int) "read buffer given back" (Int.max before 1) (pooled ())
+
 let test_websocket_session_exception () =
   match
     on_socketpair (fun client ->
@@ -3418,6 +3431,90 @@ let test_write_to_closed_peer_without_sigpipe_handler () =
   | WEXITED n -> Alcotest.failf "exit %d" n
   | WSIGNALED n | WSTOPPED n -> Alcotest.failf "signal %d" n
 
+let sigpipe_run_env = "ACHE_MIOU_TEST_SIGPIPE_RUN"
+
+(* Exit 3: [Server.run] left SIGPIPE as it was. On Linux the server's writes use
+   MSG_NOSIGNAL and do not need it; where MSG_NOSIGNAL is missing (macOS) they
+   do. *)
+let sigpipe_run port =
+  Sys.set_signal Sys.sigpipe Sys.Signal_default;
+  let on_listen (_ : Unix.sockaddr) =
+    let behavior = Sys.signal Sys.sigpipe Sys.Signal_default in
+    Sys.set_signal Sys.sigpipe behavior;
+    match behavior with
+    | Sys.Signal_ignore -> ()
+    | Sys.Signal_default | Sys.Signal_handle _ -> exit 3
+  in
+  Miou_unix.run ~domains:0 (fun () ->
+    let stop = Miou.Computation.create () in
+    stream_flush_closed := Some stop;
+    Ache_miou.Server.run
+      ~domains:1
+      ~stop
+      ~on_listen
+      ~on_error:ignore
+      ~request_handler
+      ~error_handler
+      (Unix.ADDR_INET (Unix.inet_addr_loopback, port)))
+
+(* The client shuts its send side, then resets the connection during a streamed
+   response. Linux gives EPIPE to a write after a reset in CLOSE_WAIT, and EPIPE
+   kills a process that does not ignore SIGPIPE. *)
+let test_server_run_ignores_sigpipe () =
+  let port =
+    let socket = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    Fun.protect
+      ~finally:(fun () -> Unix.close socket)
+      (fun () ->
+         Unix.bind socket (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+         match Unix.getsockname socket with
+         | ADDR_INET (_, port) -> port
+         | ADDR_UNIX _ -> assert false)
+  in
+  let child =
+    Unix.create_process_env
+      Sys.executable_name
+      [| Sys.executable_name |]
+      (Array.append
+         (Unix.environment ())
+         [| sigpipe_run_env ^ "=" ^ string_of_int port |])
+      Unix.stdin
+      Unix.stdout
+      Unix.stderr
+  in
+  let rec connect tries =
+    let socket = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    match
+      Unix.connect socket (Unix.ADDR_INET (Unix.inet_addr_loopback, port))
+    with
+    | () -> Some socket
+    | exception Unix.Unix_error (Unix.ECONNREFUSED, _, _) when tries > 0 ->
+      Unix.close socket;
+      Unix.sleepf 0.02;
+      connect (tries - 1)
+    | exception Unix.Unix_error (Unix.ECONNREFUSED, _, _) ->
+      Unix.close socket;
+      None
+  in
+  Option.iter
+    (fun socket ->
+       let request = "GET /stream HTTP/1.1\r\nhost: localhost\r\n\r\n" in
+       let (_ : int) =
+         Unix.write_substring socket request 0 (String.length request)
+       in
+       let (_ : int) = Unix.read socket (Bytes.create 4096) 0 4096 in
+       Unix.shutdown socket Unix.SHUTDOWN_SEND;
+       Unix.sleepf 0.2;
+       Unix.setsockopt_optint socket Unix.SO_LINGER (Some 0);
+       Unix.close socket)
+    (connect 250);
+  match snd (Unix.waitpid [] child) with
+  | WEXITED 0 -> ()
+  | WEXITED 3 -> Alcotest.fail "Server.run does not ignore SIGPIPE"
+  | WSIGNALED n when n = Sys.sigpipe -> Alcotest.fail "killed by SIGPIPE"
+  | WEXITED n -> Alcotest.failf "exit %d" n
+  | WSIGNALED n | WSTOPPED n -> Alcotest.failf "signal %d" n
+
 let accept_error_server_env = "ACHE_MIOU_TEST_ACCEPT_ERROR_SERVER"
 
 let accept_error_server () =
@@ -4397,6 +4494,11 @@ let () =
        exit 0)
     (Sys.getenv_opt sigpipe_server_env);
   Option.iter
+    (fun port ->
+       sigpipe_run (int_of_string port);
+       exit 0)
+    (Sys.getenv_opt sigpipe_run_env);
+  Option.iter
     (fun _ ->
        accept_error_server ();
        exit 0)
@@ -4426,6 +4528,9 @@ let () =
         ; ( "a closed connection gives its buffers to the pool"
           , `Quick
           , test_buffer_pool )
+        ; ( "a cancelled connection gives its read buffer back"
+          , `Quick
+          , test_buffer_pool_cancelled )
         ; ( "CONNECT tunnel gets the bytes sent with the head"
           , `Quick
           , test_connect_tunnel_bytes_after_head )
@@ -4572,6 +4677,9 @@ let () =
         ; ( "a write to a closed peer does not raise SIGPIPE"
           , `Quick
           , test_write_to_closed_peer_without_sigpipe_handler )
+        ; ( "Server.run: a write to a closed peer does not raise SIGPIPE"
+          , `Quick
+          , test_server_run_ignores_sigpipe )
         ; ( "Server.run raises before on_listen when a domain cannot start"
           , `Quick
           , test_server_run_domain_start_error )
