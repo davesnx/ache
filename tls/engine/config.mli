@@ -57,8 +57,14 @@ type config = private
         data is not protected against replay: an attacker can send it again,
         and the server sees it again. The engine gives it to the application
         as ordinary application data, before the handshake ends. Accept it
-        only for requests that are safe to run twice. The ache adapters
-        reject a server configuration with [zero_rtt > 0]. *)
+        only for requests that are safe to run twice. A non-zero value makes
+        [Ache_eio_tls.Server.create_connection_handler],
+        [Ache_lwt_tls.server_of_fd],
+        [Ache_lwt_tls.Server.create_connection_handler_with_fd],
+        [Ache_miou_tls.server_of_fd] and
+        [Ache_miou_tls.Server.create_connection_handler_with_fd] raise
+        [Invalid_argument]. The compatibility libraries [Tls_eio], [Tls_lwt]
+        and [Tls_miou_unix] accept it, as upstream does. *)
   ; ip : Ipaddr.t option
   }
 (** configuration parameters *)
@@ -163,7 +169,10 @@ module Ciphers : sig
   (** [default] is a list of ciphersuites this library uses by default, in
       order of preference. AES-GCM comes first when the CPU has AES
       instructions that this library uses. Otherwise ChaCha20-Poly1305 comes
-      first: the portable AES uses lookup tables and is not constant-time. *)
+      first: the portable AES uses lookup tables and is not constant-time.
+      The server's order decides the cipher, so a client without AES
+      instructions still uses the portable AES-GCM with a server that prefers
+      AES. *)
 
   val supported : ciphersuite list
   (** [supported] is a list of ciphersuites this library supports

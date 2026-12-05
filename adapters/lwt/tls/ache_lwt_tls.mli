@@ -49,7 +49,7 @@ val server_of_fd : Tls.Config.server -> Lwt_unix.file_descr -> socket Lwt.t
     When the handshake fails, it closes [fd] and fails with the exception of
     [tls-lwt] ([End_of_file], [Tls_lwt.Tls_alert], [Tls_lwt.Tls_failure], or a
     [Unix.Unix_error]). It fails with [Invalid_argument] if [config] has
-    [zero_rtt > 0]. *)
+    a non-zero [zero_rtt]. *)
 
 type peer =
   [ `Host of [ `host ] Domain_name.t
@@ -132,8 +132,8 @@ module Server : sig
 
       @raise Invalid_argument
         when applied to a file descriptor, if a timeout or [grace] is not
-        positive, or if [tls] has [zero_rtt > 0]: ache does not accept TLS
-        1.3 early data, which an attacker can replay. *)
+        positive, or if [tls] has a non-zero [zero_rtt]: ache does not accept
+        TLS 1.3 early data, which an attacker can replay. *)
 end
 
 module Client : sig

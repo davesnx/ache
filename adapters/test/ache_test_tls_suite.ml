@@ -18,7 +18,9 @@ let zero_rtt_server_config =
 let check_zero_rtt_rejected name f =
   match f () with
   | () ->
-    Alcotest.failf "%s: a server config with zero_rtt > 0 is accepted" name
+    Alcotest.failf
+      "%s: a server config with a non-zero zero_rtt is accepted"
+      name
   | exception Invalid_argument _ -> ()
 
 let localhost = Domain_name.(host_exn (of_string_exn "localhost"))

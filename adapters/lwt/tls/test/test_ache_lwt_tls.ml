@@ -843,7 +843,7 @@ let () =
             "when the timeout arguments are checked"
             test_timeout_check_timing
         ; case
-            "a server config with zero_rtt > 0 is rejected"
+            "a server config with a non-zero zero_rtt is rejected"
             test_zero_rtt_rejected
         ; case "untrusted certificate" test_untrusted_certificate
         ; case "plain-text client that closes" test_plain_text_client_closes

@@ -326,7 +326,7 @@ let client_config config = function
   | `Insecure_no_name_check -> config
 
 let check_server_config ~caller config =
-  if (Tls.Config.of_server config).zero_rtt > 0l
+  if (Tls.Config.of_server config).zero_rtt <> 0l
   then
     invalid_arg
       (caller

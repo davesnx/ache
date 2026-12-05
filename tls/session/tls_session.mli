@@ -4,19 +4,7 @@
     the adapter reads them, and joins the buffers of a write into TLS records.
     It does no I/O. *)
 
-type t =
-  { mutable state : Tls.Engine.state
-  ; plain : string Queue.t
-  ; mutable plain_off : int
-  ; mutable decrypted : Bytes.t
-  ; mutable decrypted_off : int
-  ; mutable decrypted_end : int
-  ; mutable close_notify_received : bool
-  ; mutable tcp_eof : bool
-  ; mutable close_notify_sent : bool
-  ; mutable failure : Tls.Engine.failure option
-  }
-(** Use the functions below, not the fields. *)
+type t
 
 val create : Tls.Engine.state -> t
 (** [create state] is a session that starts at [state]. *)
@@ -115,5 +103,5 @@ val client_config : Tls.Config.client -> peer -> Tls.Config.client
 
 val check_server_config : caller:string -> Tls.Config.server -> unit
 (** @raise Invalid_argument
-      if the configuration has [zero_rtt > 0]: ache does not accept TLS 1.3
-      early data, which can be replayed. *)
+      if the configuration has a non-zero [zero_rtt]: ache does not accept
+      TLS 1.3 early data, which can be replayed. *)

@@ -1411,7 +1411,7 @@ let () =
             `Quick
             test_timeout_check_timing
         ; Alcotest.test_case
-            "a server config with zero_rtt > 0 is rejected"
+            "a server config with a non-zero zero_rtt is rejected"
             `Quick
             test_zero_rtt_rejected
         ; Alcotest.test_case
