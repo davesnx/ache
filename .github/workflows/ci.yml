@@ -5,7 +5,7 @@ on:
     branches:
       - main
     tags:
-      - 'v*'
+      - 'v[0-9]*'
   pull_request:
   workflow_dispatch:
 
@@ -155,7 +155,7 @@ jobs:
 
   release:
     name: Release to opam
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [build, lower-bounds, distrib]
     runs-on: ubuntu-latest
     permissions:
