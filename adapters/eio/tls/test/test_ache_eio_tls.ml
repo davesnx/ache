@@ -246,6 +246,7 @@ let with_server
         ~head_timeout
         ~body_timeout
         ~write_timeout
+        ~on_handshake_error
         ~tls:server_config
         ~request_handler
         ~error_handler
@@ -315,6 +316,17 @@ module R = struct
         sw
         (fun flow _ -> handler { sw; flow })
         (fun connect -> connected connect f))
+
+  let serve_epoch ~tls handler (s : socket) =
+    let socket = Ache_eio_tls.server_of_flow tls s.flow in
+    Ache_eio.Server.create_connection_handler
+      ~request_handler:(fun _ reqd ->
+        match Ache_eio_tls.epoch socket with
+        | Ok epoch -> handler epoch reqd
+        | Error () -> failwith "no epoch")
+      ~error_handler
+      socket
+      (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
 
   let run ?rcvbuf:_ port f =
     Eio_main.run (fun env ->
@@ -434,9 +446,10 @@ let test_handshake_no_timeout () =
 let test_untrusted_certificate () =
   test_untrusted_certificate ();
   Alcotest.(check int)
-    "handshake error given to on_error"
+    "handshake error given to on_handshake_error"
     1
-    (List.length !handler_errors)
+    (List.length !handshake_errors);
+  check_no_handler_error ()
 
 let test_timeout_check_timing () =
   let raises f =
@@ -473,6 +486,7 @@ let test_timeout_check_timing () =
                 ~write_timeout:None
                 ~stop:(Eio.Promise.create_resolved ())
                 ~grace:1.
+                ~on_handshake_error
                 ~tls:server_config
                 ~request_handler
                 ~error_handler
@@ -505,9 +519,10 @@ let test_plain_text_client_waits () =
       let elapsed = Eio.Time.now (Eio.Stdenv.clock env) -. since in
       Alcotest.(check bool) "closed by the handshake limit" true (elapsed < 2.0)));
   Alcotest.(check bool)
-    "Timeout given to on_error"
+    "Timeout given to on_handshake_error"
     true
-    (List.mem Eio.Time.Timeout !handler_errors)
+    (List.mem Eio.Time.Timeout !handshake_errors);
+  check_no_handler_error ()
 
 let test_handshake_timeout () =
   with_server ~timeouts:true ~idle_timeout:0.2 (fun env connect ->
@@ -1100,6 +1115,144 @@ let with_fd flow f =
     (fun fd -> Eio_unix.Fd.use_exn "setsockopt" fd f)
     (Eio_unix.Resource.fd_opt flow)
 
+module Gated = struct
+  type t =
+    { mutable input : string
+    ; readable : Eio.Condition.t
+    ; mutable blocked : bool
+    ; opened : Eio.Condition.t
+    ; mutable waiting : int
+    ; mutable on_write : string -> unit
+    }
+
+  let rec single_read t buf =
+    if t.input = ""
+    then (
+      Eio.Condition.await_no_mutex t.readable;
+      single_read t buf)
+    else
+      let n = Int.min (Cstruct.length buf) (String.length t.input) in
+      Cstruct.blit_from_string t.input 0 buf 0 n;
+      t.input <- String.sub t.input n (String.length t.input - n);
+      n
+
+  let rec single_write t bufs =
+    if t.blocked
+    then (
+      t.waiting <- t.waiting + 1;
+      Eio.Condition.await_no_mutex t.opened;
+      t.waiting <- t.waiting - 1;
+      single_write t bufs)
+    else (
+      t.on_write (Cstruct.copyv bufs);
+      Cstruct.lenv bufs)
+
+  let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
+  let shutdown (_ : t) (_ : Eio.Flow.shutdown_command) = ()
+  let read_methods = []
+  let close (_ : t) = ()
+end
+
+let gated () =
+  let t =
+    { Gated.input = ""
+    ; readable = Eio.Condition.create ()
+    ; blocked = false
+    ; opened = Eio.Condition.create ()
+    ; waiting = 0
+    ; on_write = ignore
+    }
+  in
+  let handler =
+    Eio.Resource.handler
+      (Eio.Resource.bindings (Eio.Flow.Pi.two_way (module Gated))
+      @ [ H (Eio.Resource.Close, Gated.close) ])
+  in
+  t, (Eio.Resource.T (t, handler) : flow)
+
+let push (t : Gated.t) data =
+  t.input <- t.input ^ data;
+  Eio.Condition.broadcast t.readable
+
+let test_client_write_order_after_key_updates () =
+  let until what f =
+    let rec go tries =
+      if not (f ())
+      then
+        if tries = 0
+        then Alcotest.failf "the client did not get to: %s" what
+        else (
+          Eio.Fiber.yield ();
+          go (tries - 1))
+    in
+    go 10_000
+  in
+  Eio_main.run (fun _ ->
+    match
+      Eio.Switch.run (fun sw ->
+        let gate, flow = gated () in
+        let server = Records.create (Tls.Engine.server server_config) in
+        let server_failed = ref None in
+        gate.on_write <-
+          (fun data ->
+            match Records.feed server data with
+            | replies -> List.iter (push gate) replies
+            | exception exn ->
+              if Option.is_none !server_failed then server_failed := Some exn);
+        let client =
+          Ache_eio_tls.Client.create_connection
+            ~sw
+            ~tls:client_config
+            ~peer:(`Host localhost)
+            flow
+        in
+        let body =
+          Ache_eio_tls.Client.request
+            client
+            ~flush_headers_immediately:true
+            (Request.create
+               ~headers:
+                 (Headers.of_list
+                    [ "host", "localhost"; "content-length", "4" ])
+               `POST
+               "/echo")
+            ~error_handler:ignore
+            ~response_handler:(fun _ _ -> ())
+        in
+        until "the request head" (fun () ->
+          Stdlib.Buffer.length server.plain > 0);
+        let key_update () =
+          match Tls.Engine.key_update ~request:true server.state with
+          | Ok (state, data) ->
+            server.state <- state;
+            push gate data
+          | Error _ -> Alcotest.fail "key update"
+        in
+        gate.blocked <- true;
+        key_update ();
+        until "the first answer, waiting" (fun () -> gate.waiting = 1);
+        Body.Writer.write_string body "body";
+        Body.Writer.flush body ignore;
+        for _ = 1 to 20 do
+          Eio.Fiber.yield ()
+        done;
+        key_update ();
+        gate.blocked <- false;
+        Eio.Condition.broadcast gate.opened;
+        until "the body" (fun () ->
+          Option.is_some !server_failed
+          || String.ends_with
+               ~suffix:"body"
+               (Stdlib.Buffer.contents server.plain));
+        Alcotest.(check (option string))
+          "the server decrypts every record"
+          None
+          (Option.map Printexc.to_string !server_failed);
+        raise Exit)
+    with
+    | () -> ()
+    | exception Exit -> ())
+
 let test_write_cancelled_behind_key_update () =
   let release, resolve_release = Eio.Promise.create () in
   paused_release := Some release;
@@ -1369,6 +1522,14 @@ let () =
             `Quick
             test_record_in_two_reads
         ; Alcotest.test_case "POST echo of 200 kB" `Quick test_post_echo
+        ; Alcotest.test_case
+            "a handler reads ALPN and SNI"
+            `Quick
+            test_handler_reads_alpn_and_sni
+        ; Alcotest.test_case
+            "one write over 5 records"
+            `Quick
+            test_write_over_5_records
         ; Alcotest.test_case "client pipelines" `Quick test_client_pipelined
         ; Alcotest.test_case
             "pipelined requests and connection: close"
@@ -1537,6 +1698,10 @@ let () =
             "a write cancelled behind a key update answer"
             `Quick
             test_write_cancelled_behind_key_update
+        ; Alcotest.test_case
+            "client: body records after two key update answers"
+            `Quick
+            test_client_write_order_after_key_updates
         ] )
     ; ( "framing"
       , [ Alcotest.test_case

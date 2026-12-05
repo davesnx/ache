@@ -608,6 +608,40 @@ module Timeout = struct
       Lwt.protected p
 end
 
+module Sessions = struct
+  type t =
+    { mutable running : unit Lwt.t list
+    ; mutable aborted : bool
+    ; changed : unit Lwt_condition.t
+    ; mutable failed : exn -> unit
+    }
+
+  let create () =
+    { running = []
+    ; aborted = false
+    ; changed = Lwt_condition.create ()
+    ; failed = ignore
+    }
+
+  let current : t Lwt.key = Lwt.new_key ()
+
+  let add t session =
+    t.running <- session :: t.running;
+    Lwt.on_termination session (fun () ->
+      t.running <- List.filter (fun p -> p != session) t.running;
+      Lwt_condition.broadcast t.changed ())
+
+  let rec wait t =
+    if t.running = [] || t.aborted
+    then Lwt.return_unit
+    else Lwt_condition.wait t.changed >>= fun () -> wait t
+
+  let abort t =
+    t.aborted <- true;
+    List.iter Lwt.cancel t.running;
+    Lwt_condition.broadcast t.changed ()
+end
+
 module Websocket = struct
   type t =
     { connection : Ache.Websocket.t
@@ -708,7 +742,8 @@ module Websocket = struct
     match create ?max_message_size ?headers reqd with
     | Error _ as error -> error
     | Ok t ->
-      Lwt.async (fun () ->
+      let sessions = Lwt.get Sessions.current in
+      let running =
         Lwt.catch
           (fun () ->
              session t >|= fun () ->
@@ -719,9 +754,22 @@ module Websocket = struct
             | Closed ->
               Ache.Websocket.close t.connection ~code:1000;
               Lwt.return_unit
+            | Lwt.Canceled
+              when match sessions with
+                   | Some sessions -> sessions.aborted
+                   | None -> false ->
+              Lwt.return_unit
             | exn ->
               Ache.Websocket.close t.connection ~code:1011;
-              Lwt.reraise exn));
+              (match sessions with
+              | Some sessions ->
+                sessions.failed exn;
+                Lwt.return_unit
+              | None -> Lwt.reraise exn))
+      in
+      (match sessions with
+      | Some sessions -> Sessions.add sessions running
+      | None -> Lwt.async (fun () -> running));
       Ok ()
 
   let written t =
@@ -867,11 +915,13 @@ struct
            does not pay for it. *)
         mutable linger_timer : Timeout.t option
       ; mutable websocket : websocket option
-      ; (* Resolves when the socket is closed and the timers are stopped. *)
+      ; (* Resolves when the socket is closed, the timers are stopped and the
+           WebSocket sessions have ended. *)
         ended : unit Lwt.t
       ; notify_ended : unit Lwt.u
       ; mutable closing : bool
       ; mutable failure : exn option
+      ; sessions : Sessions.t
       }
 
     type connection =
@@ -908,11 +958,16 @@ struct
       if not t.closing
       then (
         t.closing <- true;
-        let closed () =
-          stop_timers t;
+        let resolve () =
           match t.failure with
           | None -> Lwt.wakeup_later t.notify_ended ()
           | Some exn -> Lwt.wakeup_later_exn t.notify_ended exn
+        in
+        let closed () =
+          stop_timers t;
+          if t.sessions.running = []
+          then resolve ()
+          else Lwt.on_termination (Sessions.wait t.sessions) resolve
         in
         match Io.close t.socket with
         | closing -> Lwt.on_termination closing closed
@@ -956,9 +1011,6 @@ struct
     let rec expire c (phase : phase) =
       let t = c.timers in
       t.armed <- None;
-      (match phase with
-      | `Body -> restart_body_clock t
-      | `Idle | `Head | `Close | `None -> ());
       let timeout = Ache.Server_connection.read_timeout c.connection in
       match timeout with
       | Some (now, action) when same_phase (now :> phase) phase ->
@@ -1267,7 +1319,10 @@ struct
           (Lwt.choose [ Timeout.expired timer; ended ])
           (fun () ->
              Timeout.stop timer;
-             if Lwt.is_sleeping ended then cancel c)
+             if Lwt.is_sleeping ended
+             then (
+               cancel c;
+               Sessions.abort c.timers.sessions))
 
     let create_reporting_connection_handler
           ?(config = Ache.Config.default)
@@ -1330,11 +1385,13 @@ struct
           ; notify_ended
           ; closing = false
           ; failure = None
+          ; sessions = Sessions.create ()
           }
         in
         let record_failure exn =
           if Option.is_none timers.failure then timers.failure <- Some exn
         in
+        timers.sessions.failed <- record_failure;
         let error_handler ?request error start_response =
           try error_handler client_addr ?request error start_response with
           | exn ->
@@ -1344,6 +1401,7 @@ struct
         in
         let restart_body_clock () = restart_body_clock timers in
         let stop_head_timer () = stop_head_timer timers in
+        let current = Some timers.sessions in
         let connection =
           Ache.Server_connection.create
             ~config
@@ -1353,7 +1411,8 @@ struct
             (fun reqd ->
                stop_head_timer ();
                restart_body_clock ();
-               request_handler client_addr reqd)
+               Lwt.with_value Sessions.current current (fun () ->
+                 request_handler client_addr reqd))
         in
         let upgraded () =
           match Ache.Server_connection.upgrade_state connection with
@@ -1680,6 +1739,7 @@ module Server = struct
       ; "close_timeout", close_timeout
       ];
     positive "grace" grace;
+    if not Sys.win32 then Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
     let handler =
       create_reporting_connection_handler
         ?config

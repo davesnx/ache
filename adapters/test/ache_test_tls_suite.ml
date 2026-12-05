@@ -50,6 +50,8 @@ let open_fds () = Array.length (Sys.readdir "/dev/fd")
 let echo_upgrade () =
   Runtime.make (module Echo) (Echo.create (fun t s -> Echo.send t s))
 
+let big_body = String.init 300_000 (fun i -> Char.chr (i mod 251))
+
 (* A chunked response of many small buffers, each its own iovec. *)
 let stream_piece = String.make 64 'x'
 let stream_pieces = 1024
@@ -99,6 +101,16 @@ let request_handler _ reqd =
     and on_eof () = ()
     and on_error () = pending_body_failed := true in
     Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
+  | `GET, "/over-5-records" ->
+    Body.Reader.close body;
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create
+         ~headers:
+           (Headers.of_list
+              [ "content-length", string_of_int (String.length big_body) ])
+         `OK)
+      big_body
   | `GET, "/raise" -> failwith "handler failed"
   | `GET, "/stream" ->
     Body.Reader.close body;
@@ -578,6 +590,14 @@ module type RUNTIME = sig
     -> ((unit -> socket io) -> unit io)
     -> unit
 
+  val serve_epoch :
+     tls:Tls.Config.server
+    -> (Tls.Core.epoch_data -> Request_descriptor.t -> unit)
+    -> socket
+    -> unit io
+  (** Does the TLS handshake on [socket] with the runtime's [epoch] API and
+      serves HTTP/1.1 on it; the request handler gets the epoch. *)
+
   val with_listener :
      (socket -> unit io)
     -> ((unit -> socket io) -> unit io)
@@ -867,6 +887,69 @@ module Make (R : RUNTIME) = struct
          let* () = raw_write raw response in
          f raw)
       client_side
+
+  let test_write_over_5_records () =
+    with_client (fun client ->
+      let* _, body = request client (get "/over-5-records") in
+      Alcotest.check body_result "response of 300 kB" (Ok big_body) body;
+      let* _, body =
+        request
+          client
+          ~body:big_body
+          (Request.create
+             ~headers:
+               (Headers.of_list
+                  [ "host", "localhost"
+                  ; "content-length", string_of_int (String.length big_body)
+                  ])
+             `POST
+             "/echo")
+      in
+      Alcotest.check body_result "request body of 300 kB" (Ok big_body) body;
+      return ());
+    check_no_handler_error ()
+
+  let test_handler_reads_alpn_and_sni () =
+    let ok = function Ok x -> x | Error (`Msg m) -> failwith m in
+    let tls =
+      ok
+        (Tls.Config.server
+           ~certificates:(`Single ([ certs.certificate ], certs.key))
+           ~alpn_protocols:[ "h2"; "http/1.1" ]
+           ())
+    and client_tls =
+      ok
+        (Tls.Config.client
+           ~authenticator:(Ache_test_certs.authenticator certs.ca)
+           ~alpn_protocols:[ "http/1.1" ]
+           ())
+    in
+    let handler (epoch : Tls.Core.epoch_data) reqd =
+      let body =
+        Printf.sprintf
+          "alpn=%s sni=%s"
+          (Option.value epoch.alpn_protocol ~default:"-")
+          (Option.fold ~none:"-" ~some:Domain_name.to_string epoch.own_name)
+      in
+      Request_descriptor.respond_with_string
+        reqd
+        (Response.create
+           ~headers:
+             (Headers.of_list
+                [ "content-length", string_of_int (String.length body) ])
+           `OK)
+        body
+    in
+    with_listener (serve_epoch ~tls handler) (fun connect ->
+      let* socket = connect () in
+      let* client = client ~tls:client_tls socket in
+      let* _, body = request client (get "/") in
+      Alcotest.check
+        body_result
+        "the handler reads the epoch"
+        (Ok "alpn=http/1.1 sni=localhost")
+        body;
+      shutdown client)
 
   let test_client_sends_close_notify () =
     let server_saw = ref None in

@@ -465,6 +465,13 @@ module Server_flow = struct
   let close t = Eio.Resource.close t.tcp
 end
 
+type (_, _, _) Eio.Resource.pi +=
+  | Epoch :
+      ( 't
+        , 't -> (Tls.Core.epoch_data, unit) result
+        , [> `Ache_tls ] )
+        Eio.Resource.pi
+
 let two_way
       (type t)
       (module Tls_flow : Eio.Flow.Pi.TWO_WAY with type t = t)
@@ -475,7 +482,25 @@ let two_way
     @ [ H (Eio.Resource.Close, close) ])
 
 let client_handler = two_way (module Client_flow) Client_flow.close
-let server_handler = two_way (module Server_flow) Server_flow.close
+
+let server_handler =
+  Eio.Resource.handler
+    (Eio.Resource.bindings (Eio.Flow.Pi.two_way (module Server_flow))
+    @ [ H (Eio.Resource.Close, Server_flow.close)
+      ; H
+          ( Epoch
+          , fun (t : Server_flow.t) ->
+              Tls.Engine.epoch (Tls_session.state t.session) )
+      ])
+
+type socket =
+  [ `Ache_tls | Eio.Flow.two_way_ty | Eio.Resource.close_ty ] Eio.Resource.t
+
+let server_of_flow tls tcp : socket =
+  let t = Server_flow.handshake ~bound:(fun f -> f ()) (tcp :> flow) tls in
+  Eio.Resource.T (t, server_handler)
+
+let epoch (Eio.Resource.T (t, ops) : socket) = Eio.Resource.get ops Epoch t
 
 type peer = Tls_session.peer
 
@@ -543,6 +568,8 @@ module Server = struct
         ?date
         ?stop
         ?grace
+        ?(on_handshake_error =
+          fun (_ : Eio.Net.Sockaddr.stream) (_ : exn) -> ())
         ~tls
         ~request_handler
         ~error_handler
@@ -592,18 +619,27 @@ module Server = struct
         within limit (fun () -> Server_flow.handshake ~bound (tcp :> flow) tls)
       in
       let flow =
-        match stop with
-        | None -> Some (handshake ())
-        | Some stop when Eio.Promise.is_resolved stop -> None
-        | Some stop ->
-          Eio.Fiber.first
-            (fun () -> Some (handshake ()))
-            (fun () ->
-               Eio.Promise.await stop;
-               None)
+        match
+          match stop with
+          | None -> Some (handshake ())
+          | Some stop when Eio.Promise.is_resolved stop -> None
+          | Some stop ->
+            Eio.Fiber.first
+              (fun () -> Some (handshake ()))
+              (fun () ->
+                 Eio.Promise.await stop;
+                 None)
+        with
+        | flow -> flow
+        | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
+        | exception exn ->
+          on_handshake_error client_addr exn;
+          None
       in
       Option.iter
         (fun flow ->
-           handler (Eio.Resource.T (flow, server_handler) : flow) client_addr)
+           handler
+             (Eio.Resource.T (flow, server_handler) : socket :> flow)
+             client_addr)
         flow
 end

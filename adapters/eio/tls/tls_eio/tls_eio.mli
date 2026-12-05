@@ -28,7 +28,7 @@ val server_of_flow :
 
     Returns a TLS flow which may be fully active or half-closed.
 
-    @raise End_of_file if the peer closes before the handshake completes. *)
+    Raises [End_of_file] if the peer closes before the handshake completes. *)
 
 val client_of_flow :
    Tls.Config.client
@@ -45,7 +45,7 @@ val client_of_flow :
 
     Returns a TLS flow which may be fully active or half-closed.
 
-    @raise End_of_file if the peer closes before the handshake completes. *)
+    Raises [End_of_file] if the peer closes before the handshake completes. *)
 
 (** {2 Control of TLS features} *)
 
