@@ -578,3 +578,14 @@ holds for the parser, but each field stays in `Headers.t` for the life of
 the request, and a handler lookup is linear in the fields: 12 lookups that
 miss on 2,328 fields of the same name length cost about 65 µs more. The limit
 bounds what one request makes every handler pay, as hyper and ax do.
+
+## 0038 — ache, ache-eio and ache-miou are not available on Windows (2026-12-04)
+
+`ache.opam`, `ache-eio.opam` and `ache-miou.opam` say
+`available: os != "win32"`. Reason: the core's C stub reads
+`clock_gettime(CLOCK_MONOTONIC)`, which MSVC does not have, and the stub of
+ache-miou includes `sys/socket.h` and `sys/uio.h` for `sendmsg`, which
+Windows does not have. ache-eio runs on any Eio flow but needs the core.
+ache tests only macOS and Linux. Unlike ache-lwt (0027) and ache-tls (0034),
+these three packages keep 32-bit: the core reads integers wider than 31 bits
+through `Int64` and limits decimal digits by `Sys.int_size`.
