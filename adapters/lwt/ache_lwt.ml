@@ -754,7 +754,11 @@ module Websocket = struct
             | Closed ->
               Ache.Websocket.close t.connection ~code:1000;
               Lwt.return_unit
-            | Lwt.Canceled when Option.is_some sessions -> Lwt.return_unit
+            | Lwt.Canceled
+              when match sessions with
+                   | Some sessions -> sessions.aborted
+                   | None -> false ->
+              Lwt.return_unit
             | exn ->
               Ache.Websocket.close t.connection ~code:1011;
               (match sessions with

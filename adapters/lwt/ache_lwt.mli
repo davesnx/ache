@@ -415,6 +415,9 @@ module Server : sig
       has resolved. It is called even when [stop] resolved before [run]
       started.
 
+      [run] ignores [SIGPIPE] for the whole process: the setting stays after
+      [run] returns, and child processes inherit it.
+
       When [tcp_nodelay] is [true], [run] sets [TCP_NODELAY] on each
       accepted socket before it is served, so that small writes are sent at
       once and are not held back by Nagle's algorithm.

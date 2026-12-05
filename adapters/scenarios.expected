@@ -65,6 +65,7 @@ WebSocket session cancelled with the connection	miou
 WebSocket session exception	miou
 WebSocket session exception closes 1011	lwt
 WebSocket session exception goes to Server.run on_error	lwt
+WebSocket session that fails with Lwt.Canceled closes 1011	lwt
 WebSocket session that returns closes 1000	lwt,miou
 WebSocket upgrade outside a server	miou
 WebSocket upgrades of two waiting handlers	miou

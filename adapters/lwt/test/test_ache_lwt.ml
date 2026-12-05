@@ -222,6 +222,10 @@ let request_handler (_ : Unix.sockaddr) reqd =
      with
     | Ok () -> ()
     | Error _ -> Alcotest.fail "handshake rejected")
+  | `GET, "/ws-cancel" ->
+    (match Ache_lwt.Websocket.upgrade reqd (fun _ -> Lwt.fail Lwt.Canceled) with
+    | Ok () -> ()
+    | Error _ -> Alcotest.fail "handshake rejected")
   | `GET, "/ws-callback-close" ->
     (* The callback API: the first message closes the connection with 1000. *)
     (match
@@ -1305,6 +1309,20 @@ let test_websocket_session_exception () =
          "the connection reports it, not the hook"
          true
          (!hooked = []));
+  check_server_sockets_closed ()
+
+let test_websocket_session_cancelled () =
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket (ws_handshake "/ws-cancel") >>= fun () ->
+    read_head socket >>= fun head ->
+    Alcotest.(check string) "101" ws_101 head;
+    read_ws_frame socket >>= fun close ->
+    Alcotest.(check (pair int string)) "close 1011" (0x88, "\x03\xf3") close;
+    write_all socket (ws_frame 0x8 "\x03\xf3") >>= fun () ->
+    read_all socket >>= fun rest ->
+    Alcotest.(check string) "then end of input" "" rest;
+    Lwt_unix.close socket);
   check_server_sockets_closed ()
 
 let test_websocket_connection_waits_for_session () =
@@ -3859,6 +3877,11 @@ let test_auto_continue_upload () =
        Alcotest.(check string) "the whole body was read" continue_final final;
        Lwt_unix.close socket)
 
+let rec wait_child pid =
+  match Unix.waitpid [] pid with
+  | _, status -> status
+  | exception Unix.Unix_error (Unix.EINTR, _, _) -> wait_child pid
+
 let sigpipe_server_env = "ACHE_LWT_TEST_SIGPIPE_SERVER"
 
 let sigpipe_server port =
@@ -3910,7 +3933,7 @@ let test_server_run_ignores_sigpipe () =
   Unix.sleepf 0.2;
   Unix.setsockopt_optint socket Unix.SO_LINGER (Some 0);
   Unix.close socket;
-  match snd (Unix.waitpid [] child) with
+  match wait_child child with
   | WEXITED 0 -> ()
   | WSIGNALED n when n = Sys.sigpipe -> Alcotest.fail "killed by SIGPIPE"
   | WEXITED n -> Alcotest.failf "exit %d" n
@@ -3985,6 +4008,9 @@ let () =
         ; ( "WebSocket session exception closes 1011"
           , `Quick
           , test_websocket_session_exception )
+        ; ( "WebSocket session that fails with Lwt.Canceled closes 1011"
+          , `Quick
+          , test_websocket_session_cancelled )
         ; ( "WebSocket session exception goes to Server.run on_error"
           , `Quick
           , test_server_run_websocket_session_exception )

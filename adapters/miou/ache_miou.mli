@@ -114,6 +114,9 @@ module Server : sig
       calling [on_listen]. If [on_listen] raises, no domain accepts and [run]
       raises its exception.
 
+      [run] ignores [SIGPIPE] for the whole process: the setting stays after
+      [run] returns, and child processes inherit it.
+
       Call it inside [Miou_unix.run]. Each accepted socket is served in its
       own task, in the domain that accepted it, by the handler from
       {!create_connection_handler}, which takes [config], [clock], the five

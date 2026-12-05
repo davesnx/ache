@@ -3415,6 +3415,11 @@ let sigpipe_server () =
   | Ok () -> ()
   | Error exn -> raise exn
 
+let rec wait_child pid =
+  match Unix.waitpid [] pid with
+  | _, status -> status
+  | exception Unix.Unix_error (Unix.EINTR, _, _) -> wait_child pid
+
 let test_write_to_closed_peer_without_sigpipe_handler () =
   let child =
     Unix.create_process_env
@@ -3425,7 +3430,7 @@ let test_write_to_closed_peer_without_sigpipe_handler () =
       Unix.stdout
       Unix.stderr
   in
-  match snd (Unix.waitpid [] child) with
+  match wait_child child with
   | WEXITED 0 -> ()
   | WSIGNALED n when n = Sys.sigpipe -> Alcotest.fail "killed by SIGPIPE"
   | WEXITED n -> Alcotest.failf "exit %d" n
@@ -3508,7 +3513,7 @@ let test_server_run_ignores_sigpipe () =
        Unix.setsockopt_optint socket Unix.SO_LINGER (Some 0);
        Unix.close socket)
     (connect 250);
-  match snd (Unix.waitpid [] child) with
+  match wait_child child with
   | WEXITED 0 -> ()
   | WEXITED 3 -> Alcotest.fail "Server.run does not ignore SIGPIPE"
   | WSIGNALED n when n = Sys.sigpipe -> Alcotest.fail "killed by SIGPIPE"
@@ -3557,7 +3562,7 @@ let test_server_run_accept_error () =
   let step = ref "read the listening line" in
   let kill () =
     Unix.kill child Sys.sigkill;
-    snd (Unix.waitpid [] child)
+    wait_child child
   in
   let rec exited polls =
     match Unix.waitpid [ WNOHANG ] child with
@@ -3674,7 +3679,7 @@ let test_server_run_domain_start_error () =
   let output = Unix.in_channel_of_descr out_r in
   let lines = In_channel.input_all output in
   close_in output;
-  ignore (Unix.waitpid [] child : int * Unix.process_status);
+  ignore (wait_child child : Unix.process_status);
   Alcotest.(check string) "output" "raised EMFILE\n" lines
 
 let test_server_run_accepts_nothing_before_on_listen () =
