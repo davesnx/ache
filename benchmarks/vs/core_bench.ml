@@ -70,24 +70,24 @@ module Ache_lib : LIB = struct
   module Server = struct
     include Server_connection
 
-    type iovec = Ache.Bigstring.t IOVec.t
+    type iovec = Ache.Bigstring.t Iovec.t
 
-    let lengthv = IOVec.lengthv
+    let lengthv = Iovec.lengthv
 
     let capture b =
-      List.iter (fun { IOVec.buffer; off; len } ->
+      List.iter (fun { Iovec.buffer; off; len } ->
         Buffer.add_string b (Ache.Bigstring.substring buffer ~off ~len))
   end
 
   module Client = struct
     include Client_connection
 
-    type iovec = Ache.Bigstring.t IOVec.t
+    type iovec = Ache.Bigstring.t Iovec.t
 
-    let lengthv = IOVec.lengthv
+    let lengthv = Iovec.lengthv
 
     let capture b =
-      List.iter (fun { IOVec.buffer; off; len } ->
+      List.iter (fun { Iovec.buffer; off; len } ->
         Buffer.add_string b (Ache.Bigstring.substring buffer ~off ~len))
   end
 

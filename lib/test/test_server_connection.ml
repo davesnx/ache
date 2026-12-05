@@ -19,7 +19,6 @@ let request_error_pp_hum fmt = function
   | `Http_version_not_supported ->
     Format.fprintf fmt "Http_version_not_supported"
   | `Uri_too_long -> Format.fprintf fmt "Uri_too_long"
-  | `Bad_gateway -> Format.fprintf fmt "Bad_gateway"
   | `Internal_server_error -> Format.fprintf fmt "Internal_server_error"
   | `Request_header_fields_too_large ->
     Format.fprintf fmt "Request_header_fields_too_large"
@@ -51,7 +50,7 @@ module Runtime : sig
 
   val do_write :
      t
-    -> (Server_connection.t -> Ache.Bigstring.t IOVec.t list -> 'a)
+    -> (Server_connection.t -> Ache.Bigstring.t Iovec.t list -> 'a)
     -> 'a
 
   val on_reader_unyield : t -> (unit -> unit) -> bool ref
@@ -2739,6 +2738,11 @@ let test_invalid_response_head_writes_nothing () =
         "no response started"
         true
         (Request_descriptor.response reqd = None);
+      Alcotest.check_raises
+        "response_exn before a response raises"
+        (Invalid_argument
+           "Ache.Request_descriptor.response_exn: no response has started")
+        (fun () -> ignore (Request_descriptor.response_exn reqd : Response.t));
       Request_descriptor.respond_with_string reqd (Response.create `OK) "")
   in
   ignore
@@ -4128,7 +4132,6 @@ let test_error_status () =
     ; "Not_implemented", `Not_implemented, 501
     ; "Http_version_not_supported", `Http_version_not_supported, 505
     ; "Uri_too_long", `Uri_too_long, 414
-    ; "Bad_gateway", `Bad_gateway, 502
     ; "Internal_server_error", `Internal_server_error, 500
     ; "Request_header_fields_too_large", `Request_header_fields_too_large, 431
     ; "Request_timeout", `Request_timeout, 408
@@ -5097,7 +5100,7 @@ let custom_blocks_after_first t request =
     match current_write_operation t with
     | `Write iovecs ->
       do_write t (fun conn _ ->
-        Server_connection.report_write_result conn (`Ok (IOVec.lengthv iovecs)));
+        Server_connection.report_write_result conn (`Ok (Iovec.lengthv iovecs)));
       drain ()
     | `Yield | `Close _ -> ()
   in

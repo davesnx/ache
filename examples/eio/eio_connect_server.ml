@@ -48,7 +48,7 @@ module Tunnel = struct
     if len > 0
     then
       `Write
-        [ { IOVec.buffer = Bigstring.of_string t.to_client ~off:0 ~len
+        [ { Iovec.buffer = Bigstring.of_string t.to_client ~off:0 ~len
           ; off = 0
           ; len
           }

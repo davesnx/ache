@@ -146,10 +146,7 @@ end
 let at_least_v1_1 ({ major; minor } : Version.t) =
   major > 1 || (major = 1 && minor >= 1)
 
-let persistent_connection ?(proxy = false) version headers =
-  let _ = proxy in
-  (* XXX(seliopou): use proxy argument in the case of HTTP/1.0 as per
-     https://tools.ietf.org/html/rfc7230#section-6.3 *)
+let persistent_connection version headers =
   match Headers.get_multi headers "connection" with
   | [] -> at_least_v1_1 version
   | options ->

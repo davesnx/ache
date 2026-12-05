@@ -402,12 +402,12 @@ module Writer = struct
       | `Yield -> ()
       | `Close -> write_final_chunk t
       | `Writev iovecs when t.encoding = Discard ->
-        Encoder.shift encoder (IOVec.lengthv iovecs)
+        Encoder.shift encoder (Iovec.lengthv iovecs)
       | `Writev iovecs ->
-        (match IOVec.shiftv iovecs t.buffered_bytes with
+        (match Iovec.shiftv iovecs t.buffered_bytes with
         | [] -> ()
         | iovecs ->
-          let lengthv = IOVec.lengthv iovecs in
+          let lengthv = Iovec.lengthv iovecs in
           t.buffered_bytes <- t.buffered_bytes + lengthv;
           (match t.encoding with
           | Identity | Fixed _ | Discard ->

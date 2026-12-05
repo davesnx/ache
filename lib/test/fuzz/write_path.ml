@@ -102,7 +102,7 @@ let apply writer flushes = function
 let step st ~next ~report wire =
   match Harness.guard "next_write_operation" next with
   | `Write iovecs ->
-    let total = IOVec.lengthv iovecs in
+    let total = Iovec.lengthv iovecs in
     let n = if total = 0 then 0 else Gen.range st 1 total in
     Buffer.add_string wire (Harness.iovecs_prefix iovecs n);
     Harness.guard "report_write_result" (fun () -> report (`Ok n));

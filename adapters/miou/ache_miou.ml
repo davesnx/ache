@@ -445,7 +445,7 @@ module Make_runtime
           task of a connection runs its writes (see [IO_loop.start]). *)
        val try_writev :
          (Io.socket
-          -> Ache.Bigstring.t Ache.IOVec.t list
+          -> Ache.Bigstring.t Ache.Iovec.t list
           -> [ `Ok of int | `Closed | `Would_block ])
            option
      end) =
@@ -1513,13 +1513,13 @@ module Io = struct
 
   external sendmsg :
      Unix.file_descr
-    -> Ache.Bigstring.t Ache.IOVec.t list
+    -> Ache.Bigstring.t Ache.Iovec.t list
     -> int
     = "ache_miou_sendmsg"
 
   let write_each socket iovecs =
     List.fold_left
-      (fun total { Ache.IOVec.buffer; off; len } ->
+      (fun total { Ache.Iovec.buffer; off; len } ->
          Miou_unix.write_bigstring socket buffer ~off ~len;
          total + len)
       0

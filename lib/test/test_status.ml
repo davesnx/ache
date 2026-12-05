@@ -121,7 +121,23 @@ let test_named () =
     `Unavailable_for_legal_reasons
     (Status.of_code 451)
 
+let test_invalid () =
+  let raises name f =
+    match f () with
+    | (_ : Status.t) -> Alcotest.failf "%s: no exception" name
+    | exception Invalid_argument _ -> ()
+  in
+  List.iter
+    (fun n -> raises (string_of_int n) (fun () -> Status.of_code n))
+    [ -1; 0; 99; 1000 ];
+  raises "unsafe -1" (fun () -> Status.unsafe_of_code (-1));
+  List.iter
+    (fun s -> raises s (fun () -> Status.of_string s))
+    [ ""; "abc"; "099"; "0x12c"; "+200"; "2_00"; "1000" ];
+  Alcotest.(check int) "of_string 404" 404 Status.(to_code (of_string "404"))
+
 let tests =
   [ "every code 100..599, 600, 999", `Quick, test_every_code
   ; "named RFC 9110 codes", `Quick, test_named
+  ; "invalid codes raise Invalid_argument", `Quick, test_invalid
   ]

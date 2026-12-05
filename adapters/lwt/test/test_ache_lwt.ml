@@ -698,7 +698,7 @@ module Test_io = struct
     else
       let vectors = Lwt_unix.IO_vectors.create () in
       List.iter
-        (fun { IOVec.buffer; off; len } ->
+        (fun { Iovec.buffer; off; len } ->
            Lwt_unix.IO_vectors.append_bigarray vectors buffer off len)
         iovecs;
       Lwt_unix.writev socket vectors >|= fun n -> `Ok n
@@ -1416,7 +1416,7 @@ let test_websocket_receive_backpressure () =
     | `Write iovecs ->
       Server_connection.report_write_result
         server
-        (`Ok (List.fold_left (fun acc iov -> acc + iov.IOVec.len) 0 iovecs));
+        (`Ok (List.fold_left (fun acc iov -> acc + iov.Iovec.len) 0 iovecs));
       drain ()
     | `Yield | `Close _ -> ()
   in
@@ -1480,7 +1480,7 @@ let ws_sans_io () =
     | `Write iovecs ->
       Server_connection.report_write_result
         server
-        (`Ok (List.fold_left (fun acc iov -> acc + iov.IOVec.len) 0 iovecs));
+        (`Ok (List.fold_left (fun acc iov -> acc + iov.Iovec.len) 0 iovecs));
       drain ()
     | `Yield | `Close _ -> ()
   in

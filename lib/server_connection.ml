@@ -35,8 +35,7 @@ module Writer = Serialize.Writer
 type request_handler = Request_descriptor.t -> unit
 
 type error =
-  [ `Bad_gateway
-  | `Bad_request of string
+  [ `Bad_request of string
   | `Not_implemented
   | `Http_version_not_supported
   | `Uri_too_long
@@ -210,7 +209,6 @@ let create
           ~reader:t.reader
           ~writer
           ~response_body_buffer
-          ~proxy:config.proxy
           ~max_discard_body:config.max_discard_body
           ~date
           ~keep_alive
@@ -293,7 +291,6 @@ let set_error_and_handle ?request t error =
              in
              Response.frame
                ~fn:"ache.Server_connection.error_handler"
-               ~proxy:t.config.proxy
                ~request_method
                ~request_version
                ~persistent:false

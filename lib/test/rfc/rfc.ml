@@ -31,7 +31,7 @@ let known_failure ~ticket name f =
 let iovecs_to_string iovecs =
   let buf = Buffer.create 256 in
   List.iter
-    (fun { IOVec.buffer; off; len } ->
+    (fun { Iovec.buffer; off; len } ->
        Buffer.add_string buf (Ache.Bigstring.substring buffer ~off ~len))
     iovecs;
   Buffer.contents buf
@@ -75,7 +75,7 @@ module type Connection = sig
 
   val next_write_operation :
      t
-    -> [ `Write of Ache.Bigstring.t IOVec.t list | `Yield | `Close of int ]
+    -> [ `Write of Ache.Bigstring.t Iovec.t list | `Yield | `Close of int ]
 
   val report_write_result : t -> [ `Ok of int | `Closed ] -> unit
   val yield_writer : t -> (unit -> unit) -> unit
