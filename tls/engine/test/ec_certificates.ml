@@ -33,14 +33,51 @@ let self_signed key_type =
 
 let authenticator ?ip:_ ~host:_ _ = Ok None
 
-let run
-      ?(ciphers = Tls.Config.Ciphers.supported)
-      ?groups
-      chain
-      version
-      client_auth
-      rounds
-  =
+(* The order of Tls.Config.Ciphers.supported on a CPU with AES instructions,
+   which the expected wire bytes were recorded with (985e751): without AES
+   instructions, supported puts ChaCha20-Poly1305 first. *)
+let supported =
+  [ `AES_128_GCM_SHA256
+  ; `AES_256_GCM_SHA384
+  ; `CHACHA20_POLY1305_SHA256
+  ; `AES_128_CCM_SHA256
+  ; `DHE_RSA_WITH_AES_256_GCM_SHA384
+  ; `DHE_RSA_WITH_AES_128_GCM_SHA256
+  ; `DHE_RSA_WITH_AES_256_CCM
+  ; `DHE_RSA_WITH_AES_128_CCM
+  ; `DHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+  ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+  ; `ECDHE_RSA_WITH_AES_256_GCM_SHA384
+  ; `ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+  ; `ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+  ; `ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+  ; `ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+  ; `DHE_RSA_WITH_AES_256_CBC_SHA256
+  ; `DHE_RSA_WITH_AES_128_CBC_SHA256
+  ; `DHE_RSA_WITH_AES_256_CBC_SHA
+  ; `DHE_RSA_WITH_AES_128_CBC_SHA
+  ; `ECDHE_RSA_WITH_AES_256_CBC_SHA384
+  ; `ECDHE_RSA_WITH_AES_128_CBC_SHA256
+  ; `ECDHE_RSA_WITH_AES_256_CBC_SHA
+  ; `ECDHE_RSA_WITH_AES_128_CBC_SHA
+  ; `ECDHE_ECDSA_WITH_AES_128_CBC_SHA
+  ; `ECDHE_ECDSA_WITH_AES_256_CBC_SHA
+  ; `ECDHE_ECDSA_WITH_AES_128_CBC_SHA256
+  ; `ECDHE_ECDSA_WITH_AES_256_CBC_SHA384
+  ; `RSA_WITH_AES_256_CBC_SHA256
+  ; `RSA_WITH_AES_128_CBC_SHA256
+  ; `RSA_WITH_AES_256_CBC_SHA
+  ; `RSA_WITH_AES_128_CBC_SHA
+  ; `RSA_WITH_AES_256_GCM_SHA384
+  ; `RSA_WITH_AES_128_GCM_SHA256
+  ; `RSA_WITH_AES_256_CCM
+  ; `RSA_WITH_AES_128_CCM
+  ; `DHE_RSA_WITH_3DES_EDE_CBC_SHA
+  ; `RSA_WITH_3DES_EDE_CBC_SHA
+  ; `ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA
+  ]
+
+let run ?(ciphers = supported) ?groups chain version client_auth rounds =
   Mirage_crypto_rng.set_default_generator
     (Mirage_crypto_rng.create
        ~seed:"ache ec certificates"
@@ -152,10 +189,7 @@ let () =
          (fun (vname, version) ->
             let result, wire =
               run
-                ~ciphers:
-                  (List.filter
-                     Tls.Ciphersuite.ecdhe
-                     Tls.Config.Ciphers.supported)
+                ~ciphers:(List.filter Tls.Ciphersuite.ecdhe supported)
                 ~groups:[ group ]
                 (rsa ())
                 version
