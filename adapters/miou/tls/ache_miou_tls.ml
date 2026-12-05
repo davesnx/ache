@@ -123,7 +123,9 @@ let handshake fd state ~init =
   done;
   t
 
-let server_of_fd config fd = handshake fd (Tls.Engine.server config) ~init:None
+let server_of_fd config fd =
+  Tls_session.check_server_config ~caller:"Ache_miou_tls.server_of_fd" config;
+  handshake fd (Tls.Engine.server config) ~init:None
 
 type peer = Tls_session.peer
 
@@ -268,6 +270,9 @@ module Server = struct
         ~request_handler
         ~error_handler
     =
+    Tls_session.check_server_config
+      ~caller:"Ache_miou_tls.Server.create_connection_handler_with_fd"
+      tls;
     let handler =
       create_connection_handler
         ?config

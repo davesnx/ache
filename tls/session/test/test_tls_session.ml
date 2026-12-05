@@ -394,6 +394,28 @@ let test_refused_after_failure () =
   | Error _ -> ());
   Alcotest.(check bool) "no data" false (Tls_session.buffered client)
 
+let test_check_server_config () =
+  let config zero_rtt =
+    match
+      Tls.Config.server
+        ~certificates:
+          (`Single ([ certs.Ache_test_certs.certificate ], certs.key))
+        ~zero_rtt
+        ()
+    with
+    | Ok config -> config
+    | Error (`Msg m) -> failwith m
+  in
+  Tls_session.check_server_config ~caller:"test" (config 0l);
+  List.iter
+    (fun zero_rtt ->
+       match
+         Tls_session.check_server_config ~caller:"test" (config zero_rtt)
+       with
+       | () -> Alcotest.failf "zero_rtt = %ld is accepted" zero_rtt
+       | exception Invalid_argument _ -> ())
+    [ 0x4000l; -1l; Int32.min_int ]
+
 let () =
   Alcotest.run
     "tls_session"
@@ -431,5 +453,9 @@ let () =
             "records refused after a failure"
             `Quick
             test_refused_after_failure
+        ; Alcotest.test_case
+            "check_server_config refuses a non-zero zero_rtt"
+            `Quick
+            test_check_server_config
         ] )
     ]

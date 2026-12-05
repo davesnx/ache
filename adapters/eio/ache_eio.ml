@@ -1150,8 +1150,11 @@ module Server = struct
       in
       let read_buffer = Buffer.acquire config.read_buffer_size in
       (match serve read_buffer with
-      | () -> release read_buffer
-      | exception Grace_over -> release read_buffer);
+      | () | (exception Grace_over) -> release read_buffer
+      | exception exn ->
+        let bt = Printexc.get_raw_backtrace () in
+        release read_buffer;
+        Printexc.raise_with_backtrace exn bt);
       Option.iter
         (fun (exn, bt) -> Printexc.raise_with_backtrace exn bt)
         !failure

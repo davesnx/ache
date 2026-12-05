@@ -24,7 +24,7 @@
     from a [close_notify] alert (see {!Truncated}), and it closes the file
     descriptor itself. Here the caller owns the file descriptor, as with
     {!Ache_miou}: it closes it after the server handler returns or after
-    {!Client.shutdown}, and also when a handshake fails.
+    {!module-Client.shutdown}, and also when a handshake fails.
 
     ocaml-tls needs a random number generator, for example
     [Mirage_crypto_rng_unix.use_default ()] at the start of the program. The
@@ -52,7 +52,9 @@ val server_of_fd : Tls.Config.server -> Miou_unix.file_descr -> socket
 (** [server_of_fd config fd] does the server side of the TLS handshake on [fd].
     When the handshake fails, it raises [End_of_file] (the peer closed),
     [Tls_miou_unix.Tls_alert], [Tls_miou_unix.Tls_failure], or a
-    [Unix.Unix_error]. It has no time limit. *)
+    [Unix.Unix_error]. It has no time limit.
+
+    Raises [Invalid_argument] if [config] has a non-zero [zero_rtt]. *)
 
 type peer =
   [ `Host of [ `host ] Domain_name.t
@@ -130,8 +132,10 @@ module Server : sig
       the handler. In every case the caller closes [fd] after the handler
       returns.
 
-      @raise Invalid_argument
-        in the cases of {!create_connection_handler}, before the handshake. *)
+      Raises [Invalid_argument]
+        in the cases of {!create_connection_handler}, before the handshake,
+        and if [tls] has a non-zero [zero_rtt]: ache does not accept TLS 1.3
+        early data, which an attacker can replay. *)
 end
 
 module Client : sig

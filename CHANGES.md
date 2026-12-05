@@ -14,10 +14,28 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   (`ache-miou-tls.tls-miou-unix`). Replace `tls`, `tls-eio`, `tls-lwt` and
   `tls-miou-unix` in dune `libraries` with these names. A program cannot
   link them with the `tls` packages of opam.
+- `Ache_eio_tls.Server.create_connection_handler`,
+  `Ache_lwt_tls.server_of_fd`,
+  `Ache_lwt_tls.Server.create_connection_handler_with_fd`,
+  `Ache_miou_tls.server_of_fd` and
+  `Ache_miou_tls.Server.create_connection_handler_with_fd` raise
+  `Invalid_argument` for a server TLS configuration with a non-zero
+  `zero_rtt`. TLS 1.3 early data can be replayed, and ache does not check
+  it. `Tls_eio`, `Tls_lwt` and `Tls_miou_unix` accept it, as upstream does.
 - `ache-lwt` and `ache-lwt-tls`: the connection handler takes the socket,
   then the client address, as on Eio and Miou. Pass it to
   `Lwt_io.establish_server_with_client_socket` as
   `(fun addr fd -> handler fd addr)`.
+- `Ache_lwt.Websocket.upgrade`: the connection waits for the session, as on
+  Eio and Miou (decision 0005). The promise of the connection handler
+  resolves when the socket is closed and the session has ended; a stop with
+  `grace` cancels the session when the grace ends. A session exception
+  fails the connection (`Server.run` gives it to `on_error`), no longer
+  `Lwt.async_exception_hook`.
+- `Ache_eio_tls.Server.create_connection_handler` takes
+  `?on_handshake_error`, as on Lwt and Miou: a failed handshake calls it and
+  the handler returns, where it raised to `run_server`'s `on_error` before.
+  The default does nothing.
 - `Websocket.close` on `ache-eio`, `ache-lwt` and `ache-miou` takes the code
   as `~code`, as `Ache.Websocket.close` does.
 - `Ache_lwt.IO` needs `shutdown_send`. The Lwt server now lingers before it
@@ -160,6 +178,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 ### New
 
 - Packages `ache-miou`, `ache-eio-tls`, `ache-lwt-tls` and `ache-miou-tls`.
+- `Ache_eio_tls.server_of_flow` and `Ache_eio_tls.epoch`, as `server_of_fd`
+  and `epoch` of `Ache_lwt_tls` and `Ache_miou_tls`: a request handler can
+  read the ALPN protocol and the server name of the TLS session.
 - `Server_connection.error_status` gives the status of the error response
   for each `Server_connection.error`.
 - `Ache_lwt.Make_with_idle_check`, `Ache_miou.Make_with_idle_check` and
@@ -283,6 +304,14 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 
 ### Changed
 
+- `Server.run` of `ache-lwt` and `ache-miou` ignores `SIGPIPE`, as
+  `Eio_main.run` does: before, a write after the client reset the
+  connection could kill a server that did not ignore it.
+- `ache-tls`: on a CPU without AES instructions that ache uses (arm64), the
+  default cipher lists put ChaCha20-Poly1305 first. The portable AES uses
+  lookup tables and is not constant-time. The server's order decides the
+  cipher, so an ache client without AES instructions still uses the portable
+  AES-GCM with a server that prefers AES.
 - `Ache.Ache_private` is documented as outside the public API: semantic
   versioning does not cover it.
 - Server and client timeouts use a monotonic clock (`CLOCK_MONOTONIC`), not

@@ -41,14 +41,15 @@ exception Truncated
     request that got no byte of its response gets [`Connection_closed]. A
     server never raises [Truncated]: a request body has an explicit length.
 
-    Only {!Client.request} sees the framing of a response: a client built with
+    Only {!module-Client.request} sees the framing of a response: a client built with
     [Ache_lwt.Make (Io)] does not detect truncation. *)
 
 val server_of_fd : Tls.Config.server -> Lwt_unix.file_descr -> socket Lwt.t
 (** [server_of_fd config fd] does the server side of the TLS handshake on [fd].
     When the handshake fails, it closes [fd] and fails with the exception of
     [tls-lwt] ([End_of_file], [Tls_lwt.Tls_alert], [Tls_lwt.Tls_failure], or a
-    [Unix.Unix_error]). *)
+    [Unix.Unix_error]). It fails with [Invalid_argument] if [config] has
+    a non-zero [zero_rtt]. *)
 
 type peer =
   [ `Host of [ `host ] Domain_name.t
@@ -110,7 +111,7 @@ module Server : sig
   (** [create_connection_handler_with_fd ~tls ~request_handler ~error_handler]
       takes the accepted file descriptor, then the client address. It does the
       TLS handshake on the accepted file descriptor and then serves HTTP/1.1 as
-      {!Ache_lwt.Server.create_connection_handler} does, with the same
+      {!Ache_lwt.module-Server.create_connection_handler} does, with the same
       [clock], timeouts and defaults, [date], [stop] and [grace]. The write
       timeout applies to TLS records, and also to the records that are not
       response bytes: the answers to the client's key updates, alerts and
@@ -129,9 +130,10 @@ module Server : sig
       default [on_handshake_error] does nothing. An exception from it fails
       the promise.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         when applied to a file descriptor, if a timeout or [grace] is not
-        positive. *)
+        positive, or if [tls] has a non-zero [zero_rtt]: ache does not accept
+        TLS 1.3 early data, which an attacker can replay. *)
 end
 
 module Client : sig

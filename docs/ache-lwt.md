@@ -6,10 +6,11 @@ are in [ache.md](ache.md).
 ## Quick start
 
 The same server and client as in [ache-eio](ache-eio.md#quick-start), with
-`ache-lwt`. A Lwt server must ignore
-`SIGPIPE`, as the server below does, or the process exits when it writes to a
-peer that has closed the connection (ache installs no signal handlers;
-`Eio_main.run` already ignores `SIGPIPE`).
+`ache-lwt`. `Ache_lwt.Server.run` ignores `SIGPIPE`, as `Eio_main.run`
+does. A program that serves with `create_connection_handler`, as the server
+below does, or that runs a client or `ache-lwt-tls`, must ignore `SIGPIPE`
+itself, or the process exits when it writes to a peer that has closed the
+connection.
 
 <!-- example: examples/lwt/lwt_hello_server.ml -->
 ```ocaml
@@ -158,12 +159,13 @@ let request_handler _client_address reqd =
 - `upgrade ?max_message_size ?headers reqd session` checks the handshake and
   responds with `101`, as `Ache.Websocket.upgrade` does (`headers` answers a
   subprotocol, see [Choose a subprotocol](ache.md#choose-a-subprotocol)),
-  then runs `session ws` like `Lwt.async`.
+  then runs `session ws`. The request handler does not wait for it; the
+  connection does, and a stop with `grace` cancels it when the grace ends.
   When the session resolves, or fails with `Ache_lwt.Websocket.Closed`, the
   connection closes with code 1000, unless it has already ended: a session
   ends quietly when a send finds the client gone. Another exception sends a
-  close frame with code 1011, then goes to `Lwt.async_exception_hook`, whose
-  default exits the program: set your own. On `Error _` it responds nothing and the
+  close frame with code 1011 and fails the connection: `Server.run` gives it
+  to `on_error`. On `Error _` it responds nothing and the
   session does not run: send the response yourself, for example `426` with
   `Sec-WebSocket-Version: 13` for `` Error `Unsupported_version ``.
 - `receive` resolves with the next whole message, `Text s` or `Binary s`.

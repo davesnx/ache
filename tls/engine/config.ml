@@ -122,7 +122,7 @@ module Ciphers = struct
     ; `AES_128_CCM_SHA256
     ]
 
-  let default =
+  let aes_first =
     default13
     @ [ `DHE_RSA_WITH_AES_256_GCM_SHA384
       ; `DHE_RSA_WITH_AES_128_GCM_SHA256
@@ -136,6 +136,23 @@ module Ciphers = struct
       ; `ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
       ; `ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
       ]
+
+  (* The portable AES uses lookup tables, which leak timing; ChaCha20-Poly1305
+     does not. *)
+  let order l =
+    if List.mem `AES Tls_crypto.accelerated
+    then l
+    else
+      let chacha, rest =
+        List.partition
+          (fun c ->
+             Ciphersuite.ciphersuite_privprot c
+             = `AEAD Ciphersuite.CHACHA20_POLY1305)
+          l
+      in
+      chacha @ rest
+
+  let default = order aes_first
 
   let supported =
     default
@@ -165,21 +182,7 @@ module Ciphers = struct
       ]
 
   (* as defined in https://httpwg.org/specs/rfc7540.html#BadCipherSuites *)
-  let http2 =
-    default13
-    @ [ `DHE_RSA_WITH_AES_256_GCM_SHA384
-      ; `DHE_RSA_WITH_AES_128_GCM_SHA256
-      ; `DHE_RSA_WITH_AES_256_CCM
-      ; `DHE_RSA_WITH_AES_128_CCM
-      ; `DHE_RSA_WITH_CHACHA20_POLY1305_SHA256
-      ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
-      ; `ECDHE_RSA_WITH_AES_256_GCM_SHA384
-      ; `ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
-      ; `ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-      ; `ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
-      ; `ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
-      ]
-
+  let http2 = default
   let fs_of = List.filter Ciphersuite.ciphersuite_fs
   let fs = fs_of default
 end

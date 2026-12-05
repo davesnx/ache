@@ -21,11 +21,11 @@ val read : t -> ?off:int -> ?len:int -> bytes -> int
     It returns the actual number of characters read, between 0 and [len]
     (inclusive).
 
-    @raise Unix_error raised by the system call {!val:Unix.read}. The function
-    handles {!val:Unix.EINTR}, {!val:Unix.EAGAIN} and {!val:Unix.EWOULDBLOCK}
+    Raises [Unix_error] raised by the system call [Unix.read]. The function
+    handles [Unix.EINTR], [Unix.EAGAIN] and [Unix.EWOULDBLOCK]
     exceptions and redo the system call.
 
-    @raise Invalid_argument if [off] and [len] do not designate a valid range of
+    Raises [Invalid_argument] if [off] and [len] do not designate a valid range of
     [buf]. *)
 
 val really_read : t -> ?off:int -> ?len:int -> bytes -> unit
@@ -34,14 +34,14 @@ val really_read : t -> ?off:int -> ?len:int -> bytes -> unit
     in byte sequence [buf], starting at position [off] in [buf] (defaults to
     [0]). If [len = 0], [really_read] does nothing.
 
-    @raise Unix_error raised by the system call {!val:Unix.read}. The function
-    handles {!val:Unix.EINTR}, {!val:Unix.EAGAIN} and {!val:Unix.EWOULDBLOCK}
+    Raises [Unix_error] raised by the system call [Unix.read]. The function
+    handles [Unix.EINTR], [Unix.EAGAIN] and [Unix.EWOULDBLOCK]
     exceptions and redo the system call.
 
-    @raise End_of_file if {!val:Unix.read} returns [0] before [len] characters
+    Raises [End_of_file] if [Unix.read] returns [0] before [len] characters
     have been read.
 
-    @raise Invalid_argument if [off] and [len] do not designate a valid range of
+    Raises [Invalid_argument] if [off] and [len] do not designate a valid range of
     [buf]. *)
 
 val write : t -> ?off:int -> ?len:int -> string -> unit
@@ -49,14 +49,14 @@ val write : t -> ?off:int -> ?len:int -> string -> unit
     [String.length str - off]) from byte sequence [str], starting at offset
     [off] (defaults to [0]), to the given TLS {i socket} [fd].
 
-    @raise Unix_error raised by the syscall call {!val:Unix.write}. The function
-    handles {!val:Unix.EINTR}, {!val:Unix.EAGAIN} and {!val:Unix.EWOULDBLOCK}
+    Raises [Unix_error] raised by the syscall call [Unix.write]. The function
+    handles [Unix.EINTR], [Unix.EAGAIN] and [Unix.EWOULDBLOCK]
     exceptions and redo the system call.
 
     @raise Closed_by_peer if [t] is connected to a peer whose reading end is
-    closed. Similar to the {!val:EPIPE} error for pipe/socket connected.
+    closed. Similar to the [EPIPE] error for pipe/socket connected.
 
-    @raise Invalid_argument if [off] and [len] do not designate a valid range of
+    Raises [Invalid_argument] if [off] and [len] do not designate a valid range of
     [buf]. *)
 
 val close : t -> unit
@@ -80,7 +80,7 @@ val client_of_fd :
 
     Returns a TLS flow which may be fully active or half-closed.
 
-    @raise End_of_file if the peer closes before the handshake completes. *)
+    Raises [End_of_file] if the peer closes before the handshake completes. *)
 
 val server_of_fd :
    Tls.Config.server
@@ -92,7 +92,7 @@ val server_of_fd :
 
     Returns a TLS flow which may be fully active or half-closed.
 
-    @raise End_of_file if the peer closes before the handshake completes. *)
+    Raises [End_of_file] if the peer closes before the handshake completes. *)
 
 val connect : X509.Authenticator.t -> string * int -> t
 (** [connect authenticator (host, port)] is [t], a connected TLS connection
