@@ -126,7 +126,7 @@ jobs:
       - name: Build the tarball
         run: |
           git tag v0.0.0-ci
-          opam exec -- dune-release distrib --skip-build --skip-tests
+          opam exec -- dune-release distrib --skip-build --skip-tests --tag v0.0.0-ci
 
       - name: Install the packages from the tarball, with tests
         timeout-minutes: 20
