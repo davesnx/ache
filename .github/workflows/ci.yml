@@ -132,7 +132,7 @@ jobs:
         timeout-minutes: 20
         run: |
           mkdir "$RUNNER_TEMP/dist"
-          tar -xjf _build/ache-0.0.0-ci.tbz -C "$RUNNER_TEMP/dist" --strip-components=1
+          tar -xjf _build/ache-v0.0.0-ci.tbz -C "$RUNNER_TEMP/dist" --strip-components=1
           opam install --with-test "$RUNNER_TEMP/dist"
 
   docs:
