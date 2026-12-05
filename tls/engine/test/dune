@@ -13,7 +13,7 @@
   unittests
   unittestrunner
   regression)
- (libraries ache-tls alcotest testlib x509 domain-name ptime)
+ (libraries ache-tls ache_tls_engine alcotest testlib x509 domain-name ptime)
  (deps server.key server.pem))
 
 (test
@@ -22,6 +22,7 @@
  (modules key_derivation)
  (libraries
   ache-tls
+  ache_tls_engine
   tls_crypto
   mirage-crypto-rng.unix
   mirage-crypto-pk
@@ -131,7 +132,14 @@
  (name ec_signature)
  (package ache-tls)
  (modules ec_signature)
- (libraries ache-tls ache-tls.ec x509 digestif alcotest mirage-crypto-rng))
+ (libraries
+  ache-tls
+  ache_tls_engine
+  ache-tls.ec
+  x509
+  digestif
+  alcotest
+  mirage-crypto-rng))
 
 (test
  (name into)
@@ -139,3 +147,20 @@
  (modules into)
  (deps server.key server.pem)
  (libraries ache-tls pair alcotest mirage-crypto-rng mirage-crypto-rng.unix))
+
+(test
+ (name default_ciphers)
+ (package ache-tls)
+ (modules default_ciphers)
+ (deps server.key server.pem)
+ (libraries ache-tls tls_crypto pair alcotest fmt mirage-crypto-rng.unix))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (deps server.key server.pem)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_GCM
+   generic
+   (run %{exe:default_ciphers.exe}))))

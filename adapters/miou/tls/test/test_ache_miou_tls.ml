@@ -540,6 +540,21 @@ let test_timeout_check_timing () =
             : _ -> _ -> unit)));
     Miou_unix.close fd)
 
+let test_zero_rtt_rejected () =
+  Miou_unix.run ~domains:0 (fun () ->
+    let fd = Miou_unix.tcpv4 () in
+    check_zero_rtt_rejected "create_connection_handler_with_fd" (fun () ->
+      Ache_miou_tls.Server.create_connection_handler_with_fd
+        ~date:false
+        ~tls:zero_rtt_server_config
+        ~request_handler
+        ~error_handler
+        fd
+        (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)));
+    check_zero_rtt_rejected "server_of_fd" (fun () ->
+      ignore (Ache_miou_tls.server_of_fd zero_rtt_server_config fd));
+    Miou_unix.close fd)
+
 let test_plain_text_handshake_error () =
   with_server (fun connect ->
     let socket = send_plain_request connect in
@@ -1088,6 +1103,9 @@ let () =
         ; case
             "when the timeout arguments are checked"
             test_timeout_check_timing
+        ; case
+            "a server config with a non-zero zero_rtt is rejected"
+            test_zero_rtt_rejected
         ; case
             "untrusted certificate"
             (with_no_handler_error test_untrusted_certificate)

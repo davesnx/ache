@@ -480,8 +480,12 @@ Rules that follow from it:
 
 The ocaml-tls engine of 0031 is the library `ache_tls_engine` (installed as
 `ache-tls.engine`). `ache-tls` is the one-module library `ache_tls`, whose
-module `Tls` includes `Ache_tls_engine` and re-exports it, so programs still
-write `Tls.Config.server`. Reason: dune 3.25 resolves the `tls` that an
+module `Tls` re-exports `Ciphersuite`, `Config`, `Core`, `Engine` and
+`Packet` of `Ache_tls_engine`, so programs still write `Tls.Config.server`.
+The other engine modules, and `Tls_crypto`, are internal to ache-tls. Their
+libraries stay public: dune installs a package-private library's `.cmi` files
+where ocamlfind does not look, so `Tls.Config` would not compile with
+ocamlfind or `#require`. Reason: dune 3.25 resolves the `tls` that an
 installed library requires (tls-lwt, httpcats) to any library of the
 project whose dune name is `tls`, private or public, and then stops with
 "Conflict between the following libraries". This broke the comparison
