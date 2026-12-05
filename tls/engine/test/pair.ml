@@ -19,28 +19,11 @@ let handle st input =
   | Error (f, _) -> Alcotest.failf "handle_tls: %s" (E.string_of_failure f)
 
 let signature_algorithms = [ `RSA_PSS_RSAENC_SHA256; `RSA_PKCS1_SHA256 ]
+let authenticator ?ip:_ ~host:_ _ = Ok None
 
-let handshake ~version ~cipher =
-  let server =
-    E.server
-      (ok
-         (Tls.Config.server
-            ~version
-            ~ciphers:[ cipher ]
-            ~signature_algorithms
-            ~certificates:(`Single (Lazy.force certificate))
-            ()))
-  and client, hello =
-    let authenticator ?ip:_ ~host:_ _ = Ok None in
-    E.client
-      (ok
-         (Tls.Config.client
-            ~version
-            ~ciphers:[ cipher ]
-            ~signature_algorithms
-            ~authenticator
-            ()))
-  in
+let connect server client =
+  let server = E.server (ok server)
+  and client, hello = E.client (ok client) in
   let rec go server client to_server n =
     if n = 0 then Alcotest.fail "handshake does not finish";
     let server, to_client =
@@ -68,3 +51,18 @@ let handshake ~version ~cipher =
         server, client
   in
   go server client (Some hello) 10
+
+let handshake ~version ~cipher =
+  connect
+    (Tls.Config.server
+       ~version
+       ~ciphers:[ cipher ]
+       ~signature_algorithms
+       ~certificates:(`Single (Lazy.force certificate))
+       ())
+    (Tls.Config.client
+       ~version
+       ~ciphers:[ cipher ]
+       ~signature_algorithms
+       ~authenticator
+       ())

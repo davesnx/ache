@@ -1,13 +1,15 @@
 (** Simpler crypto
 
-    Mirage-crypto is a cryptographic library.
+    The symmetric ciphers of mirage-crypto, for the TLS engine of ache-tls.
+    This library is internal to ache-tls: its API can change in any release.
+    Use the mirage-crypto package of opam in other programs.
 
     The overarching API principle is simply mapping inputs to outputs, wherever
     feasible.
 
-    Similar algorithms in the same class (like {{!Hash}hashes} or
-    {{!Cipher_block}block ciphers}) are presented as distinct modules sharing
-    the same signature.
+    Similar algorithms in the same class (like {{!AES}AES} and {{!DES}DES}
+    block ciphers) are presented as distinct modules sharing the same
+    signature.
 
     The opam package mirage-crypto-rng provides a cryptographically secure
     pseudo-random number generator, the package mirage-crypto-pk provides

@@ -52,6 +52,19 @@ type config = private
   ; groups : group list
     (** the first FFDHE will be used for TLS 1.2 and below if a DHE ciphersuite is used *)
   ; zero_rtt : int32
+    (** the maximum number of bytes of TLS 1.3 early data (0-RTT) that a server
+        accepts on a resumed session; [0l], the default, accepts none. Early
+        data is not protected against replay: an attacker can send it again,
+        and the server sees it again. The engine gives it to the application
+        as ordinary application data, before the handshake ends. Accept it
+        only for requests that are safe to run twice. A non-zero value makes
+        [Ache_eio_tls.Server.create_connection_handler],
+        [Ache_lwt_tls.server_of_fd],
+        [Ache_lwt_tls.Server.create_connection_handler_with_fd],
+        [Ache_miou_tls.server_of_fd] and
+        [Ache_miou_tls.Server.create_connection_handler_with_fd] raise
+        [Invalid_argument]. The compatibility libraries [Tls_eio], [Tls_lwt]
+        and [Tls_miou_unix] accept it, as upstream does. *)
   ; ip : Ipaddr.t option
   }
 (** configuration parameters *)
@@ -103,7 +116,9 @@ val server :
   -> unit
   -> (server, [> `Msg of string ]) result
 (** [server ?ciphers ?version ?hashes ?reneg ?certificates ?acceptable_cas ?authenticator ?alpn_protocols]
-    is [server] configuration with the given parameters. Returns an error if the configuration is invalid. *)
+    is [server] configuration with the given parameters. Returns an error if the configuration is invalid.
+    [zero_rtt] is the {!config.zero_rtt} field: read its replay risk before
+    you set it. *)
 
 val peer : client -> [ `host ] Domain_name.t -> client
 (** [peer client name] is [client] with [name] as [peer_name] *)
@@ -151,7 +166,13 @@ module Ciphers : sig
   (** {1 Cipher selection} *)
 
   val default : ciphersuite list
-  (** [default] is a list of ciphersuites this library uses by default. *)
+  (** [default] is a list of ciphersuites this library uses by default, in
+      order of preference. AES-GCM comes first when the CPU has AES
+      instructions that this library uses. Otherwise ChaCha20-Poly1305 comes
+      first: the portable AES uses lookup tables and is not constant-time.
+      The server's order decides the cipher, so a client without AES
+      instructions still uses the portable AES-GCM with a server that prefers
+      AES. *)
 
   val supported : ciphersuite list
   (** [supported] is a list of ciphersuites this library supports

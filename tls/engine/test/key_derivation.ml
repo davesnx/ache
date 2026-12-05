@@ -25,7 +25,7 @@ let extract_secret_early () =
   let salt = ""
   and ikm = String.make 32 '\x00' in
   Alcotest.check cs __LOC__ secret0 (Hkdf.extract ~hash ~salt ikm);
-  let t = Tls.Handshake_crypto13.(derive (empty cipher) ikm) in
+  let t = Ache_tls_engine.Handshake_crypto13.(derive (empty cipher) ikm) in
   my_secret := Some t;
   Alcotest.check cs __LOC__ secret0 t.secret
 
@@ -43,7 +43,7 @@ let derive_hs_secret () =
     cs
     __LOC__
     expand0
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        secret0
        ~ctx:hash_val
@@ -70,7 +70,7 @@ let extract_handshake () =
   match !my_secret with
   | None -> Alcotest.fail "expected some secret"
   | Some t ->
-    let t' = Tls.Handshake_crypto13.derive t ikm in
+    let t' = Ache_tls_engine.Handshake_crypto13.derive t ikm in
     my_secret := Some t';
     Alcotest.check cs __LOC__ hs_secret t'.secret
 
@@ -129,7 +129,7 @@ let derive_c_hs_traffic () =
     cs
     __LOC__
     c_hs_traffic_secret
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        hs_secret
        ~ctx:hash_val
@@ -138,13 +138,15 @@ let derive_c_hs_traffic () =
   | None -> Alcotest.fail "expected my secret"
   | Some t ->
     let c_hs_traffic =
-      Tls.Handshake_crypto13.derive_secret
+      Ache_tls_engine.Handshake_crypto13.derive_secret
         t
         "c hs traffic"
-        (Tls.Handshake_crypto13.Transcript.of_string hash log)
+        (Ache_tls_engine.Handshake_crypto13.Transcript.of_string hash log)
     in
     Alcotest.check cs __LOC__ c_hs_traffic_secret c_hs_traffic;
-    let key, iv = Tls.Handshake_crypto13.traffic_key cipher c_hs_traffic in
+    let key, iv =
+      Ache_tls_engine.Handshake_crypto13.traffic_key cipher c_hs_traffic
+    in
     Alcotest.check cs __LOC__ read_handshake_key key;
     Alcotest.check cs __LOC__ read_handshake_iv iv
 
@@ -153,7 +155,7 @@ let derive_read_handshake_keys () =
     cs
     __LOC__
     read_handshake_key
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        c_hs_traffic_secret
        ~length:16
@@ -162,7 +164,7 @@ let derive_read_handshake_keys () =
     cs
     __LOC__
     read_handshake_iv
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        c_hs_traffic_secret
        ~length:12
@@ -194,7 +196,7 @@ let derive_s_hs_traffic () =
     cs
     __LOC__
     s_hs_traffic_secret
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        hs_secret
        ~ctx:hash_val
@@ -203,13 +205,15 @@ let derive_s_hs_traffic () =
   | None -> Alcotest.fail "expected my secret"
   | Some t ->
     let s_hs_traffic =
-      Tls.Handshake_crypto13.derive_secret
+      Ache_tls_engine.Handshake_crypto13.derive_secret
         t
         "s hs traffic"
-        (Tls.Handshake_crypto13.Transcript.of_string hash log)
+        (Ache_tls_engine.Handshake_crypto13.Transcript.of_string hash log)
     in
     Alcotest.check cs __LOC__ s_hs_traffic_secret s_hs_traffic;
-    let key, iv = Tls.Handshake_crypto13.traffic_key cipher s_hs_traffic in
+    let key, iv =
+      Ache_tls_engine.Handshake_crypto13.traffic_key cipher s_hs_traffic
+    in
     Alcotest.check cs __LOC__ write_handshake_key key;
     Alcotest.check cs __LOC__ write_handshake_iv iv
 
@@ -218,7 +222,7 @@ let derive_write_handshake_keys () =
     cs
     __LOC__
     write_handshake_key
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        s_hs_traffic_secret
        ~length:16
@@ -227,7 +231,7 @@ let derive_write_handshake_keys () =
     cs
     __LOC__
     write_handshake_iv
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        s_hs_traffic_secret
        ~length:12
@@ -308,7 +312,7 @@ let derive_finished () =
     cs
     __LOC__
     finished_expanded
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        s_hs_traffic_secret
        "finished");
@@ -323,20 +327,20 @@ let derive_finished () =
   | None -> Alcotest.fail "expected some secret"
   | Some t ->
     let s_hs_traffic =
-      Tls.Handshake_crypto13.derive_secret
+      Ache_tls_engine.Handshake_crypto13.derive_secret
         t
         "s hs traffic"
-        (Tls.Handshake_crypto13.Transcript.of_string hash (ch ^ sh))
+        (Ache_tls_engine.Handshake_crypto13.Transcript.of_string hash (ch ^ sh))
     in
     Alcotest.check cs __LOC__ s_hs_traffic_secret s_hs_traffic;
     Alcotest.check
       cs
       __LOC__
       finished_key
-      (Tls.Handshake_crypto13.finished
+      (Ache_tls_engine.Handshake_crypto13.finished
          t.hash
          s_hs_traffic
-         (Tls.Handshake_crypto13.Transcript.of_string hash log))
+         (Ache_tls_engine.Handshake_crypto13.Transcript.of_string hash log))
 
 let finished =
   Ohex.decode
@@ -360,7 +364,7 @@ let derive_master () =
     cs
     __LOC__
     master
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        hs_secret
        ~ctx:hash_val
@@ -382,7 +386,9 @@ let extract_master () =
   match !my_secret with
   | None -> Alcotest.fail "expected my secret"
   | Some t ->
-    let t' = Tls.Handshake_crypto13.derive t (String.make 32 '\x00') in
+    let t' =
+      Ache_tls_engine.Handshake_crypto13.derive t (String.make 32 '\x00')
+    in
     my_secret := Some t';
     Alcotest.check cs __LOC__ master_secret t'.secret
 
@@ -433,7 +439,7 @@ let derive_traffic_keys () =
     cs
     __LOC__
     c_ap_traffic
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        master_secret
        ~ctx:hash_val
@@ -442,7 +448,7 @@ let derive_traffic_keys () =
     cs
     __LOC__
     s_ap_traffic
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        master_secret
        ~ctx:hash_val
@@ -451,7 +457,7 @@ let derive_traffic_keys () =
     cs
     __LOC__
     exp_master
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        master_secret
        ~ctx:hash_val
@@ -460,23 +466,27 @@ let derive_traffic_keys () =
   | None -> Alcotest.fail "expected some secret"
   | Some t ->
     let c_ap_traffic' =
-      Tls.Handshake_crypto13.derive_secret
+      Ache_tls_engine.Handshake_crypto13.derive_secret
         t
         "c ap traffic"
-        (Tls.Handshake_crypto13.Transcript.of_string hash log)
+        (Ache_tls_engine.Handshake_crypto13.Transcript.of_string hash log)
     in
     Alcotest.check cs __LOC__ c_ap_traffic c_ap_traffic';
-    let key, iv = Tls.Handshake_crypto13.traffic_key cipher c_ap_traffic' in
+    let key, iv =
+      Ache_tls_engine.Handshake_crypto13.traffic_key cipher c_ap_traffic'
+    in
     Alcotest.check cs __LOC__ app_read_key key;
     Alcotest.check cs __LOC__ app_read_iv iv;
     let s_ap_traffic' =
-      Tls.Handshake_crypto13.derive_secret
+      Ache_tls_engine.Handshake_crypto13.derive_secret
         t
         "s ap traffic"
-        (Tls.Handshake_crypto13.Transcript.of_string hash log)
+        (Ache_tls_engine.Handshake_crypto13.Transcript.of_string hash log)
     in
     Alcotest.check cs __LOC__ s_ap_traffic s_ap_traffic';
-    let key, iv = Tls.Handshake_crypto13.traffic_key cipher s_ap_traffic' in
+    let key, iv =
+      Ache_tls_engine.Handshake_crypto13.traffic_key cipher s_ap_traffic'
+    in
     Alcotest.check cs __LOC__ app_write_key key;
     Alcotest.check cs __LOC__ app_write_iv iv
 
@@ -485,7 +495,7 @@ let appdata_write () =
     cs
     __LOC__
     app_write_key
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        s_ap_traffic
        ~length:16
@@ -494,7 +504,7 @@ let appdata_write () =
     cs
     __LOC__
     app_write_iv
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        s_ap_traffic
        ~length:12
@@ -505,7 +515,7 @@ let appdata_read () =
     cs
     __LOC__
     app_read_key
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        c_ap_traffic
        ~length:16
@@ -514,7 +524,7 @@ let appdata_read () =
     cs
     __LOC__
     app_read_iv
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        c_ap_traffic
        ~length:12
@@ -631,10 +641,12 @@ let processed_payload () =
     in
     server_payload ^ t
   in
-  let nonce = Tls.Crypto.aead_nonce write_handshake_iv 0L in
+  let nonce = Ache_tls_engine.Crypto.aead_nonce write_handshake_iv 0L in
   let key = Tls_crypto.AES.GCM.of_secret write_handshake_key in
   let adata =
-    Tls.Writer.assemble_hdr `TLS_1_2 (Tls.Packet.APPLICATION_DATA, "")
+    Ache_tls_engine.Writer.assemble_hdr
+      `TLS_1_2
+      (Tls.Packet.APPLICATION_DATA, "")
   in
   Bytes.set_uint16_be
     (Bytes.unsafe_of_string adata)
@@ -642,7 +654,9 @@ let processed_payload () =
     (17 + String.length server_payload);
   let res = Tls_crypto.AES.GCM.authenticate_encrypt ~key ~adata ~nonce buf in
   let data =
-    Tls.Writer.assemble_hdr `TLS_1_2 (Tls.Packet.APPLICATION_DATA, res)
+    Ache_tls_engine.Writer.assemble_hdr
+      `TLS_1_2
+      (Tls.Packet.APPLICATION_DATA, res)
   in
   Alcotest.check cs __LOC__ server_payload_processed data
 
@@ -673,7 +687,7 @@ let resumption () =
     cs
     __LOC__
     res_master
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        master_secret
        ~ctx:hash_val
@@ -685,9 +699,9 @@ let resumption () =
       cs
       __LOC__
       res_master
-      (Tls.Handshake_crypto13.resumption
+      (Ache_tls_engine.Handshake_crypto13.resumption
          s
-         (Tls.Handshake_crypto13.Transcript.of_string hash log))
+         (Ache_tls_engine.Handshake_crypto13.Transcript.of_string hash log))
 
 let private_key =
   let _modulus =
@@ -773,7 +787,7 @@ and cert =
 let self_signature () =
   let module H = (val Digestif.module_of_hash' hash) in
   match
-    Tls.Handshake_common.signature
+    Ache_tls_engine.Handshake_common.signature
       `TLS_1_3
       ~context_string:"TLS 1.3, server CertificateVerify"
       H.(to_raw_string (digest_string log))
@@ -784,7 +798,7 @@ let self_signature () =
   | Error _ -> Alcotest.fail "expected sth"
   | Ok data ->
     (match
-       Tls.Handshake_common.verify_digitally_signed
+       Ache_tls_engine.Handshake_common.verify_digitally_signed
          `TLS_1_3
          ~context_string:"TLS 1.3, server CertificateVerify"
          [ `RSA_PSS_RSAENC_SHA256 ]
@@ -802,7 +816,7 @@ let wire_signature () =
      Alcotest.check cs __LOC__ cert_verify buf *)
   let module H = (val Digestif.module_of_hash' hash) in
   match
-    Tls.Handshake_common.verify_digitally_signed
+    Ache_tls_engine.Handshake_common.verify_digitally_signed
       `TLS_1_3
       ~context_string:"TLS 1.3, server CertificateVerify"
       [ `RSA_PSS_RSAENC_SHA256 ]
@@ -817,7 +831,9 @@ let wire_signature () =
 let pkcs1_certificate_verify_rejected context_string () =
   let module H = (val Digestif.module_of_hash' hash) in
   let tbs = H.(to_raw_string (digest_string log)) in
-  let signed = Tls.Handshake_common.to_sign_1_3 (Some context_string) ^ tbs in
+  let signed =
+    Ache_tls_engine.Handshake_common.to_sign_1_3 (Some context_string) ^ tbs
+  in
   let sig_algs = Tls.Config.default_signature_algorithms in
   Alcotest.(check bool)
     "defaults offer RSA_PKCS1_SHA256"
@@ -825,7 +841,7 @@ let pkcs1_certificate_verify_rejected context_string () =
     (List.mem `RSA_PKCS1_SHA256 sig_algs);
   let data =
     match
-      Tls.Handshake_common.signature
+      Ache_tls_engine.Handshake_common.signature
         `TLS_1_2
         signed
         (Some [ `RSA_PKCS1_SHA256 ])
@@ -837,7 +853,7 @@ let pkcs1_certificate_verify_rejected context_string () =
       Alcotest.fail ("signing failed " ^ Tls.Engine.string_of_failure e)
   in
   (match
-     Tls.Handshake_common.verify_digitally_signed
+     Ache_tls_engine.Handshake_common.verify_digitally_signed
        `TLS_1_2
        sig_algs
        data
@@ -848,7 +864,7 @@ let pkcs1_certificate_verify_rejected context_string () =
   | Error e ->
     Alcotest.fail ("PKCS1 signature invalid " ^ Tls.Engine.string_of_failure e));
   match
-    Tls.Handshake_common.verify_digitally_signed
+    Ache_tls_engine.Handshake_common.verify_digitally_signed
       `TLS_1_3
       ~context_string
       sig_algs
@@ -874,7 +890,7 @@ let res_secret () =
     cs
     __LOC__
     res_secret_00
-    (Tls.Handshake_crypto13.derive_secret_no_hash
+    (Ache_tls_engine.Handshake_crypto13.derive_secret_no_hash
        hash
        res_master
        ~ctx:nonce
@@ -883,7 +899,7 @@ let res_secret () =
     cs
     __LOC__
     res_secret_00
-    (Tls.Handshake_crypto13.res_secret hash res_master nonce)
+    (Ache_tls_engine.Handshake_crypto13.res_secret hash res_master nonce)
 
 let early_secret1 =
   Ohex.decode
@@ -896,7 +912,7 @@ let early1 () =
   let salt = ""
   and ikm = res_secret_00 in
   Alcotest.check cs __LOC__ early_secret1 (Hkdf.extract ~hash ~salt ikm);
-  let t = Tls.Handshake_crypto13.(derive (empty cipher) ikm) in
+  let t = Ache_tls_engine.Handshake_crypto13.(derive (empty cipher) ikm) in
   my_secret := Some t;
   Alcotest.check cs __LOC__ early_secret1 t.secret
 
@@ -959,10 +975,10 @@ let binder () =
       cs
       __LOC__
       prk
-      (Tls.Handshake_crypto13.derive_secret
+      (Ache_tls_engine.Handshake_crypto13.derive_secret
          s
          "res binder"
-         (Tls.Handshake_crypto13.Transcript.of_string hash ""));
+         (Ache_tls_engine.Handshake_crypto13.Transcript.of_string hash ""));
     let finished =
       Ohex.decode
         "3a dd 4f b2 d8 fd f8 22 a0 ca 3c f7 67 8e f5 e8 8d ae 99 01 41 c5 92 \
@@ -972,10 +988,12 @@ let binder () =
       cs
       __LOC__
       finished
-      (Tls.Handshake_crypto13.finished
+      (Ache_tls_engine.Handshake_crypto13.finished
          hash
          prk
-         (Tls.Handshake_crypto13.Transcript.of_string hash ch_res_prefix))
+         (Ache_tls_engine.Handshake_crypto13.Transcript.of_string
+            hash
+            ch_res_prefix))
 
 let x25519 () =
   let c_priv =

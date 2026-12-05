@@ -14,6 +14,14 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   (`ache-miou-tls.tls-miou-unix`). Replace `tls`, `tls-eio`, `tls-lwt` and
   `tls-miou-unix` in dune `libraries` with these names. A program cannot
   link them with the `tls` packages of opam.
+- `Ache_eio_tls.Server.create_connection_handler`,
+  `Ache_lwt_tls.server_of_fd`,
+  `Ache_lwt_tls.Server.create_connection_handler_with_fd`,
+  `Ache_miou_tls.server_of_fd` and
+  `Ache_miou_tls.Server.create_connection_handler_with_fd` raise
+  `Invalid_argument` for a server TLS configuration with a non-zero
+  `zero_rtt`. TLS 1.3 early data can be replayed, and ache does not check
+  it. `Tls_eio`, `Tls_lwt` and `Tls_miou_unix` accept it, as upstream does.
 - `ache-lwt` and `ache-lwt-tls`: the connection handler takes the socket,
   then the client address, as on Eio and Miou. Pass it to
   `Lwt_io.establish_server_with_client_socket` as
@@ -278,6 +286,11 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - `Server.run` of `ache-lwt` and `ache-miou` ignores `SIGPIPE`, as
   `Eio_main.run` does: before, a write after the client reset the
   connection could kill a server that did not ignore it.
+- `ache-tls`: on a CPU without AES instructions that ache uses (arm64), the
+  default cipher lists put ChaCha20-Poly1305 first. The portable AES uses
+  lookup tables and is not constant-time. The server's order decides the
+  cipher, so an ache client without AES instructions still uses the portable
+  AES-GCM with a server that prefers AES.
 - `Ache.Ache_private` is documented as outside the public API: semantic
   versioning does not cover it.
 - Server and client timeouts use a monotonic clock (`CLOCK_MONOTONIC`), not
