@@ -84,9 +84,9 @@
   (ache
    (= :version))
   (dune-configurator
-   (>= 2.0.0))
+   (>= 2.9.3))
   (eqaf
-   (>= 0.8))
+   (>= 0.9))
   (x509
    (>= 1.2.0))
   (mirage-crypto-rng
@@ -106,11 +106,11 @@
   (kdf
    (>= 1.0.0))
   (digestif
-   (>= 1.2.0))
+   (>= 1.3.0))
   (domain-name
    (>= 0.3.0))
   (fmt
-   (>= 0.8.7))
+   (>= 0.9.0))
   logs
   ipaddr
   (ohex
