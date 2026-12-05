@@ -148,6 +148,13 @@ let test_serialize_rejects_invalid_head () =
          ~expect:{|ache: invalid value for field "X-A"|}
          (Response.create ~headers:(Headers.of_list [ "X-A", value ]) `OK))
     [ "a\000b"; "\nab"; "ab\r"; "\001"; "a-long-value-that-ends-in-nul\000" ];
+  List.iter
+    (fun code ->
+       check_rejected
+         (Printf.sprintf "status %d" code)
+         ~expect:(Printf.sprintf "ache: invalid status code %d" code)
+         (Response.create (`Code code)))
+    [ -1; 0; 99; 1000; max_int ];
   Alcotest.(check string)
     "valid head is written"
     "HTTP/1.1 200 All good\tthanks\r\nX-A: a, \"b\"\r\n\r\n"

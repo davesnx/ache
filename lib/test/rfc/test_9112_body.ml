@@ -79,7 +79,7 @@ let client_response ?(meth = `GET) raw =
       (Request.create
          ~headers:(Headers.of_list [ "host", "example.com" ])
          meth
-         "/")
+         (if meth = `CONNECT then "example.com:443" else "/"))
   in
   Client.feed c raw;
   c, ex

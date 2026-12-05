@@ -124,7 +124,7 @@ let mem t name =
   match find t name (String.length name) with [] -> false | _ :: _ -> true
 
 let add t name value = (name, value) :: t
-let add_list t ls = ls @ t (* XXX(seliopou): do better here *)
+let add_list t ls = List.rev_append ls t
 
 let add_multi =
   let rec loop_outer t lss =

@@ -522,7 +522,12 @@ let client ?(meth = `GET) input =
   let body =
     Client_connection.request
       conn
-      (Request.create ~headers:(Headers.of_list [ "host", "a" ]) meth "/")
+      (Request.create
+         ~headers:
+           (Headers.of_list
+              [ "host", "a"; "connection", "upgrade"; "upgrade", "x" ])
+         meth
+         (if meth = `CONNECT then "a:443" else "/"))
       ~error_handler:(fun _ -> r.errors <- r.errors + 1)
       ~response_handler
   in

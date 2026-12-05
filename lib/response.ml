@@ -141,8 +141,9 @@ let persistent_of_options version options =
 
 let length_without_fields ~request_method status : Body_length.t option =
   match status, request_method with
-  | _, `HEAD | (`No_content | `Not_modified), _ -> Some `No_body
+  | _, `HEAD -> Some `No_body
   | s, _ when Status.is_informational s -> Some `No_body
+  | s, _ when Status.to_code s = 204 || Status.to_code s = 304 -> Some `No_body
   | s, `CONNECT when Status.is_successful s -> Some `Close_delimited
   | _, _ -> None
 

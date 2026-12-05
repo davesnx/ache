@@ -153,6 +153,27 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - `Body.Writer.close` has the type `?trailers:Headers.t -> t -> unit`. A call
   compiles as before; a module that gives it where a `t -> unit` value is
   expected must apply it (`fun w -> Body.Writer.close w`).
+- Client: `Client_connection.request` raises `Invalid_argument` for a
+  request target that does not fit the method (an empty target, `GET a`,
+  `CONNECT /`; RFC 9112 §3.2), an HTTP/1.1 request without `Host`
+  (RFC 9110 §7.2), and an HTTP/1.0 request with `Transfer-Encoding`. They
+  were written, and a server answers them with 400. Add `Host` to each
+  HTTP/1.1 request.
+- A response with a status code outside 100..999 (`` `Code 1000 ``,
+  `` `Code (-1) ``) raises `Invalid_argument` before anything is written.
+  It was written as `HTTP/1.1 1000`. Send only codes in 100..999.
+- `Headers.add_list` adds the fields in the order of the list, as
+  `Headers.add_multi` does. It reversed them. A caller that reversed the list
+  to get the old order must stop doing so.
+- Server: `respond_with_upgrade` raises `Invalid_argument`, and sends
+  nothing, for an HTTP/1.0 request or a request without `Upgrade` and
+  `Connection: upgrade` (RFC 9110 §15.2, §7.8). It sent
+  `101 Switching Protocols`. Check the request first, and answer other
+  requests with a normal response.
+- Client: a `101 Switching Protocols` to a request without `Upgrade` and
+  `Connection: upgrade` gets `` `Malformed_response `` and closes the
+  connection (RFC 9110 §7.8). It was taken as an upgrade. Send both fields
+  in a request that asks to upgrade.
 
 ### New
 
@@ -470,6 +491,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   refused the server's `renegotiation_info` extension, the answer to the
   `TLS_EMPTY_RENEGOTIATION_INFO_SCSV` they send, with an
   `unsupported_extension` alert.
+- Server: a response with `` `Code 204 `` or `` `Code 304 `` has no body, as
+  `` `No_content `` and `` `Not_modified `` do (RFC 9110 §15.3.5, §15.4.5).
+  It was sent with its body and a `Content-Length`.
 
 httpun history
 ==============

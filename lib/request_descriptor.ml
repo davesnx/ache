@@ -379,7 +379,15 @@ let unsafe_respond_with_upgrade ?status t headers impl =
              ~length:None
              t
              (Response.create ~headers (status :> Status.t)))
-      | _, None -> Response.create ~headers `Switching_protocols
+      | _, None ->
+        (* RFC 9110 §15.2, §7.8. *)
+        if not (Message.at_least_v1_1 t.request.version)
+        then invalid_arg (fn ^ ": 101 to an HTTP/1.0 request");
+        if not (Reader.may_switch_protocols t.request)
+        then
+          invalid_arg
+            (fn ^ ": the request has no Upgrade field and upgrade option");
+        Response.create ~headers `Switching_protocols
       | _, Some _ -> invalid_arg (fn ^ ": ~status is for a CONNECT request")
     in
     let closed = Writer.is_closed t.writer in

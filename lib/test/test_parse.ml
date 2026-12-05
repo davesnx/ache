@@ -155,7 +155,7 @@ let client ?config ?(meth = `GET) () =
   let body =
     Client_connection.request
       cconn
-      (Request.create meth "/")
+      (Request.create ~headers:(Headers.of_list [ "host", "a" ]) meth "/")
       ~error_handler:(fun error ->
         let e =
           match error with

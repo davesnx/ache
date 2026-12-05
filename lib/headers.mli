@@ -99,6 +99,8 @@ val add_unless_exists : t -> name -> value -> t
     field [name], and [t] otherwise. *)
 
 val add_list : t -> (name * value) list -> t
+(** [add_list t fields] adds [fields] after the fields of [t], in the order
+    of the list. *)
 
 val add_multi : t -> (name * value list) list -> t
 (** [add_multi t fields] adds, for each [(name, values)] of [fields] in

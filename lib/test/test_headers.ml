@@ -56,6 +56,21 @@ let test_ci_equal () =
       char_ci_equal
       headers_equal)
 
+let test_add_list_keeps_order () =
+  let headers =
+    Headers.add_list
+      (Headers.of_list [ "a", "1" ])
+      [ "b", "2"; "c", "3"; "b", "4" ]
+  in
+  Alcotest.(check (list (pair string string)))
+    "fields in the order given"
+    [ "a", "1"; "b", "2"; "c", "3"; "b", "4" ]
+    (Headers.to_list headers);
+  Alcotest.(check (list string))
+    "values in the order given"
+    [ "2"; "4" ]
+    (Headers.get_multi headers "b")
+
 let test_iter_fold_order () =
   let fields = [ "a", "1"; "b", "2"; "a", "3" ] in
   let headers = Headers.of_list fields in
@@ -74,6 +89,7 @@ let test_iter_fold_order () =
 
 let tests =
   [ "remove", `Quick, test_remove
+  ; "add_list keeps the order", `Quick, test_add_list_keeps_order
   ; "replace", `Quick, test_replace
   ; "CI equal", `Quick, test_ci_equal
   ; "iter and fold order", `Quick, test_iter_fold_order

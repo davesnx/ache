@@ -186,7 +186,12 @@ let run_client ~meth chunks =
     let body =
       Client_connection.request
         c
-        (Request.create ~headers:(Headers.of_list [ "host", "a" ]) meth "/")
+        (Request.create
+           ~headers:
+             (Headers.of_list
+                [ "host", "a"; "connection", "upgrade"; "upgrade", "x" ])
+           meth
+           "/")
         ~error_handler
         ~response_handler:(fun _ body -> read_body body ~tally ~on_done:drain)
     in
