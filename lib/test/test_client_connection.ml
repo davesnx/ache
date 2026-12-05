@@ -2308,6 +2308,14 @@ let test_unsolicited_101 () =
     ex;
   Alcotest.(check bool) "closed" true (is_closed t)
 
+let test_unsolicited_101_to_connect () =
+  let t = create () in
+  let ex = send ~meth:`CONNECT t "example.com:80" in
+  ignore (drain_output t : string);
+  respond t "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n";
+  check_exchange "101 to CONNECT" ~errors:[ "Malformed_response" ] ex;
+  Alcotest.(check bool) "closed" true (is_closed t)
+
 let test_stray_bytes_when_idle () =
   List.iter
     (fun stray ->
@@ -2456,6 +2464,7 @@ let reuse_tests =
     , test_request_framing_rejected )
   ; "invalid request rejected", `Quick, test_invalid_request_rejected
   ; "101 to a request without Upgrade", `Quick, test_unsolicited_101
+  ; "101 to a CONNECT without Upgrade", `Quick, test_unsolicited_101_to_connect
   ; ( "response bytes on an idle connection close it"
     , `Quick
     , test_stray_bytes_when_idle )

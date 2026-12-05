@@ -912,12 +912,14 @@ module Reader = struct
 
   (* RFC 9110 §7.8, §9.3.6: the connection may stop carrying HTTP/1.1 after the
      response to this request. *)
+  let asks_to_upgrade (request : Request.t) =
+    Headers.mem request.headers "upgrade"
+    && Message.has_member
+         (Headers.get_multi request.headers "connection")
+         "upgrade"
+
   let may_switch_protocols (request : Request.t) =
-    request.meth = `CONNECT
-    || (Headers.mem request.headers "upgrade"
-       && Message.has_member
-            (Headers.get_multi request.headers "connection")
-            "upgrade")
+    request.meth = `CONNECT || asks_to_upgrade request
 
   let seen_may_switch_protocols seen (request : Request.t) =
     request.meth = `CONNECT
@@ -973,7 +975,7 @@ module Reader = struct
         let request = Response_descriptor.request respd in
         if response.Response.status = `Switching_protocols
         then
-          if may_switch_protocols request
+          if asks_to_upgrade request
           then
             Response_descriptor.handle_response
               respd
