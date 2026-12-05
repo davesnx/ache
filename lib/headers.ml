@@ -179,14 +179,14 @@ let rec find_all t name len acc =
   | [] -> acc
 
 let get_multi t name = find_all t name (String.length name) []
-let iter ~f t = List.iter (fun (name, value) -> f name value) t
+let iter ~f t = List.iter (fun (name, value) -> f name value) (to_list t)
 
 let fold ~f ~init t =
-  List.fold_left (fun acc (name, value) -> f name value acc) init t
+  List.fold_left (fun acc (name, value) -> f name value acc) init (to_list t)
 
 let to_string t =
   let b = Buffer.create 128 in
-  iter (to_list t) ~f:(fun name value ->
+  iter t ~f:(fun name value ->
     Buffer.add_string b name;
     Buffer.add_string b ": ";
     Buffer.add_string b value;

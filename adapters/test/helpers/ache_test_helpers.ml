@@ -48,7 +48,7 @@ module Echo = struct
     if len > 0
     then
       `Write
-        [ { IOVec.buffer = Ache.Bigstring.of_string t.pending ~off:0 ~len
+        [ { Iovec.buffer = Ache.Bigstring.of_string t.pending ~off:0 ~len
           ; off = 0
           ; len
           }
@@ -235,7 +235,7 @@ module Raising = struct
     then `Yield
     else
       `Write
-        [ { IOVec.buffer = Ache.Bigstring.of_string "ping" ~off:0 ~len:4
+        [ { Iovec.buffer = Ache.Bigstring.of_string "ping" ~off:0 ~len:4
           ; off = 0
           ; len = 4
           }

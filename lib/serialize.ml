@@ -382,11 +382,11 @@ module Writer = struct
 
   let schedule_fixed t iovecs =
     List.iter
-      (fun { IOVec.buffer; off; len } -> schedule_bigstring t ~off ~len buffer)
+      (fun { Iovec.buffer; off; len } -> schedule_bigstring t ~off ~len buffer)
       iovecs
 
   let schedule_chunk t iovecs =
-    let length = IOVec.lengthv iovecs in
+    let length = Iovec.lengthv iovecs in
     write_chunk_length t.encoder length;
     schedule_fixed t iovecs;
     write_crlf t.encoder

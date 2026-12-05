@@ -21,7 +21,7 @@ let gen st =
         st
         Harness.
           [ After_body; Immediately; Without_reading; Continue_then_after_body ]
-  ; max_header_size = Gen.weighted st [ 8, 16384; 1, Gen.range st 16 200 ]
+  ; max_header_size = Gen.weighted st [ 8, 16384; 1, Gen.range st 18 200 ]
   ; eof = Gen.weighted st [ 3, true; 1, false ]
   }
 

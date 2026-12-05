@@ -58,7 +58,7 @@ let request_handler reqd =
 let rec drain conn =
   match Server_connection.next_write_operation conn with
   | `Write iovecs ->
-    Server_connection.report_write_result conn (`Ok (IOVec.lengthv iovecs));
+    Server_connection.report_write_result conn (`Ok (Iovec.lengthv iovecs));
     drain conn
   | `Yield | `Close _ -> ()
 

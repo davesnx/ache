@@ -39,7 +39,7 @@ let rec pump s =
       s.write_op <- `Write;
       let n =
         List.fold_left
-          (fun n { IOVec.buffer; off; len } ->
+          (fun n { Iovec.buffer; off; len } ->
              Buffer.add_string s.out (Ache.Bigstring.substring buffer ~off ~len);
              n + len)
           0
@@ -535,7 +535,7 @@ let client ?(meth = `GET) input =
   let rec drain () =
     match Client_connection.next_write_operation conn with
     | `Write iovecs ->
-      Client_connection.report_write_result conn (`Ok (IOVec.lengthv iovecs));
+      Client_connection.report_write_result conn (`Ok (Iovec.lengthv iovecs));
       drain ()
     | `Yield | `Close _ -> ()
   in
@@ -989,14 +989,14 @@ let test_client_cl_and_te_pipelined () =
         match Client_connection.next_write_operation conn with
         | `Write iovecs ->
           List.iter
-            (fun { IOVec.buffer; off; len } ->
+            (fun { Iovec.buffer; off; len } ->
                Buffer.add_string
                  written
                  (Ache.Bigstring.substring buffer ~off ~len))
             iovecs;
           Client_connection.report_write_result
             conn
-            (`Ok (IOVec.lengthv iovecs));
+            (`Ok (Iovec.lengthv iovecs));
           true
         | `Yield | `Close _ -> false
       in

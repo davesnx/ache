@@ -2433,7 +2433,7 @@ let test_pipelined_error_handler_raises () =
     (fun () ->
        ignore
          (next_write_operation t
-          : [ `Write of Bigstring.t IOVec.t list | `Yield | `Close of int ]));
+          : [ `Write of Bigstring.t Iovec.t list | `Yield | `Close of int ]));
   Alcotest.(check (list string)) "a has no error" [] a.errors
 
 let reuse_tests =

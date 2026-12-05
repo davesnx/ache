@@ -38,6 +38,25 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   input over them. Copy bytes to keep them. This is httpun's rule; earlier
   ache never reused them and allocated a buffer per read of a body.
 - `Reqd` is `Request_descriptor`.
+- `Config.proxy` and the `?proxy` argument of `Request.persistent_connection`
+  and `Response.persistent_connection` are removed: they changed nothing.
+  `Response.body_length ?proxy` stays.
+- `` `Bad_gateway `` is removed from `Request_descriptor.error` and
+  `Server_connection.error`: the server never reported it.
+- `Status.of_code`, `Status.unsafe_of_code`, `Status.of_string` and
+  `Version.of_string` raise `Invalid_argument`, not `Failure`.
+  `Status.of_string` accepts exactly three ASCII digits: it read
+  `"0x12c"` as 300 and `"+200"` as 200.
+  `Version.of_string` accepts only `HTTP/` with one digit, a dot and one
+  digit (RFC 9112 §2.3): it read `"HTTP/1.1junk"` as HTTP/1.1.
+- `Bigstring.memchr t ~off ~len c` takes labelled arguments, as
+  `Bigstring.substring` does. It was `memchr t off c len`.
+- `Ache.IOVec` is `Ache.Iovec`.
+- `Headers.iter` and `Headers.fold` visit the fields in order, first to last,
+  as `Headers.to_list` does. They went from the last field to the first.
+- `Iovec.shift`, `Iovec.shiftv` and `Request_descriptor.response_exn` raise
+  `Invalid_argument`, not `Assert_failure` or `Failure`. `Iovec.shift` also
+  rejects a negative count.
 - The default server error handler sends `500` as the body of the response
   to a request handler exception, not the exception text. To send or log the
   text, give an `error_handler`.
@@ -66,6 +85,13 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   1: a request is written after the previous response is complete. A
   non-idempotent request, or one that may switch protocols, is never
   written while another response is pending. Set the limit to pipeline.
+- `Server_connection.create` and `Client_connection.create` raise
+  `Invalid_argument` for a `Config.t` that cannot work: `max_header_size`
+  below 18 (`GET / HTTP/1.0` and its empty line), `read_buffer_size`,
+  `max_header_fields`, `max_pipelined_requests` or
+  `max_requests_per_connection` below 1, or another size or limit below 0.
+  A `max_header_size` below 18 answered every request with 501, 414 or 431, and a negative
+  `max_pending_output` stopped all responses.
 - `ache-miou`, `ache-miou-tls`: the server timeouts are on by default and
   take a `float option`: `?idle_timeout` (60 s), `?head_timeout` (30 s),
   and the new `?body_timeout` (60 s, request body progress) and
@@ -154,6 +180,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   turns it off.
 - `Config.max_pending_output` (64 KiB): while more response bytes wait to
   be written, the server reads no new request.
+- `Config.max_header_fields` (100): a request head with more field lines
+  gets a 431 response.
 - `Server.run` in `ache-eio` and `ache-miou`: one accept loop for each
   domain, each on its own `SO_REUSEPORT` socket, with no state shared
   between domains.
@@ -239,15 +267,6 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `TE: trailers`. Framing, routing and authentication fields (Go's
   `badTrailer` list) are dropped when received and raise `Invalid_argument`
   when sent. Trailers were read and discarded.
-- `ache-eio-tls`: `Server.create_connection_handler ?ktls` (default
-  `false`). When it is `true`, on Linux, with AES-GCM or
-  ChaCha20-Poly1305 and TLS 1.2 or 1.3, the server gives its send keys to
-  the kernel after the handshake (kernel TLS) and writes plaintext; it
-  falls back to encryption in OCaml when the kernel refuses (a cipher the
-  kernel lacks, no `tls` module, macOS). Linux cannot change
-  these keys: a client's key update, or a TLS 1.2 renegotiation, closes the
-  connection without close_notify. On a 64 KiB POST echo, user plus kernel
-  instructions per request fall 26 %; on a 5-byte response they rise 2 %.
 - `ache-eio`, `ache-miou`: with several domains, `Server.run` grows the
   minor heap of each domain that it serves on to 256k words times the
   number of domains, at least 1M and at most 2M words (16 MiB per domain on
@@ -264,6 +283,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 
 ### Changed
 
+- `Ache.Ache_private` is documented as outside the public API: semantic
+  versioning does not cover it.
 - Server and client timeouts use a monotonic clock (`CLOCK_MONOTONIC`), not
   the wall clock, on every runtime, so a step of the wall clock no longer
   ends connections early. On ache-miou, and on ache-lwt without the libev

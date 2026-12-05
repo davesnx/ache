@@ -18,7 +18,7 @@ let iovecs_to_string iovecs =
   String.concat
     ""
     (List.map
-       (fun { IOVec.buffer; off; len } -> Bigstring.substring buffer ~off ~len)
+       (fun { Iovec.buffer; off; len } -> Bigstring.substring buffer ~off ~len)
        iovecs)
 
 (* The first [n] bytes of [iovecs]. *)
@@ -52,7 +52,6 @@ let server_error = function
   | `Not_implemented -> "Not_implemented"
   | `Http_version_not_supported -> "Http_version_not_supported"
   | `Uri_too_long -> "Uri_too_long"
-  | `Bad_gateway -> "Bad_gateway"
   | `Internal_server_error -> "Internal_server_error"
   | `Request_header_fields_too_large -> "Request_header_fields_too_large"
   | `Request_timeout -> "Request_timeout"

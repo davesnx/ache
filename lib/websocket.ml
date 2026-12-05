@@ -705,7 +705,7 @@ let next_write_operation t =
   match t.writing with
   | Closed -> `Close 0
   | (Open | Closing) when len > 0 ->
-    `Write [ { IOVec.buffer = t.inflight; off = t.inflight_off; len } ]
+    `Write [ { Iovec.buffer = t.inflight; off = t.inflight_off; len } ]
   | Open -> `Yield
   | Closing when t.reading <> Stopped ->
     (* Our close frame is written: wait for the peer's (RFC 6455 §7.1.1). *)

@@ -47,8 +47,8 @@ let create ?reason ?(version = Version.v1_1) ?(headers = Headers.empty) status =
   in
   { version; status; reason; headers }
 
-let persistent_connection ?proxy { version; headers; _ } =
-  Message.persistent_connection ?proxy version headers
+let persistent_connection { version; headers; _ } =
+  Message.persistent_connection version headers
 
 let proxy_error = `Error `Bad_gateway
 let server_error = `Error `Internal_server_error
@@ -156,7 +156,7 @@ let body_length ?(proxy = false) ~request_method { status; headers; _ } :
 
 let reject fn reason = invalid_arg (Printf.sprintf "%s: %s" fn reason)
 
-let frame ~fn ~proxy ~request_method ~request_version ~persistent ~length t =
+let frame ~fn ~request_method ~request_version ~persistent ~length t =
   let add name value t =
     { t with headers = Headers.add t.headers name value }
   in
@@ -183,7 +183,7 @@ let frame ~fn ~proxy ~request_method ~request_version ~persistent ~length t =
   let body_length =
     match length_without_fields ~request_method t.status with
     | Some length -> length
-    | None -> length_of_fields ~proxy f
+    | None -> length_of_fields ~proxy:false f
   in
   let t, encoding =
     match body_length with

@@ -35,8 +35,7 @@ module Writer = Serialize.Writer
 type request_handler = Request_descriptor.t -> unit
 
 type error =
-  [ `Bad_gateway
-  | `Bad_request of string
+  [ `Bad_request of string
   | `Not_implemented
   | `Http_version_not_supported
   | `Uri_too_long
@@ -167,12 +166,7 @@ let create
     =
     config
   in
-  (match max_requests_per_connection with
-  | Some n when n < 1 ->
-    invalid_arg
-      "ache.Server_connection.create: max_requests_per_connection must be \
-       positive"
-  | _ -> ());
+  Config.validate ~caller:"Server_connection" config;
   let keep_alive =
     match keep_alive_timeout with
     | None -> ""
@@ -215,7 +209,6 @@ let create
           ~reader:t.reader
           ~writer
           ~response_body_buffer
-          ~proxy:config.proxy
           ~max_discard_body:config.max_discard_body
           ~date
           ~keep_alive
@@ -237,7 +230,11 @@ let create
       | Some _ -> Queue.push reqd t.pipelined)
   in
   let t =
-    { reader = Reader.request ~max_header_size:config.max_header_size handler
+    { reader =
+        Reader.request
+          ~max_header_size:config.max_header_size
+          ~max_header_fields:config.max_header_fields
+          handler
     ; writer
     ; response_body_buffer
     ; request_handler
@@ -294,7 +291,6 @@ let set_error_and_handle ?request t error =
              in
              Response.frame
                ~fn:"ache.Server_connection.error_handler"
-               ~proxy:t.config.proxy
                ~request_method
                ~request_version
                ~persistent:false

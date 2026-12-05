@@ -31,7 +31,7 @@ let connected () =
   client, server
 
 let iovec s =
-  { Ache.IOVec.buffer = Ache.Bigstring.of_string ~off:0 ~len:(String.length s) s
+  { Ache.Iovec.buffer = Ache.Bigstring.of_string ~off:0 ~len:(String.length s) s
   ; off = 0
   ; len = String.length s
   }
@@ -276,8 +276,8 @@ let send_all session data =
     match Tls_session.send_into session iovecs buffer ~off:0 ~len:room with
     | `Records (length, n) ->
       Buffer.add_string wire (Ache.Bigstring.substring buffer ~off:0 ~len:n);
-      let rest = Ache.IOVec.shiftv iovecs length in
-      if Ache.IOVec.lengthv rest > 0 then go rest
+      let rest = Ache.Iovec.shiftv iovecs length in
+      if Ache.Iovec.lengthv rest > 0 then go rest
     | `Closed | `Not_ready -> Alcotest.fail "send_into refused"
   in
   go (List.map iovec data);

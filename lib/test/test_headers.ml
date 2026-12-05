@@ -71,9 +71,26 @@ let test_add_list_keeps_order () =
     [ "2"; "4" ]
     (Headers.get_multi headers "b")
 
+let test_iter_fold_order () =
+  let fields = [ "a", "1"; "b", "2"; "a", "3" ] in
+  let headers = Headers.of_list fields in
+  let seen = ref [] in
+  Headers.iter headers ~f:(fun name value -> seen := (name, value) :: !seen);
+  Alcotest.(check (list (pair string string)))
+    "iter visits the first field first"
+    fields
+    (List.rev !seen);
+  Alcotest.(check (list (pair string string)))
+    "fold visits the first field first"
+    fields
+    (List.rev
+       (Headers.fold headers ~init:[] ~f:(fun name value acc ->
+          (name, value) :: acc)))
+
 let tests =
   [ "remove", `Quick, test_remove
   ; "add_list keeps the order", `Quick, test_add_list_keeps_order
   ; "replace", `Quick, test_replace
   ; "CI equal", `Quick, test_ci_equal
+  ; "iter and fold order", `Quick, test_iter_fold_order
   ]
