@@ -190,7 +190,7 @@ module IO_loop = struct
     -> ?linger:(unit -> ((unit -> unit) -> unit) option)
     -> ?failed:(exn -> unit)
     -> ?writev:
-         (Ache.Bigstring.t Ache.IOVec.t list -> [ `Closed | `Ok of int ] Lwt.t)
+         (Ache.Bigstring.t Ache.Iovec.t list -> [ `Closed | `Ok of int ] Lwt.t)
     -> fd
     -> unit
     =
@@ -1594,7 +1594,7 @@ module Io = struct
   let writev socket iovecs =
     let lwt_iovecs = Lwt_unix.IO_vectors.create () in
     List.iter
-      (fun { Ache.IOVec.buffer; off; len } ->
+      (fun { Ache.Iovec.buffer; off; len } ->
          Lwt_unix.IO_vectors.append_bigarray lwt_iovecs buffer off len)
       iovecs;
     Lwt.catch

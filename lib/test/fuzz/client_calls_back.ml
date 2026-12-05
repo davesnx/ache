@@ -185,7 +185,7 @@ let prop c =
         if c.closed_at = Some n
         then `Closed
         else
-          let total = IOVec.lengthv iovecs in
+          let total = Iovec.lengthv iovecs in
           let k = if total = 0 then 0 else Gen.range st 1 total in
           Buffer.add_string wire (Harness.iovecs_prefix iovecs k);
           `Ok k

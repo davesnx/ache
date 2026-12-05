@@ -1187,7 +1187,7 @@ module Reader = struct
       let n =
         match t.stage with
         | Chunk_size when t.fed = 0 ->
-          let nl = Bigstring.memchr bs off '\n' take in
+          let nl = Bigstring.memchr bs ~off ~len:take '\n' in
           if nl < 0 then take else nl + 1 - off
         | _ -> take
       in
@@ -1207,7 +1207,7 @@ module Reader = struct
     if t.buffered = 0
     then parse_lines t bs ~off ~take more off
     else
-      let nl = Bigstring.memchr bs off '\n' take in
+      let nl = Bigstring.memchr bs ~off ~len:take '\n' in
       if nl < 0
       then (
         (* The buffered line is valid so far. Bytes that continue the run it

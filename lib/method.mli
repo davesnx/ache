@@ -98,5 +98,13 @@ val is_idempotent : standard -> bool
     more details. *)
 
 val to_string : t -> string
+(** [to_string t] is the method name, such as ["GET"]. *)
+
 val of_string : string -> t
-val pp_hum : Format.formatter -> t -> unit [@@ocaml.toplevel_printer]
+(** [of_string s] is the method named [s], case-sensitively: a standard
+    method, or [`Other s] for any other string. It does not check that [s] is
+    a token. *)
+
+val pp_hum : Format.formatter -> t -> unit
+[@@ocaml.toplevel_printer]
+(** [pp_hum] prints the method name. *)

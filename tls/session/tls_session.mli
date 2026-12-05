@@ -64,7 +64,7 @@ val waiting : t -> bool
 
 val send :
    t
-  -> Ache.Bigstring.t Ache.IOVec.t list
+  -> Ache.Bigstring.t Ache.Iovec.t list
   -> [> `Closed | `Not_ready | `Records of int * string ]
 (** [send t iovecs] encrypts all of [iovecs]. [`Records (n, wire)] is the [n]
     bytes taken and the records to write. [`Not_ready] is a handshake in
@@ -72,7 +72,7 @@ val send :
 
 val send_into :
    t
-  -> Ache.Bigstring.t Ache.IOVec.t list
+  -> Ache.Bigstring.t Ache.Iovec.t list
   -> Ache.Bigstring.t
   -> off:int
   -> len:int
