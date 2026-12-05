@@ -7,7 +7,6 @@ let error_to_string = function
   | `Not_implemented -> "Not_implemented"
   | `Http_version_not_supported -> "Http_version_not_supported"
   | `Uri_too_long -> "Uri_too_long"
-  | `Bad_gateway -> "Bad_gateway"
   | `Internal_server_error -> "Internal_server_error"
   | `Request_header_fields_too_large -> "Request_header_fields_too_large"
   | `Request_timeout -> "Request_timeout"
@@ -138,7 +137,7 @@ let client ?config ?(meth = `GET) () =
   let rec drain () =
     match Client_connection.next_write_operation cconn with
     | `Write iovecs ->
-      Client_connection.report_write_result cconn (`Ok (IOVec.lengthv iovecs));
+      Client_connection.report_write_result cconn (`Ok (Iovec.lengthv iovecs));
       drain ()
     | `Yield | `Close _ -> ()
   in
@@ -729,7 +728,7 @@ let test_pipelined_body_read_late () =
   let rec drain () =
     match Server_connection.next_write_operation conn with
     | `Write iovecs ->
-      Server_connection.report_write_result conn (`Ok (IOVec.lengthv iovecs));
+      Server_connection.report_write_result conn (`Ok (Iovec.lengthv iovecs));
       drain ()
     | `Yield | `Close _ -> ()
   in

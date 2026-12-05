@@ -332,7 +332,7 @@ let unsafe_of_code c =
   match really_unsafe_of_code c with
   | `Code c ->
     if c < 0
-    then failwith (Printf.sprintf "Status.unsafe_of_code: %d is negative" c)
+    then invalid_arg (Printf.sprintf "Status.unsafe_of_code: %d is negative" c)
     else `Code c
   | s -> s
 
@@ -341,7 +341,7 @@ let of_code c =
   | `Code c ->
     if c < 100 || c > 999
     then
-      failwith
+      invalid_arg
         (Printf.sprintf "Status.of_code: %d is not a three-digit number" c)
     else `Code c
   | s -> s
@@ -449,5 +449,13 @@ let to_string = function
   | `Network_authentication_required -> "511"
   | `Code c -> string_of_int c (* except for this *)
 
-let of_string x = of_code (int_of_string x)
+let of_string s =
+  if
+    String.length s = 3
+    && String.for_all (function '0' .. '9' -> true | _ -> false) s
+  then of_code (int_of_string s)
+  else
+    invalid_arg
+      (Printf.sprintf "Status.of_string: %S is not a three-digit number" s)
+
 let pp_hum fmt t = Format.fprintf fmt "%u" (to_code t)

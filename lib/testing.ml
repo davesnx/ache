@@ -43,7 +43,7 @@ let run (type c) (module E : Runtime.ENGINE with type t = c) (conn : c) side =
     | `Write iovecs ->
       let n =
         List.fold_left
-          (fun n { IOVec.buffer; off; len } ->
+          (fun n { Iovec.buffer; off; len } ->
              Buffer.add_string side.out (Bigstring.substring buffer ~off ~len);
              n + len)
           0

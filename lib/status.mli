@@ -165,13 +165,13 @@ val to_code : t -> int
 (** [to_code t] is the integer representation of [t]. *)
 
 val of_code : int -> t
-(** [of_code i] is the [t] representation of [i]. [of_code] raises [Failure] if
-    [i] is not a positive three-digit number. *)
+(** [of_code i] is the [t] representation of [i]. [of_code] raises
+    [Invalid_argument] if [i] is not a positive three-digit number. *)
 
 val unsafe_of_code : int -> t
 (** [unsafe_of_code i] is equivalent to [of_code i], except it accepts any
-    positive code, regardless of the number of digits it has. On negative codes,
-    it will still raise [Failure]. *)
+    non-negative code, regardless of the number of digits it has. On negative
+    codes, it will still raise [Invalid_argument]. *)
 
 val is_informational : t -> bool
 (** [is_informational t] is true iff [t] belongs to the Informational class of
@@ -199,5 +199,12 @@ val is_error : t -> bool
     class of status codes, or is outside 100..599 (see {!is_server_error}). *)
 
 val to_string : t -> string
+(** [to_string t] is the code of [t] as a decimal number, such as ["200"]. *)
+
 val of_string : string -> t
-val pp_hum : Format.formatter -> t -> unit [@@ocaml.toplevel_printer]
+(** [of_string s] is [of_code] of the three ASCII digits in [s]. It raises
+    [Invalid_argument] if [s] is not three digits or its code is below 100. *)
+
+val pp_hum : Format.formatter -> t -> unit
+[@@ocaml.toplevel_printer]
+(** [pp_hum] prints the code as a decimal number. *)

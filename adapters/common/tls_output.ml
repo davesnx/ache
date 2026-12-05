@@ -19,7 +19,7 @@ let buffer t = t.buffer
 (* [`Records (length, n)]: [length] bytes of [iovecs] are in [n] bytes of
    records. An empty write makes no record. *)
 let encrypt t session iovecs =
-  let length = Ache.IOVec.lengthv iovecs in
+  let length = Ache.Iovec.lengthv iovecs in
   let size =
     room * Int.min max_records (Int.max 1 ((length + 0x3fff) / 0x4000))
   in
@@ -40,7 +40,7 @@ let encrypt t session iovecs =
       let pos = pos + written
       and taken = taken + n in
       if taken < length && Ache.Bigstring.length t.buffer - pos >= room
-      then fill (Ache.IOVec.shiftv iovecs n) pos taken
+      then fill (Ache.Iovec.shiftv iovecs n) pos taken
       else `Records (taken, pos)
   in
   fill iovecs 0 0

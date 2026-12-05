@@ -125,7 +125,7 @@ module Client_flow = struct
           t.session
           (List.map
              (fun ({ buffer; off; len } : Cstruct.t) ->
-                { Ache.IOVec.buffer; off; len })
+                { Ache.Iovec.buffer; off; len })
              bufs)
       with
       | `Closed -> raise End_of_file
@@ -419,7 +419,7 @@ module Server_flow = struct
               t.session
               (List.map
                  (fun ({ buffer; off; len } : Cstruct.t) ->
-                    { Ache.IOVec.buffer; off; len })
+                    { Ache.Iovec.buffer; off; len })
                  (take 0x4000 bufs))
               t.output.buffer
               ~off:(t.output.off + pos)

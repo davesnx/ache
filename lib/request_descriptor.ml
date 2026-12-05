@@ -34,7 +34,6 @@ type error =
   | `Not_implemented
   | `Http_version_not_supported
   | `Uri_too_long
-  | `Bad_gateway
   | `Internal_server_error
   | `Request_header_fields_too_large
   | `Request_timeout
@@ -48,7 +47,7 @@ let error_status : error -> Status.t = function
   | `Exn _ -> `Internal_server_error
   | `Bad_request _ -> `Bad_request
   | ( `Not_implemented | `Http_version_not_supported | `Uri_too_long
-    | `Bad_gateway | `Internal_server_error | `Request_header_fields_too_large
+    | `Internal_server_error | `Request_header_fields_too_large
     | `Request_timeout ) as status ->
     (status :> Status.t)
 
@@ -68,7 +67,6 @@ type t =
   ; mutable persistent : bool
   ; mutable response_state : Response_state.t
   ; mutable error_code : [ `Ok | error ]
-  ; proxy : bool
   ; date : (unit -> string) option
   ; keep_alive : string
   ; mutable seen : int
@@ -102,7 +100,6 @@ let create
       ~reader
       ~writer
       ~response_body_buffer
-      ~proxy
       ~max_discard_body
       ~date
       ~keep_alive
@@ -127,7 +124,6 @@ let create
          else Message.at_least_v1_1 request.version)
     ; response_state = Waiting
     ; error_code = `Ok
-    ; proxy
     ; date
     ; keep_alive
     ; seen
@@ -154,7 +150,7 @@ let response { response_state; _ } =
 let response_exn { response_state; _ } =
   match response_state with
   | Waiting ->
-    failwith "ache.Request_descriptor.response_exn: response has not started"
+    invalid_arg "Ache.Request_descriptor.response_exn: no response has started"
   | Streaming (response, _) | Fixed response | Upgrade response -> response
 
 (* Decision 0010: the connection drains at most [max_discard_body] bytes of an
@@ -179,7 +175,6 @@ let frame ~fn ~length t (response : Response.t) =
          respond_with_upgrade for 101");
   Response.frame
     ~fn
-    ~proxy:t.proxy
     ~request_method:t.request.meth
     ~request_version:t.request.version
     ~persistent:(keeps_connection t)
