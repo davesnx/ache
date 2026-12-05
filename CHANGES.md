@@ -69,6 +69,12 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   1: a request is written after the previous response is complete. A
   non-idempotent request, or one that may switch protocols, is never
   written while another response is pending. Set the limit to pipeline.
+- `Server_connection.create` and `Client_connection.create` raise
+  `Invalid_argument` for a `Config.t` that cannot work: `read_buffer_size`,
+  `max_header_size`, `max_pipelined_requests` or
+  `max_requests_per_connection` below 1, or another size or limit below 0.
+  A `max_header_size` of 0 answered every request with 501, and a negative
+  `max_pending_output` stopped all responses.
 - `ache-miou`, `ache-miou-tls`: the server timeouts are on by default and
   take a `float option`: `?idle_timeout` (60 s), `?head_timeout` (30 s),
   and the new `?body_timeout` (60 s, request body progress) and
@@ -136,6 +142,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   turns it off.
 - `Config.max_pending_output` (64 KiB): while more response bytes wait to
   be written, the server reads no new request.
+- `Config.max_header_fields` (100): a request head with more field lines
+  gets a 431 response.
 - `Server.run` in `ache-eio` and `ache-miou`: one accept loop for each
   domain, each on its own `SO_REUSEPORT` socket, with no state shared
   between domains.
@@ -221,15 +229,6 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `TE: trailers`. Framing, routing and authentication fields (Go's
   `badTrailer` list) are dropped when received and raise `Invalid_argument`
   when sent. Trailers were read and discarded.
-- `ache-eio-tls`: `Server.create_connection_handler ?ktls` (default
-  `false`). When it is `true`, on Linux, with AES-GCM or
-  ChaCha20-Poly1305 and TLS 1.2 or 1.3, the server gives its send keys to
-  the kernel after the handshake (kernel TLS) and writes plaintext; it
-  falls back to encryption in OCaml when the kernel refuses (a cipher the
-  kernel lacks, no `tls` module, macOS). Linux cannot change
-  these keys: a client's key update, or a TLS 1.2 renegotiation, closes the
-  connection without close_notify. On a 64 KiB POST echo, user plus kernel
-  instructions per request fall 26 %; on a 5-byte response they rise 2 %.
 - `ache-eio`, `ache-miou`: with several domains, `Server.run` grows the
   minor heap of each domain that it serves on to 256k words times the
   number of domains, at least 1M and at most 2M words (16 MiB per domain on

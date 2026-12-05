@@ -167,12 +167,7 @@ let create
     =
     config
   in
-  (match max_requests_per_connection with
-  | Some n when n < 1 ->
-    invalid_arg
-      "ache.Server_connection.create: max_requests_per_connection must be \
-       positive"
-  | _ -> ());
+  Config.validate ~caller:"Server_connection" config;
   let keep_alive =
     match keep_alive_timeout with
     | None -> ""
@@ -237,7 +232,11 @@ let create
       | Some _ -> Queue.push reqd t.pipelined)
   in
   let t =
-    { reader = Reader.request ~max_header_size:config.max_header_size handler
+    { reader =
+        Reader.request
+          ~max_header_size:config.max_header_size
+          ~max_header_fields:config.max_header_fields
+          handler
     ; writer
     ; response_body_buffer
     ; request_handler

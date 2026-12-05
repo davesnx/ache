@@ -28,14 +28,10 @@ are left out):
 - a20ee8d: formatted with ache's `.ocamlformat`.
 - 5334f90: fixed the CBC record MAC for writes over 16384 bytes: `encrypt` (engine.ml)
   computed the MAC over the whole write, not over the record. The bug is in
-  upstream 2.1.5. Test: "CBC writes over 16384 bytes" in `test/ktls.ml`.
-- 5334f90, 166c2c0: `Engine.Ktls` (engine.ml, engine.mli) exports the traffic keys of one
-  direction for Linux kernel TLS and leaves that direction's records to the
-  kernel: the state then exchanges plaintext records in that direction. An
-  AEAD state keeps its cipher and raw key (`state.ml`, `crypto.ml`) for
-  that export. Tests: `test/ktls.ml`, `test/ktls_layout.ml` (Linux: checks
-  the bytes against `linux/tls.h`), and `test/transcript.ml`, whose
-  expected digests come from the engine before this change.
+  upstream 2.1.5. Test: "CBC writes over 16384 bytes" in `test/cbc_large_write.ml`.
+- `test/transcript.ml` checks that the engine writes the same bytes for 8
+  cipher suites as before the changes below; its expected digests come from
+  the engine at a20ee8d.
 - 76c18d1: fewer instructions per record (task 115): `Tracing` (core.ml) and the
   record path of engine.ml make a debug message only when the `tls.tracing`
   source is at level Debug; `handle_raw_record`, `handle_tls`,
@@ -60,7 +56,8 @@ are left out):
   buffer; `handle_tls` and `send_application_data` are unchanged. 11e8965:
   an empty write makes no record, `handle_record` refuses the same buffer
   for input and output, and after a failure clears the buffer and stops.
-  Test: `test/into.ml`.
+  Test: `test/into.ml`. `Engine.seal_inner_13`, hidden from the documentation,
+  lets `test/into.ml` seal a TLS 1.3 record with any inner plaintext.
 - e2cf522: fixed the TLS 1.0 client handshake: a client whose highest version is
   TLS 1.0 sends `TLS_EMPTY_RENEGOTIATION_INFO_SCSV` in place of the
   `renegotiation_info` extension, and refused the server's

@@ -110,7 +110,6 @@ module Server : sig
     -> ?date:bool
     -> ?stop:unit Eio.Promise.t
     -> ?grace:float
-    -> ?ktls:bool
     -> tls:Tls.Config.server
     -> request_handler:
          (Eio.Net.Sockaddr.stream -> Ache.Request_descriptor.t -> unit)
@@ -145,20 +144,9 @@ module Server : sig
       [Eio.Io] error) or [Eio.Time.Timeout]; [run_server] gives it to
       [on_error] and serves the other connections. The caller closes the flow.
 
-      With [~ktls:true] (default [false]), after the handshake the Linux
-      kernel encrypts what the connection sends (kernel TLS, [TLS_TX]):
-      responses go to the socket without a copy into TLS records. It needs a
-      socket with a file descriptor, TLS 1.2 or 1.3 and an AES-GCM or
-      ChaCha20-Poly1305 cipher that the kernel supports; otherwise, or when the kernel refuses the
-      keys, ocaml-tls encrypts as without the flag. Decryption stays in
-      ocaml-tls. A Linux kernel that cannot change the keys of a kTLS socket
-      (6.12 cannot) cannot answer a TLS 1.3 KeyUpdate that requests an
-      update, or a TLS 1.2 renegotiation: the connection is then closed,
-      without [close_notify].
-
       @raise Invalid_argument
         in the cases of {!Ache_eio.Server.create_connection_handler}: when
-        [~error_handler] is applied if all eleven optional arguments are given
+        [~error_handler] is applied if all ten optional arguments are given
         too, and otherwise when the handler is applied to a flow, before the
         handshake. The same if [tls] has [zero_rtt > 0]: ache does not accept
         TLS 1.3 early data, which an attacker can replay. *)

@@ -1,0 +1,113 @@
+open Ache
+module Parse = Ache_private.Parse
+module Encoder = Ache_private.Encoder
+
+let runs = 1000
+
+let bracket ~reset f =
+  let total = ref 0. in
+  for _ = 1 to runs do
+    let before = Gc.minor_words () in
+    ignore (Sys.opaque_identity (f ()));
+    let after = Gc.minor_words () in
+    total := !total +. (after -. before);
+    reset ()
+  done;
+  !total
+
+let words ?(reset = ignore) f =
+  for _ = 1 to 10 do
+    ignore (Sys.opaque_identity (f ()));
+    reset ()
+  done;
+  let empty = bracket ~reset:ignore (fun () -> ()) in
+  let measured = bracket ~reset f in
+  let total = int_of_float (measured -. empty) in
+  if total mod runs <> 0
+  then Alcotest.failf "%d words over %d calls is not a whole count" total runs;
+  total / runs
+
+let check ?reset name expected f =
+  Alcotest.(check int) name expected (words ?reset f)
+
+let get =
+  "GET /index.html HTTP/1.1\r\n\
+   Host: example.com\r\n\
+   User-Agent: curl/8.5.0\r\n\
+   Accept: */*\r\n\
+   \r\n"
+
+let test_parse_get () =
+  let heads = ref 0 in
+  let reader =
+    Parse.Reader.request
+      ~max_header_size:0x4000
+      ~max_header_fields:100
+      (fun _ _ -> incr heads)
+  in
+  let len = String.length get in
+  let input = Bigstring.of_string get ~off:0 ~len in
+  let consumed = ref 0 in
+  check "words to parse a GET with three fields" 51 (fun () ->
+    consumed :=
+      Parse.Reader.read_with_more reader input ~off:0 ~len Parse.Incomplete);
+  Alcotest.(check int) "whole request read" len !consumed;
+  Alcotest.(check int) "every request parsed" (10 + runs) !heads
+
+let headers =
+  Headers.of_list
+    [ "Host", "example.com"
+    ; "User-Agent", "curl/8.5.0"
+    ; "Accept", "*/*"
+    ; "Content-Length", "0"
+    ]
+
+let test_get_hit () =
+  check "words of Headers.get on a present field" 2 (fun () ->
+    Headers.get headers "host")
+
+let test_get_miss () =
+  check "words of Headers.get on an absent field" 0 (fun () ->
+    Headers.get headers "connection")
+
+let test_mem_hit () =
+  check "words of Headers.mem on a present field" 0 (fun () ->
+    Headers.mem headers "content-length")
+
+let test_mem_miss () =
+  check "words of Headers.mem on an absent field" 0 (fun () ->
+    Headers.mem headers "transfer-encoding")
+
+let second = 1_700_000_000
+
+let test_date_hit () =
+  check "words of a Date cache hit" 0 (fun () ->
+    Ache_private.Http_date.cached second)
+
+let test_write_response () =
+  let encoder = Encoder.create 0x400 in
+  let response =
+    Response.create
+      ~headers:
+        (Headers.of_list
+           [ "Content-Type", "text/plain"; "Content-Length", "5" ])
+      `OK
+  in
+  let reset () = ignore (Encoder.drain encoder : int) in
+  check ~reset "words to write a response head" 0 (fun () ->
+    Ache_private.Serialize.write_response encoder response);
+  Ache_private.Serialize.write_response encoder response;
+  Alcotest.(check string)
+    "head written"
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\n"
+    (Encoder.serialize_to_string encoder)
+
+let tests =
+  [ "parse a GET", `Quick, test_parse_get
+  ; "Headers.get hit", `Quick, test_get_hit
+  ; "Headers.get miss", `Quick, test_get_miss
+  ; "Headers.mem hit", `Quick, test_mem_hit
+  ; "Headers.mem miss", `Quick, test_mem_miss
+  ; "Date cache hit", `Quick, test_date_hit
+  ; "write a response head", `Quick, test_write_response
+  ]

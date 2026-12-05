@@ -347,6 +347,60 @@ let test_head_limit () =
          (String.sub (Buffer.contents s.output) 0 12))
     (all_splits (head_of_size 101))
 
+let head_with_fields n =
+  "GET / HTTP/1.1\r\nHost: a\r\n"
+  ^ String.concat "" (List.init (n - 1) (Printf.sprintf "X%d: v\r\n"))
+  ^ "\r\n"
+
+let test_field_count_limit () =
+  let check ?config ~ok input =
+    List.iter
+      (fun chunks ->
+         let s = run_server ?config chunks in
+         let status = String.sub (Buffer.contents s.output) 0 12 in
+         if ok
+         then (
+           Alcotest.(check int) "one request" 1 (List.length s.requests);
+           Alcotest.(check (list string)) "no error" [] s.errors;
+           Alcotest.(check string) "status" "HTTP/1.1 200" status)
+         else (
+           Alcotest.(check (list request_body)) "no request" [] s.requests;
+           Alcotest.(check (list string))
+             "431"
+             [ "Request_header_fields_too_large" ]
+             s.errors;
+           Alcotest.(check string) "status" "HTTP/1.1 431" status))
+      [ [ input ]; every_byte input; sized 7 input ]
+  in
+  check ~ok:true (head_with_fields 100);
+  check ~ok:false (head_with_fields 101);
+  let config = { Config.default with max_header_fields = 3 } in
+  check ~config ~ok:true (head_with_fields 3);
+  check ~config ~ok:false (head_with_fields 4);
+  let config = { Config.default with max_header_fields = 1 } in
+  check ~config ~ok:true (head_with_fields 1);
+  check ~config ~ok:false (head_with_fields 2);
+  let s =
+    run_server (every_byte (head_with_fields 100 ^ head_with_fields 100))
+  in
+  Alcotest.(check int) "each head has its own count" 2 (List.length s.requests);
+  Alcotest.(check (list string)) "pipelined: no error" [] s.errors;
+  let trailers =
+    String.concat "" (List.init 10 (Printf.sprintf "T%d: v\r\n"))
+  in
+  check
+    ~config:{ Config.default with max_header_fields = 2 }
+    ~ok:true
+    ("POST / HTTP/1.1\r\n\
+      Host: a\r\n\
+      Transfer-Encoding: chunked\r\n\
+      \r\n\
+      1\r\n\
+      x\r\n\
+      0\r\n"
+    ^ trailers
+    ^ "\r\n")
+
 let test_head_limit_client () =
   let config = { Config.default with max_header_size = 64 } in
   let c =
@@ -750,9 +804,12 @@ let reader ?(limit = 0x4000) () =
   let heads = ref [] in
   let bodies = ref [] in
   let r =
-    Reader.request ~max_header_size:limit (fun request body ->
-      heads := request_summary request :: !heads;
-      bodies := body :: !bodies)
+    Reader.request
+      ~max_header_size:limit
+      ~max_header_fields:Config.default.max_header_fields
+      (fun request body ->
+         heads := request_summary request :: !heads;
+         bodies := body :: !bodies)
   in
   r, heads, bodies
 
@@ -935,16 +992,6 @@ let test_reader_limit_per_stage () =
     (fun n -> "HTTP/1.1 200 OK\r\nX: " ^ String.make (n - 20) 'v')
     "header too large"
     (fun () -> fst (response_reader ~limit ()))
-
-let test_reader_negative_limit () =
-  let r, heads, _ = reader ~limit:(-1) () in
-  Alcotest.(check int) "request consumed" 0 (read r get);
-  Alcotest.(check string) "request" "method too long" (next r);
-  Alcotest.(check (list string)) "no request" [] !heads;
-  let r, heads = response_reader ~limit:(-1) () in
-  Alcotest.(check int) "response consumed" 0 (read r "HTTP/1.1 200 OK\r\n\r\n");
-  Alcotest.(check string) "response" "header too large" (next r);
-  Alcotest.(check (list string)) "no response" [] !heads
 
 let test_reader_resume_after_upgrade () =
   let upgrade =
@@ -1190,9 +1237,12 @@ let test_reader_handler_raises () =
   let exception Handler in
   let heads = ref [] in
   let r =
-    Reader.request ~max_header_size:0x4000 (fun request _ ->
-      heads := request_summary request :: !heads;
-      if request.target = "/one" then raise Handler)
+    Reader.request
+      ~max_header_size:0x4000
+      ~max_header_fields:Config.default.max_header_fields
+      (fun request _ ->
+         heads := request_summary request :: !heads;
+         if request.target = "/one" then raise Handler)
   in
   Alcotest.check_raises "handler raises" Handler (fun () ->
     ignore
@@ -1561,6 +1611,7 @@ let tests =
   ; "response with chunked body", `Quick, test_response_chunked
   ; "response with close-delimited body", `Quick, test_response_close_delimited
   ; "head size limit", `Quick, test_head_limit
+  ; "header field count limit", `Quick, test_field_count_limit
   ; "head size limit (client)", `Quick, test_head_limit_client
   ; "chunk-size line size limit", `Quick, test_chunk_line_limit
   ; "6 KiB header in 4096-byte reads", `Quick, test_large_header_small_reads
@@ -1614,7 +1665,6 @@ let tests =
     , `Quick
     , test_bad_byte_in_split_line )
   ; "reader: force_close with a partial line", `Quick, test_reader_force_close
-  ; "reader: negative limit", `Quick, test_reader_negative_limit
   ; ( "reader: resume after a split Upgrade head"
     , `Quick
     , test_reader_resume_after_upgrade )
