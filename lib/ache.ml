@@ -1,6 +1,6 @@
 module Bigstring = Bigstring
 module Headers = Headers
-module IOVec = IOVec
+module Iovec = Iovec
 module Runtime = Runtime
 module Method = Method
 module Request_descriptor = Request_descriptor

@@ -387,7 +387,7 @@ let client_exchange ?(close = false) headers =
   let rec write () =
     match Client_connection.next_write_operation client with
     | `Write iovecs ->
-      Client_connection.report_write_result client (`Ok (IOVec.lengthv iovecs));
+      Client_connection.report_write_result client (`Ok (Iovec.lengthv iovecs));
       write ()
     | `Yield | `Close _ -> ()
   in

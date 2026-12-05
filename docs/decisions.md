@@ -535,7 +535,51 @@ Reason: as in 0027, OCaml 5 has no 32-bit native backend, ache tests only
 64-bit macOS and Linux, and the 32-bit path (also the MSVC path, which has
 no 128-bit integers) was never built or tested here.
 
-## 0035 — ache, ache-eio and ache-miou are not available on Windows (2026-12-04)
+## 0035 — The default error handler sends the status only, also for an exception (2026-11-30)
+
+`Server_connection.default_error_handler` writes the status code as the body
+for every error. For `` `Exn `` it no longer writes `Printexc.to_string exn`:
+exception text can name files, hosts, users or queries, and any client could
+read it. An application that wants the text logs it in its own error handler.
+Same reason as 0012 for the 400 reason. The examples follow. Accepted by the
+maintainer on 2026-11-30 (audit finding F08).
+
+## 0036 — Server and client timeouts read CLOCK_MONOTONIC from a core C stub (2026-11-30)
+
+`Ache.Ache_private.Clock.monotonic` calls `clock_gettime(CLOCK_MONOTONIC)`
+in `lib/ache_clock_stubs.c` (unboxed, noalloc). ache-lwt, ache-miou and
+ache-eio's system default read it for every deadline. The `Date` header
+keeps the wall clock. `Ache_lwt.Timeout.create`,
+`Ache_lwt.Server.create_connection_handler`, `Ache_lwt.Server.run`,
+`Ache_miou.Server.create_connection_handler` and `Ache_miou.Server.run`
+take `?clock` (`Ache_lwt.Clock`, `Ache_miou.Clock`, default `monotonic`),
+and the timer tests use a manual clock. Reason: a wall-clock step made every
+deadline late or early (NTP, a resumed VM), and the timer tests asserted
+elapsed windows that failed on slow CI. The stub adds no dependency, where
+`mtime` would be a new one for ache-lwt and ache-miou. It costs 42 ns against
+46 ns for `Unix.gettimeofday`. Limit: `Miou_unix.sleep` and Lwt's select and
+poll engines sleep in wall-clock time, so a backward step can still delay a
+timeout on those until the sleep ends. It needs a Windows path if Windows is
+ever supported. Accepted by the maintainer on 2026-11-30 (audit finding F15).
+
+## 0037 — A request head has at most `Config.max_header_fields` field lines (2026-12-04)
+
+`Config.max_header_fields` (default 100, as hyper; ax uses 128) limits the
+field lines of a request head. A request with more gets 431. Folded lines,
+response heads and trailer sections are not counted; `max_header_size`
+still limits their bytes. The count adds no allocation per field. Values
+below 1 are rejected at create.
+
+This reverses a working decision of 2026-12-02 that kept only
+`max_header_size` (16 KiB caps a head at about 4,000 fields), because the
+parse costs about 30 ns and 10 minor words per field, in a straight line, so
+the worst head costs less per byte than a stream of minimal requests. That
+holds for the parser, but each field stays in `Headers.t` for the life of
+the request, and a handler lookup is linear in the fields: 12 lookups that
+miss on 2,328 fields of the same name length cost about 65 µs more. The limit
+bounds what one request makes every handler pay, as hyper and ax do.
+
+## 0038 — ache, ache-eio and ache-miou are not available on Windows (2026-12-04)
 
 `ache.opam`, `ache-eio.opam` and `ache-miou.opam` say
 `available: os != "win32"`. Reason: the core's C stub reads

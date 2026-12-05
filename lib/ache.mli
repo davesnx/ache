@@ -37,7 +37,7 @@
 (** {2 Basic HTTP Types} *)
 
 module Bigstring : module type of Bigstring
-module IOVec : module type of IOVec
+module Iovec : module type of Iovec
 module Version : module type of Version
 module Method : module type of Method
 module Status : module type of Status
@@ -54,25 +54,53 @@ module Runtime : sig
     type t
 
     val next_read_operation : t -> [ `Read | `Yield | `Close ]
+    (** What the runtime does next on the read side: read input and give
+        it to {!read}, wait for {!yield_reader}, or close the read side. *)
+
     val read : t -> Bigstring.t -> off:int -> len:int -> int
+    (** [read t bs ~off ~len] gives [t] the [len] input bytes of [bs] from
+        [off], and is the number of bytes that [t] consumed. The runtime
+        gives the bytes that were not consumed again, with more input. *)
+
     val read_eof : t -> Bigstring.t -> off:int -> len:int -> int
+    (** [read_eof] is {!read} for the last input bytes, before the end of
+        input. *)
+
     val yield_reader : t -> (unit -> unit) -> unit
+    (** [yield_reader t k] makes [t] call [k] when the read side can
+        progress after a [`Yield]. *)
 
     val next_write_operation :
        t
-      -> [ `Write of Bigstring.t IOVec.t list | `Yield | `Close of int ]
+      -> [ `Write of Bigstring.t Iovec.t list | `Yield | `Close of int ]
+    (** What the runtime does next on the write side: write the slices and
+        call {!report_write_result}, wait for {!yield_writer}, or close the
+        write side. *)
 
     val report_write_result : t -> [ `Ok of int | `Closed ] -> unit
+    (** [report_write_result t r] tells [t] how many bytes of the last
+        [`Write] were written, or that the output is closed. *)
+
     val yield_writer : t -> (unit -> unit) -> unit
+    (** [yield_writer t k] makes [t] call [k] when the write side can
+        progress after a [`Yield]. *)
+
     val report_exn : t -> exn -> unit
+    (** [report_exn t exn] tells [t] that handling it raised [exn]. *)
+
     val is_closed : t -> bool
+    (** [is_closed t] is [true] when [t] reads and writes nothing more. *)
+
     val shutdown : t -> unit
+    (** [shutdown t] closes both sides of [t] at once. *)
   end
 
   type impl
   (** A value of some type together with its {!ENGINE} implementation. *)
 
   val make : (module ENGINE with type t = 't) -> 't -> impl
+  (** [make (module E) t] is [t] with its implementation [E], for example
+      to give to {!Request_descriptor.respond_with_upgrade}. *)
 end
 
 (** {2 Message Body} *)
@@ -218,6 +246,9 @@ module Request : sig
     -> Method.t
     -> string
     -> t
+  (** [create ?version ?headers meth target] is a request for [target], such
+      as ["/index.html"]. It does not check the request; the functions that
+      write it do. *)
 
   module Body_length : sig
     type t =
@@ -227,6 +258,7 @@ module Request : sig
       ]
 
     val pp_hum : Format.formatter -> t -> unit
+    (** [pp_hum] prints a body length for debugging. *)
   end
 
   val body_length : t -> Body_length.t
@@ -241,17 +273,18 @@ module Request : sig
       See {{:https://tools.ietf.org/html/rfc7230#section-3.3.3} RFC7230§3.3.3}
       for more details. *)
 
-  val persistent_connection : ?proxy:bool -> t -> bool
-  (** [persistent_connection ?proxy t] indicates whether the connection for [t]
-      can be reused for multiple requests and responses. If the calling code
-      is acting as a proxy, it should pass [~proxy:true]. Connection options
-      are read case-insensitively from every member of every Connection field
+  val persistent_connection : t -> bool
+  (** [persistent_connection t] indicates whether the connection for [t] can
+      be reused for multiple requests and responses. Connection options are
+      read case-insensitively from every member of every Connection field
       line.
 
       See {{:https://tools.ietf.org/html/rfc7230#section-6.3} RFC7230§6.3} for
       more details. *)
 
-  val pp_hum : Format.formatter -> t -> unit [@@ocaml.toplevel_printer]
+  val pp_hum : Format.formatter -> t -> unit
+  [@@ocaml.toplevel_printer]
+  (** [pp_hum] prints a request for debugging. *)
 end
 
 (** Response
@@ -286,6 +319,7 @@ module Response : sig
       ]
 
     val pp_hum : Format.formatter -> t -> unit
+    (** [pp_hum] prints a body length for debugging. *)
   end
 
   val body_length :
@@ -306,17 +340,18 @@ module Response : sig
       See {{:https://www.rfc-editor.org/rfc/rfc9112#section-6.3} RFC 9112§6.3}
       for more details. *)
 
-  val persistent_connection : ?proxy:bool -> t -> bool
-  (** [persistent_connection ?proxy t] indicates whether the connection for [t]
-      can be reused for multiple requests and responses. If the calling code
-      is acting as a proxy, it should pass [~proxy:true]. Connection options
-      are read case-insensitively from every member of every Connection field
+  val persistent_connection : t -> bool
+  (** [persistent_connection t] indicates whether the connection for [t] can
+      be reused for multiple requests and responses. Connection options are
+      read case-insensitively from every member of every Connection field
       line.
 
       See {{:https://tools.ietf.org/html/rfc7230#section-6.3} RFC7230§6.3} for
       more details. *)
 
-  val pp_hum : Format.formatter -> t -> unit [@@ocaml.toplevel_printer]
+  val pp_hum : Format.formatter -> t -> unit
+  [@@ocaml.toplevel_printer]
+  (** [pp_hum] prints a response for debugging. *)
 end
 
 (** {2 Request Descriptor} *)
@@ -328,7 +363,6 @@ module Request_descriptor : sig
     | `Not_implemented
     | `Http_version_not_supported
     | `Uri_too_long
-    | `Bad_gateway
     | `Internal_server_error
     | `Request_header_fields_too_large
     | `Request_timeout
@@ -336,9 +370,18 @@ module Request_descriptor : sig
     ]
 
   val request : t -> Request.t
+  (** [request t] is the request that [t] answers. *)
+
   val request_body : t -> Body.Reader.t
+  (** [request_body t] is the body of [request t]. *)
+
   val response : t -> Response.t option
+  (** [response t] is the final response that was started for [t], as
+      framed by ache, or [None] before one starts. *)
+
   val response_exn : t -> Response.t
+  (** [response_exn t] is [response t] without the option. It raises
+      [Invalid_argument] if no response has started. *)
 
   (** {3 Responding}
 
@@ -408,7 +451,12 @@ module Request_descriptor : sig
       written yet are dropped and every pending flush gets [`Closed]. *)
 
   val respond_with_string : t -> Response.t -> string -> unit
+  (** [respond_with_string t response body] sends [response] with [body]. *)
+
   val respond_with_bigstring : t -> Response.t -> Bigstring.t -> unit
+  (** [respond_with_bigstring t response body] sends [response] with [body]
+      without a copy: do not change [body] until the connection has written
+      it. *)
 
   val respond_with_streaming :
      ?flush_headers_immediately:bool
@@ -430,7 +478,7 @@ module Request_descriptor : sig
 
       Nothing is sent to an HTTP/1.0 request (RFC 9110 §15.2).
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         if the status is not 1xx, is 101, or the response has
         [Content-Length] or [Transfer-Encoding]. *)
 
@@ -449,7 +497,7 @@ module Request_descriptor : sig
       response cannot be written, [impl] is shut down and never reads or
       writes.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         if [status] is given for a request that is not [CONNECT], or, for a
         [CONNECT] request, if [headers] has [Content-Length] or
         [Transfer-Encoding] or an invalid field. *)
@@ -457,23 +505,47 @@ module Request_descriptor : sig
   (** {3 Exception Handling} *)
 
   val error_code : t -> error option
+  (** [error_code t] is the error that made the connection call its error
+      handler for [t], or [None]. Only an error reported before the response
+      started calls the error handler. *)
+
   val report_exn : t -> exn -> unit
+  (** [report_exn t exn] reports that handling [t] raised [exn]. The
+      connection closes after [t]. Before a response started, the error
+      handler is called with [`Exn exn] ([500] by default). After the
+      application started a streaming response, its body is closed and the
+      bytes not written yet are dropped. *)
 end
 
-(** {2 Buffer Size Configuration} *)
+(** {2 Configuration} *)
+
+(** Buffer sizes and limits of a connection, given to
+    {!Server_connection.create} and {!Client_connection.create}, or to a
+    runtime. *)
 module Config : sig
   type t =
-    { read_buffer_size : int  (** Default is [4096] *)
-    ; request_body_buffer_size : int  (** Default is [4096] *)
-    ; response_buffer_size : int  (** Default is [1024] *)
-    ; response_body_buffer_size : int  (** Default is [4096] *)
+    { read_buffer_size : int
+      (** The size of the buffer that a runtime reads into, one per
+          connection. Default is [4096]. *)
+    ; request_body_buffer_size : int
+      (** Client: the size of the buffer of each request body writer.
+          Default is [4096]. *)
+    ; response_buffer_size : int
+      (** Server: the first size of a connection's write buffer, which grows
+          when a response head does not fit. Default is [1024]. *)
+    ; response_body_buffer_size : int
+      (** Server: the size of the buffer of a response body writer, which the
+          responses of one connection share. Default is [4096]. *)
     ; max_header_size : int
       (** Largest request or response head, chunk-size line or trailer
               section, in bytes, each counted on its own. Default is
               [16384]. A larger request head gets a [501], [414] or [431]
               response, see {!Server_connection.create}. A larger trailer
               section ends the body with [on_error]. *)
-    ; proxy : bool
+    ; max_header_fields : int
+      (** Server: the most field lines in a request head. A request with more
+          gets a [431] response. Folded lines, response heads and trailer
+          sections are not counted. Default is [100]. *)
     ; max_pending_output : int
       (** Server: while more response bytes than this wait to be written, the
           connection reads and dispatches no new request. A client that
@@ -497,9 +569,7 @@ module Config : sig
       (** Server: with [Some n], the [n]-th request on a connection is the
           last one. Its response gets [Connection: close], and the connection
           closes after it (as after {!Server_connection.drain}). Default is
-          [None]: no limit.
-          {!Server_connection.create} raises [Invalid_argument] when [n] is
-          less than 1. *)
+          [None]: no limit. *)
     ; auto_continue : bool
       (** Server: when [true], the first {!Body.Reader.schedule_read} on the
           body of an HTTP/1.1 request with [Expect: 100-continue] sends
@@ -510,6 +580,12 @@ module Config : sig
           HTTP/1.0 request, or one that the handler answers without reading
           its body gets no [100 Continue]. Default is [false]. *)
     }
+  (** {!Server_connection.create} and {!Client_connection.create} raise
+      [Invalid_argument], with the name of the field, when [max_header_size]
+      is less than 18 (the length of [GET / HTTP/1.0\r\n\r\n]), when
+      [read_buffer_size], [max_header_fields], [max_pipelined_requests] or the
+      [n] of [max_requests_per_connection] is less than 1, or when another
+      [int] field is negative. *)
 
   val default : t
   (** [default] is a configuration record with all parameters set to their
@@ -593,7 +669,8 @@ module Server_connection : sig
       - [`Uri_too_long] (414): a request-target that reaches
         [Config.max_header_size] before the end of the request line.
       - [`Request_header_fields_too_large] (431): a head that reaches
-        [Config.max_header_size] after the request line.
+        [Config.max_header_size] after the request line, or that has more
+        than [Config.max_header_fields] field lines.
       - [`Http_version_not_supported] (505): a major version other than 1.
       - [`Request_timeout] (408): a head that is not complete when the
         runtime's head timeout expires (see {!read_timeout}).
@@ -663,7 +740,7 @@ module Server_connection : sig
 
   val next_write_operation :
      t
-    -> [ `Write of Bigstring.t IOVec.t list | `Yield | `Close of int ]
+    -> [ `Write of Bigstring.t Iovec.t list | `Yield | `Close of int ]
   (** [next_write_operation t] returns a value describing the next operation
       that the caller should conduct on behalf of the connection. *)
 
@@ -711,7 +788,7 @@ module Server_connection : sig
         it. Requests that were pipelined after it are not served.
       - On a connection upgraded with {!Websocket.upgrade}, the WebSocket
         connection sends a close frame with code [1001] (going away) and
-        closes as {!Websocket.close} does. Another upgraded protocol is not
+        closes as {!val:Websocket.close} does. Another upgraded protocol is not
         told; the runtime stops it when its grace period ends.
 
       A runtime calls [drain] on each of its connections when it stops, and
@@ -830,7 +907,7 @@ end
     nothing more.
 
     The runtimes close a connection that receives nothing for their idle
-    timeout, with close code [1001] (see {!read_timeout}), and one whose
+    timeout, with close code [1001] (see {!Websocket.read_timeout}), and one whose
     writes make no progress for their write timeout. A client that never
     answers the server's close frame is cut off after their close timeout
     (10 s by default), counted from the moment the close frame is queued.
@@ -926,7 +1003,7 @@ module Websocket : sig
       [Sec-WebSocket-Protocol] with a subprotocol chosen from
       {!requested_protocols}. Default empty.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         if [max_message_size] is not positive, or if [headers] has a field
         named [Upgrade], [Connection] or [Sec-WebSocket-Accept] (in any case)
         or an invalid field (a name that is not a token, a value with CR, LF
@@ -948,7 +1025,7 @@ module Websocket : sig
       gone can ping it and close the connection when no pong comes in time.
       After the connection started to close, it does nothing.
 
-      @raise Invalid_argument if [payload] is longer than 125 bytes. *)
+      Raises [Invalid_argument] if [payload] is longer than 125 bytes. *)
 
   val flush : t -> ([ `Written | `Closed ] -> unit) -> unit
   (** [flush t k] calls [k `Written] when all frames queued before it are
@@ -966,7 +1043,7 @@ module Websocket : sig
       [None]. [close] does nothing when the connection already started to
       close.
 
-      @raise Invalid_argument
+      Raises [Invalid_argument]
         if [code] is not one that an endpoint may send: [1000] to [1003],
         [1007] to [1014], or [3000] to [4999]; or if [reason] is not valid
         UTF-8 or longer than 123 bytes. *)
@@ -993,7 +1070,7 @@ module Websocket : sig
       - [Some (`Idle, close)]: the connection reads frames. When nothing
         arrives for the runtime's idle timeout, [close] sends a close frame
         with code [1001] (going away) and closes the connection.
-      - [Some (`Close, abort)]: the server sent its close frame ({!close})
+      - [Some (`Close, abort)]: the server sent its close frame ({!val:close})
         and waits for the client's. The runtimes give the client their close
         timeout, counted from the moment the close frame is queued and not
         restarted by the messages that still arrive. A close after a
@@ -1039,6 +1116,9 @@ module Client_connection : sig
   type error_handler = error -> unit
 
   val create : ?config:Config.t -> unit -> t
+  (** [create ?config ()] is a client connection with no request yet; send
+      requests with {!request}. Raises [Invalid_argument] for an invalid
+      [config] (see {!Config.t}). *)
 
   val reuse_timeout : t -> float option
   (** [reuse_timeout t] is [Some s] when no request is in progress on [t]
@@ -1121,7 +1201,7 @@ module Client_connection : sig
 
   val next_write_operation :
      t
-    -> [ `Write of Bigstring.t IOVec.t list | `Yield | `Close of int ]
+    -> [ `Write of Bigstring.t Iovec.t list | `Yield | `Close of int ]
   (** [next_write_operation t] returns a value describing the next operation
       that the caller should conduct on behalf of the connection. *)
 
@@ -1138,6 +1218,9 @@ module Client_connection : sig
         accept bytes from the write processor. }} *)
 
   val yield_reader : t -> (unit -> unit) -> unit
+  (** [yield_reader t continue] registers with the connection to call
+      [continue] when reading should resume. {!yield_reader} should be called
+      after {!next_read_operation} returns a [`Yield] value. *)
 
   val yield_writer : t -> (unit -> unit) -> unit
   (** [yield_writer t continue] registers with the connection to call
@@ -1173,12 +1256,13 @@ end
     {!Server_connection.report_exn}, as in the runtimes, so the error
     handler answers ([500] by default).
 
-    {!serve} and {!serve_request} give the connection all of the input and
+    {!Testing.serve} and {!Testing.serve_request} give the connection all of the input and
     the end of input, then return. They see only what the handler does
     before they return: a response that the handler gives later, for
     example when a promise resolves, is not in their result. For such a
-    handler, use {!create}, {!feed} and {!output}: run your scheduler until
-    the handler has responded, then call {!output}. The request handler
+    handler, use {!Testing.create}, {!Testing.feed} and {!Testing.output}: run
+    your scheduler until the handler has responded, then call
+    {!Testing.output}. The request handler
     must return without blocking, as with every runtime.
 
     After a protocol upgrade, the functions drive the new protocol with the
@@ -1223,6 +1307,8 @@ module Testing : sig
     -> ?error_handler:Server_connection.error_handler
     -> Server_connection.request_handler
     -> t
+  (** [create ?config ?error_handler handler] is a connection that serves
+      [handler] and has no input yet. *)
 
   val feed : t -> string -> unit
   (** [feed t input] gives [input] to the connection and runs it until it
@@ -1243,6 +1329,9 @@ end
 
 (**/**)
 
+(** Modules for ache's runtimes and tests. They are not part of the public
+    API: semantic versioning does not cover them, and any release can change
+    them. *)
 module Ache_private : sig
   module Encoder = Encoder
 
@@ -1404,6 +1493,7 @@ module Ache_private : sig
 
       val request :
          max_header_size:int
+        -> max_header_fields:int
         -> (Request.t -> Body.Reader.t -> unit)
         -> request
 

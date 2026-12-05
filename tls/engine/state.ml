@@ -27,8 +27,6 @@ type 'k aead_cipher = (module AEAD with type key = 'k)
 type 'k aead_state =
   { cipher : 'k aead_cipher
   ; cipher_secret : 'k
-  ; aead : Ciphersuite.aead_cipher
-  ; secret : string
   ; nonce : nonce
   ; explicit_nonce : bool
     (* RFC 7905: no explicit nonce, instead TLS 1.3 construction is adapted *)
@@ -278,18 +276,11 @@ type rec_resp =
 (* return type of handshake handlers *)
 type handshake_return = handshake_state * rec_resp list
 
-type record_protection =
-  | Engine
-  | Kernel
-  | Kernel_rekey
-
 (* Top level state, encapsulating the entire session. *)
 type state =
   { handshake : handshake_state (* the current handshake state *)
   ; decryptor : crypto_state (* the current decryption state *)
   ; encryptor : crypto_state (* the current encryption state *)
-  ; rx_protection : record_protection
-  ; tx_protection : record_protection
   ; fragment : string (* the leftover fragment from TCP fragmentation *)
   ; fragment_off : int (* the leftover starts at this offset of [fragment] *)
   ; read_closed : bool

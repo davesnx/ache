@@ -55,7 +55,7 @@ let iovecs data =
     ((String.length data + 9_999) / 10_000)
     (fun i ->
        let off = i * 10_000 in
-       { Ache.IOVec.buffer
+       { Ache.Iovec.buffer
        ; off
        ; len = Int.min 10_000 (String.length data - off)
        })
@@ -73,7 +73,7 @@ let record_count bytes =
 let write_all output session data =
   let wire = Buffer.create (String.length data + 0x1000) in
   let rec loop iovecs writes =
-    if Ache.IOVec.lengthv iovecs = 0
+    if Ache.Iovec.lengthv iovecs = 0
     then writes
     else
       match Tls_output.encrypt output session iovecs with
@@ -86,7 +86,7 @@ let write_all output session data =
         if record_count records > 5
         then Alcotest.failf "%d records in one write" (record_count records);
         Buffer.add_string wire records;
-        loop (Ache.IOVec.shiftv iovecs taken) (writes + 1)
+        loop (Ache.Iovec.shiftv iovecs taken) (writes + 1)
   in
   let writes = loop (iovecs data) 0 in
   Buffer.contents wire, writes
@@ -115,7 +115,7 @@ let test_empty (name, version, cipher) =
        | `Records (taken, n) ->
          Alcotest.failf "%s: %d bytes taken, %d bytes of records" name taken n
        | `Closed | `Not_ready -> Alcotest.failf "%s: refused" name)
-    [ []; [ { Ache.IOVec.buffer = empty; off = 0; len = 0 } ] ]
+    [ []; [ { Ache.Iovec.buffer = empty; off = 0; len = 0 } ] ]
 
 let test_five_records = check_write ~writes:1 (5 * record_size)
 let test_five_records_and_a_byte = check_write ~writes:2 ((5 * record_size) + 1)

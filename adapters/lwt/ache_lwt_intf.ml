@@ -37,7 +37,7 @@ module type IO = sig
 
   val writev :
      socket
-    -> Ache.Bigstring.t Ache.IOVec.t list
+    -> Ache.Bigstring.t Ache.Iovec.t list
     -> [ `Closed | `Ok of int ] Lwt.t
 
   val shutdown_receive : socket -> unit
