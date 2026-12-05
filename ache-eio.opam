@@ -19,9 +19,9 @@ depends: [
   "ocaml" {>= "5.3"}
   "ache" {= version}
   "cstruct" {>= "6.0.1"}
-  "eio" {>= "1.2" & < "2.0"}
+  "eio" {>= "1.4" & < "2.0"}
   "eio_main" {with-test}
-  "alcotest" {with-test}
+  "alcotest" {>= "1.7.0" & with-test}
   "odoc" {with-doc}
 ]
 build: [
@@ -39,4 +39,5 @@ build: [
   ]
 ]
 dev-repo: "git+https://github.com/davesnx/ache.git"
+available: os != "win32"
 x-maintenance-intent: ["(latest)"]

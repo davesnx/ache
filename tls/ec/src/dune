@@ -2,7 +2,7 @@
  (name tls_ec)
  (public_name ache-tls.ec)
  (libraries eqaf mirage-crypto-rng digestif)
- (extra_objects fiat_curve25519_adx_mul fiat_curve25519_adx_square)
+ (foreign_archives ache_tls_fiat_adx)
  (foreign_stubs
   (language c)
   (names
@@ -42,3 +42,11 @@
  (deps native/fiat_curve25519_adx_square.S)
  (action
   (run %{cc} -c %{deps} -o %{targets})))
+
+(rule
+ (targets libache_tls_fiat_adx.a dllache_tls_fiat_adx.so)
+ (deps fiat_curve25519_adx_mul.o fiat_curve25519_adx_square.o)
+ (action
+  (progn
+   (run ar rcs libache_tls_fiat_adx.a %{deps})
+   (run %{cc} -shared -o dllache_tls_fiat_adx.so %{deps}))))

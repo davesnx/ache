@@ -19,23 +19,23 @@ depends: [
   "dune" {>= "3.17"}
   "ocaml" {>= "5.3"}
   "ache" {= version}
-  "dune-configurator" {>= "2.0.0"}
-  "eqaf" {>= "0.8"}
+  "dune-configurator" {>= "2.9.3"}
+  "eqaf" {>= "0.9"}
   "x509" {>= "1.2.0"}
-  "mirage-crypto-rng" {>= "1.2.0"}
-  "mirage-crypto-pk" {>= "1.0.0"}
-  "mirage-crypto-ec" {>= "1.0.0"}
-  "mirage-crypto" {>= "1.0.0" & with-test}
+  "mirage-crypto-rng" {>= "2.4.1"}
+  "mirage-crypto-pk" {>= "2.4.1"}
+  "mirage-crypto-ec" {>= "2.4.1"}
+  "mirage-crypto" {>= "2.4.1" & with-test}
   "asn1-combinators" {>= "0.3.1" & with-test}
   "kdf" {>= "1.0.0"}
-  "digestif" {>= "1.2.0"}
+  "digestif" {>= "1.3.0"}
   "domain-name" {>= "0.3.0"}
-  "fmt" {>= "0.8.7"}
+  "fmt" {>= "0.9.0"}
   "logs"
   "ipaddr"
   "ohex" {>= "0.2.0"}
   "ptime" {>= "1.2.0"}
-  "alcotest" {with-test}
+  "alcotest" {>= "1.7.0" & with-test}
   "cmdliner" {>= "1.3.0" & with-test}
   "odoc" {with-doc}
 ]
