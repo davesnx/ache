@@ -5,7 +5,7 @@ on:
     branches:
       - main
     tags:
-      - '*'
+      - 'v[0-9]*'
   pull_request:
   workflow_dispatch:
 
@@ -84,6 +84,57 @@ jobs:
       - name: Save dune cache
         uses: ml-in-barcelona/gh-ci-action/dune-cache/save@2fe3c2cc9a4be30de32a4f137656792682924faa # v1.2.0
 
+  lower-bounds:
+    name: Lower bounds
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup OCaml
+        uses: ocaml/setup-ocaml@93303b622b2522e4411e295f9e77411a24912ac7 # v3.9.0
+        with:
+          ocaml-compiler: 5.3.0
+          opam-disable-sandboxing: true
+          cache: false
+
+      - name: Install the lowest allowed dependencies
+        env:
+          OPAMCRITERIA: '+removed,+count[version-lag,solution]'
+          OPAMEXTERNALSOLVER: builtin-0install
+        run: |
+          opam install . --deps-only --with-test
+          opam list --installed
+
+      - name: Build and test
+        timeout-minutes: 20
+        run: opam exec -- dune build -p ache,ache-eio,ache-eio-tls,ache-lwt,ache-lwt-tls,ache-miou,ache-miou-tls,ache-tls @install @runtest
+
+  distrib:
+    name: Release tarball
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup OCaml and dependencies
+        uses: ml-in-barcelona/gh-ci-action@2fe3c2cc9a4be30de32a4f137656792682924faa # v1.2.0
+        with:
+          ocaml-compiler: 5.3.0
+          extra-packages: dune-release
+
+      - name: Build the tarball
+        run: |
+          git tag v0.0.0-ci
+          opam exec -- dune-release distrib --skip-build --skip-tests --tag v0.0.0-ci
+
+      - name: Install the packages from the tarball, with tests
+        timeout-minutes: 20
+        run: |
+          mkdir "$RUNNER_TEMP/dist"
+          tar -xjf _build/ache-v0.0.0-ci.tbz -C "$RUNNER_TEMP/dist" --strip-components=1
+          opam install --with-test "$RUNNER_TEMP/dist"
+
   docs:
     name: Build documentation
     needs: build
@@ -104,8 +155,8 @@ jobs:
 
   release:
     name: Release to opam
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [build, lower-bounds, distrib]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -124,6 +175,6 @@ jobs:
       - name: Release
         uses: davesnx/dune-release-action@14a2841a755ed4ded8047b83f21a28d8424ad9ea # v0.8.0
         with:
-          packages: 'ache,ache-eio,ache-eio-tls,ache-lwt,ache-lwt-tls,ache-miou,ache-miou-tls'
+          packages: 'ache,ache-eio,ache-eio-tls,ache-lwt,ache-lwt-tls,ache-miou,ache-miou-tls,ache-tls'
           changelog: './CHANGES.md'
           github-token: ${{ secrets.GH_TOKEN }}

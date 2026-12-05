@@ -27,8 +27,14 @@
  (depends
   (ocaml
    (>= 5.3))
-  (alcotest :with-test)
-  (qcheck-core :with-test)
+  (alcotest
+   (and
+    (>= 1.7.0)
+    :with-test))
+  (qcheck-core
+   (and
+    (>= 0.25)
+    :with-test))
   (ocamlformat
    (and
     (= 0.29.0)
@@ -51,10 +57,13 @@
    (>= 6.0.1))
   (eio
    (and
-    (>= 1.2)
+    (>= 1.4)
     (< 2.0)))
   (eio_main :with-test)
-  (alcotest :with-test)))
+  (alcotest
+   (and
+    (>= 1.7.0)
+    :with-test))))
 
 (package
  (name ache-tls)
@@ -75,20 +84,20 @@
   (ache
    (= :version))
   (dune-configurator
-   (>= 2.0.0))
+   (>= 2.9.3))
   (eqaf
-   (>= 0.8))
+   (>= 0.9))
   (x509
    (>= 1.2.0))
   (mirage-crypto-rng
-   (>= 1.2.0))
+   (>= 2.4.1))
   (mirage-crypto-pk
-   (>= 1.0.0))
+   (>= 2.4.1))
   (mirage-crypto-ec
-   (>= 1.0.0))
+   (>= 2.4.1))
   (mirage-crypto
    (and
-    (>= 1.0.0)
+    (>= 2.4.1)
     :with-test))
   (asn1-combinators
    (and
@@ -97,18 +106,21 @@
   (kdf
    (>= 1.0.0))
   (digestif
-   (>= 1.2.0))
+   (>= 1.3.0))
   (domain-name
    (>= 0.3.0))
   (fmt
-   (>= 0.8.7))
+   (>= 0.9.0))
   logs
   ipaddr
   (ohex
    (>= 0.2.0))
   (ptime
    (>= 1.2.0))
-  (alcotest :with-test)
+  (alcotest
+   (and
+    (>= 1.7.0)
+    :with-test))
   (cmdliner
    (and
     (>= 1.3.0)
@@ -141,7 +153,10 @@
   domain-name
   (cstruct
    (>= 6.0.1))
-  eio
+  (eio
+   (and
+    (>= 1.4)
+    (< 2.0)))
   ipaddr
   (x509
    (>= 1.2.0))
@@ -150,7 +165,10 @@
   (eio_main :with-test)
   (eio_posix :with-test)
   (mirage-crypto-rng :with-test)
-  (alcotest :with-test)))
+  (alcotest
+   (and
+    (>= 1.7.0)
+    :with-test))))
 
 (package
  (name ache-lwt)
@@ -167,7 +185,10 @@
    (= :version))
   (lwt
    (>= 5.7.0))
-  (alcotest :with-test)))
+  (alcotest
+   (and
+    (>= 1.7.0)
+    :with-test))))
 
 (package
  (name ache-miou)
@@ -183,8 +204,13 @@
   (ache
    (= :version))
   (miou
-   (>= 0.10.0))
-  (alcotest :with-test)))
+   (and
+    (>= 0.10.0)
+    (< 0.11.0)))
+  (alcotest
+   (and
+    (>= 1.7.0)
+    :with-test))))
 
 (package
  (name ache-lwt-tls)
@@ -219,8 +245,11 @@
   (ptime
    (>= 1.2.0))
   (mirage-crypto-rng
-   (>= 1.2.0))
-  (alcotest :with-test)))
+   (>= 2.4.1))
+  (alcotest
+   (and
+    (>= 1.7.0)
+    :with-test))))
 
 (package
  (name ache-miou-tls)
@@ -249,9 +278,14 @@
   domain-name
   ipaddr
   (miou
-   (>= 0.10.0))
+   (and
+    (>= 0.10.0)
+    (< 0.11.0)))
   (x509
    (>= 1.2.0))
   (ptime :with-test)
   (mirage-crypto-rng :with-test)
-  (alcotest :with-test)))
+  (alcotest
+   (and
+    (>= 1.7.0)
+    :with-test))))
