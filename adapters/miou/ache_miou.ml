@@ -497,13 +497,17 @@ struct
 
        The main task runs the write loop as long as the socket takes each write
        at once ([Write_now.try_writev]): a write task costs a [Miou.async] per
-       connection. The first write that would wait starts a write task, which
-       runs the write loop from then on, so the main task never waits in a
-       write: the timers, the sessions and the write timeout do not wait behind
-       a peer that stops reading. The write task also starts before a step of
-       the loop that may call the application ([write_calls_back]), which may
-       wait. Without [try_writev] or [write_calls_back], the write task starts
-       at once. *)
+       connection. The read task runs it too, after input that the core takes
+       may have queued a response. When the core holds the writer during the
+       read ([read_holds_writer], the server's HTTP/1 read), the main task does
+       not wake for that output, which saves two rounds of the scheduler per
+       response; elsewhere the read may wait for its own output to be written.
+       The first write that would wait starts a write task, which runs the write
+       loop from then on, so the main task never waits in a write: the timers,
+       the sessions and the write timeout do not wait behind a peer that stops
+       reading. The write task also starts before a step of the loop that may
+       call the application ([write_calls_back]), which may wait. Without
+       [try_writev] or [write_calls_back], the write task starts at once. *)
     let start : type t.
       (module Ache.Runtime.ENGINE with type t = t)
       -> read_buffer:Buffer.t
@@ -514,6 +518,7 @@ struct
       -> linger:(unit -> bool)
       -> ?write_timeout:float
       -> ?write_calls_back:(t -> bool)
+      -> ?read_holds_writer:(unit -> bool)
       -> ?interrupt:(unit -> unit) ref
       -> ?sessions:Sessions.t
       -> ?graceful:graceful
@@ -532,6 +537,7 @@ struct
        ~linger:lingers
        ?write_timeout
        ?write_calls_back
+       ?(read_holds_writer = fun () -> false)
        ?interrupt
        ?sessions
        ?graceful
@@ -806,13 +812,30 @@ struct
         if not !receive_shut then drop_input ();
         entry.read <- Float.infinity
       in
+      (* [write_ready]: the main task or the read task runs the write loop when
+         it is set; it is clear while the loop waits for the core's wake-up, or
+         when the loop runs in the write task or ended. *)
+      let in_read = ref false
+      and write_ready = ref false
+      and write_inline = ref ignore in
+      let consume buf ~off ~len =
+        in_read := true;
+        match Runtime.read t buf ~off ~len with
+        | n ->
+          in_read := false;
+          n
+        | exception exn ->
+          in_read := false;
+          if !write_ready then Signal.wake main;
+          raise exn
+      in
       let rec read_loop () =
         match Runtime.next_read_operation t with
         | `Read ->
           (match if Buffer.unread read_buffer then Ok 0 else timed_read () with
           | Ok (_ : int) ->
-            let (_ : int) = Buffer.get read_buffer ~f:(Runtime.read t) in
-            ()
+            let (_ : int) = Buffer.get read_buffer ~f:consume in
+            !write_inline ()
           | Error `Timeout -> ()
           | exception End_of_file ->
             let (_ : int) =
@@ -895,48 +918,52 @@ struct
                write_task ();
                stop ()))
       in
-      (* [write_ready]: the main task runs the write loop when it is set; it is
-         clear while the loop waits for the core's wake-up, or when the loop
-         runs in the write task or ended. *)
-      let write_ready = ref false in
       let write_now =
         match Write_now.try_writev, write_calls_back with
         | None, _ | _, None ->
           start_writing write_task;
-          fun () -> ()
+          fun _ -> ()
         | Some try_writev, Some write_calls_back ->
           write_ready := true;
           let woken () =
             write_ready := true;
-            Signal.wake main
+            if not (!in_read && read_holds_writer ()) then Signal.wake main
           in
-          let rec write_loop () =
+          let rec write_loop spawn =
             if write_calls_back t
-            then start_writing write_task
+            then spawn write_task
             else
               match Runtime.next_write_operation t with
               | `Write io_vectors ->
                 (match try_writev socket io_vectors with
-                | `Would_block -> start_writing write_task
+                | `Would_block -> spawn write_task
                 | (`Ok _ | `Closed) as result ->
                   Runtime.report_write_result t result;
-                  write_loop ())
+                  write_loop spawn)
               | `Yield -> Runtime.yield_writer t woken
               | `Close _ ->
                 shutdown_once SHUTDOWN_SEND;
                 stop ()
           in
-          fun () ->
+          fun spawn ->
             if !write_ready
             then (
               write_ready := false;
-              match write_loop () with
+              match write_loop spawn with
               | () -> ()
               | exception (Miou.Cancelled as exn) -> raise exn
               | exception exn ->
                 (* The error handler may wait: it runs in the write task. *)
-                start_writing (fun () -> fail exn))
+                spawn (fun () -> fail exn))
       in
+      (* A task that the read task starts is its child, which Miou does not let
+         outlive it: the main task starts the write task for it. *)
+      let deferred = ref None in
+      let defer task =
+        deferred := Some task;
+        Signal.wake main
+      in
+      (write_inline := fun () -> write_now defer);
       let watcher =
         Option.map
           (fun { stop; grace; drain } ->
@@ -974,7 +1001,7 @@ struct
             (* The response may have come meanwhile: writing it may end the
                connection. [write_now] does not wait, so the ticker of the
                domain does not wait behind the application. *)
-            write_now ();
+            write_now start_writing;
             if
               entry.lead
               && Option.is_none !ticker
@@ -1030,10 +1057,16 @@ struct
         || (entry.due && Option.is_none !action)
         || !action_ended
         || !write_ready
+        || Option.is_some !deferred
       in
       let rec serve () =
         Signal.wait_until main ready;
-        write_now ();
+        (match !deferred with
+        | Some task ->
+          deferred := None;
+          start_writing task
+        | None -> ());
+        write_now start_writing;
         (match sessions with
         | Some ({ pending = _ :: _; _ } as sessions) ->
           Sessions.start sessions ~on_exn:session_failed
@@ -1321,6 +1354,7 @@ struct
              ?write_timeout
              ~write_calls_back:
                Ache.Ache_private.Server_connection.write_calls_back
+             ~read_holds_writer:(fun () -> not (upgraded ()))
              ~interrupt
              ~sessions
              ~main:sessions.added

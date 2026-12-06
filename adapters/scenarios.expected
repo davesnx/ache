@@ -146,6 +146,7 @@ cancelling the connection cancels the session	eio
 cancelling the connection fiber is not an error	eio
 cancelling the connection task is not an error	miou
 client shutdown closes the socket once	lwt
+client: a flush in the response handler is written	miou
 client: not reused after the Keep-Alive deadline	miou
 close handshake from the client: FIN at once	eio
 close handshake from the server: FIN at once	eio

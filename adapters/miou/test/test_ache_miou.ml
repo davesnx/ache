@@ -202,6 +202,23 @@ let request_handler (_ : Unix.sockaddr) reqd =
          ~headers:(Headers.of_list [ "content-length", "11" ])
          `OK)
       "hello world"
+  | `POST, "/echo-streaming" ->
+    let response_body =
+      Request_descriptor.respond_with_streaming
+        ~flush_headers_immediately:true
+        reqd
+        (Response.create
+           ~headers:(Headers.of_list [ "transfer-encoding", "chunked" ])
+           `OK)
+    in
+    let rec on_read buffer ~off ~len =
+      Body.Writer.write_string
+        response_body
+        (Ache.Bigstring.substring buffer ~off ~len);
+      Body.Writer.flush response_body ignore;
+      Body.Reader.schedule_read body ~on_eof ~on_error:ignore ~on_read
+    and on_eof () = Body.Writer.close response_body in
+    Body.Reader.schedule_read body ~on_eof ~on_error:ignore ~on_read
   | `POST, "/echo" ->
     let headers =
       Headers.of_list
@@ -682,6 +699,54 @@ let test_post_echo () =
     Alcotest.(check int) "status" 200 (Status.to_code response.status);
     Alcotest.(check int) "length" (String.length payload) (String.length body);
     Alcotest.(check bool) "body" true (String.equal payload body);
+    Ache_miou.Client.shutdown client;
+    Miou_unix.close socket)
+
+let test_client_flush_in_response_handler () =
+  with_server (fun addr ->
+    let socket = connect addr in
+    let client = Ache_miou.Client.create_connection socket in
+    let echoed = Miou.Computation.create () in
+    let request_body = ref None in
+    let body =
+      Ache_miou.Client.request
+        client
+        ~flush_headers_immediately:true
+        (Request.create
+           ~headers:
+             (Headers.of_list
+                [ "host", "localhost"; "transfer-encoding", "chunked" ])
+           `POST
+           "/echo-streaming")
+        ~error_handler:client_error_handler
+        ~response_handler:(fun _ response_body ->
+          let rec on_read buffer ~off ~len =
+            resolve echoed (Ache.Bigstring.substring buffer ~off ~len);
+            Body.Reader.schedule_read
+              response_body
+              ~on_eof:ignore
+              ~on_error:ignore
+              ~on_read
+          in
+          Body.Reader.schedule_read
+            response_body
+            ~on_eof:ignore
+            ~on_error:ignore
+            ~on_read;
+          let body = Option.get !request_body in
+          Body.Writer.write_string body "ping";
+          let flushed = Miou.Computation.create () in
+          Body.Writer.flush body (fun _ -> resolve flushed ());
+          await flushed)
+    in
+    request_body := Some body;
+    let from = Unix.gettimeofday () in
+    Alcotest.(check string)
+      "echo"
+      "ping"
+      (with_timeout 2. (fun () -> await echoed));
+    check_elapsed "echo" ~from ~min:0. ~max:1.;
+    Body.Writer.close body;
     Ache_miou.Client.shutdown client;
     Miou_unix.close socket)
 
@@ -4515,6 +4580,9 @@ let () =
           , test_auto_continue_upload )
         ; "POST echo larger than the read buffer", `Quick, test_post_echo
         ; "two pipelined requests", `Quick, test_pipelined
+        ; ( "client: a flush in the response handler is written"
+          , `Quick
+          , test_client_flush_in_response_handler )
         ; ( "many keep-alive requests on one connection keep the stack bounded"
           , `Quick
           , test_many_requests_bounded_stack )
