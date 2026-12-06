@@ -1089,6 +1089,121 @@ let test_head_timeout_408 () =
     "HTTP/1.1 408 Request Timeout"
     (status_line (head_timeout ()))
 
+(* A timeout too long for the kernel's timer (timerfd) still lets the connection
+   serve its request. *)
+let rec test_huge_head_timeout () =
+  let log = Filename.temp_file "ache-eio" ".stderr" in
+  let saved = Unix.dup Unix.stderr in
+  let fd = Unix.openfile log [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
+  Unix.dup2 fd Unix.stderr;
+  Unix.close fd;
+  Fun.protect
+    ~finally:(fun () ->
+      flush stderr;
+      Unix.dup2 saved Unix.stderr;
+      Unix.close saved)
+    (fun () -> huge_head_timeout ());
+  let printed = In_channel.with_open_bin log In_channel.input_all in
+  Sys.remove log;
+  let failed = "ache-eio: the timers failed" in
+  Alcotest.(check bool)
+    "the timers did not fail"
+    false
+    (List.exists
+       (String.starts_with ~prefix:failed)
+       (String.split_on_char '\n' printed))
+
+and huge_head_timeout () =
+  with_server ~head_timeout:1e30 (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    Eio.Flow.copy_string "GET /hello HTTP/1.1\r\n" socket;
+    !real_sleep 0.1;
+    Eio.Flow.copy_string "host: x\r\nconnection: close\r\n\r\n" socket;
+    Alcotest.(check string)
+      "status line"
+      "HTTP/1.1 200 OK"
+      (status_line (read_all socket));
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done);
+  Alcotest.(check int) "no error" 0 (List.length !server_errors)
+
+(* Each connection with [~clock] uses the timers of the domain for that clock:
+   connections that ended keep no memory. *)
+let test_clock_timers_bounded () =
+  let clock = Eio_mock.Clock.make () in
+  with_server ~clock ~idle_timeout:60. (fun ~sw:_ ~net addr ->
+    let serve n =
+      for _ = 1 to n do
+        Eio.Switch.run (fun sw ->
+          let socket = Eio.Net.connect ~sw net addr in
+          Eio.Flow.copy_string
+            "GET /hello HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n"
+            socket;
+          let (_ : string) = read_all socket in
+          Eio.Stream.take connections_done)
+      done
+    in
+    let live () =
+      Gc.full_major ();
+      (Gc.quick_stat ()).live_words
+    in
+    serve 50;
+    let before = live () in
+    serve 500;
+    let after = live () in
+    Alcotest.(check bool)
+      (Printf.sprintf "live words %d -> %d" before after)
+      true
+      (after - before < 50_000))
+
+(* The error handler of a head timeout runs in a fiber of the domain's timer: it
+   does not see the bindings of the caller of the connection handler. *)
+let test_head_timeout_no_caller_bindings () =
+  let key : string Eio.Fiber.key = Eio.Fiber.create_key () in
+  let seen = ref [] in
+  let clock = Eio_mock.Clock.make () in
+  let handler =
+    Ache_eio.Server.create_connection_handler
+      ~clock
+      ~idle_timeout:None
+      ~head_timeout:(Some 0.1)
+      ~close_timeout:None
+      ~body_timeout:None
+      ~write_timeout:None
+      ~request_handler
+      ~error_handler:(fun addr ?request error start_response ->
+        seen := Eio.Fiber.get key :: !seen;
+        error_handler addr ?request error start_response)
+  in
+  Eio_main.run (fun env ->
+    real_sleep := Eio.Time.sleep (Eio.Stdenv.clock env);
+    Eio.Switch.run (fun sw ->
+      let net = Eio.Stdenv.net env in
+      let listening =
+        Eio.Net.listen
+          ~sw
+          ~backlog:4
+          ~reuse_addr:true
+          net
+          (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+      in
+      Eio.Fiber.fork ~sw (fun () ->
+        Eio.Net.accept_fork ~sw listening ~on_error:raise (fun socket addr ->
+          Eio.Fiber.with_binding key "the connection" (fun () ->
+            handler socket addr)));
+      let socket = Eio.Net.connect ~sw net (Eio.Net.listening_addr listening) in
+      Eio.Flow.copy_string "GET / HTTP/1.1\r\nHo" socket;
+      advance clock;
+      Alcotest.(check string)
+        "status line"
+        "HTTP/1.1 408 Request Timeout"
+        (status_line (read_all socket));
+      Eio.Flow.close socket));
+  Alcotest.(check (list (option string)))
+    "the error handler's binding"
+    [ None ]
+    !seen
+
 (* The read that the head timeout ends still drops input, until the linger
    deadline. *)
 let test_head_timeout_lingers () =
@@ -4551,6 +4666,13 @@ let () =
         ; ( "incomplete head gets 408 Request Timeout"
           , `Quick
           , test_head_timeout_408 )
+        ; ( "a head timeout's error handler runs in the domain's timer"
+          , `Quick
+          , test_head_timeout_no_caller_bindings )
+        ; "a head timeout of 1e30 s", `Quick, test_huge_head_timeout
+        ; ( "connections with ~clock keep no memory after they end"
+          , `Quick
+          , test_clock_timers_bounded )
         ; ( "after a head timeout, input is dropped until the linger ends"
           , `Quick
           , test_head_timeout_lingers )

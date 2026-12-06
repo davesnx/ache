@@ -601,3 +601,20 @@ Windows does not have. ache-eio runs on any Eio flow but needs the core.
 ache tests only macOS and Linux. Unlike ache-lwt (0027) and ache-tls (0034),
 these three packages keep 32-bit: the core reads integers wider than 31 bits
 through `Int64` and limits decimal digits by `Sys.int_size`.
+
+## 0045 — Eio timeout actions run in a fiber of the domain's timer (2026-12-06)
+
+On ache-eio the server timeouts of all connections of a domain share one
+timer: one fiber per domain keeps the deadlines in a heap and, on Linux
+with the system clock, waits on a timerfd. When a deadline passes it forks
+the action (for example `error_handler` with `` `Request_timeout ``) into
+the connection's switch. That fiber does not see the `Eio.Fiber` bindings
+of the code that applied the connection handler; before, a fiber per
+connection ran the actions and saw them. Reason: the per-connection fiber
+and its two sleeps cost about 15,000 user instructions per connection;
+with the shared timer, a request on its own connection with timeouts on
+costs 51,429 in place of 63,991 (defaults off: 48,727). Eio has no public
+API to copy fiber bindings to another fiber, and forking one per connection
+to keep them costs most of the gain. A sleeper in Eio 1.3's timer queue
+also costs each event-loop round a polymorphic compare of two `Mtime.t`,
+which the timerfd avoids. The user accepted the change (2026-12-06).

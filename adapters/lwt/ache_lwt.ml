@@ -928,8 +928,12 @@ struct
       { connection : Ache.Server_connection.t
       ; timers : timers
       ; upgraded : unit -> bool
-      ; is_websocket : unit -> bool
       }
+
+    let is_websocket c =
+      match Ache.Server_connection.upgrade_state c.connection with
+      | `Websocket -> true
+      | `None | `Other -> false
 
     let websocket t =
       match t.websocket with
@@ -1099,7 +1103,7 @@ struct
       let t = c.timers in
       match timeout, t.close_timeout with
       | Some (`Close, _), Some seconds
-        when Option.is_none (close_timer t) && c.is_websocket () ->
+        when Option.is_none (close_timer t) && is_websocket c ->
         let websocket = websocket t in
         let timer =
           Timeout.create_with ~clock:t.clock seconds (on_expire c `Close)
@@ -1173,8 +1177,7 @@ struct
 
     let observe_close_on_write c =
       match c.timers.close_timeout with
-      | Some _ when Option.is_none (close_timer c.timers) && c.is_websocket ()
-        ->
+      | Some _ when Option.is_none (close_timer c.timers) && is_websocket c ->
         observe_close c (Ache.Server_connection.read_timeout c.connection)
       | Some _ | None -> ()
 
@@ -1418,12 +1421,8 @@ struct
           match Ache.Server_connection.upgrade_state connection with
           | `Websocket | `Other -> true
           | `None -> false
-        and is_websocket () =
-          match Ache.Server_connection.upgrade_state connection with
-          | `Websocket -> true
-          | `None | `Other -> false
         in
-        let c = { connection; timers; upgraded; is_websocket } in
+        let c = { connection; timers; upgraded } in
         IO_loop.start
           (module Io)
           (module Observed)

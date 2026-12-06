@@ -109,6 +109,8 @@ a head timeout fires while an aborted connection blocks in a flush callback	miou
 a head timeout fires while short connections keep ending	miou
 a head timeout fires while the leader blocks in a flush callback	miou
 a head timeout fires while the leader blocks in a pipelined handler	miou
+a head timeout of 1e30 s	eio,miou
+a head timeout's error handler runs in the domain's timer	eio
 a pending stop does not grow with connections or requests	lwt
 a request after the idle timeout is not handled	miou
 a request after the idle timeout is not read, no read cancelled	eio
@@ -157,6 +159,7 @@ close timeout, silent client	eio
 close timeout, silent client, idle timeout	eio
 close timeout, starts at once for a read that waits	eio
 closed connections do not pile up timers	lwt,miou
+connections with ~clock keep no memory after they end	eio
 create rejects a length that is not positive	lwt
 echo through Ache_eio.Websocket	eio
 expires after its deadline	lwt
