@@ -89,6 +89,7 @@ a client that stops reading 1 MiB writes is closed after write_timeout, idle_tim
 a client that stops reading is closed after write_timeout	eio,miou
 a client that stops reading is closed at write_timeout	lwt
 a closed connection gives its buffers to the pool	eio,miou
+a closing response is on the wire before the writer yields	eio
 a connection after stop is not served	miou
 a connection handled after stop is closed unread	lwt
 a drained WebSocket ends without the client's answer	miou

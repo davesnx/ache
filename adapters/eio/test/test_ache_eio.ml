@@ -876,6 +876,71 @@ let test_write_failure () =
        Eio.Stream.take connections_done);
   check_shutdowns ()
 
+let test_close_sends_before_yield () =
+  let closed = Atomic.make false in
+  let seen = ref false in
+  Eio_main.run (fun env ->
+    Eio.Switch.run (fun sw ->
+      let listening =
+        Eio.Net.listen
+          ~sw
+          ~backlog:1
+          ~reuse_addr:true
+          (Eio.Stdenv.net env)
+          (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+      in
+      let port =
+        match Eio.Net.listening_addr listening with
+        | `Tcp (_, port) -> port
+        | `Unix _ -> assert false
+      in
+      let client =
+        Domain.spawn (fun () ->
+          let socket = Unix.socket PF_INET SOCK_STREAM 0 in
+          Unix.setsockopt_float socket SO_RCVTIMEO 5.0;
+          Unix.connect socket (ADDR_INET (Unix.inet_addr_loopback, port));
+          let request =
+            "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+          in
+          ignore (Unix.write_substring socket request 0 (String.length request));
+          let buf = Bytes.create 4096 in
+          let rec drain () =
+            match Unix.read socket buf 0 (Bytes.length buf) with
+            | 0 -> Atomic.set closed true
+            | _ -> drain ()
+            | exception Unix.Unix_error _ -> ()
+          in
+          drain ();
+          Unix.close socket)
+      in
+      let socket, addr = Eio.Net.accept ~sw listening in
+      let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
+        Request_descriptor.respond_with_string
+          reqd
+          (Response.create
+             ~headers:(Headers.of_list [ "content-length", "2" ])
+             `OK)
+          "ok";
+        Eio.Fiber.fork ~sw (fun () ->
+          Eio.Fiber.yield ();
+          Eio.Fiber.yield ();
+          let until = Unix.gettimeofday () +. 2.0 in
+          while (not (Atomic.get closed)) && Unix.gettimeofday () < until do
+            Domain.cpu_relax ()
+          done;
+          seen := Atomic.get closed)
+      in
+      Ache_eio.Server.create_connection_handler
+        ~request_handler
+        ~error_handler
+        socket
+        addr;
+      Domain.join client));
+  Alcotest.(check bool)
+    "the FIN reaches the client while the writer's next fibers run"
+    true
+    !seen
+
 let test_eof_mid_body () =
   partial_body_cut := false;
   with_server (fun ~sw ~net addr ->
@@ -4298,6 +4363,9 @@ let () =
           , test_upgrade_unconsumed_bytes_stay_before_next_read )
         ; "read failure ends the connection", `Quick, test_read_failure
         ; "write failure ends the connection", `Quick, test_write_failure
+        ; ( "a closing response is on the wire before the writer yields"
+          , `Quick
+          , test_close_sends_before_yield )
         ; "peer closes mid-body", `Quick, test_eof_mid_body
         ; ( "flush calls back with `Closed after the peer closes"
           , `Quick

@@ -652,6 +652,24 @@ after the last write. An end of input during the linger means that the peer
 stopped sending (a half-close). The linger then ends without an error, and
 the response continues to the end.
 
+### Socket writes
+
+When the flow is a socket, the write loop first sends with
+`sendmsg(MSG_DONTWAIT)` from the connection's fiber. Only the bytes that do
+not fit in the socket buffer, and errors, go through
+`Eio.Flow.single_write`, which waits for the socket or raises.
+
+Eio's own write returns to the fiber later: `eio_linux` after the io_uring
+completion, a scheduler pass later, and `eio_posix` after a
+`Fiber.yield`. On a response that closes the connection, the client then
+gets the response before the FIN, closes first, and keeps its port in
+`TIME_WAIT`. A client that opens many connections then spends its time
+looking for a free local port. With a direct send the FIN follows the
+last bytes. On one core, GET `/close/12` with 64 wrk connections, the
+direct send took `eio_linux` from about 25k to about 93k requests per
+second, and the server from about 0.4 to 1 busy CPU. httpun-eio uses Eio's
+write and stays at about 23k.
+
 ### Several domains
 
 `Server.run` starts the same handler on several domains. Each domain opens

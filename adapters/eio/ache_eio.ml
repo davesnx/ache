@@ -187,12 +187,33 @@ module IO_loop = struct
     assert (got > 0 && got <= Cstruct.length buf);
     got
 
-  let single_write (Flow (flow, _, (module Sink))) bufs =
-    Sink.single_write flow bufs
+  external send_dontwait :
+     Unix.file_descr
+    -> Cstruct.t list
+    -> int
+    = "ache_eio_send_dontwait"
 
-  let rec write flow = function
+  (* A socket write of eio_linux runs again only after its io_uring completion,
+     and one of eio_posix yields first: a client that gets a closing response
+     before its FIN closes first and keeps its port in TIME_WAIT. MSG_DONTWAIT,
+     as eio_linux sockets block. A full buffer or an error goes through the
+     flow, which waits or raises. *)
+  let single_write fd (Flow (flow, _, (module Sink))) bufs =
+    match fd with
+    | None -> Sink.single_write flow bufs
+    | Some fd ->
+      (match
+         Eio_unix.Fd.use
+           fd
+           ~if_closed:(fun () -> -1)
+           (fun fd -> send_dontwait fd bufs)
+       with
+      | -1 -> Sink.single_write flow bufs
+      | n -> n)
+
+  let rec write fd flow = function
     | [] -> ()
-    | bufs -> write flow (Cstruct.shiftv bufs (single_write flow bufs))
+    | bufs -> write fd flow (Cstruct.shiftv bufs (single_write fd flow bufs))
 
   let start : type t.
     (module Ache.Runtime.ENGINE with type t = t)
@@ -453,6 +474,7 @@ module IO_loop = struct
     let rec write_timed limit bufs len progress =
       let n =
         single_write
+          fd
           flow
           (if len <= max_write then bufs else take max_write bufs)
       in
@@ -477,7 +499,7 @@ module IO_loop = struct
       and cstructs = iovecs_to_cstructs iovecs in
       match
         match write_timeout with
-        | None -> write flow cstructs
+        | None -> write fd flow cstructs
         | Some limit -> write_timed limit cstructs lenv
       with
       | () -> `Ok lenv
