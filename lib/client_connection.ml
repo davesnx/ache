@@ -291,39 +291,46 @@ let advance_request_queue t =
       wakeup_writer t
     | _ -> ()
 
-let rec _next_read_operation t =
+let rec wakeup_writer_times t n =
+  if n > 0
+  then (
+    wakeup_writer t;
+    (wakeup_writer_times [@tailcall]) t (n - 1))
+
+let with_wakeups t wakeups operation =
+  wakeup_writer_times t wakeups;
+  operation
+
+let rec _next_read_operation t ~wakeups =
   if not (is_active t)
   then (
     if Reader.is_closed t.reader then shutdown t;
-    Reader.next t.reader)
+    with_wakeups t wakeups (Reader.next t.reader))
   else
     let respd = current_respd_exn t in
     match Response_descriptor.input_state respd with
-    | Wait -> `Yield
-    | Ready -> Reader.next t.reader
-    | Complete -> _final_read_operation_for t respd
+    | Wait -> with_wakeups t wakeups `Yield
+    | Ready -> with_wakeups t wakeups (Reader.next t.reader)
+    | Complete ->
+      (_final_read_operation_for [@tailcall]) t respd ~wakeups:(wakeups + 1)
 
-and _final_read_operation_for t respd =
-  let next =
-    if not (Response_descriptor.persistent_connection respd)
-    then (
-      shutdown t;
-      Reader.next t.reader)
-    else
-      match Response_descriptor.output_state respd with
-      | Wait | Ready -> `Yield
-      | Complete ->
-        (match Reader.next t.reader with
-        | (`Error _ | `Read) as operation ->
-          (* Keep reading when in a "partial" state (`Read). * Don't advance the
-             request queue if in an error state. *)
-          operation
-        | _ ->
-          advance_request_queue t;
-          _next_read_operation t)
-  in
-  wakeup_writer t;
-  next
+and _final_read_operation_for t respd ~wakeups =
+  if not (Response_descriptor.persistent_connection respd)
+  then (
+    shutdown t;
+    with_wakeups t wakeups (Reader.next t.reader))
+  else
+    match Response_descriptor.output_state respd with
+    | Wait | Ready -> with_wakeups t wakeups `Yield
+    | Complete ->
+      (match Reader.next t.reader with
+      | (`Error _ | `Read) as operation ->
+        (* Keep reading when in a "partial" state (`Read). * Don't advance the
+           request queue if in an error state. *)
+        with_wakeups t wakeups operation
+      | _ ->
+        advance_request_queue t;
+        (_next_read_operation [@tailcall]) t ~wakeups)
 
 let report_reader_error t = function
   | `Parse message -> set_error_and_handle t (`Malformed_response message)
@@ -333,7 +340,7 @@ let report_reader_error t = function
   | `Unsolicited_response -> shutdown t
 
 let next_read_operation t =
-  match _next_read_operation t with
+  match _next_read_operation t ~wakeups:0 with
   | `Error error ->
     report_reader_error t error;
     `Close
@@ -344,7 +351,7 @@ let rec has_response_byte bs i stop =
   i < stop
   &&
   match Bigstring.unsafe_get bs i with
-  | '\r' | '\n' -> has_response_byte bs (i + 1) stop
+  | '\r' | '\n' -> (has_response_byte [@tailcall]) bs (i + 1) stop
   | _ -> true
 
 let read_with_more t bs ~off ~len more =
@@ -380,7 +387,7 @@ let rec _next_write_operation t =
     | Ready ->
       Response_descriptor.flush_request_body respd;
       Writer.next t.writer
-    | Complete -> _final_write_operation_for t respd
+    | Complete -> (_final_write_operation_for [@tailcall]) t respd
 
 and _final_write_operation_for t respd =
   if not (Response_descriptor.persistent_connection respd)
@@ -402,7 +409,7 @@ and _final_write_operation_for t respd =
       | _ ->
         advance_request_queue t;
         wakeup_reader t;
-        _next_write_operation t))
+        (_next_write_operation [@tailcall]) t))
 
 let next_write_operation t = _next_write_operation t
 

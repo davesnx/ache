@@ -55,7 +55,7 @@ let shiftv iovecs n =
       | iovec :: iovecs ->
         let iovec_len = length iovec in
         if iovec_len <= n
-        then loop iovecs (n - iovec_len)
+        then (loop [@tailcall]) iovecs (n - iovec_len)
         else shift iovec n :: iovecs
   in
   loop iovecs n

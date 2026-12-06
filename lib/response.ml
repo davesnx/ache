@@ -90,7 +90,7 @@ let rec collect_fields f = function
     | 10 when Headers.ci_equal name "connection" ->
       f.options <- value :: f.options
     | _ -> ());
-    collect_fields f rest
+    (collect_fields [@tailcall]) f rest
 
 let fields headers =
   collect_fields

@@ -45,21 +45,21 @@ let is_trimmed = function
 let rec ci_equal_at value off token i =
   i = String.length token
   || (Char.lowercase_ascii value.[off + i] = Char.lowercase_ascii token.[i]
-     && ci_equal_at value off token (i + 1))
+     && (ci_equal_at [@tailcall]) value off token (i + 1))
 
 let rec member_end value i =
   if i < String.length value && value.[i] <> ','
-  then member_end value (i + 1)
+  then (member_end [@tailcall]) value (i + 1)
   else i
 
 let rec skip_forward value i stop =
   if i < stop && is_trimmed value.[i]
-  then skip_forward value (i + 1) stop
+  then (skip_forward [@tailcall]) value (i + 1) stop
   else i
 
 let rec skip_backward value start i =
   if i > start && is_trimmed value.[i - 1]
-  then skip_backward value start (i - 1)
+  then (skip_backward [@tailcall]) value start (i - 1)
   else i
 
 let rec has_member_from value token start =
@@ -67,12 +67,14 @@ let rec has_member_from value token start =
   let first = skip_forward value start stop in
   let last = skip_backward value first stop in
   (last - first = String.length token && ci_equal_at value first token 0)
-  || (stop < String.length value && has_member_from value token (stop + 1))
+  || (stop < String.length value
+     && (has_member_from [@tailcall]) value token (stop + 1))
 
 let rec has_member values token =
   match values with
   | [] -> false
-  | value :: values -> has_member_from value token 0 || has_member values token
+  | value :: values ->
+    has_member_from value token 0 || (has_member [@tailcall]) values token
 
 (* Go's net/http badTrailer list. *)
 let forbidden_trailers =
@@ -159,7 +161,7 @@ let is_digit = function '0' .. '9' -> true | _ -> false
 let rec same_chars a i stop b j =
   i = stop
   || (String.unsafe_get a i = String.unsafe_get b j
-     && same_chars a (i + 1) stop b (j + 1))
+     && (same_chars [@tailcall]) a (i + 1) stop b (j + 1))
 
 let rec members_equal_from value start reference first last =
   let stop = member_end value start in
@@ -168,14 +170,14 @@ let rec members_equal_from value start reference first last =
   member_last - member_first = last - first
   && same_chars value member_first member_last reference first
   && (stop = String.length value
-     || members_equal_from value (stop + 1) reference first last)
+     || (members_equal_from [@tailcall]) value (stop + 1) reference first last)
 
 let rec values_equal values reference first last =
   match values with
   | [] -> true
   | value :: values ->
     members_equal_from value 0 reference first last
-    && values_equal values reference first last
+    && (values_equal [@tailcall]) values reference first last
 
 let rec digits_value s i stop acc =
   if i = stop
@@ -187,7 +189,7 @@ let rec digits_value s i stop acc =
     | _ -> -1
 
 let rec all_digits s i stop =
-  i = stop || (is_digit s.[i] && all_digits s (i + 1) stop)
+  i = stop || (is_digit s.[i] && (all_digits [@tailcall]) s (i + 1) stop)
 
 let max_int_digits = if Sys.int_size >= 63 then 18 else 9
 

@@ -67,7 +67,7 @@ let table f =
 let rec all_in table s i len =
   i = len
   || (String.unsafe_get table (Char.code (String.unsafe_get s i)) = '\001'
-     && all_in table s (i + 1) len)
+     && (all_in [@tailcall]) table s (i + 1) len)
 
 let tchars = table is_tchar
 
@@ -102,7 +102,9 @@ let[@inline] alnum_dash_word w =
    offset from 0 to [len - 8]. *)
 let rec alnum_dash_words s i len =
   if i + 8 <= len
-  then alnum_dash_word (string_get64 s i) && alnum_dash_words s (i + 8) len
+  then
+    alnum_dash_word (string_get64 s i)
+    && (alnum_dash_words [@tailcall]) s (i + 8) len
   else alnum_dash_word (string_get64 s (len - 8))
 
 let is_token s =
@@ -122,7 +124,9 @@ let rec check_fields len = function
     if has_non_field_char value 0
     then invalid_argf "ache: invalid value for field %S" name;
     let next = len + String.length name + String.length value + 4 in
-    check_fields (if len < 0 || next < 0 then min_int else next) rest
+    (check_fields [@tailcall])
+      (if len < 0 || next < 0 then min_int else next)
+      rest
 
 let check_headers headers =
   ignore (check_fields 0 (Headers.to_rev_list headers) : int)
@@ -134,7 +138,7 @@ let rec write_fields t = function
     LE.write_uint16 t 0x203a;
     write_string t value;
     write_crlf t;
-    write_fields t rest
+    (write_fields [@tailcall]) t rest
 
 let write_headers t headers =
   write_fields t (Headers.to_list headers);
@@ -221,7 +225,7 @@ let rec put_fields_before buf stop = function
     let p = put buf start name in
     Bigstring.unsafe_set_int16_ne buf p colon_space_ne;
     ignore (put_crlf buf (put buf (p + 2) value) : int);
-    put_fields_before buf start rest
+    (put_fields_before [@tailcall]) buf start rest
 
 let version_and_space : Version.t -> string = function
   | { major = 1; minor = 1 } -> "HTTP/1.1 "
@@ -380,10 +384,11 @@ module Writer = struct
   let schedule_bigstring t ?off ?len bigstring =
     schedule_bigstring t.encoder ?off ?len bigstring
 
-  let schedule_fixed t iovecs =
-    List.iter
-      (fun { Iovec.buffer; off; len } -> schedule_bigstring t ~off ~len buffer)
-      iovecs
+  let rec schedule_fixed t = function
+    | [] -> ()
+    | { Iovec.buffer; off; len } :: iovecs ->
+      schedule_bigstring t ~off ~len buffer;
+      (schedule_fixed [@tailcall]) t iovecs
 
   let schedule_chunk t iovecs =
     let length = Iovec.lengthv iovecs in

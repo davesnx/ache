@@ -562,6 +562,21 @@ let test_flush () =
   check_output c "\x81\x05Hello" `Yield;
   Alcotest.(check bool) "both `Written" true (!results = [ `Written; `Written ])
 
+let test_flushes_fire_in_written_order () =
+  let c = upgraded () in
+  let results = ref [] in
+  Websocket.send_text (ws c) "a";
+  Websocket.flush (ws c) (fun _ -> results := 1 :: !results);
+  Websocket.send_text (ws c) "b";
+  Websocket.flush (ws c) (fun _ -> results := 2 :: !results);
+  Websocket.flush (ws c) (fun _ -> results := 3 :: !results);
+  (match Server_connection.next_write_operation c.server with
+  | `Write _ -> Server_connection.report_write_result c.server (`Ok 3)
+  | `Yield | `Close _ -> Alcotest.fail "expected a write");
+  Alcotest.(check (list int)) "first frame written" [ 1 ] !results;
+  check_output c "\x81\x01b" `Yield;
+  Alcotest.(check (list int)) "both frames written" [ 3; 2; 1 ] !results
+
 let test_fragmented () =
   let c = upgraded () in
   feed c (client_frame ~fin:false 0x1 "Hel");
@@ -1207,6 +1222,7 @@ let tests =
   ; "send_text with 7, 16 and 64-bit lengths", `Quick, test_send_text
   ; "send before the 101 is written", `Quick, test_send_before_101
   ; "flush", `Quick, test_flush
+  ; "flushes fire in written order", `Quick, test_flushes_fire_in_written_order
   ; "fragmented message with a ping inside", `Quick, test_fragmented
   ; "reads split at every byte", `Quick, test_split_reads
   ; "ping gets pong", `Quick, test_ping_pong

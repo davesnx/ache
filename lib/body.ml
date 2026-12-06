@@ -135,7 +135,7 @@ module Reader = struct
       on_read t.buffer ~off ~len;
       t.in_on_read <- in_on_read;
       release_buffer t;
-      execute_read t)
+      (execute_read [@tailcall]) t)
     else if t.closed
     then (
       reset_callbacks t;
@@ -147,7 +147,7 @@ module Reader = struct
 
   and execute_read t =
     if t.read_scheduled
-    then do_execute_read t ~on_error:t.on_error t.on_eof t.on_read
+    then (do_execute_read [@tailcall]) t ~on_error:t.on_error t.on_eof t.on_read
 
   let schedule_read t ~on_eof ~on_error ~on_read =
     if t.read_scheduled
@@ -389,9 +389,7 @@ module Writer = struct
       if not written_final_chunk
       then (
         chunked.written_final_chunk <- true;
-        match Headers.to_rev_list trailers with
-        | [] -> Serialize.Writer.schedule_chunk t.writer []
-        | _ :: _ -> Serialize.Writer.write_last_chunk t.writer trailers)
+        Serialize.Writer.write_last_chunk t.writer trailers)
 
   let transfer_to_writer t =
     let encoder = t.encoder in

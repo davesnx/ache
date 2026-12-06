@@ -133,7 +133,9 @@ module Iovec = struct
 
   let lengthv ts =
     let rec loop ts acc =
-      match ts with [] -> acc | iovec :: ts -> loop ts (length iovec + acc)
+      match ts with
+      | [] -> acc
+      | iovec :: ts -> (loop [@tailcall]) ts (length iovec + acc)
     in
     loop ts 0
 end
@@ -380,7 +382,7 @@ let rec shift_buffers t written =
   | { len; _ } as iovec ->
     if len <= written
     then begin
-      shift_buffers t (written - len)
+      (shift_buffers [@tailcall]) t (written - len)
     end
     else Buffers.enqueue_front (Iovec.shift iovec written) t.scheduled
 
@@ -406,7 +408,7 @@ let rec shift_flushes t ~reason =
     if t.bytes_written - min_int >= threshold - min_int
     then begin
       f reason;
-      shift_flushes t ~reason
+      (shift_flushes [@tailcall]) t ~reason
     end
     else Flushes.enqueue_front flush t.flushed
 
@@ -466,8 +468,8 @@ let drain =
     | `Writev iovecs ->
       let len = Iovec.lengthv iovecs in
       shift_internal t len ~reason:Drain;
-      loop t (len + acc)
+      (loop [@tailcall]) t (len + acc)
     | `Close -> acc
-    | `Yield -> if has_pending_output t then loop t acc else acc
+    | `Yield -> if has_pending_output t then (loop [@tailcall]) t acc else acc
   in
   fun t -> loop t 0
