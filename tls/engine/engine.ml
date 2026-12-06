@@ -229,7 +229,7 @@ let rec unpad_13 into x = function
   | -1 -> Error (`Fatal (`Unexpected (`Message "missing content type")))
   | idx ->
     (match Bytes.get_uint8 x idx with
-    | 0 -> unpad_13 into x (pred idx)
+    | 0 -> (unpad_13 [@tailcall]) into x (pred idx)
     | n ->
       (match Packet.int_to_content_type n with
       | Some Packet.APPLICATION_DATA when into != no_into ->
@@ -412,18 +412,16 @@ let separate_records :
   ?off:int -> string -> (raw_record list * int, failure) result
   =
  fun ?(off = 0) buf ->
-  let rec go buf off =
+  let rec go acc buf off =
     match Reader.parse_record_off buf off with
-    | Ok (`Fragment off) -> Ok ([], off)
+    | Ok (`Fragment off) -> Ok (List.rev acc, off)
     | Ok (`Record ((hdr, poff, len), off)) ->
-      (match go buf off with
-      | Ok (tl, frag) -> Ok ((hdr, buf, poff, len) :: tl, frag)
-      | Error _ as e -> e)
+      (go [@tailcall]) ((hdr, buf, poff, len) :: acc) buf off
     | Error e ->
       Tracing.cs ~tag:"buf-in" buf;
       Error (`Fatal e)
   in
-  go buf off
+  go [] buf off
 
 let encrypt_records encryptor version records =
   let rec crypt st acc = function
@@ -444,8 +442,8 @@ let encrypt_records encryptor version records =
           st, (ty, buf) :: acc
         else st, acc
       in
-      let st, res = doit st [] 0 in
-      (crypt [@tailcall]) st (res @ acc) rest
+      let st, acc = doit st acc 0 in
+      (crypt [@tailcall]) st acc rest
   in
   crypt encryptor [] records
 
@@ -502,7 +500,7 @@ let[@inline] appdata_allowed hs =
   hs_can_handle_appdata hs || (early_data hs && String.length hs.hs_fragment = 0)
 
 let separate_handshakes buf =
-  let rec go buf off =
+  let rec go acc buf off =
     match Reader.parse_handshake_frame buf off with
     | None, rest_off ->
       let rest =
@@ -510,12 +508,10 @@ let separate_handshakes buf =
         then buf
         else String.sub buf rest_off (String.length buf - rest_off)
       in
-      [], rest
-    | Some hs, off ->
-      let rt, frag = go buf off in
-      hs :: rt, frag
+      List.rev acc, rest
+    | Some hs, off -> (go [@tailcall]) (hs :: acc) buf off
   in
-  go buf 0
+  go [] buf 0
 
 let handle_change_cipher_spec = function
   | Client cs -> Handshake_client.handle_change_cipher_spec cs
@@ -537,6 +533,12 @@ and handle_handshake = function
   | Server ss -> Handshake_server.handle_handshake ss
   | Client13 cs -> Handshake_client13.handle_handshake cs
   | Server13 ss -> Handshake_server13.handle_handshake ss
+
+let rec handle_handshakes hs items = function
+  | [] -> Ok (hs, List.rev items)
+  | raw :: rest ->
+    let* hs, items' = handle_handshake hs.machina hs raw in
+    (handle_handshakes [@tailcall]) hs (List.rev_append items' items) rest
 
 let non_empty cs = if String.length cs = 0 then None else Some cs
 
@@ -604,15 +606,7 @@ let handle_packet hs buf = function
       ; hs_pending_unjoined = 0
       }
     in
-    let* hs, items =
-      List.fold_left
-        (fun acc raw ->
-           let* hs, items = acc in
-           let* hs', items' = handle_handshake hs.machina hs raw in
-           Ok (hs', items @ items'))
-        (Ok (hs, []))
-        hss
-    in
+    let* hs, items = handle_handshakes hs [] hss in
     Ok (hs, items, None, false)
 
 let decrement_early_data hs ty len =
@@ -638,6 +632,22 @@ let decrement_early_data hs ty len =
     let* early_data_left = bytes hs.early_data_left cipher in
     Ok { hs with early_data_left }
   else Ok hs
+
+let rec apply_items version enc dec encs = function
+  | [] -> enc, dec, List.rev encs
+  | `Change_enc enc :: items ->
+    (apply_items [@tailcall]) version (Some enc) dec encs items
+  | `Change_dec dec :: items ->
+    (apply_items [@tailcall]) version enc (Some dec) encs items
+  | `Record r :: items ->
+    Tracing.debug (fun m -> m "frame-out %a" pp_frame r);
+    let enc, encbuf = encrypt_records enc version [ r ] in
+    (apply_items [@tailcall])
+      version
+      enc
+      dec
+      (List.rev_append encbuf encs)
+      items
 
 (* the main thingy *)
 let handle_raw_record
@@ -702,17 +712,11 @@ let handle_raw_record
         | Error e -> Error e
         | Ok (handshake, items, data, read_closed) ->
           let encryptor, decryptor, encs =
-            List.fold_left
-              (fun (enc, dec, es) -> function
-                 | `Change_enc enc' -> Some enc', dec, es
-                 | `Change_dec dec' -> enc, Some dec', es
-                 | `Record r ->
-                   Tracing.debug (fun m -> m "frame-out %a" pp_frame r);
-                   let enc', encbuf =
-                     encrypt_records enc handshake.protocol_version [ r ]
-                   in
-                   enc', dec, es @ encbuf)
-              (state.encryptor, dec_st, [])
+            apply_items
+              handshake.protocol_version
+              state.encryptor
+              dec_st
+              []
               items
           in
           if Tracing.enabled ()
@@ -726,24 +730,23 @@ let handle_raw_record
           in
           Ok (state', encs, data))))
 
+let rec records_length n = function
+  | [] -> n
+  | (_, p) :: rs -> (records_length [@tailcall]) (n + 5 + String.length p) rs
+
+let rec write_records out version off = function
+  | [] -> ()
+  | (ct, p) :: rs ->
+    let len = String.length p in
+    Writer.assemble_hdr_into out off version ct len;
+    Bytes.blit_string p 0 out (off + 5) len;
+    (write_records [@tailcall]) out version (off + 5 + len) rs
+
 let assemble_records (version : tls_version) rs =
   let version = match version with `TLS_1_3 -> `TLS_1_2 | x -> x in
-  match rs with
-  | [ r ] -> Writer.assemble_hdr version r
-  | rs ->
-    let total = List.fold_left (fun n (_, p) -> n + 5 + String.length p) 0 rs in
-    let out = Bytes.create total in
-    let _ : int =
-      List.fold_left
-        (fun off (ct, p) ->
-           let len = String.length p in
-           Writer.assemble_hdr_into out off version ct len;
-           Bytes.blit_string p 0 out (off + 5) len;
-           off + 5 + len)
-        0
-        rs
-    in
-    Bytes.unsafe_to_string out
+  let out = Bytes.create (records_length 0 rs) in
+  write_records out version 0 rs;
+  Bytes.unsafe_to_string out
 
 let finish state = function
   | Ok (state, out_records, data) ->
@@ -782,24 +785,21 @@ let finish state = function
 let handle_tls state buf =
   Tracing.cs ~tag:"wire-in" buf;
 
-  let rec handle_records st datas = function
+  let rec handle_records st outs datas = function
     | [] ->
       let data =
         match datas with
         | [] -> None
-        | [ d ] -> Some d
         | ds -> Some (String.concat "" (List.rev ds))
       in
-      Ok (st, [], data)
+      Ok (st, List.rev outs, data)
     | r :: rs ->
       (match handle_raw_record st r with
       | Error e -> Error e
       | Ok (st, raw_rs, data) ->
+        let outs = List.rev_append raw_rs outs in
         let datas = match data with None -> datas | Some d -> d :: datas in
-        (match handle_records st datas rs with
-        | Ok (st', [], data) -> Ok (st', raw_rs, data)
-        | Ok (st', raw_rs', data) -> Ok (st', raw_rs @ raw_rs', data)
-        | Error _ as e -> e))
+        (handle_records [@tailcall]) st outs datas rs)
   in
   match
     let flen = String.length state.fragment - state.fragment_off in
@@ -854,7 +854,7 @@ let handle_tls state buf =
       then String.sub input fragment_off left, 0
       else input, fragment_off
     in
-    let handled = handle_records state [] in_records in
+    let handled = handle_records state [] [] in_records in
     Option.iter (Scratch.give ~slot:Scratch.cipher) held;
     let* state', out_records, data = handled in
     let version = state'.handshake.protocol_version in
@@ -969,53 +969,27 @@ let encrypt_13_into
       (pos + 5);
     let pos = pos + 5 + clen in
     if left > len
-    then chunk (Int64.succ seq) pos (off + len) (left - len)
+    then (chunk [@tailcall]) (Int64.succ seq) pos (off + len) (left - len)
     else pos
   in
   chunk seq pos off len
 
 let encrypt_records_13 (type k) ctx (c : k aead_state) records =
-  let max_len = 1 lsl 14 in
   let tag = Crypto.tag_len c.cipher in
-  let count len = if len = 0 then 1 else (len + max_len - 1) / max_len in
-  let total =
-    List.fold_left
-      (fun n (_, buf) ->
-         let len = String.length buf in
-         n + len + (count len * (5 + 1 + tag)))
-      0
-      records
+  let rec length n = function
+    | [] -> n
+    | (_, buf) :: rest ->
+      let len = String.length buf in
+      (length [@tailcall]) (n + len + (records_13 len * (5 + 1 + tag))) rest
   in
-  let out = Bytes.create total in
-  let scratch = Scratch.take (max_len + 1) in
+  let out = Bytes.create (length 0 records) in
+  let scratch = Scratch.take (max_fragment + 1) in
   let rec go seq pos = function
     | [] -> seq
     | (ty, buf) :: rest ->
-      let bufl = String.length buf in
-      let rec chunk seq pos off =
-        let len = Int.min max_len (bufl - off) in
-        Bytes.blit_string buf off scratch 0 len;
-        Bytes.set_uint8 scratch len (Packet.content_type_to_int ty);
-        let clen = len + 1 + tag in
-        Writer.assemble_hdr_into out pos `TLS_1_2 Packet.APPLICATION_DATA clen;
-        let nonce = Crypto.aead_nonce c.nonce seq in
-        let adata = Crypto.adata_1_3 clen in
-        Crypto.encrypt_aead_into
-          ~cipher:c.cipher
-          ~key:c.cipher_secret
-          ~nonce
-          ~adata
-          ~src_off:0
-          (Bytes.unsafe_to_string scratch)
-          (len + 1)
-          out
-          (pos + 5);
-        let seq = Int64.succ seq
-        and pos = pos + 5 + clen
-        and off = off + len in
-        if off < bufl then chunk seq pos off else go seq pos rest
-      in
-      chunk seq pos 0
+      let len = String.length buf in
+      let pos = encrypt_13_into c scratch seq ty buf 0 len out pos in
+      (go [@tailcall]) (Int64.add seq (Int64.of_int (records_13 len))) pos rest
   in
   let sequence = go ctx.sequence 0 records in
   Scratch.give scratch;
@@ -1091,7 +1065,11 @@ let encrypt_12_aead_into
       if c.explicit_nonce
       then (
         Bytes.set_int64_be out (pos + 5) seq;
-        c.nonce ^ Bytes.sub_string out (pos + 5) 8)
+        let salt = String.length c.nonce in
+        let nonce = Bytes.create (salt + 8) in
+        Bytes.blit_string c.nonce 0 nonce 0 salt;
+        Bytes.set_int64_be nonce salt seq;
+        Bytes.unsafe_to_string nonce)
       else Crypto.aead_nonce c.nonce seq
     in
     Crypto.encrypt_aead_into
@@ -1106,7 +1084,9 @@ let encrypt_12_aead_into
       (pos + 5 + explicit);
     let seq = Int64.succ seq
     and pos = pos + 5 + clen in
-    if left > len then chunk seq pos (off + len) (left - len) else seq, pos
+    if left > len
+    then (chunk [@tailcall]) seq pos (off + len) (left - len)
+    else seq, pos
   in
   let sequence, pos = chunk ctx.sequence pos off len in
   Some { ctx with sequence }, pos
@@ -1161,37 +1141,35 @@ let send_application_data_into st buf ~off ~len dst dst_off =
         in
         encryptor, pos - dst_off
       | _, enc ->
-        let enc, first =
+        let wire_version = match version with `TLS_1_3 -> `TLS_1_2 | v -> v in
+        let write pos ty p =
+          let plen = String.length p in
+          if pos + 5 + plen > dst_off + room then too_small ();
+          Writer.assemble_hdr_into dst pos wire_version ty plen;
+          Bytes.blit_string p 0 dst (pos + 5) plen;
+          pos + 5 + plen
+        in
+        let enc, pos =
           match enc with
           (* Mitigate implicit IV in CBC mode: prepend empty fragment *)
           | Some { cipher_st = CBC { iv_mode = Iv _; _ }; _ } ->
             let enc, ty, p =
               encrypt version enc Packet.APPLICATION_DATA "" 0 0
             in
-            enc, [ ty, p ]
-          | _ -> enc, []
+            enc, write dst_off ty p
+          | _ -> enc, dst_off
         in
-        let rec chunk enc acc off left =
+        let rec chunk enc pos off left =
           let n = Int.min max_fragment left in
           let enc, ty, p =
             encrypt version enc Packet.APPLICATION_DATA buf off n
           in
-          let acc = (ty, p) :: acc in
-          if left > n then chunk enc acc (off + n) (left - n) else enc, acc
+          let pos = write pos ty p in
+          if left > n
+          then (chunk [@tailcall]) enc pos (off + n) (left - n)
+          else enc, pos
         in
-        let enc, rev = chunk enc first off len in
-        let wire_version = match version with `TLS_1_3 -> `TLS_1_2 | v -> v in
-        let pos =
-          List.fold_left
-            (fun pos (ty, p) ->
-               let plen = String.length p in
-               if pos + 5 + plen > dst_off + room then too_small ();
-               Writer.assemble_hdr_into dst pos wire_version ty plen;
-               Bytes.blit_string p 0 dst (pos + 5) plen;
-               pos + 5 + plen)
-            dst_off
-            (List.rev rev)
-        in
+        let enc, pos = chunk enc pos off len in
         enc, pos - dst_off
     in
     if Tracing.enabled ()
