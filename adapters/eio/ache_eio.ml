@@ -67,7 +67,7 @@ module IO_loop = struct
      [single_write] returns after a partial write, so it gets everything. *)
   let max_timed_write = 65536
 
-  let rec take n = function
+  let[@tail_mod_cons] rec take n = function
     | [] -> []
     | buf :: rest ->
       let len = Cstruct.length buf in
@@ -192,7 +192,8 @@ module IO_loop = struct
 
   let rec write flow = function
     | [] -> ()
-    | bufs -> write flow (Cstruct.shiftv bufs (single_write flow bufs))
+    | bufs ->
+      (write [@tailcall]) flow (Cstruct.shiftv bufs (single_write flow bufs))
 
   let start : type t.
     (module Ache.Runtime.ENGINE with type t = t)
@@ -461,8 +462,13 @@ module IO_loop = struct
         if progress + n >= progress_bytes
         then (
           set_write deadlines wake (after (now time) limit);
-          write_timed limit (Cstruct.shiftv bufs n) (len - n) 0)
-        else write_timed limit (Cstruct.shiftv bufs n) (len - n) (progress + n)
+          (write_timed [@tailcall]) limit (Cstruct.shiftv bufs n) (len - n) 0)
+        else
+          (write_timed [@tailcall])
+            limit
+            (Cstruct.shiftv bufs n)
+            (len - n)
+            (progress + n)
     in
     let write_timed limit bufs len =
       set_write deadlines wake (after (now time) limit);
@@ -511,7 +517,7 @@ module IO_loop = struct
                | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
                | exception exn -> Some (Error exn));
             Eio.Condition.broadcast read_ready;
-            reader ()
+            (reader [@tailcall]) ()
           in
           reader ());
         Fiber.fork_daemon ~sw (fun () ->
@@ -671,12 +677,12 @@ module IO_loop = struct
                   if !pending_read then 0 else n)
               in
               ());
-            read_loop_step ()
+            (read_loop_step [@tailcall]) ()
           | `Yield ->
             let p, u = Promise.create () in
             Runtime.yield_reader t (fun () -> Promise.resolve u ());
             Promise.await p;
-            read_loop_step ()
+            (read_loop_step [@tailcall]) ()
           | `Close ->
             if not (is_read_closed ())
             then (
@@ -711,14 +717,14 @@ module IO_loop = struct
           (match writev io_vectors with
           | (`Ok _ | `Closed) as result -> Runtime.report_write_result t result);
           if !write_expired then raise Late_cancel;
-          write_loop_step ()
+          (write_loop_step [@tailcall]) ()
         | `Yield ->
           (* [yield_writer] calls [wake] at once when the writer is closed. *)
           woken := false;
           Runtime.yield_writer t wake;
           if not !woken
           then Eio.Private.Single_waiter.await waiter "ache.write" trace_id;
-          write_loop_step ()
+          (write_loop_step [@tailcall]) ()
         | `Close _ -> shutdown_once `Send
       in
       (* One cancel context for all the writes, so that a write costs none. *)
@@ -1241,7 +1247,7 @@ module Server = struct
         | exception (Eio.Io _ as exn) when not (lasting_accept_error exn) ->
           on_error exn;
           Eio_unix.sleep accept_retry_delay);
-        accept ()
+        (accept [@tailcall]) ()
       in
       match stop with
       | None -> accept ()
@@ -1290,7 +1296,7 @@ module Client = struct
     i < stop
     &&
     match Ache.Bigstring.unsafe_get buf i with
-    | '\r' | '\n' -> has_response_byte buf (i + 1) stop
+    | '\r' | '\n' -> (has_response_byte [@tailcall]) buf (i + 1) stop
     | _ -> true
 
   let socket_input_waiting fd =

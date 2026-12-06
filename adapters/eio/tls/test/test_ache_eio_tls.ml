@@ -4,6 +4,7 @@ open Ache_test_tls_suite
 let stream_closed : unit Eio.Promise.u option ref = ref None
 let big_chunks = 256
 let paused_release : unit Eio.Promise.t option ref = ref None
+let one_write_body = String.init 200_000 (fun i -> Char.chr (97 + (i mod 26)))
 
 let request_handler addr reqd =
   let body = Request_descriptor.request_body reqd in
@@ -61,6 +62,16 @@ let request_handler addr reqd =
           | `Closed -> ()))
     in
     loop big_chunks
+  | "/one-write" ->
+    Body.Reader.close body;
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create
+         ~headers:
+           (Headers.of_list
+              [ "content-length", string_of_int (String.length one_write_body) ])
+         `OK)
+      one_write_body
   | "/paused" ->
     let rec on_read _ ~off:_ ~len:_ =
       Body.Reader.schedule_read body ~on_eof:ignore ~on_error:ignore ~on_read
@@ -822,6 +833,31 @@ let test_write_timeout () =
   stream_closed := None;
   check_no_handler_error ()
 
+(* A head and a body of 200 kB in one write, with a write timeout: each timed
+   write gives the TLS flow at most 64 KiB. *)
+let test_one_write_over_timed_write_limit () =
+  with_server ~write_timeout:5.0 (fun _ connect ->
+    Eio.Switch.run (fun sw ->
+      let raw = raw_client (connect sw) in
+      Eio.Flow.copy_string
+        "GET /one-write HTTP/1.1\r\nhost: localhost\r\n\r\n"
+        raw.tls;
+      let reader = Eio.Buf_read.of_flow raw.tls ~max_size:(1 lsl 20) in
+      Alcotest.(check string)
+        "status line"
+        "HTTP/1.1 200 OK"
+        (Eio.Buf_read.line reader);
+      let rec head () = if Eio.Buf_read.line reader <> "" then head () in
+      head ();
+      if
+        not
+          (String.equal
+             one_write_body
+             (Eio.Buf_read.take (String.length one_write_body) reader))
+      then Alcotest.fail "body";
+      Eio.Flow.shutdown raw.tls `Send));
+  check_no_handler_error ()
+
 let test_key_update_during_response () =
   with_server (fun env connect ->
     Eio.Switch.run (fun sw ->
@@ -1522,6 +1558,10 @@ let () =
             `Quick
             test_record_in_two_reads
         ; Alcotest.test_case "POST echo of 200 kB" `Quick test_post_echo
+        ; Alcotest.test_case
+            "a 200 kB response in one write, with a write timeout"
+            `Quick
+            test_one_write_over_timed_write_limit
         ; Alcotest.test_case
             "a handler reads ALPN and SNI"
             `Quick

@@ -163,7 +163,7 @@ let rec read_in flow ?(off = 0) ?len buf =
   | Some res -> write_in res
   | None ->
     (match read_react flow with
-    | None -> read_in ~off ~len flow buf
+    | None -> (read_in [@tailcall]) ~off ~len flow buf
     | Some res -> write_in res)
 
 let writev flow bufs =
@@ -193,7 +193,7 @@ let rec drain_handshake flow =
     Log.debug (fun m -> m "start to read something from the TLS session");
     let mcs = read_react flow in
     push_linger flow mcs;
-    drain_handshake flow
+    (drain_handshake [@tailcall]) flow
 
 let close flow =
   match flow.state with
@@ -286,7 +286,7 @@ let rec really_read_go t off len buf =
   if len' == 0
   then raise End_of_file
   else if len - len' > 0
-  then really_read_go t (off + len') (len - len') buf
+  then (really_read_go [@tailcall]) t (off + len') (len - len') buf
 
 let really_read t ?(off = 0) ?len buf =
   let len = Option.value ~default:(Bytes.length buf - off) len in

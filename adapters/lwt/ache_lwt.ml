@@ -136,11 +136,7 @@ module IO_loop = struct
         (module Io : IO with type socket = fd)
         r
         socket
-        read_buffer
     =
-    let p, u = Lwt.wait () in
-    r.reading <- p;
-    r.resolver <- u;
     (* The result goes where the read loop or the linger waits for it: [resume]
        and [interrupt] move the socket read between [reading] and [left]. *)
     let finish n =
@@ -158,14 +154,17 @@ module IO_loop = struct
         | Some (left, u) when Lwt.is_sleeping left -> Lwt.wakeup_later_exn u exn
         | Some _ | None -> ()
     in
-    Buffer.put
-      ~f:(fun buf ~off ~len k ->
-        if len = 0
-        then fail (Failure "ache-lwt: read buffer full")
-        else Lwt.on_any (Io.read socket buf ~off ~len) k fail)
-      read_buffer
-      finish;
-    p
+    let read buf ~off ~len k =
+      if len = 0
+      then fail (Failure "ache-lwt: read buffer full")
+      else Lwt.on_any (Io.read socket buf ~off ~len) k fail
+    in
+    fun read_buffer ->
+      let p, u = Lwt.wait () in
+      r.reading <- p;
+      r.resolver <- u;
+      Buffer.put ~f:read read_buffer finish;
+      p
 
   let close_once close socket =
     let closing = ref None in
@@ -251,52 +250,51 @@ module IO_loop = struct
         close_socket ();
         Lwt.return_unit
     in
+    let read_interruptible = read_interruptible (module Io) reader socket
+    and consume = Runtime.read t in
+    let returned n =
+      timing.returned n;
+      let (_ : int) = Buffer.get read_buffer ~f:consume in
+      ()
+    in
+    let read_once () =
+      (if Buffer.unread read_buffer
+       then Lwt.return 0
+       else
+         match resume reader with
+         (* An interrupted read: its bytes are the next input. *)
+         | Some left ->
+           timing.starts ();
+           if Lwt.is_sleeping left then timing.waits ();
+           left
+         | None ->
+           timing.starts ();
+           let reading = read_interruptible read_buffer in
+           if Lwt.is_sleeping reading
+           then (
+             timing.waits ();
+             reading)
+           else (
+             match Lwt.state reading with
+             | Lwt.Return (_ : int) ->
+               let paused = timing.pause () in
+               if Lwt.is_sleeping paused
+               then paused >>= fun () -> reading
+               else reading
+             | Lwt.Fail (_ : exn) | Lwt.Sleep -> reading))
+      >|= returned
+    and read_ended = function
+      | Interrupted -> Lwt.return_unit
+      | End_of_file ->
+        eof := true;
+        let (_ : int) = Buffer.get read_buffer ~f:(Runtime.read_eof t) in
+        Lwt.return_unit
+      | exn -> Lwt.fail exn
+    in
     let rec read_loop () =
       let rec read_loop_step () =
         match Runtime.next_read_operation t with
-        | `Read ->
-          Lwt.catch
-            (fun () ->
-               (if Buffer.unread read_buffer
-                then Lwt.return 0
-                else
-                  match resume reader with
-                  (* An interrupted read: its bytes are the next input. *)
-                  | Some left ->
-                    timing.starts ();
-                    if Lwt.is_sleeping left then timing.waits ();
-                    left
-                  | None ->
-                    timing.starts ();
-                    let reading =
-                      read_interruptible (module Io) reader socket read_buffer
-                    in
-                    if Lwt.is_sleeping reading
-                    then (
-                      timing.waits ();
-                      reading)
-                    else (
-                      match Lwt.state reading with
-                      | Lwt.Return (_ : int) ->
-                        let paused = timing.pause () in
-                        if Lwt.is_sleeping paused
-                        then paused >>= fun () -> reading
-                        else reading
-                      | Lwt.Fail (_ : exn) | Lwt.Sleep -> reading))
-               >|= fun n ->
-               timing.returned n;
-               let (_ : int) = Buffer.get read_buffer ~f:(Runtime.read t) in
-               ())
-            (function
-              | Interrupted -> Lwt.return_unit
-              | End_of_file ->
-                eof := true;
-                let (_ : int) =
-                  Buffer.get read_buffer ~f:(Runtime.read_eof t)
-                in
-                Lwt.return_unit
-              | exn -> Lwt.fail exn)
-          >>= read_loop_step
+        | `Read -> Lwt.catch read_once read_ended >>= read_loop_step
         | `Yield ->
           Runtime.yield_reader t read_loop;
           Lwt.return_unit
@@ -376,34 +374,32 @@ module IO_loop = struct
     in
     let writev = Option.value writev ~default:(Io.writev socket) in
     let write_loop_exited = ref false in
-    let rec write_loop () =
-      let rec write_loop_step () =
-        match Runtime.next_write_operation t with
-        | `Write io_vectors ->
-          writev io_vectors >>= fun result ->
-          Runtime.report_write_result t result;
-          write_loop_step ()
-        | `Yield ->
-          writer_waits ();
-          Runtime.yield_writer t write_loop;
-          Lwt.return_unit
-        | `Close _ ->
-          writer_waits ();
-          if Option.is_some linger
-          then (
-            (try Io.shutdown_send socket with _ -> ());
-            send_shut := true;
-            let on_send_shut' = !on_send_shut in
-            on_send_shut := ignore;
-            on_send_shut' ());
-          if not !write_loop_exited
-          then (
-            write_loop_exited := true;
-            loop_exited ());
-          Lwt.return_unit
-      in
-      Lwt.async (fun () -> Lwt.catch write_loop_step fail)
-    in
+    let rec write_loop_step () =
+      match Runtime.next_write_operation t with
+      | `Write io_vectors -> writev io_vectors >>= written
+      | `Yield ->
+        writer_waits ();
+        Runtime.yield_writer t write_loop;
+        Lwt.return_unit
+      | `Close _ ->
+        writer_waits ();
+        if Option.is_some linger
+        then (
+          (try Io.shutdown_send socket with _ -> ());
+          send_shut := true;
+          let on_send_shut' = !on_send_shut in
+          on_send_shut := ignore;
+          on_send_shut' ());
+        if not !write_loop_exited
+        then (
+          write_loop_exited := true;
+          loop_exited ());
+        Lwt.return_unit
+    and written result =
+      Runtime.report_write_result t result;
+      write_loop_step ()
+    and write_loop_steps () = Lwt.catch write_loop_step fail
+    and write_loop () = Lwt.async write_loop_steps in
     read_loop ();
     write_loop ()
 end
@@ -663,7 +659,7 @@ module Websocket = struct
   let rec take_waiter waiters =
     match Queue.take_opt waiters with
     | Some (p, u) when Lwt.is_sleeping p -> Some u
-    | Some _ -> take_waiter waiters
+    | Some _ -> (take_waiter [@tailcall]) waiters
     | None -> None
 
   let prune waiters =
@@ -699,7 +695,7 @@ module Websocket = struct
                 match take_waiter pingers with
                 | Some u ->
                   Lwt.wakeup_later u ();
-                  wake_all ()
+                  (wake_all [@tailcall]) ()
                 | None -> ()
               in
               wake_all ())
@@ -711,7 +707,7 @@ module Websocket = struct
                 match take_waiter receivers with
                 | Some u ->
                   Lwt.wakeup_later u None;
-                  wake_receivers ()
+                  (wake_receivers [@tailcall]) ()
                 | None -> ()
               in
               wake_receivers ();
@@ -719,7 +715,7 @@ module Websocket = struct
                 match take_waiter pingers with
                 | Some u ->
                   Lwt.wakeup_later_exn u Closed;
-                  fail_pingers ()
+                  (fail_pingers [@tailcall]) ()
                 | None -> ()
               in
               fail_pingers ();
@@ -827,7 +823,7 @@ module Idle_input = struct
     i < stop
     &&
     match Ache.Bigstring.unsafe_get buf i with
-    | '\r' | '\n' -> has_response_byte buf (i + 1) stop
+    | '\r' | '\n' -> (has_response_byte [@tailcall]) buf (i + 1) stop
     | _ -> true
 end
 

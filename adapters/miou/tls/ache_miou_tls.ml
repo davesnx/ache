@@ -39,7 +39,7 @@ let rec drain t =
     match Miou_unix.write t.fd (Queue.pop t.output) with
     | () ->
       release t;
-      drain t
+      (drain [@tailcall]) t
     | exception exn ->
       release t;
       raise exn)
@@ -59,7 +59,7 @@ let rec flush t =
     ignore
       (Miou.Computation.await released
        : (unit, exn * Printexc.raw_backtrace) result);
-    flush t)
+    (flush [@tailcall]) t)
 
 let send t data =
   Queue.push data t.output;
@@ -166,7 +166,7 @@ module Io = struct
     | `Truncated -> raise Truncated
     | `Need_input ->
       pull t;
-      read t buffer ~off ~len
+      (read [@tailcall]) t buffer ~off ~len
 
   (* [flush] returns with [output] empty and no write in progress, so the
      records are encrypted after the engine's answers are written, in the same

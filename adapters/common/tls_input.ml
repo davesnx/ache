@@ -55,9 +55,7 @@ let feed_record t session off len =
   else
     Tls_session.feed_record session (Bytes.unsafe_to_string t.input) ~off ~len
 
-let concat = function
-  | [ data ] -> data
-  | rev -> String.concat "" (List.rev rev)
+let concat rev = String.concat "" (List.rev rev)
 
 let responses t =
   match t.responses with
@@ -93,10 +91,10 @@ let rec records t session off =
       else feed_record t session off length
     and next = if refused then t.filled else off + length in
     match fed with
-    | Ok None -> records t session next
+    | Ok None -> (records [@tailcall]) t session next
     | Ok (Some data) ->
       t.responses <- data :: t.responses;
-      records t session next
+      (records [@tailcall]) t session next
     | Error (failure, alert) -> fail t failure alert
 
 (* The bytes of a read are added where [input] ends when the read returns: a
@@ -114,7 +112,7 @@ let rec append t session src_off n =
       ~len:k;
     t.filled <- t.filled + k;
     match records t session 0 with
-    | Ok () -> append t session (src_off + k) (n - k)
+    | Ok () -> (append [@tailcall]) t session (src_off + k) (n - k)
     | Error _ as error -> error
 
 (* [n] bytes were read into [read_buffer t]. The responses of the records come
@@ -153,4 +151,4 @@ let rec poll t session ~ready ~feed fd =
         (match records t session 0 with
         | Ok () -> responses t
         | Error error -> Error error);
-      poll t session ~ready ~feed fd
+      (poll [@tailcall]) t session ~ready ~feed fd
