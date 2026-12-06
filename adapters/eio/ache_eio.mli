@@ -104,6 +104,12 @@ module Server : sig
       Timeouts use [clock] when it is given, and [CLOCK_MONOTONIC] otherwise,
       which does not step when the wall clock is set.
 
+      The action of a timeout (for example [error_handler] with
+      [`Request_timeout]) runs in a fiber that the timer of the domain
+      forks into the connection: it does not see the [Eio.Fiber] bindings
+      of the code that applied the handler. A request handler, and an
+      [error_handler] for an error that a read finds, see them.
+
       [date] defaults to [true]: each response that is not 1xx and has no
       [Date] field gets [Date] with the current time (RFC 9110 §6.6.1), as
       {!Ache.Server_connection.create} describes. The text is built at most

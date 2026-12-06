@@ -301,6 +301,12 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 
 ### Changed
 
+- `ache-eio`: the server timeouts of all connections of a domain share one
+  timer, in place of a fiber and two sleeps per connection (about -20 %
+  user instructions per request for a request on its own connection). The
+  action of a timeout, for example `error_handler` with `` `Request_timeout ``,
+  runs in a fiber of that timer: it no longer sees the `Eio.Fiber` bindings
+  of the code that applied the connection handler.
 - `Server.run` of `ache-lwt` and `ache-miou` ignores `SIGPIPE`, as
   `Eio_main.run` does: before, a write after the client reset the
   connection could kill a server that did not ignore it.

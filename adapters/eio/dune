@@ -5,5 +5,5 @@
  (public_name ache-eio)
  (foreign_stubs
   (language c)
-  (names ache_eio_stubs))
+  (names ache_eio_stubs ache_eio_timer_stubs))
  (libraries ache cstruct eio eio.unix unix))

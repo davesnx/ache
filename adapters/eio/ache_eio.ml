@@ -40,23 +40,319 @@ module Time = struct
     { now : unit -> float
     ; sleep : float -> unit
     ; system : bool
+    ; clock : float Eio.Time.clock_ty Eio.Resource.t option
     }
 
   let system =
     { now = (fun () -> Ache.Ache_private.Clock.monotonic ())
     ; sleep = Eio_unix.sleep
     ; system = true
+    ; clock = None
     }
 
   let of_clock clock =
     { now = (fun () -> Eio.Time.now clock)
     ; sleep = Eio.Time.sleep clock
     ; system = false
+    ; clock = Some (clock :> float Eio.Time.clock_ty Eio.Resource.t)
     }
 
   (* [t.now ()], without allocating for the system clock. *)
   let[@inline] current t =
     if t.system then Ache.Ache_private.Clock.monotonic () else t.now ()
+end
+
+type connection_context =
+  { sw : Switch.t
+  ; session_failed : exn -> Printexc.raw_backtrace -> unit
+  }
+
+let connection_context : connection_context Fiber.key = Fiber.create_key ()
+
+(* The timers of a domain: one heap of connection deadlines, and one fiber, the
+   ticker, that sleeps until the earliest. So a connection forks no fiber and
+   adds no sleeper for its deadlines, unless one passes: then the ticker forks a
+   fiber in the connection's switch to run its action.
+
+   The ticker belongs to no switch, so that it outlives the connection that
+   starts it. It runs while the domain has a connection with timers, and ends
+   with the last, so that it never holds up the end of the event loop.
+
+   A connection's key in the heap is a time at which to look at it again. A
+   deadline that moves later does not change it: at the key, the connection is
+   scheduled again at the earliest of its deadlines. *)
+module Timers = struct
+  (* Floats only, so that setting one does not allocate. *)
+  type deadlines =
+    { mutable read : float
+    ; mutable write : float
+    ; mutable key : float (* [Float.infinity] when not in the heap *)
+    }
+
+  type entry =
+    { d : deadlines
+    ; mutable index : int
+    ; mutable joined : bool (* counted in [live] *)
+    ; mutable removed : bool
+    ; mutable fired : bool (* a deadline passed, and [on_due] has yet to run *)
+    ; mutable on_due : unit -> unit (* forks the action *)
+    }
+
+  type ticker =
+    { mutable sleeping : Eio.Cancel.t option
+    ; mutable target : float (* the ticker wakes then *)
+    ; mutable retiring : bool
+    }
+
+  type t =
+    { time : Time.t
+    ; (* With the system clock on Linux, the ticker waits for a timerfd: a
+         sleeper in Eio's timer queue costs each round of the event loop a
+         polymorphic comparison of two [Mtime.t] (eio 1.3). It is open while the
+         ticker runs. *)
+      mutable use_timerfd : bool
+    ; mutable timerfd : Unix.file_descr option
+    ; mutable heap : entry array
+    ; mutable size : int
+    ; mutable live : int (* entries scheduled once that did not leave *)
+    ; mutable ticker : ticker option
+    }
+
+  (* An earlier key, or the end of the last connection, cancels the ticker's
+     sleep with it. *)
+  exception Rearm
+
+  external timerfd_create : unit -> Unix.file_descr = "ache_eio_timerfd_create"
+
+  external timerfd_set :
+     Unix.file_descr
+    -> (float[@unboxed])
+    -> unit
+    = "ache_eio_timerfd_set_byte" "ache_eio_timerfd_set"
+
+  external timerfd_clear : Unix.file_descr -> unit = "ache_eio_timerfd_clear"
+  [@@noalloc]
+
+  let domain : t list ref Domain.DLS.key = Domain.DLS.new_key (fun () -> ref [])
+
+  (* One [t] per clock in a domain, whichever [Time.t] stands for it. *)
+  let get (time : Time.t) =
+    let timers = Domain.DLS.get domain in
+    let same t =
+      match t.time.clock, time.clock with
+      | None, None -> true
+      | Some a, Some b -> a == b
+      | Some _, None | None, Some _ -> false
+    in
+    match List.find_opt same !timers with
+    | Some t -> t
+    | None ->
+      let t =
+        { time
+        ; use_timerfd = time.Time.system
+        ; timerfd = None
+        ; heap = [||]
+        ; size = 0
+        ; live = 0
+        ; ticker = None
+        }
+      in
+      timers := t :: !timers;
+      t
+
+  let entry () =
+    { d =
+        { read = Float.infinity; write = Float.infinity; key = Float.infinity }
+    ; index = -1
+    ; joined = false
+    ; removed = false
+    ; fired = false
+    ; on_due = ignore
+    }
+
+  (* Fills the free slots of a heap. *)
+  let empty = entry ()
+
+  let[@inline] place t i e =
+    t.heap.(i) <- e;
+    e.index <- i
+
+  let rec sift_up t i e =
+    if i = 0
+    then place t 0 e
+    else
+      let parent = (i - 1) / 2 in
+      let p = t.heap.(parent) in
+      if e.d.key < p.d.key
+      then (
+        place t i p;
+        sift_up t parent e)
+      else place t i e
+
+  let rec sift_down t i e =
+    let left = (2 * i) + 1 in
+    if left >= t.size
+    then place t i e
+    else
+      let right = left + 1 in
+      let child =
+        if right < t.size && t.heap.(right).d.key < t.heap.(left).d.key
+        then right
+        else left
+      in
+      let c = t.heap.(child) in
+      if c.d.key < e.d.key
+      then (
+        place t i c;
+        sift_down t child e)
+      else place t i e
+
+  let remove t e =
+    let i = e.index in
+    if i >= 0
+    then (
+      e.index <- -1;
+      e.d.key <- Float.infinity;
+      t.size <- t.size - 1;
+      let last = t.heap.(t.size) in
+      t.heap.(t.size) <- empty;
+      if i < t.size
+      then
+        if i > 0 && last.d.key < t.heap.((i - 1) / 2).d.key
+        then sift_up t i last
+        else sift_down t i last)
+
+  (* The ticker wakes at [at] at the latest. *)
+  let rearm t k at =
+    k.target <- at;
+    match t.timerfd with
+    | Some fd -> timerfd_set fd at
+    | None ->
+      (match k.sleeping with
+      | Some cc ->
+        k.sleeping <- None;
+        Eio.Cancel.cancel cc Rearm
+      | None -> ())
+
+  (* [schedule t e at] makes sure that the ticker looks at [e] at [at] at the
+     latest. *)
+  let rec schedule t e at =
+    if at < e.d.key && not e.removed
+    then (
+      if not e.joined
+      then (
+        e.joined <- true;
+        t.live <- t.live + 1);
+      e.d.key <- at;
+      if e.index < 0
+      then (
+        if t.size = Array.length t.heap
+        then (
+          let heap = Array.make (Int.max 16 (2 * t.size)) empty in
+          Array.blit t.heap 0 heap 0 t.size;
+          t.heap <- heap);
+        t.size <- t.size + 1;
+        sift_up t (t.size - 1) e)
+      else sift_up t e.index e;
+      match t.ticker with
+      | None -> start t
+      | Some k ->
+        if k.retiring
+        then (
+          k.retiring <- false;
+          rearm t k at)
+        else if at < k.target
+        then rearm t k at)
+
+  and start t =
+    let k =
+      { sleeping = None; target = Float.neg_infinity; retiring = false }
+    in
+    t.ticker <- Some k;
+    (if t.use_timerfd && Option.is_none t.timerfd
+     then
+       match timerfd_create () with
+       | fd -> t.timerfd <- Some fd
+       | exception Unix.Unix_error _ -> t.use_timerfd <- false);
+    Effect.perform
+      (Eio.Private.Effects.Fork
+         (Eio.Private.Fiber_context.make_root (), fun () -> tick t k))
+
+  and expire t now =
+    while t.size > 0 && t.heap.(0).d.key <= now do
+      let e = t.heap.(0) in
+      remove t e;
+      if e.d.read <= now || e.d.write <= now
+      then (
+        e.fired <- true;
+        e.on_due ())
+      else schedule t e (Float.min e.d.read e.d.write)
+    done
+
+  (* A fiber without a switch must not raise. *)
+  and tick t k =
+    let close () =
+      t.ticker <- None;
+      match t.timerfd with
+      | Some fd ->
+        t.timerfd <- None;
+        Unix.close fd
+      | None -> ()
+    in
+    let rec loop () =
+      if k.retiring
+      then close ()
+      else
+        let now = Time.current t.time in
+        expire t now;
+        let target = if t.size = 0 then Float.infinity else t.heap.(0).d.key in
+        (match t.timerfd with
+        | Some fd ->
+          if not (Float.equal target k.target)
+          then (
+            k.target <- target;
+            timerfd_set fd target);
+          Eio_unix.await_readable fd;
+          timerfd_clear fd
+        | None ->
+          (match
+             Eio.Cancel.sub (fun cc ->
+               k.sleeping <- Some cc;
+               k.target <- target;
+               if target = Float.infinity
+               then Fiber.await_cancel ()
+               else t.time.sleep (target -. now))
+           with
+          | () -> k.sleeping <- None
+          | exception Eio.Cancel.Cancelled Rearm -> ());
+          k.target <- Float.neg_infinity);
+        loop ()
+    in
+    match loop () with
+    | () -> ()
+    | exception exn ->
+      k.sleeping <- None;
+      (match t.ticker with
+      | Some current when current == k -> close ()
+      | Some _ | None -> ());
+      Printexc.(print_raw_backtrace stderr (get_raw_backtrace ()));
+      prerr_endline ("ache-eio: the timers failed: " ^ Printexc.to_string exn)
+
+  (* [e] has no deadline any more. The ticker ends with the last connection. *)
+  let leave t e =
+    e.removed <- true;
+    remove t e;
+    if e.joined
+    then (
+      e.joined <- false;
+      t.live <- t.live - 1);
+    if t.live = 0
+    then
+      match t.ticker with
+      | Some k when not k.retiring ->
+        k.retiring <- true;
+        rearm t k Float.neg_infinity
+      | Some _ | None -> ()
 end
 
 module IO_loop = struct
@@ -87,31 +383,16 @@ module IO_loop = struct
     ; expire : unit -> bool
     }
 
-  (* Floats only, so that setting one does not allocate. *)
-  type deadlines =
-    { mutable read : float
-    ; mutable write : float
-    ; mutable watchdog : float (* the deadline the watchdog sleeps to *)
-    }
-
   exception Write_timeout
 
-  (* [wake] cancels the watchdog's sleep with it. *)
-  exception Rearm
-
-  type watchdog =
-    | Unstarted
-    | Awake
-    | Sleeping of Eio.Cancel.t
-
-  (* The watchdog cancelled a write that had already ended. *)
+  (* The timers cancelled a write that had already ended. *)
   exception Late_cancel
 
   (* A loop failed: the other one stops. *)
   exception Failed
 
-  (* While no timeout applies to a read that waits, the watchdog looks again
-     this often, so that one that applies again later starts counting. *)
+  (* While no timeout applies to a read that waits, the timers look again this
+     often, so that one that applies again later starts counting. *)
   let phase_recheck = 1.0
 
   let[@tail_mod_cons] rec iovecs_to_cstructs = function
@@ -137,15 +418,22 @@ module IO_loop = struct
         | Eio.Io (Eio.Net.E (Connection_reset _), _) ) ->
       raise End_of_file
 
-  (* A deadline earlier than the one the watchdog sleeps to wakes it (or starts
-     it). *)
-  let[@inline] set_read deadlines wake deadline =
-    deadlines.read <- deadline;
-    if deadline < deadlines.watchdog then wake ()
+  (* A deadline earlier than the key of [entry] schedules it. *)
+  let[@inline] set_read timers (entry : Timers.entry) deadline =
+    entry.d.read <- deadline;
+    if deadline < entry.d.key
+    then
+      match timers with
+      | Some t -> Timers.schedule t entry deadline
+      | None -> ()
 
-  let[@inline] set_write deadlines wake deadline =
-    deadlines.write <- deadline;
-    if deadline < deadlines.watchdog then wake ()
+  let[@inline] set_write timers (entry : Timers.entry) deadline =
+    entry.d.write <- deadline;
+    if deadline < entry.d.key
+    then
+      match timers with
+      | Some t -> Timers.schedule t entry deadline
+      | None -> ()
 
   let[@inline] now = function
     | Some time -> Time.current time
@@ -153,7 +441,9 @@ module IO_loop = struct
 
   (* [now +. limit] rounds to [now] when [limit] is below the clock's
      resolution: a deadline that has already passed when it is set. *)
-  let[@inline] after now limit = Float.max (now +. limit) (Float.succ now)
+  let[@inline] after now limit =
+    let deadline = now +. limit in
+    if deadline > now then deadline else Float.succ now
 
   (* A socket shuts down with the system call: eio_linux hands a shutdown to an
      io_uring worker thread, which costs more than the shutdown itself. *)
@@ -221,6 +511,7 @@ module IO_loop = struct
     -> sw:Switch.t
     -> ?read_closed:unit Promise.t * unit Promise.u
     -> ?time:Time.t
+    -> ?context:connection_context
     -> timeout:timeouts
     -> linger:(unit -> bool)
     -> ?write_timeout:float
@@ -235,6 +526,7 @@ module IO_loop = struct
      ~sw
      ?read_closed
      ?time
+     ?context
      ~timeout
      ~linger:lingers
      ?write_timeout
@@ -348,23 +640,14 @@ module IO_loop = struct
         cc := None;
         raise exn
     in
-    (* The watchdog: one fiber that sleeps until the nearest deadline, so that a
-       read or a write that ends in time costs no timer. It starts with the
-       first finite deadline, so that a connection without one forks no fiber. A
-       deadline that moves later does not wake it; it sleeps again when it
-       wakes. *)
-    let deadlines =
-      { read = Float.infinity
-      ; write = Float.infinity
-      ; watchdog = Float.infinity
-      }
-    and watchdog = ref Unstarted
+    (* The read and write deadlines live in [entry], in the timers of the
+       domain. Setting one later than its key costs nothing. *)
+    let timers = Option.map Timers.get time
+    and entry = Timers.entry () in
     (* [reading]: the read loop waits in a read. [lingering]: reading ended for
        good, and reads only drop input until it ends. *)
-    and reading = ref false
+    let reading = ref false
     and lingering = ref false
-    (* The watchdog's timer ended, and it has yet to run. *)
-    and timer_fired = ref false
     and expire_failed = ref None
     and write_expired = ref false
     and stopped = ref false in
@@ -372,69 +655,25 @@ module IO_loop = struct
        drain closed the connection. The read is not cancelled, which tls-eio
        would keep as an error: it and the reads after it drop their input, and
        the linger deadline ends them by shutting down the receive side. *)
-    let rec stop_reading () =
+    let stop_reading () =
       lingering := true;
       if lingers ()
-      then set_read deadlines wake (timeout.deadline (now time) `Linger)
+      then set_read timers entry (timeout.deadline (now time) `Linger)
       else shutdown_once `Receive
-    and wake () =
-      match !watchdog, time with
-      | Sleeping cc, _ ->
-        watchdog := Awake;
-        Eio.Cancel.cancel cc Rearm
-      | Awake, _ | Unstarted, None -> ()
-      | Unstarted, Some _ when !stopped -> ()
-      | Unstarted, Some time ->
-        watchdog := Awake;
-        Fiber.fork_daemon ~sw (fun () -> watch time)
-    and sleep f =
-      match
-        Eio.Cancel.sub (fun cc ->
-          watchdog := Sleeping cc;
-          f ())
-      with
-      | () -> watchdog := Awake
-      | exception Eio.Cancel.Cancelled Rearm -> Fiber.check ()
-      | exception exn ->
-        (* The context is finished: [wake] must not cancel it. *)
-        watchdog := Awake;
-        raise exn
-    and watch time = if !stopped then `Stop_daemon else watch_once time
-    and watch_once time =
-      let deadline = Float.min deadlines.read deadlines.write in
-      (if deadline = Float.infinity
-       then (
-         deadlines.watchdog <- deadline;
-         sleep Fiber.await_cancel)
-       else
-         let now = time.Time.now () in
-         let deadline =
-           match write_timeout with
-           | Some limit when deadlines.write = Float.infinity ->
-             Float.min deadline (after now limit)
-           | Some _ | None -> deadline
-         in
-         deadlines.watchdog <- deadline;
-         let seconds = deadline -. now in
-         if seconds > 0.
-         then
-           sleep (fun () ->
-             time.sleep seconds;
-             timer_fired := true));
-      if !stopped then `Stop_daemon else watched time
-    and watched time =
-      deadlines.watchdog <- Float.infinity;
-      timer_fired := false;
-      let now = time.now () in
-      if deadlines.read <= now
+    in
+    (* Runs the action of the deadlines that passed, in a fiber of the
+       connection that the ticker forks. *)
+    let fire now =
+      entry.fired <- false;
+      if entry.d.read <= now
       then (
-        deadlines.read <- Float.infinity;
+        entry.d.read <- Float.infinity;
         if !lingering
         then
           (* The linger ends, unless the response is still being written. *)
           if !send_shut
           then shutdown_once `Receive
-          else set_read deadlines wake (timeout.deadline now `Linger)
+          else set_read timers entry (timeout.deadline now `Linger)
         else
           match
             timeout.ended 0;
@@ -446,8 +685,8 @@ module IO_loop = struct
                the deadline of the phase now. *)
             let deadline = timeout.deadline now `Read in
             set_read
-              deadlines
-              wake
+              timers
+              entry
               (if deadline = Float.infinity
                then now +. phase_recheck
                else deadline)
@@ -457,19 +696,37 @@ module IO_loop = struct
             expire_failed := Some (exn, Printexc.get_raw_backtrace ());
             lingering := true;
             shutdown_once `Receive);
-      if deadlines.write <= now
+      if entry.d.write <= now
       then (
-        deadlines.write <- Float.infinity;
+        entry.d.write <- Float.infinity;
         match !write_cancel with
         | Some cc ->
           write_expired := true;
           Eio.Cancel.cancel cc Write_timeout
         | None -> ());
-      watch time
+      let next = Float.min entry.d.read entry.d.write in
+      if next < entry.d.key
+      then
+        match timers with Some t -> Timers.schedule t entry next | None -> ()
     in
+    (match time with
+    | Some time ->
+      let fire () = if not !stopped then fire (Time.current time) in
+      let fire =
+        match context with
+        | Some context ->
+          fun () -> Fiber.with_binding connection_context context fire
+        | None -> fire
+      in
+      entry.on_due <-
+        (fun () ->
+          Fiber.fork_daemon ~sw (fun () ->
+            fire ();
+            `Stop_daemon))
+    | None -> ());
     (* Writes [bufs], [len] bytes, with a clock that counts while the write
        waits, and restarts after [progress_bytes] written. At the deadline the
-       watchdog cancels [write_cancel], around the whole write loop. *)
+       timers cancel [write_cancel], around the whole write loop. *)
     let max_write = if Option.is_some fd then max_int else max_timed_write in
     let rec write_timed limit bufs len progress =
       let n =
@@ -482,16 +739,16 @@ module IO_loop = struct
       then
         if progress + n >= progress_bytes
         then (
-          set_write deadlines wake (after (now time) limit);
+          set_write timers entry (after (now time) limit);
           write_timed limit (Cstruct.shiftv bufs n) (len - n) 0)
         else write_timed limit (Cstruct.shiftv bufs n) (len - n) (progress + n)
     in
     let write_timed limit bufs len =
-      set_write deadlines wake (after (now time) limit);
+      set_write timers entry (after (now time) limit);
       match write_timed limit bufs len 0 with
-      | () -> deadlines.write <- Float.infinity
+      | () -> entry.d.write <- Float.infinity
       | exception exn ->
-        deadlines.write <- Float.infinity;
+        entry.d.write <- Float.infinity;
         raise exn
     in
     let writev iovecs =
@@ -554,14 +811,14 @@ module IO_loop = struct
              then
                match Runtime.next_read_operation t with
                | `Close ->
-                 deadlines.read <- Float.infinity;
+                 entry.d.read <- Float.infinity;
                  stop_reading ()
                | `Read | `Yield ->
                  if timeout.timed
                  then (
                    let now = now time in
                    timeout.ended 0;
-                   set_read deadlines wake (timeout.deadline now `Read)))
+                   set_read timers entry (timeout.deadline now `Read)))
       interrupt;
     let read_loop =
       (* Waits for the reader fiber's result. *)
@@ -608,7 +865,7 @@ module IO_loop = struct
         if !lingering
         then (
           lingering := false;
-          deadlines.read <- Float.infinity);
+          entry.d.read <- Float.infinity);
         let start = if timeout.timed then now time else Float.infinity in
         let deadline =
           if timeout.timed then timeout.deadline start `Read else Float.infinity
@@ -620,7 +877,7 @@ module IO_loop = struct
           let (_ : bool) = timeout.expire () in
           Error `Timeout)
         else (
-          if timed then set_read deadlines wake deadline;
+          if timed then set_read timers entry deadline;
           reading := true;
           match read_input () with
           | n ->
@@ -631,15 +888,15 @@ module IO_loop = struct
               drop ();
               Error `Timeout)
             else
-              let deadline = deadlines.read in
+              let deadline = entry.d.read in
               if deadline = Float.infinity && not timed
               then Ok ()
               else (
-                deadlines.read <- Float.infinity;
-                if !timer_fired && deadline <= now time
+                entry.d.read <- Float.infinity;
+                if entry.fired && deadline <= now time
                 then (
                   (* Input that ends the wait after the deadline comes too late,
-                     even before the watchdog runs. *)
+                     even before its action runs. *)
                   timeout.ended 0;
                   if timeout.expire ()
                   then (
@@ -656,14 +913,14 @@ module IO_loop = struct
               raise_expire_failed ();
               match exn with End_of_file -> Error `Timeout | exn -> raise exn)
             else (
-              deadlines.read <- Float.infinity;
+              entry.d.read <- Float.infinity;
               raise exn))
       in
       let linger () =
         if not !lingering
         then (
           lingering := true;
-          set_read deadlines wake (timeout.deadline (now time) `Linger));
+          set_read timers entry (timeout.deadline (now time) `Linger));
         let rec drop_input () =
           match read_input () with
           | (_ : int) ->
@@ -672,7 +929,7 @@ module IO_loop = struct
           | exception End_of_file -> ()
         in
         if not !receive_shut then drop_input ();
-        deadlines.read <- Float.infinity
+        entry.d.read <- Float.infinity
       in
       let consume buf ~off ~len = Runtime.read t buf ~off ~len in
       fun () ->
@@ -768,21 +1025,26 @@ module IO_loop = struct
       | exception Eio.Cancel.Cancelled _ when !failed -> ()
       | exception exn -> fail exn
     in
-    let read_done, resolve_read_done = Promise.create () in
-    Fiber.fork ~sw (fun () ->
-      match read_loop () with
-      | () -> Promise.resolve resolve_read_done ()
-      | exception exn ->
-        Promise.resolve resolve_read_done ();
-        raise exn);
-    write_loop ();
-    Promise.await read_done;
-    stopped := true;
-    (match !watchdog with
-    | Sleeping cc ->
-      watchdog := Awake;
-      Eio.Cancel.cancel cc Rearm
-    | Awake | Unstarted -> ());
+    let leave () =
+      stopped := true;
+      Option.iter (fun t -> Timers.leave t entry) timers
+    in
+    (match
+       let read_done, resolve_read_done = Promise.create () in
+       Fiber.fork ~sw (fun () ->
+         match read_loop () with
+         | () -> Promise.resolve resolve_read_done ()
+         | exception exn ->
+           Promise.resolve resolve_read_done ();
+           raise exn);
+       write_loop ();
+       Promise.await read_done
+     with
+    | () -> leave ()
+    | exception exn ->
+      let bt = Printexc.get_raw_backtrace () in
+      leave ();
+      Printexc.raise_with_backtrace exn bt);
     Option.iter
       (fun (exn, bt) -> Printexc.raise_with_backtrace exn bt)
       !unreported
@@ -794,13 +1056,6 @@ module IO_loop = struct
     ; expire = (fun () -> false)
     }
 end
-
-type connection_context =
-  { sw : Switch.t
-  ; session_failed : exn -> Printexc.raw_backtrace -> unit
-  }
-
-let connection_context : connection_context Fiber.key = Fiber.create_key ()
 
 module Websocket = struct
   type t =
@@ -988,12 +1243,6 @@ module Server = struct
         match Ache.Server_connection.upgrade_state connection with
         | `Websocket | `Other -> true
         | `None -> false
-      (* Only a WebSocket ([Ache.Websocket.upgrade]) reaches [`Close]: plain
-         HTTP and other protocols skip the close timeout. *)
-      and is_websocket () =
-        match Ache.Server_connection.upgrade_state connection with
-        | `Websocket -> true
-        | `None | `Other -> false
       in
       (* The head clock starts when a read starts in the [`Head] phase, right
          after the read that brought the first bytes of a head. *)
@@ -1050,7 +1299,12 @@ module Server = struct
         if
           Option.is_some close_timeout
           && Option.is_none !close_deadline
-          && is_websocket ()
+          (* Only a WebSocket ([Ache.Websocket.upgrade]) reaches [`Close]: plain
+             HTTP and other protocols skip the close timeout. *)
+          &&
+          match Ache.Server_connection.upgrade_state connection with
+          | `Websocket -> true
+          | `None | `Other -> false
         then
           match Ache.Server_connection.read_timeout connection with
           | Some (`Close, _) -> start_close (Time.current time)
@@ -1120,42 +1374,41 @@ module Server = struct
       in
       let serve read_buffer =
         Switch.run (fun sw ->
-          Fiber.with_binding
-            connection_context
-            { sw; session_failed = record_failure }
-            (fun () ->
-               Option.iter
-                 (fun stop ->
-                    Fiber.fork_daemon ~sw (fun () ->
-                      Promise.await stop;
-                      drain ();
-                      (match grace with
-                      | Some seconds ->
-                        time.sleep seconds;
-                        Switch.fail sw Grace_over
-                      | None -> Fiber.await_cancel ());
-                      `Stop_daemon))
-                 stop;
-               IO_loop.start
-                 (module Observed)
-                 ~read_buffer
-                 ~sw
-                 ~time
-                 ~timeout:
-                   { IO_loop.timed =
-                       Option.is_some idle_timeout
-                       || Option.is_some head_timeout
-                       || Option.is_some body_timeout
-                       || Option.is_some close_timeout
-                   ; deadline
-                   ; ended
-                   ; expire
-                   }
-                 ~linger:(fun () -> Ache.Server_connection.lingers connection)
-                 ?write_timeout
-                 ~interrupt
-                 connection
-                 socket))
+          let context = { sw; session_failed = record_failure } in
+          Fiber.with_binding connection_context context (fun () ->
+            Option.iter
+              (fun stop ->
+                 Fiber.fork_daemon ~sw (fun () ->
+                   Promise.await stop;
+                   drain ();
+                   (match grace with
+                   | Some seconds ->
+                     time.sleep seconds;
+                     Switch.fail sw Grace_over
+                   | None -> Fiber.await_cancel ());
+                   `Stop_daemon))
+              stop;
+            IO_loop.start
+              (module Observed)
+              ~read_buffer
+              ~sw
+              ~time
+              ~context
+              ~timeout:
+                { IO_loop.timed =
+                    Option.is_some idle_timeout
+                    || Option.is_some head_timeout
+                    || Option.is_some body_timeout
+                    || Option.is_some close_timeout
+                ; deadline
+                ; ended
+                ; expire
+                }
+              ~linger:(fun () -> Ache.Server_connection.lingers connection)
+              ?write_timeout
+              ~interrupt
+              connection
+              socket))
       in
       (match stop with
       | Some stop when Promise.is_resolved stop -> drain ()

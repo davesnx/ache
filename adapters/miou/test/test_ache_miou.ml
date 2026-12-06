@@ -2220,6 +2220,26 @@ let test_idle_timeout_between_requests () =
     wait_connection_done ());
   Alcotest.(check int) "two requests" 2 !requests_seen
 
+(* A timeout too long for the kernel's timer (timerfd) still lets the connection
+   serve its request, and the timers do not spin. *)
+let test_huge_head_timeout () =
+  let output = ref "" in
+  with_server ~head_timeout:1e30 (fun addr ->
+    let socket = connect addr in
+    send socket "GET /hello HTTP/1.1\r\n";
+    let before = (Unix.times ()).tms_utime in
+    Miou_unix.sleep 0.5;
+    let spent = (Unix.times ()).tms_utime -. before in
+    Alcotest.(check bool)
+      (Printf.sprintf "user CPU while waiting %.2f s" spent)
+      true
+      (spent < 0.2);
+    send socket "host: x\r\nconnection: close\r\n\r\n";
+    output := read_all socket;
+    Miou_unix.close socket;
+    wait_connection_done ());
+  Alcotest.(check string) "status line" "HTTP/1.1 200 OK" (status_line !output)
+
 let head_timeout () =
   let output = ref "" in
   with_server ~head_timeout:0.3 (fun addr ->
@@ -4801,6 +4821,7 @@ let () =
           , `Quick
           , test_idle_timeout_between_requests )
         ; "incomplete head gets 408 Request Timeout", `Quick, test_head_timeout
+        ; "a head timeout of 1e30 s", `Quick, test_huge_head_timeout
         ; ( "head timeout counts from the first byte of the head"
           , `Quick
           , test_head_deadline )
