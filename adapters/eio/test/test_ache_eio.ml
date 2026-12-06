@@ -2194,21 +2194,10 @@ let domain_handler (_ : Eio.Net.Sockaddr.stream) reqd =
        `OK)
     body
 
-let test_server_run_domains
-      ~domains
-      ?caller_minor_heap
-      ?minor_heap_words
-      ~minor_heap_size
-      ()
-  =
+let test_server_run_domains ~domains ?minor_heap_words ~minor_heap_size () =
   Fun.protect ~finally:(fun () ->
     Gc.set { (Gc.get ()) with minor_heap_size = default_minor_heap_size })
   @@ fun () ->
-  Gc.set
-    { (Gc.get ()) with
-      minor_heap_size =
-        Option.value caller_minor_heap ~default:default_minor_heap_size
-    };
   Eio_main.run (fun env ->
     let net = Eio.Stdenv.net env in
     let listening, on_listen = Eio.Promise.create () in
@@ -4313,7 +4302,7 @@ let () =
           , fun () ->
               test_server_run_domains
                 ~domains:2
-                ~minor_heap_size:(Int.max default_minor_heap_size (1024 * 1024))
+                ~minor_heap_size:default_minor_heap_size
                 () )
         ; ( "Server.run ~minor_heap_words sets it in each domain"
           , `Quick
@@ -4616,13 +4605,12 @@ let () =
           , test_upgrade_with_read_pending )
         ] )
     ; ( "minor heap"
-      , [ ( "Server.run with 6 domains gives each 1.5M words"
+      , [ ( "Server.run with 6 domains keeps the minor heap"
           , `Quick
           , fun () ->
               test_server_run_domains
                 ~domains:6
-                ~minor_heap_size:
-                  (Int.max default_minor_heap_size (6 * 256 * 1024))
+                ~minor_heap_size:default_minor_heap_size
                 () )
         ; ( "Server.run with 1 domain keeps the minor heap"
           , `Quick
@@ -4630,14 +4618,6 @@ let () =
               test_server_run_domains
                 ~domains:1
                 ~minor_heap_size:default_minor_heap_size
-                () )
-        ; ( "Server.run does not shrink the minor heap of the caller"
-          , `Quick
-          , fun () ->
-              test_server_run_domains
-                ~domains:2
-                ~caller_minor_heap:(8 * 1024 * 1024)
-                ~minor_heap_size:(8 * 1024 * 1024)
                 () )
         ] )
     ]

@@ -504,6 +504,8 @@ nested project does not read the root `.ocamlformat`.
 
 ## 0033 — Server.run grows the minor heap with several domains (2026-12-02, amended 2026-12-03)
 
+Superseded by 0039.
+
 With more than one domain and no `?minor_heap_words`, `Ache_eio.Server.run`
 and `Ache_miou.Server.run` set each serving domain's minor heap to the
 larger of `clamp(256k * domains, 1M, 2M)` words and the calling domain's
@@ -601,3 +603,19 @@ Windows does not have. ache-eio runs on any Eio flow but needs the core.
 ache tests only macOS and Linux. Unlike ache-lwt (0027) and ache-tls (0034),
 these three packages keep 32-bit: the core reads integers wider than 31 bits
 through `Int64` and limits decimal digits by `Sys.int_size`.
+
+## 0039 — Server.run does not change the minor heap (2026-12-06)
+
+This supersedes 0033. `Ache_eio.Server.run` and `Ache_miou.Server.run`
+no longer grow the minor heap of their domains. Without
+`?minor_heap_words` they do not change the GC settings at any domain
+count; with it, each serving domain sets that size, as before.
+
+Reason: with 4 domains, the 1M-word default raised peak resident memory
+from 22 to 48 MB (eio) and from 44 to 69 MB (miou) in the bser hello-world
+benchmark (wrk, 64 connections, 30 s, median of 3), and requests per
+second did not rise: 560.6k with 1M words against 575.6k with the
+runtime's 256k words on eio, 500.3k against 502.9k on miou, within the
+noise of about 4 %. The user chose to drop the default and keep the
+option for workloads that gain from a larger heap
+(.workplace/docs/perf-1.0/154-multicore-memory-p99).
