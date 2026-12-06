@@ -131,20 +131,12 @@ module Server : sig
       runtime's default minor heap (256k words per domain), a keep-alive
       request costs 15% more user instructions at 8 domains than at 1, and
       457% more at 64; with a minor heap of 4M words it costs 1% more at
-      64 domains. So when [domains] is more than 1 and [minor_heap_words] is
-      not given, each domain that [run] serves on, the calling domain too,
-      grows its minor heap before it accepts to 256k words times
-      [domains], at least 1M (1048576) and at most 2M (2097152) words, or
-      to the size of the calling domain if that is larger: [run] never
-      shrinks a minor heap set with [OCAMLRUNPARAM=s=...] or [Gc.set]. In
-      ache's benchmark these sizes cost at most 3% more than 4M words, from
-      2 to 64 domains. 2M words take 16 MiB per domain on 64-bit, about
-      15 MiB more resident memory per domain than the default under load
-      (0.9 GiB at 64 domains). With
-      one domain and without [minor_heap_words], [run] does not change the
-      GC settings. When [minor_heap_words] is given, each domain sets its
-      minor heap to that many words, smaller or larger. Domains keep these
-      sizes after [run] returns.
+      64 domains. Without [minor_heap_words], [run] does not change the GC
+      settings. When [minor_heap_words] is
+      given, each domain that [run] serves on, the calling domain too, sets
+      its minor heap to that many words before it accepts, smaller or
+      larger. Domains keep these sizes after [run] returns. 1M words take
+      8 MiB per domain on 64-bit.
       [minor_heap_words] is at most [2^28] (268435456) words, OCaml 4.14's
       [Minor_heap_max]. A size within that bound can still fail: the
       runtime reserves [minor_heap_words * 8] bytes of address space for
