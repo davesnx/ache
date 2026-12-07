@@ -199,9 +199,9 @@ let coalesce free length iovecs =
   chunks [] free free length iovecs 0
 
 (* The pooled strings are written again after [send_application_data] returns:
-   tls 2.1.5+copies (davesnx/ocaml-tls 5383176, engine.ml [encrypt_records_13],
-   [encrypt_records], [encrypt]) copies each string with [Bytes.blit_string] or
-   [String.sub] and keeps no reference to it. *)
+   the engine ([encrypt_13_into], [encrypt_records], [encrypt]) copies each
+   string with [Bytes.blit_string] or [String.sub] and keeps no reference to
+   it. *)
 let send_application_data t length iovecs =
   let pool = Domain.DLS.get pool in
   let strings, kept = coalesce (Atomic.exchange pool []) length iovecs in

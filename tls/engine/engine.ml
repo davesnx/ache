@@ -790,6 +790,7 @@ let handle_tls state buf =
       let data =
         match datas with
         | [] -> None
+        | [ d ] -> Some d
         | ds -> Some (String.concat "" (List.rev ds))
       in
       Ok (st, List.rev outs, data)
