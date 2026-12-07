@@ -202,6 +202,23 @@ let request_handler (_ : Unix.sockaddr) reqd =
          ~headers:(Headers.of_list [ "content-length", "11" ])
          `OK)
       "hello world"
+  | `POST, "/echo-streaming" ->
+    let response_body =
+      Request_descriptor.respond_with_streaming
+        ~flush_headers_immediately:true
+        reqd
+        (Response.create
+           ~headers:(Headers.of_list [ "transfer-encoding", "chunked" ])
+           `OK)
+    in
+    let rec on_read buffer ~off ~len =
+      Body.Writer.write_string
+        response_body
+        (Ache.Bigstring.substring buffer ~off ~len);
+      Body.Writer.flush response_body ignore;
+      Body.Reader.schedule_read body ~on_eof ~on_error:ignore ~on_read
+    and on_eof () = Body.Writer.close response_body in
+    Body.Reader.schedule_read body ~on_eof ~on_error:ignore ~on_read
   | `POST, "/echo" ->
     let headers =
       Headers.of_list
@@ -682,6 +699,54 @@ let test_post_echo () =
     Alcotest.(check int) "status" 200 (Status.to_code response.status);
     Alcotest.(check int) "length" (String.length payload) (String.length body);
     Alcotest.(check bool) "body" true (String.equal payload body);
+    Ache_miou.Client.shutdown client;
+    Miou_unix.close socket)
+
+let test_client_flush_in_response_handler () =
+  with_server (fun addr ->
+    let socket = connect addr in
+    let client = Ache_miou.Client.create_connection socket in
+    let echoed = Miou.Computation.create () in
+    let request_body = ref None in
+    let body =
+      Ache_miou.Client.request
+        client
+        ~flush_headers_immediately:true
+        (Request.create
+           ~headers:
+             (Headers.of_list
+                [ "host", "localhost"; "transfer-encoding", "chunked" ])
+           `POST
+           "/echo-streaming")
+        ~error_handler:client_error_handler
+        ~response_handler:(fun _ response_body ->
+          let rec on_read buffer ~off ~len =
+            resolve echoed (Ache.Bigstring.substring buffer ~off ~len);
+            Body.Reader.schedule_read
+              response_body
+              ~on_eof:ignore
+              ~on_error:ignore
+              ~on_read
+          in
+          Body.Reader.schedule_read
+            response_body
+            ~on_eof:ignore
+            ~on_error:ignore
+            ~on_read;
+          let body = Option.get !request_body in
+          Body.Writer.write_string body "ping";
+          let flushed = Miou.Computation.create () in
+          Body.Writer.flush body (fun _ -> resolve flushed ());
+          await flushed)
+    in
+    request_body := Some body;
+    let from = Unix.gettimeofday () in
+    Alcotest.(check string)
+      "echo"
+      "ping"
+      (with_timeout 2. (fun () -> await echoed));
+    check_elapsed "echo" ~from ~min:0. ~max:1.;
+    Body.Writer.close body;
     Ache_miou.Client.shutdown client;
     Miou_unix.close socket)
 
@@ -2155,6 +2220,26 @@ let test_idle_timeout_between_requests () =
     wait_connection_done ());
   Alcotest.(check int) "two requests" 2 !requests_seen
 
+(* A timeout too long for the kernel's timer (timerfd) still lets the connection
+   serve its request, and the timers do not spin. *)
+let test_huge_head_timeout () =
+  let output = ref "" in
+  with_server ~head_timeout:1e30 (fun addr ->
+    let socket = connect addr in
+    send socket "GET /hello HTTP/1.1\r\n";
+    let before = (Unix.times ()).tms_utime in
+    Miou_unix.sleep 0.5;
+    let spent = (Unix.times ()).tms_utime -. before in
+    Alcotest.(check bool)
+      (Printf.sprintf "user CPU while waiting %.2f s" spent)
+      true
+      (spent < 0.2);
+    send socket "host: x\r\nconnection: close\r\n\r\n";
+    output := read_all socket;
+    Miou_unix.close socket;
+    wait_connection_done ());
+  Alcotest.(check string) "status line" "HTTP/1.1 200 OK" (status_line !output)
+
 let head_timeout () =
   let output = ref "" in
   with_server ~head_timeout:0.3 (fun addr ->
@@ -3201,21 +3286,10 @@ let domain_handler (_ : Unix.sockaddr) reqd =
        `OK)
     body
 
-let test_server_run_domains
-      ~domains
-      ?caller_minor_heap
-      ?minor_heap_words
-      ~minor_heap_size
-      ()
-  =
+let test_server_run_domains ~domains ?minor_heap_words ~minor_heap_size () =
   Fun.protect ~finally:(fun () ->
     Gc.set { (Gc.get ()) with minor_heap_size = default_minor_heap_size })
   @@ fun () ->
-  Gc.set
-    { (Gc.get ()) with
-      minor_heap_size =
-        Option.value caller_minor_heap ~default:default_minor_heap_size
-    };
   server_errors := [];
   Miou_unix.run
     ~domains:(Int.max 1 (domains - 1))
@@ -4526,6 +4600,9 @@ let () =
           , test_auto_continue_upload )
         ; "POST echo larger than the read buffer", `Quick, test_post_echo
         ; "two pipelined requests", `Quick, test_pipelined
+        ; ( "client: a flush in the response handler is written"
+          , `Quick
+          , test_client_flush_in_response_handler )
         ; ( "many keep-alive requests on one connection keep the stack bounded"
           , `Quick
           , test_many_requests_bounded_stack )
@@ -4656,7 +4733,7 @@ let () =
           , fun () ->
               test_server_run_domains
                 ~domains:2
-                ~minor_heap_size:(Int.max default_minor_heap_size (1024 * 1024))
+                ~minor_heap_size:default_minor_heap_size
                 () )
         ; ( "Server.run ~minor_heap_words sets it in each domain"
           , `Quick
@@ -4744,6 +4821,7 @@ let () =
           , `Quick
           , test_idle_timeout_between_requests )
         ; "incomplete head gets 408 Request Timeout", `Quick, test_head_timeout
+        ; "a head timeout of 1e30 s", `Quick, test_huge_head_timeout
         ; ( "head timeout counts from the first byte of the head"
           , `Quick
           , test_head_deadline )
@@ -4865,13 +4943,12 @@ let () =
           , test_idle_connection_timers_bounded )
         ] )
     ; ( "minor heap"
-      , [ ( "Server.run with 6 domains gives each 1.5M words"
+      , [ ( "Server.run with 6 domains keeps the minor heap"
           , `Quick
           , fun () ->
               test_server_run_domains
                 ~domains:6
-                ~minor_heap_size:
-                  (Int.max default_minor_heap_size (6 * 256 * 1024))
+                ~minor_heap_size:default_minor_heap_size
                 () )
         ; ( "Server.run with 1 domain keeps the minor heap"
           , `Quick
@@ -4879,14 +4956,6 @@ let () =
               test_server_run_domains
                 ~domains:1
                 ~minor_heap_size:default_minor_heap_size
-                () )
-        ; ( "Server.run does not shrink the minor heap of the caller"
-          , `Quick
-          , fun () ->
-              test_server_run_domains
-                ~domains:2
-                ~caller_minor_heap:(8 * 1024 * 1024)
-                ~minor_heap_size:(8 * 1024 * 1024)
                 () )
         ] )
     ]

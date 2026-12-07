@@ -199,19 +199,11 @@ of 256k words per domain, a keep-alive request costs 15% more user
 instructions at 8 domains than at 1 in ache's benchmark, and 457% more at 64
 domains. With a minor heap of 4M words, it costs 1% more at 64 domains.
 
-So with several domains, `run` grows the minor heap of each domain that it
-serves on, the calling domain too, before it accepts: to 256k words times the
-number of domains, at least 1M and at most 2M words. So 2 to 4 domains get
-1M words, and 8 or more get 2M. In ache's benchmark these sizes cost at most
-3% more than 4M words, from 2 to 64 domains. When the calling domain already
-has a larger minor heap, from `OCAMLRUNPARAM=s=...` or `Gc.set`, every
-domain gets that size: `run` never shrinks a minor heap. 2M words take
-16 MiB per domain on 64-bit: under load, about 15 MiB more resident memory
-per domain than the default (0.9 GiB at 64 domains). With one domain, `run`
-does not change the GC settings.
-
-`~minor_heap_words` sets another size, smaller or larger, in each domain
-that `run` serves on, with one domain too:
+`run` does not change the GC settings. With 4 domains and a hello-world
+handler, a minor heap of 1M words per domain added 25 MB of resident memory
+and no requests per second in ache's benchmark. When your workload gains
+from a larger minor heap, `~minor_heap_words` sets that size in each domain
+that `run` serves on, the calling domain too, also with one domain:
 
 ```ocaml
 Ache_miou.Server.run ~domains ~minor_heap_words:(1024 * 1024) (* ... *)
@@ -263,8 +255,7 @@ The domains of one process share the kernel's file descriptor table, which
 each `accept` and `close` locks, and the mutex of Miou's task pool. With
 plain HTTP and one request per connection at 64 domains, 78% of the
 server's cycles went to these locks, and 86% with TLS. A process of one
-domain stops only itself for a minor collection, so it needs no minor heap tuning, and with one
-domain `run` does not change the GC settings.
+domain stops only itself for a minor collection, so it needs no minor heap tuning.
 
 The processes do not share:
 

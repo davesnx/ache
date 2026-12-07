@@ -188,13 +188,14 @@ let needs_date (response : Response.t) =
 let persists_after t (response : Response.t) =
   keeps_connection t && Response.persistent_connection response
 
-let needs_keep_alive t (response : Response.t) =
-  t.keep_alive <> ""
+let needs_keep_alive t (response : Response.t) ~persists =
+  persists
+  && String.length t.keep_alive > 0
   && (not (Status.is_informational response.status))
-  && persists_after t response
   && not (Headers.mem response.headers "keep-alive")
 
-let write_response t response =
+(* [persists] is [persists_after t response]. *)
+let write_response t response ~persists =
   if Writer.is_closed t.writer
   then Serialize.check_response response
   else
@@ -203,19 +204,19 @@ let write_response t response =
     | _ ->
       let date =
         match t.date with
-        | Some date when needs_date response -> date ()
+        | Some date when needs_date response -> Serialize.date_line (date ())
         | _ -> ""
       in
       let keep_alive =
-        if needs_keep_alive t response then t.keep_alive else ""
+        if needs_keep_alive t response ~persists then t.keep_alive else ""
       in
       if date == "" && keep_alive == ""
       then Writer.write_response t.writer response
       else Writer.write_response_with t.writer response ~date ~keep_alive
 
-let commit_persistence t (response : Response.t) =
-  t.persistent <- persists_after t response;
-  if not t.persistent then Reader.pause t.reader
+let commit_persistence t ~persists =
+  t.persistent <- persists;
+  if not persists then Reader.pause t.reader
 
 let close_after t =
   match t.response_state with
@@ -242,9 +243,10 @@ let respond_with_string t response str =
         t
         response
     in
-    write_response t response;
+    let persists = persists_after t response in
+    write_response t response ~persists;
     if has_body t encoding then Writer.write_string t.writer str;
-    commit_persistence t response;
+    commit_persistence t ~persists;
     t.response_state <- Fixed response;
     Writer.wakeup t.writer
   | Streaming _ | Upgrade _ ->
@@ -269,9 +271,10 @@ let respond_with_bigstring t response (bstr : Bigstring.t) =
         t
         response
     in
-    write_response t response;
+    let persists = persists_after t response in
+    write_response t response ~persists;
     if has_body t encoding then Writer.schedule_bigstring t.writer bstr;
-    commit_persistence t response;
+    commit_persistence t ~persists;
     t.response_state <- Fixed response;
     Writer.wakeup t.writer
   | Streaming _ | Upgrade _ ->
@@ -308,7 +311,7 @@ let respond_with_informational t (response : Response.t) =
     then Body.Reader.set_on_first_read t.request_body Optional_thunk.none;
     if Message.at_least_v1_1 t.request.version
     then (
-      write_response t response;
+      write_response t response ~persists:false;
       Writer.wakeup t.writer)
   | Streaming _ | Upgrade _ ->
     failwith
@@ -343,9 +346,10 @@ let unsafe_respond_with_streaming ~flush_headers_immediately t response =
         ~encoding
         ~writer:t.writer
     in
-    write_response t response;
+    let persists = persists_after t response in
+    write_response t response ~persists;
     if Writer.is_closed t.writer then Body.Writer.close_and_drain response_body;
-    commit_persistence t response;
+    commit_persistence t ~persists;
     t.response_state <- Streaming (response, response_body);
     if flush_headers_immediately then Writer.wakeup t.writer;
     response_body
@@ -391,8 +395,9 @@ let unsafe_respond_with_upgrade ?status t headers impl =
       | _, Some _ -> invalid_arg (fn ^ ": ~status is for a CONNECT request")
     in
     let closed = Writer.is_closed t.writer in
-    write_response t response;
-    commit_persistence t response;
+    let persists = persists_after t response in
+    write_response t response ~persists;
+    commit_persistence t ~persists;
     t.response_state <- Upgrade response;
     Writer.flush t.writer (function
       | `Written when not closed -> t.upgrade impl

@@ -876,6 +876,71 @@ let test_write_failure () =
        Eio.Stream.take connections_done);
   check_shutdowns ()
 
+let test_close_sends_before_yield () =
+  let closed = Atomic.make false in
+  let seen = ref false in
+  Eio_main.run (fun env ->
+    Eio.Switch.run (fun sw ->
+      let listening =
+        Eio.Net.listen
+          ~sw
+          ~backlog:1
+          ~reuse_addr:true
+          (Eio.Stdenv.net env)
+          (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+      in
+      let port =
+        match Eio.Net.listening_addr listening with
+        | `Tcp (_, port) -> port
+        | `Unix _ -> assert false
+      in
+      let client =
+        Domain.spawn (fun () ->
+          let socket = Unix.socket PF_INET SOCK_STREAM 0 in
+          Unix.setsockopt_float socket SO_RCVTIMEO 5.0;
+          Unix.connect socket (ADDR_INET (Unix.inet_addr_loopback, port));
+          let request =
+            "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+          in
+          ignore (Unix.write_substring socket request 0 (String.length request));
+          let buf = Bytes.create 4096 in
+          let rec drain () =
+            match Unix.read socket buf 0 (Bytes.length buf) with
+            | 0 -> Atomic.set closed true
+            | _ -> drain ()
+            | exception Unix.Unix_error _ -> ()
+          in
+          drain ();
+          Unix.close socket)
+      in
+      let socket, addr = Eio.Net.accept ~sw listening in
+      let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
+        Request_descriptor.respond_with_string
+          reqd
+          (Response.create
+             ~headers:(Headers.of_list [ "content-length", "2" ])
+             `OK)
+          "ok";
+        Eio.Fiber.fork ~sw (fun () ->
+          Eio.Fiber.yield ();
+          Eio.Fiber.yield ();
+          let until = Unix.gettimeofday () +. 2.0 in
+          while (not (Atomic.get closed)) && Unix.gettimeofday () < until do
+            Domain.cpu_relax ()
+          done;
+          seen := Atomic.get closed)
+      in
+      Ache_eio.Server.create_connection_handler
+        ~request_handler
+        ~error_handler
+        socket
+        addr;
+      Domain.join client));
+  Alcotest.(check bool)
+    "the FIN reaches the client while the writer's next fibers run"
+    true
+    !seen
+
 let test_eof_mid_body () =
   partial_body_cut := false;
   with_server (fun ~sw ~net addr ->
@@ -1088,6 +1153,121 @@ let test_head_timeout_408 () =
     "status line"
     "HTTP/1.1 408 Request Timeout"
     (status_line (head_timeout ()))
+
+(* A timeout too long for the kernel's timer (timerfd) still lets the connection
+   serve its request. *)
+let rec test_huge_head_timeout () =
+  let log = Filename.temp_file "ache-eio" ".stderr" in
+  let saved = Unix.dup Unix.stderr in
+  let fd = Unix.openfile log [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
+  Unix.dup2 fd Unix.stderr;
+  Unix.close fd;
+  Fun.protect
+    ~finally:(fun () ->
+      flush stderr;
+      Unix.dup2 saved Unix.stderr;
+      Unix.close saved)
+    (fun () -> huge_head_timeout ());
+  let printed = In_channel.with_open_bin log In_channel.input_all in
+  Sys.remove log;
+  let failed = "ache-eio: the timers failed" in
+  Alcotest.(check bool)
+    "the timers did not fail"
+    false
+    (List.exists
+       (String.starts_with ~prefix:failed)
+       (String.split_on_char '\n' printed))
+
+and huge_head_timeout () =
+  with_server ~head_timeout:1e30 (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    Eio.Flow.copy_string "GET /hello HTTP/1.1\r\n" socket;
+    !real_sleep 0.1;
+    Eio.Flow.copy_string "host: x\r\nconnection: close\r\n\r\n" socket;
+    Alcotest.(check string)
+      "status line"
+      "HTTP/1.1 200 OK"
+      (status_line (read_all socket));
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done);
+  Alcotest.(check int) "no error" 0 (List.length !server_errors)
+
+(* Each connection with [~clock] uses the timers of the domain for that clock:
+   connections that ended keep no memory. *)
+let test_clock_timers_bounded () =
+  let clock = Eio_mock.Clock.make () in
+  with_server ~clock ~idle_timeout:60. (fun ~sw:_ ~net addr ->
+    let serve n =
+      for _ = 1 to n do
+        Eio.Switch.run (fun sw ->
+          let socket = Eio.Net.connect ~sw net addr in
+          Eio.Flow.copy_string
+            "GET /hello HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n"
+            socket;
+          let (_ : string) = read_all socket in
+          Eio.Stream.take connections_done)
+      done
+    in
+    let live () =
+      Gc.full_major ();
+      (Gc.quick_stat ()).live_words
+    in
+    serve 50;
+    let before = live () in
+    serve 500;
+    let after = live () in
+    Alcotest.(check bool)
+      (Printf.sprintf "live words %d -> %d" before after)
+      true
+      (after - before < 50_000))
+
+(* The error handler of a head timeout runs in a fiber of the domain's timer: it
+   does not see the bindings of the caller of the connection handler. *)
+let test_head_timeout_no_caller_bindings () =
+  let key : string Eio.Fiber.key = Eio.Fiber.create_key () in
+  let seen = ref [] in
+  let clock = Eio_mock.Clock.make () in
+  let handler =
+    Ache_eio.Server.create_connection_handler
+      ~clock
+      ~idle_timeout:None
+      ~head_timeout:(Some 0.1)
+      ~close_timeout:None
+      ~body_timeout:None
+      ~write_timeout:None
+      ~request_handler
+      ~error_handler:(fun addr ?request error start_response ->
+        seen := Eio.Fiber.get key :: !seen;
+        error_handler addr ?request error start_response)
+  in
+  Eio_main.run (fun env ->
+    real_sleep := Eio.Time.sleep (Eio.Stdenv.clock env);
+    Eio.Switch.run (fun sw ->
+      let net = Eio.Stdenv.net env in
+      let listening =
+        Eio.Net.listen
+          ~sw
+          ~backlog:4
+          ~reuse_addr:true
+          net
+          (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+      in
+      Eio.Fiber.fork ~sw (fun () ->
+        Eio.Net.accept_fork ~sw listening ~on_error:raise (fun socket addr ->
+          Eio.Fiber.with_binding key "the connection" (fun () ->
+            handler socket addr)));
+      let socket = Eio.Net.connect ~sw net (Eio.Net.listening_addr listening) in
+      Eio.Flow.copy_string "GET / HTTP/1.1\r\nHo" socket;
+      advance clock;
+      Alcotest.(check string)
+        "status line"
+        "HTTP/1.1 408 Request Timeout"
+        (status_line (read_all socket));
+      Eio.Flow.close socket));
+  Alcotest.(check (list (option string)))
+    "the error handler's binding"
+    [ None ]
+    !seen
 
 (* The read that the head timeout ends still drops input, until the linger
    deadline. *)
@@ -2194,21 +2374,10 @@ let domain_handler (_ : Eio.Net.Sockaddr.stream) reqd =
        `OK)
     body
 
-let test_server_run_domains
-      ~domains
-      ?caller_minor_heap
-      ?minor_heap_words
-      ~minor_heap_size
-      ()
-  =
+let test_server_run_domains ~domains ?minor_heap_words ~minor_heap_size () =
   Fun.protect ~finally:(fun () ->
     Gc.set { (Gc.get ()) with minor_heap_size = default_minor_heap_size })
   @@ fun () ->
-  Gc.set
-    { (Gc.get ()) with
-      minor_heap_size =
-        Option.value caller_minor_heap ~default:default_minor_heap_size
-    };
   Eio_main.run (fun env ->
     let net = Eio.Stdenv.net env in
     let listening, on_listen = Eio.Promise.create () in
@@ -4298,6 +4467,9 @@ let () =
           , test_upgrade_unconsumed_bytes_stay_before_next_read )
         ; "read failure ends the connection", `Quick, test_read_failure
         ; "write failure ends the connection", `Quick, test_write_failure
+        ; ( "a closing response is on the wire before the writer yields"
+          , `Quick
+          , test_close_sends_before_yield )
         ; "peer closes mid-body", `Quick, test_eof_mid_body
         ; ( "flush calls back with `Closed after the peer closes"
           , `Quick
@@ -4313,7 +4485,7 @@ let () =
           , fun () ->
               test_server_run_domains
                 ~domains:2
-                ~minor_heap_size:(Int.max default_minor_heap_size (1024 * 1024))
+                ~minor_heap_size:default_minor_heap_size
                 () )
         ; ( "Server.run ~minor_heap_words sets it in each domain"
           , `Quick
@@ -4551,6 +4723,13 @@ let () =
         ; ( "incomplete head gets 408 Request Timeout"
           , `Quick
           , test_head_timeout_408 )
+        ; ( "a head timeout's error handler runs in the domain's timer"
+          , `Quick
+          , test_head_timeout_no_caller_bindings )
+        ; "a head timeout of 1e30 s", `Quick, test_huge_head_timeout
+        ; ( "connections with ~clock keep no memory after they end"
+          , `Quick
+          , test_clock_timers_bounded )
         ; ( "after a head timeout, input is dropped until the linger ends"
           , `Quick
           , test_head_timeout_lingers )
@@ -4616,13 +4795,12 @@ let () =
           , test_upgrade_with_read_pending )
         ] )
     ; ( "minor heap"
-      , [ ( "Server.run with 6 domains gives each 1.5M words"
+      , [ ( "Server.run with 6 domains keeps the minor heap"
           , `Quick
           , fun () ->
               test_server_run_domains
                 ~domains:6
-                ~minor_heap_size:
-                  (Int.max default_minor_heap_size (6 * 256 * 1024))
+                ~minor_heap_size:default_minor_heap_size
                 () )
         ; ( "Server.run with 1 domain keeps the minor heap"
           , `Quick
@@ -4630,14 +4808,6 @@ let () =
               test_server_run_domains
                 ~domains:1
                 ~minor_heap_size:default_minor_heap_size
-                () )
-        ; ( "Server.run does not shrink the minor heap of the caller"
-          , `Quick
-          , fun () ->
-              test_server_run_domains
-                ~domains:2
-                ~caller_minor_heap:(8 * 1024 * 1024)
-                ~minor_heap_size:(8 * 1024 * 1024)
                 () )
         ] )
     ]

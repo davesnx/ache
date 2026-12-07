@@ -177,19 +177,11 @@ of 256k words per domain, a keep-alive request costs 23% more user
 instructions at 8 domains than at 1 in ache's benchmark, and 141% more at 64
 domains. With a minor heap of 4M words, it costs 2% more at 64 domains.
 
-So with several domains, `run` grows the minor heap of each domain that it
-serves on, the calling domain too, before it accepts: to 256k words times the
-number of domains, at least 1M and at most 2M words. So 2 to 4 domains get
-1M words, and 8 or more get 2M. In ache's benchmark these sizes cost at most
-3% more than 4M words, from 2 to 64 domains. When the calling domain already
-has a larger minor heap, from `OCAMLRUNPARAM=s=...` or `Gc.set`, every
-domain gets that size: `run` never shrinks a minor heap. 2M words take
-16 MiB per domain on 64-bit: under load, about 15 MiB more resident memory
-per domain than the default (0.9 GiB at 64 domains). With one domain, `run`
-does not change the GC settings.
-
-`~minor_heap_words` sets another size, smaller or larger, in each domain
-that `run` serves on, with one domain too:
+`run` does not change the GC settings. With 4 domains and a hello-world
+handler, a minor heap of 1M words per domain added 25 MB of resident memory
+and no requests per second in ache's benchmark. When your workload gains
+from a larger minor heap, `~minor_heap_words` sets that size in each domain
+that `run` serves on, the calling domain too, also with one domain:
 
 ```ocaml
 Ache_eio.Server.run ~domains ~minor_heap_words:(1024 * 1024) (* ... *)
@@ -241,8 +233,7 @@ The domains of one process share the kernel's file descriptor table, and
 each `accept` and `close` takes its lock: with plain HTTP and one request
 per connection at 64 domains, 72% of the server's cycles went to that
 lock. A process of one domain stops only itself for a minor collection, so
-it needs no minor heap tuning, and with one domain `run` does not change
-the GC settings.
+it needs no minor heap tuning.
 
 The processes do not share:
 
@@ -651,6 +642,24 @@ written, a new limit starts, so that the linger ends at most `idle_timeout`
 after the last write. An end of input during the linger means that the peer
 stopped sending (a half-close). The linger then ends without an error, and
 the response continues to the end.
+
+### Socket writes
+
+When the flow is a socket, the write loop first sends with
+`sendmsg(MSG_DONTWAIT)` from the connection's fiber. Only the bytes that do
+not fit in the socket buffer, and errors, go through
+`Eio.Flow.single_write`, which waits for the socket or raises.
+
+Eio's own write returns to the fiber later: `eio_linux` after the io_uring
+completion, a scheduler pass later, and `eio_posix` after a
+`Fiber.yield`. On a response that closes the connection, the client then
+gets the response before the FIN, closes first, and keeps its port in
+`TIME_WAIT`. A client that opens many connections then spends its time
+looking for a free local port. With a direct send the FIN follows the
+last bytes. On one core, GET `/close/12` with 64 wrk connections, the
+direct send took `eio_linux` from about 25k to about 93k requests per
+second, and the server from about 0.4 to 1 busy CPU. httpun-eio uses Eio's
+write and stays at about 23k.
 
 ### Several domains
 
