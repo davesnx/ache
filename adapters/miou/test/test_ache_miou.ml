@@ -3041,7 +3041,8 @@ let test_body_on_error_raises_idle_timeout () =
 let test_body_read_stop_deadlines_independent () =
   pending_response := None;
   pending_body_failed := false;
-  with_server ~body_timeout:0.3 (fun addr ->
+  let clock, advance = manual_clock () in
+  with_server ~clock ~body_timeout:0.25 (fun addr ->
     let socket = connect addr in
     send
       socket
@@ -3055,19 +3056,28 @@ let test_body_read_stop_deadlines_independent () =
       "first response"
       late_response
       (take socket (String.length late_response));
-    Miou_unix.sleep 0.2;
+    settle ();
+    advance (0.25 -. step);
+    settle ();
     send socket "def";
-    Miou_unix.sleep 0.01;
-    let from = Unix.gettimeofday () in
+    settle ();
     send socket (unread_body_request "/respond-later");
     respond_when_pending ();
     Alcotest.(check string)
       "second response"
       late_response
       (take socket (String.length late_response));
-    Alcotest.(check bool) "closed" true (at_end_of_input socket);
-    check_elapsed "closed" ~from ~min:0.25 ~max:0.6;
-    wait_connection_done ();
+    settle ();
+    advance (0.25 -. step);
+    settle ();
+    Alcotest.(check bool)
+      "open 1/64 s before body_timeout"
+      false
+      (readable socket);
+    Alcotest.(check bool) "no body failed yet" false !pending_body_failed;
+    advance step;
+    Alcotest.(check bool) "closed at body_timeout" true (at_end_of_input socket);
+    advance_until_done advance linger_without_idle_timeout;
     Miou_unix.close socket);
   Alcotest.(check bool) "second body failed" true !pending_body_failed
 
