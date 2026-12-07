@@ -77,10 +77,15 @@ end
    the action of the deadlines that passed, then schedules itself again at the
    earliest of its deadlines. *)
 module Timers = struct
-  type entry =
+  (* Floats only, so that setting one does not allocate. *)
+  type deadlines =
     { mutable read : float
     ; mutable write : float
     ; mutable key : float (* [Float.infinity] when not in the heap *)
+    }
+
+  type entry =
+    { d : deadlines
     ; mutable index : int
     ; mutable due : bool (* the key passed: the connection looks at it *)
     ; main : Signal.t (* wakes the connection's main task *)
@@ -96,16 +101,33 @@ module Timers = struct
     ; mutable leader : entry option
     ; mutable target : float (* the ticker sleeps until then *)
     ; parked : Signal.t (* the ticker waits there while the heap is empty *)
+    ; (* With the monotonic clock on Linux, the ticker waits for a timerfd:
+         Miou_unix walks its sleepers on each poll (Miou 0.10.2). It is open
+         while the domain has a leader or a ticker. *)
+      mutable timerfd : Unix.file_descr option
+    ; mutable tickers : int
     }
+
+  external timerfd_create : unit -> Unix.file_descr = "ache_miou_timerfd_create"
+
+  external timerfd_set :
+     Unix.file_descr
+    -> (float[@unboxed])
+    -> unit
+    = "ache_miou_timerfd_set_byte" "ache_miou_timerfd_set"
+
+  external timerfd_clear : Unix.file_descr -> unit = "ache_miou_timerfd_clear"
+  [@@noalloc]
+
+  let timerfd_available = ref true
 
   (* A cancelled sleep stays in Miou's timer heap until it ends: the ticker
      sleeps at most this long, so that one cancelled leaves the heap soon. *)
   let longest_sleep = 0.5
 
   let entry main =
-    { read = Float.infinity
-    ; write = Float.infinity
-    ; key = Float.infinity
+    { d =
+        { read = Float.infinity; write = Float.infinity; key = Float.infinity }
     ; index = -1
     ; due = false
     ; main
@@ -131,6 +153,8 @@ module Timers = struct
         ; leader = None
         ; target = Float.infinity
         ; parked = Signal.create ()
+        ; timerfd = None
+        ; tickers = 0
         }
       in
       timers := (clock, t) :: !timers;
@@ -146,7 +170,7 @@ module Timers = struct
     else
       let parent = (i - 1) / 2 in
       let p = t.heap.(parent) in
-      if e.key < p.key
+      if e.d.key < p.d.key
       then (
         place t i p;
         sift_up t parent e)
@@ -159,12 +183,12 @@ module Timers = struct
     else
       let right = left + 1 in
       let child =
-        if right < t.size && t.heap.(right).key < t.heap.(left).key
+        if right < t.size && t.heap.(right).d.key < t.heap.(left).d.key
         then right
         else left
       in
       let c = t.heap.(child) in
-      if c.key < e.key
+      if c.d.key < e.d.key
       then (
         place t i c;
         sift_down t child e)
@@ -175,13 +199,13 @@ module Timers = struct
     if i >= 0
     then (
       e.index <- -1;
-      e.key <- Float.infinity;
+      e.d.key <- Float.infinity;
       t.size <- t.size - 1;
       let last = t.heap.(t.size) in
       t.heap.(t.size) <- empty;
       if i < t.size
       then
-        if i > 0 && last.key < t.heap.((i - 1) / 2).key
+        if i > 0 && last.d.key < t.heap.((i - 1) / 2).d.key
         then sift_up t i last
         else sift_down t i last)
 
@@ -193,9 +217,9 @@ module Timers = struct
   (* [schedule t e at] makes sure that the ticker looks at [e] at [at] at the
      latest. *)
   let schedule t e at =
-    if at < e.key && not e.removed
+    if at < e.d.key && not e.removed
     then (
-      e.key <- at;
+      e.d.key <- at;
       if e.index < 0
       then (
         if t.size = Array.length t.heap
@@ -210,22 +234,80 @@ module Timers = struct
       | None -> elect t e
       | Some leader ->
         if at < t.target
-        then
-          if t.target = Float.infinity
-          then Signal.wake t.parked
-          else (
-            (* Only the leader can cancel the sleep of its ticker. *)
-            t.target <- Float.infinity;
-            leader.restart <- true;
-            Signal.wake leader.main))
+        then (
+          match t.timerfd with
+          | Some fd ->
+            t.target <- at;
+            timerfd_set fd at
+          | None ->
+            if t.target = Float.infinity
+            then Signal.wake t.parked
+            else (
+              (* Only the leader can cancel the sleep of its ticker. *)
+              t.target <- Float.infinity;
+              leader.restart <- true;
+              Signal.wake leader.main)))
+
+  let[@inline] set_read t e deadline =
+    e.d.read <- deadline;
+    if deadline < e.d.key then schedule t e deadline
+
+  let[@inline] set_write t e deadline =
+    e.d.write <- deadline;
+    if deadline < e.d.key then schedule t e deadline
 
   let expire t now =
-    while t.size > 0 && t.heap.(0).key <= now do
+    while t.size > 0 && t.heap.(0).d.key <= now do
       let e = t.heap.(0) in
       remove t e;
       e.due <- true;
       Signal.wake e.main
     done
+
+  let timerfd t =
+    match t.timerfd with
+    | Some _ as fd -> fd
+    | None when t.clock == Clock.monotonic && !timerfd_available ->
+      (match timerfd_create () with
+      | fd ->
+        t.timerfd <- Some fd;
+        t.target <- Float.infinity;
+        Some fd
+      | exception Unix.Unix_error _ ->
+        timerfd_available := false;
+        None)
+    | None -> None
+
+  let close_timerfd t =
+    match t.timerfd with
+    | Some fd when Option.is_none t.leader && t.tickers = 0 ->
+      t.timerfd <- None;
+      t.target <- Float.infinity;
+      (* Miou 0.10.3 records the descriptors that it added to epoll, and only
+         [Miou_unix.close] clears the record: after [Unix.close], a socket that
+         gets the same number is never added. *)
+      Miou_unix.close (Miou_unix.of_file_descr fd)
+    | Some _ | None -> ()
+
+  let tick_timerfd t fd =
+    let rec loop () =
+      let now = Clock.now t.clock in
+      expire t now;
+      let target = if t.size = 0 then Float.infinity else t.heap.(0).d.key in
+      if not (Float.equal target t.target)
+      then (
+        t.target <- target;
+        timerfd_set fd target);
+      Miou_unix.blocking_read fd;
+      timerfd_clear fd;
+      loop ()
+    in
+    t.tickers <- t.tickers + 1;
+    Fun.protect
+      ~finally:(fun () ->
+        t.tickers <- t.tickers - 1;
+        close_timerfd t)
+      loop
 
   let tick t () =
     let rec loop () =
@@ -236,12 +318,14 @@ module Timers = struct
          t.target <- Float.infinity;
          Signal.wait_until t.parked (fun () -> t.size > 0))
        else
-         let target = Float.min t.heap.(0).key (now +. longest_sleep) in
+         let target = Float.min t.heap.(0).d.key (now +. longest_sleep) in
          t.target <- target;
          t.clock.sleep (target -. now));
       loop ()
     in
-    match loop () with
+    match
+      match timerfd t with Some fd -> tick_timerfd t fd | None -> loop ()
+    with
     | () -> ()
     | exception (Miou.Cancelled as exn) ->
       (* The leader cancelled it, and starts another one or abdicated. *)
@@ -269,7 +353,8 @@ module Timers = struct
       if t.size > 0
       then (
         expire t (Clock.now t.clock);
-        if t.size > 0 then elect t t.heap.(t.size - 1)))
+        if t.size > 0 then elect t t.heap.(t.size - 1));
+      close_timerfd t)
 end
 
 let sleep_until clock at =
@@ -497,13 +582,17 @@ struct
 
        The main task runs the write loop as long as the socket takes each write
        at once ([Write_now.try_writev]): a write task costs a [Miou.async] per
-       connection. The first write that would wait starts a write task, which
-       runs the write loop from then on, so the main task never waits in a
-       write: the timers, the sessions and the write timeout do not wait behind
-       a peer that stops reading. The write task also starts before a step of
-       the loop that may call the application ([write_calls_back]), which may
-       wait. Without [try_writev] or [write_calls_back], the write task starts
-       at once. *)
+       connection. The read task runs it too, after input that the core takes
+       may have queued a response. When the core holds the writer during the
+       read ([read_holds_writer], the server's HTTP/1 read), the main task does
+       not wake for that output, which saves two rounds of the scheduler per
+       response; elsewhere the read may wait for its own output to be written.
+       The first write that would wait starts a write task, which runs the write
+       loop from then on, so the main task never waits in a write: the timers,
+       the sessions and the write timeout do not wait behind a peer that stops
+       reading. The write task also starts before a step of the loop that may
+       call the application ([write_calls_back]), which may wait. Without
+       [try_writev] or [write_calls_back], the write task starts at once. *)
     let start : type t.
       (module Ache.Runtime.ENGINE with type t = t)
       -> read_buffer:Buffer.t
@@ -514,6 +603,7 @@ struct
       -> linger:(unit -> bool)
       -> ?write_timeout:float
       -> ?write_calls_back:(t -> bool)
+      -> ?read_holds_writer:(unit -> bool)
       -> ?interrupt:(unit -> unit) ref
       -> ?sessions:Sessions.t
       -> ?graceful:graceful
@@ -532,6 +622,7 @@ struct
        ~linger:lingers
        ?write_timeout
        ?write_calls_back
+       ?(read_holds_writer = fun () -> false)
        ?interrupt
        ?sessions
        ?graceful
@@ -594,13 +685,6 @@ struct
          domain. Setting one later than its key costs nothing: no task wakes. *)
       let timers = Timers.get clock in
       let entry = Timers.entry main in
-      let set_read deadline =
-        entry.read <- deadline;
-        Timers.schedule timers entry deadline
-      and set_write deadline =
-        entry.write <- deadline;
-        Timers.schedule timers entry deadline
-      in
       (* [reading]: the read loop waits in a read. [lingering]: reading ended
          for good, and reads only drop input until it ends. *)
       let reading = ref false
@@ -613,7 +697,11 @@ struct
       let stop_reading () =
         lingering := true;
         if lingers ()
-        then set_read (timeout.deadline (Clock.now clock) `Linger)
+        then
+          Timers.set_read
+            timers
+            entry
+            (timeout.deadline (Clock.now clock) `Linger)
         else shutdown_once SHUTDOWN_RECEIVE
       in
       (* The write clock runs while output waits to be written. It restarts when
@@ -624,15 +712,15 @@ struct
       (* [fire now] runs the action of the deadlines that passed, in a task of
          the connection (see [run_due]). *)
       let fire now =
-        if entry.read <= now
+        if entry.d.read <= now
         then (
-          entry.read <- Float.infinity;
+          entry.d.read <- Float.infinity;
           if !lingering
           then
             (* The linger ends, unless the response is still being written. *)
             if !send_shut
             then shutdown_once SHUTDOWN_RECEIVE
-            else set_read (timeout.deadline now `Linger)
+            else Timers.set_read timers entry (timeout.deadline now `Linger)
           else
             match
               timeout.ended 0;
@@ -643,7 +731,9 @@ struct
               (* The phase changed while the read waited: the read goes on, with
                  the deadline of the phase now. *)
               let deadline = timeout.deadline now `Read in
-              set_read
+              Timers.set_read
+                timers
+                entry
                 (if deadline = Float.infinity
                  then now +. phase_recheck
                  else deadline)
@@ -653,9 +743,9 @@ struct
               expire_failed := Some (exn, Printexc.get_raw_backtrace ());
               lingering := true;
               shutdown_once SHUTDOWN_RECEIVE);
-        if entry.write <= now
+        if entry.d.write <= now
         then (
-          entry.write <- Float.infinity;
+          entry.d.write <- Float.infinity;
           if !write_clock then abort ())
       in
       (* A read in a reader task, so that [read_closed] can end the wait for it
@@ -728,15 +818,15 @@ struct
                then
                  match Runtime.next_read_operation t with
                  | `Close ->
-                   entry.read <- Float.infinity;
+                   entry.d.read <- Float.infinity;
                    stop_reading ()
                  | `Read | `Yield ->
                    if timeout.timed
                    then (
                      let now = Clock.now clock in
                      timeout.ended 0;
-                     entry.read <- Float.infinity;
-                     set_read (timeout.deadline now `Read)))
+                     entry.d.read <- Float.infinity;
+                     Timers.set_read timers entry (timeout.deadline now `Read)))
         interrupt;
       (* [Error `Timeout]: the read gave the core neither input nor its end. *)
       let timed_read () =
@@ -745,7 +835,7 @@ struct
         if !lingering
         then (
           lingering := false;
-          entry.read <- Float.infinity);
+          entry.d.read <- Float.infinity);
         if not timeout.timed
         then (
           reading := true;
@@ -765,7 +855,7 @@ struct
             let (_ : bool) = timeout.expire () in
             Error `Timeout)
           else (
-            set_read deadline;
+            Timers.set_read timers entry deadline;
             reading := true;
             match read_input () with
             | n ->
@@ -776,7 +866,7 @@ struct
                 drop ();
                 Error `Timeout)
               else (
-                entry.read <- Float.infinity;
+                entry.d.read <- Float.infinity;
                 timeout.ended n;
                 Ok n)
             | exception exn ->
@@ -788,14 +878,17 @@ struct
                 | End_of_file -> Error `Timeout
                 | exn -> raise exn)
               else (
-                entry.read <- Float.infinity;
+                entry.d.read <- Float.infinity;
                 raise exn))
       in
       let linger () =
         if not !lingering
         then (
           lingering := true;
-          set_read (timeout.deadline (Clock.now clock) `Linger));
+          Timers.set_read
+            timers
+            entry
+            (timeout.deadline (Clock.now clock) `Linger));
         let rec drop_input () =
           match read_input () with
           | (_ : int) ->
@@ -804,15 +897,32 @@ struct
           | exception End_of_file -> ()
         in
         if not !receive_shut then drop_input ();
-        entry.read <- Float.infinity
+        entry.d.read <- Float.infinity
+      in
+      (* [write_ready]: the main task or the read task runs the write loop when
+         it is set; it is clear while the loop waits for the core's wake-up, or
+         when the loop runs in the write task or ended. *)
+      let in_read = ref false
+      and write_ready = ref false
+      and write_inline = ref ignore in
+      let consume buf ~off ~len =
+        in_read := true;
+        match Runtime.read t buf ~off ~len with
+        | n ->
+          in_read := false;
+          n
+        | exception exn ->
+          in_read := false;
+          if !write_ready then Signal.wake main;
+          raise exn
       in
       let rec read_loop () =
         match Runtime.next_read_operation t with
         | `Read ->
           (match if Buffer.unread read_buffer then Ok 0 else timed_read () with
           | Ok (_ : int) ->
-            let (_ : int) = Buffer.get read_buffer ~f:(Runtime.read t) in
-            ()
+            let (_ : int) = Buffer.get read_buffer ~f:consume in
+            !write_inline ()
           | Error `Timeout -> ()
           | exception End_of_file ->
             let (_ : int) =
@@ -833,7 +943,7 @@ struct
             Read_closed.close read_closed)
       in
       let restart_write_clock limit =
-        set_write (Clock.now clock +. limit);
+        Timers.set_write timers entry (Clock.now clock +. limit);
         written := 0
       in
       let rec write_loop () =
@@ -856,12 +966,12 @@ struct
           write_loop ()
         | `Yield ->
           write_clock := false;
-          entry.write <- Float.infinity;
+          entry.d.write <- Float.infinity;
           yield Runtime.yield_writer;
           write_loop ()
         | `Close _ ->
           write_clock := false;
-          entry.write <- Float.infinity;
+          entry.d.write <- Float.infinity;
           shutdown_once SHUTDOWN_SEND
       in
       let read_task () =
@@ -873,7 +983,7 @@ struct
           then (
             shutdown_once SHUTDOWN_RECEIVE;
             Read_closed.close read_closed));
-        entry.read <- Float.infinity;
+        entry.d.read <- Float.infinity;
         Option.iter Miou.cancel !reader
       and write_task () =
         match write_loop () with () -> () | exception exn -> fail exn
@@ -895,48 +1005,52 @@ struct
                write_task ();
                stop ()))
       in
-      (* [write_ready]: the main task runs the write loop when it is set; it is
-         clear while the loop waits for the core's wake-up, or when the loop
-         runs in the write task or ended. *)
-      let write_ready = ref false in
       let write_now =
         match Write_now.try_writev, write_calls_back with
         | None, _ | _, None ->
           start_writing write_task;
-          fun () -> ()
+          fun _ -> ()
         | Some try_writev, Some write_calls_back ->
           write_ready := true;
           let woken () =
             write_ready := true;
-            Signal.wake main
+            if not (!in_read && read_holds_writer ()) then Signal.wake main
           in
-          let rec write_loop () =
+          let rec write_loop spawn =
             if write_calls_back t
-            then start_writing write_task
+            then spawn write_task
             else
               match Runtime.next_write_operation t with
               | `Write io_vectors ->
                 (match try_writev socket io_vectors with
-                | `Would_block -> start_writing write_task
+                | `Would_block -> spawn write_task
                 | (`Ok _ | `Closed) as result ->
                   Runtime.report_write_result t result;
-                  write_loop ())
+                  write_loop spawn)
               | `Yield -> Runtime.yield_writer t woken
               | `Close _ ->
                 shutdown_once SHUTDOWN_SEND;
                 stop ()
           in
-          fun () ->
+          fun spawn ->
             if !write_ready
             then (
               write_ready := false;
-              match write_loop () with
+              match write_loop spawn with
               | () -> ()
               | exception (Miou.Cancelled as exn) -> raise exn
               | exception exn ->
                 (* The error handler may wait: it runs in the write task. *)
-                start_writing (fun () -> fail exn))
+                spawn (fun () -> fail exn))
       in
+      (* A task that the read task starts is its child, which Miou does not let
+         outlive it: the main task starts the write task for it. *)
+      let deferred = ref None in
+      let defer task =
+        deferred := Some task;
+        Signal.wake main
+      in
+      (write_inline := fun () -> write_now defer);
       let watcher =
         Option.map
           (fun { stop; grace; drain } ->
@@ -974,7 +1088,7 @@ struct
             (* The response may have come meanwhile: writing it may end the
                connection. [write_now] does not wait, so the ticker of the
                domain does not wait behind the application. *)
-            write_now ();
+            write_now start_writing;
             if
               entry.lead
               && Option.is_none !ticker
@@ -994,7 +1108,7 @@ struct
       let action = ref None
       and action_ended = ref false in
       let reschedule () =
-        Timers.schedule timers entry (Float.min entry.read entry.write)
+        Timers.schedule timers entry (Float.min entry.d.read entry.d.write)
       in
       let run_due () =
         (match !action with
@@ -1008,7 +1122,7 @@ struct
         then (
           entry.due <- false;
           let now = Clock.now clock in
-          if entry.read <= now || entry.write <= now
+          if entry.d.read <= now || entry.d.write <= now
           then
             action :=
               Some
@@ -1030,10 +1144,16 @@ struct
         || (entry.due && Option.is_none !action)
         || !action_ended
         || !write_ready
+        || Option.is_some !deferred
       in
       let rec serve () =
         Signal.wait_until main ready;
-        write_now ();
+        (match !deferred with
+        | Some task ->
+          deferred := None;
+          start_writing task
+        | None -> ());
+        write_now start_writing;
         (match sessions with
         | Some ({ pending = _ :: _; _ } as sessions) ->
           Sessions.start sessions ~on_exn:session_failed
@@ -1179,11 +1299,6 @@ struct
           match Ache.Server_connection.upgrade_state connection with
           | `Websocket | `Other -> true
           | `None -> false
-        (* Only a WebSocket ([Ache.Websocket.upgrade]) reaches [`Close]. *)
-        and is_websocket () =
-          match Ache.Server_connection.upgrade_state connection with
-          | `Websocket -> true
-          | `None | `Other -> false
         in
         let interrupt = ref ignore in
         (* The close deadline is set the first time the connection is seen
@@ -1207,7 +1322,11 @@ struct
           if
             Option.is_some close_timeout
             && Option.is_none !close_deadline
-            && is_websocket ()
+            (* Only a WebSocket ([Ache.Websocket.upgrade]) reaches [`Close]. *)
+            &&
+            match Ache.Server_connection.upgrade_state connection with
+            | `Websocket -> true
+            | `None | `Other -> false
           then
             match Ache.Server_connection.read_timeout connection with
             | Some (`Close, _) -> start_close (Clock.now clock)
@@ -1321,6 +1440,7 @@ struct
              ?write_timeout
              ~write_calls_back:
                Ache.Ache_private.Server_connection.write_calls_back
+             ~read_holds_writer:(fun () -> not (upgraded ()))
              ~interrupt
              ~sessions
              ~main:sessions.added

@@ -288,22 +288,32 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `TE: trailers`. Framing, routing and authentication fields (Go's
   `badTrailer` list) are dropped when received and raise `Invalid_argument`
   when sent. Trailers were read and discarded.
-- `ache-eio`, `ache-miou`: with several domains, `Server.run` grows the
-  minor heap of each domain that it serves on to 256k words times the
-  number of domains, at least 1M and at most 2M words (16 MiB per domain on
-  64-bit), or to the calling domain's size if that is larger; it never
-  shrinks a minor heap. Every minor collection stops all domains: with the
-  runtime's 256k words, a keep-alive request cost 141% (eio) to 457% (miou)
-  more user instructions at 64 domains than at 1; with these sizes, at most
-  3% more than with 4M words, from 2 to 64 domains. With one domain, `run` does not change the GC settings.
-  `?minor_heap_words` sets another size in each domain. It raises
-  `Invalid_argument` outside 1 to 2^28 words (OCaml 4.14's
-  `Minor_heap_max`). A smaller size can still fail: the runtime reserves
+- `ache-eio`, `ache-miou`: `Server.run ?minor_heap_words` sets the minor
+  heap of each domain that it serves on, the calling domain too. Every
+  minor collection stops all domains: with the runtime's 256k words, a
+  keep-alive request cost 141% (eio) to 457% (miou) more user instructions
+  at 64 domains than at 1, and with 4M words at most 2% more. A size
+  outside 1 to 2^28 words (OCaml 4.14's `Minor_heap_max`) raises
+  `Invalid_argument`. Without `?minor_heap_words`, `run` with 8 or more
+  domains grows the minor heap of each serving domain to 2M words (16 MiB
+  on 64-bit), or to the calling domain's size when that is larger; it
+  never shrinks a minor heap. At 64 domains, keep-alive, 2M words cost 6%
+  (eio) and 66% (miou) fewer user instructions per request than 256k
+  words, and about 13 MiB more resident memory per domain. With fewer than
+  8 domains, `run` does not change the GC settings: there 2M words gave at
+  most 4% more requests per second for about three times the resident
+  memory. A size within the bound can still fail: the runtime reserves
   `minor_heap_words * 8` bytes of address space for each of its max
   domains (128 by default) and aborts the process if it cannot.
 
 ### Changed
 
+- `ache-eio`: the server timeouts of all connections of a domain share one
+  timer, in place of a fiber and two sleeps per connection (about -20 %
+  user instructions per request for a request on its own connection). The
+  action of a timeout, for example `error_handler` with `` `Request_timeout ``,
+  runs in a fiber of that timer: it no longer sees the `Eio.Fiber` bindings
+  of the code that applied the connection handler.
 - `Server.run` of `ache-lwt` and `ache-miou` ignores `SIGPIPE`, as
   `Eio_main.run` does: before, a write after the client reset the
   connection could kill a server that did not ignore it.

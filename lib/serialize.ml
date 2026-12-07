@@ -202,6 +202,37 @@ let check_response response = ignore (checked_fields_length response : int)
 let check_date date =
   if has_non_field_char date 0 then invalid_argf "ache: invalid date %S" date
 
+type date_line =
+  { date : string
+  ; line : string
+  }
+
+(* The runtimes' date function returns one string for a whole second. One write
+   replaces both, so that threads of a domain see a matching pair. *)
+let date_lines = Domain.DLS.new_key (fun () -> ref { date = ""; line = "" })
+
+let date_line date =
+  let last = Domain.DLS.get date_lines in
+  let { date = last_date; line } = !last in
+  if date == last_date
+  then line
+  else (
+    check_date date;
+    let line = "Date: " ^ date ^ "\r\n" in
+    last := { date; line };
+    line)
+
+let keep_alive_lines = Atomic.make (0, "")
+
+let keep_alive_line timeout =
+  let last, line = Atomic.get keep_alive_lines in
+  if timeout = last
+  then line
+  else
+    let line = "Keep-Alive: timeout=" ^ string_of_int timeout ^ "\r\n" in
+    Atomic.set keep_alive_lines (timeout, line);
+    line
+
 let crlf_ne = if Sys.big_endian then 0x0d0a else 0x0a0d
 let colon_space_ne = if Sys.big_endian then 0x3a20 else 0x203a
 
@@ -209,6 +240,8 @@ let put buf p s =
   let len = String.length s in
   Bigstring.unsafe_blit_from_string s ~src_off:0 buf ~dst_off:p ~len;
   p + len
+
+let put_line buf p line = if String.length line = 0 then p else put buf p line
 
 let put_crlf buf p =
   Bigstring.unsafe_set_int16_ne buf p crlf_ne;
@@ -241,16 +274,8 @@ let write_head_slowly
   write_string t reason;
   write_crlf t;
   write_fields t (Headers.to_list headers);
-  if date <> ""
-  then (
-    write_string t "Date: ";
-    write_string t date;
-    write_crlf t);
-  if keep_alive <> ""
-  then (
-    write_string t "Keep-Alive: ";
-    write_string t keep_alive;
-    write_crlf t);
+  write_string t date;
+  write_string t keep_alive;
   write_crlf t
 
 let write_response_with
@@ -268,8 +293,8 @@ let write_response_with
     + String.length reason
     + 3
     + fields_length
-    + (if String.length date = 0 then 0 else String.length date + 8)
-    + (if String.length keep_alive = 0 then 0 else String.length keep_alive + 14)
+    + String.length date
+    + String.length keep_alive
     + 2
   in
   let pos = if String.length version_s = 0 then -1 else reserve t len in
@@ -283,17 +308,7 @@ let write_response_with
     let p = put_crlf buf (put buf (p + 1) reason) in
     let p = p + fields_length in
     put_fields_before buf p (Headers.to_rev_list headers);
-    let p =
-      if String.length date = 0
-      then p
-      else put_crlf buf (put buf (put buf p "Date: ") date)
-    in
-    let p =
-      if String.length keep_alive = 0
-      then p
-      else put_crlf buf (put buf (put buf p "Keep-Alive: ") keep_alive)
-    in
-    let stop = put_crlf buf p in
+    let stop = put_crlf buf (put_line buf (put_line buf p date) keep_alive) in
     assert (stop - pos = len);
     advance t len)
   else write_head_slowly t response ~date ~keep_alive
