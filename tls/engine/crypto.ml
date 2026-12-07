@@ -81,7 +81,7 @@ let adata_1_3 len =
   (* additional data in TLS 1.3 is using the header (RFC 8446 Section 5.2): -
      APPLICATION_TYPE - 0x03 0x03 (for TLS version 1.2 -- binary representation
      is 0x03 0x03) - <length in 16 bit> *)
-  let buf = Bytes.create 5 in
+  let buf = Bytes.create Packet.record_header_size in
   Bytes.set_uint8 buf 0 (Packet.content_type_to_int Packet.APPLICATION_DATA);
   Bytes.set_uint8 buf 1 3;
   Bytes.set_uint8 buf 2 3;

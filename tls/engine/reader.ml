@@ -46,7 +46,7 @@ let parse_version = catch parse_version_exn
 let parse_any_version = catch parse_any_version_exn
 
 let parse_record_off buf off =
-  if String.length buf - off < 5
+  if String.length buf - off < record_header_size
   then Ok (`Fragment off)
   else
     let typ = String.get_uint8 buf off
@@ -56,13 +56,17 @@ let parse_record_off buf off =
       (* 2 ^ 14 + 2048 for TLSCiphertext 2 ^ 14 + 1024 for TLSCompressed 2 ^ 14
          for TLSPlaintext *)
       Error (`Record_overflow x)
-    | x when 5 + x > String.length buf - off -> Ok (`Fragment off)
+    | x when record_header_size + x > String.length buf - off ->
+      Ok (`Fragment off)
     | x ->
       (match tls_any_version_of_pair version, int_to_content_type typ with
       | None, _ -> Error (`Protocol_version (`Unknown_record version))
       | _, None -> Error (`Unexpected (`Content_type typ))
       | Some version, Some content_type ->
-        Ok (`Record (({ content_type; version }, off + 5, x), off + 5 + x)))
+        Ok
+          (`Record
+              ( ({ content_type; version }, off + record_header_size, x)
+              , off + record_header_size + x )))
 
 let parse_record buf off =
   match parse_record_off buf off with

@@ -64,7 +64,7 @@ let feed_record t buf ~off ~len =
   match t.failure with
   | Some failure -> Error (failure, "")
   | None ->
-    let payload = len - 5 in
+    let payload = len - Tls.Packet.record_header_size in
     if
       len > 0
       && String.get_uint8 buf off = 23
