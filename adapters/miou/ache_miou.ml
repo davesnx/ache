@@ -24,7 +24,7 @@ module Signal = struct
       let waiter = Miou.Computation.create () in
       t.waiter <- Some waiter;
       await_or_raise waiter;
-      wait_until t ready)
+      (wait_until [@tailcall]) t ready)
 end
 
 module Read_closed = struct
@@ -1665,7 +1665,7 @@ module Io = struct
       match sendmsg fd iovecs with
       | -1 ->
         Miou_unix.blocking_write fd;
-        send ()
+        (send [@tailcall]) ()
       | n -> n
     in
     match send () with
@@ -1736,7 +1736,7 @@ module Server = struct
     | None | Some None -> ()
     | Some (Some connection) ->
       let (_ : (unit, exn) result) = Miou.await connection in
-      clean_up orphans
+      (clean_up [@tailcall]) orphans
 
   (* [await_orphans orphans] awaits the tasks of [orphans]; they have all
      returned or are about to. *)
@@ -1745,10 +1745,10 @@ module Server = struct
     | None -> ()
     | Some None ->
       Miou.yield ();
-      await_orphans orphans
+      (await_orphans [@tailcall]) orphans
     | Some (Some connection) ->
       let (_ : (unit, exn) result) = Miou.await connection in
-      await_orphans orphans
+      (await_orphans [@tailcall]) orphans
 
   (* [accept_until stop listening] accepts a connection, or returns [None] once
      [stop] is resolved. *)
@@ -1768,7 +1768,7 @@ module Server = struct
               ; Miou.async (fun () -> await_stop stop)
               ]
           in
-          go ()
+          (go [@tailcall]) ()
     in
     go ()
 
@@ -1889,10 +1889,10 @@ module Server = struct
         | exception exn when Common.accept_pauses exn ->
           on_error exn;
           Miou_unix.sleep accept_pause;
-          accept ()
+          (accept [@tailcall]) ()
         | exception exn when Common.accept_retries exn ->
           on_error exn;
-          accept ()
+          (accept [@tailcall]) ()
         | Some (client, client_addr) ->
           incr live;
           ignore
@@ -1913,7 +1913,7 @@ module Server = struct
                         ignore
                           (Miou.Computation.try_cancel failed (exn, bt) : bool))))
              : unit Miou.t);
-          accept ()
+          (accept [@tailcall]) ()
       in
       accept ();
       close ();
@@ -1994,7 +1994,8 @@ module Websocket = struct
   let rec wake_one waiters =
     match Queue.take_opt waiters with
     | Some waiter ->
-      if not (Miou.Computation.try_return waiter ()) then wake_one waiters
+      if not (Miou.Computation.try_return waiter ())
+      then (wake_one [@tailcall]) waiters
     | None -> ()
 
   let end_all waiters result =
@@ -2114,7 +2115,7 @@ module Websocket = struct
         let bt = Printexc.get_raw_backtrace () in
         if not (Queue.is_empty t.messages) then wake_one t.receivers;
         Printexc.raise_with_backtrace exn bt);
-      receive t
+      (receive [@tailcall]) t
 
   let ping t payload =
     Ache.Websocket.ping t.connection payload;

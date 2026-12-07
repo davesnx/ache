@@ -26,7 +26,7 @@ module Client_flow = struct
     if t.writing
     then (
       Eio.Condition.await_no_mutex t.written;
-      exclusive t f)
+      (exclusive [@tailcall]) t f)
     else (
       t.writing <- true;
       Fun.protect
@@ -115,7 +115,7 @@ module Client_flow = struct
     | `Truncated -> raise Truncated
     | `Need_input ->
       pull t;
-      single_read t buf
+      (single_read [@tailcall]) t buf
 
   let single_write t bufs =
     exclusive t (fun () ->
@@ -195,7 +195,7 @@ module Server_flow = struct
       then (
         Cstruct.blit_from_string data off t.output 0 n;
         Eio.Flow.write t.tcp [ Cstruct.sub t.output 0 n ];
-        write (off + n))
+        (write [@tailcall]) (off + n))
     in
     try write 0 with exn -> break t exn
 
@@ -221,7 +221,7 @@ module Server_flow = struct
       if t.writing
       then (
         await_writer t;
-        if t.broken then raise End_of_file else flush t)
+        if t.broken then raise End_of_file else (flush [@tailcall]) t)
       else exclusive t (fun () -> drain t)
 
   let ignoring_errors f =
@@ -266,9 +266,7 @@ module Server_flow = struct
       mark_broken t;
       Tls_session.abort t.session
 
-  let concat = function
-    | [ data ] -> data
-    | rev -> String.concat "" (List.rev rev)
+  let concat rev = String.concat "" (List.rev rev)
 
   let respond t = function
     | [] -> ()
@@ -330,7 +328,11 @@ module Server_flow = struct
       then (
         respond t responses;
         off)
-      else feed_records t (feed_record t responses off len) (off + len)
+      else
+        (feed_records [@tailcall])
+          t
+          (feed_record t responses off len)
+          (off + len)
 
   (* At most [buffer_size] bytes per read (decision 0030); the rest of [input]
      holds a TLS 1.2 record larger than that. *)
@@ -385,13 +387,7 @@ module Server_flow = struct
     | `Eof | `Truncated -> raise End_of_file
     | `Need_input ->
       pull t;
-      single_read t buf
-
-  let rec take n = function
-    | [] -> []
-    | buf :: rest ->
-      let len = Cstruct.length buf in
-      if len >= n then [ Cstruct.sub buf 0 n ] else buf :: take (n - len) rest
+      (single_read [@tailcall]) t buf
 
   (* Records are encrypted while this fiber holds the writer slot, so the
      records the engine made before go out first. One TCP write per record cost
@@ -400,27 +396,24 @@ module Server_flow = struct
 
   let rec send_data t bufs =
     if t.broken then raise End_of_file;
-    if Cstruct.lenv bufs = 0
+    let length = Cstruct.lenv bufs in
+    if length = 0
     then 0
     else if t.writing
     then (
       await_writer t;
-      send_data t bufs)
+      (send_data [@tailcall]) t bufs)
     else
       exclusive t (fun () ->
         drain t;
         if
-          Cstruct.length t.output < max_records * buffer_size
-          && Cstruct.lenv bufs > 0x4000
+          Cstruct.length t.output < max_records * buffer_size && length > 0x4000
         then t.output <- Cstruct.create (max_records * buffer_size);
-        let rec fill bufs pos taken =
+        let rec fill iovecs pos taken =
           match
             Tls_session.send_into
               t.session
-              (List.map
-                 (fun ({ buffer; off; len } : Cstruct.t) ->
-                    { Ache.Iovec.buffer; off; len })
-                 (take 0x4000 bufs))
+              iovecs
               t.output.buffer
               ~off:(t.output.off + pos)
               ~len:(Cstruct.length t.output - pos)
@@ -428,21 +421,26 @@ module Server_flow = struct
           | `Closed -> raise End_of_file
           | `Not_ready ->
             invalid_arg "Ache_eio_tls: the TLS session is not ready"
-          | `Records (length, n) ->
-            let bufs = Cstruct.shiftv bufs length
-            and pos = pos + n
-            and taken = taken + length in
-            if
-              Cstruct.lenv bufs > 0
-              && Cstruct.length t.output - pos >= buffer_size
-            then fill bufs pos taken
+          | `Records (n, written) ->
+            let pos = pos + written
+            and taken = taken + n in
+            if taken < length && Cstruct.length t.output - pos >= buffer_size
+            then fill (Ache.Iovec.shiftv iovecs n) pos taken
             else pos, taken
         in
-        let n, length = fill bufs 0 0 in
+        let n, taken =
+          fill
+            (List.map
+               (fun ({ buffer; off; len } : Cstruct.t) ->
+                  { Ache.Iovec.buffer; off; len })
+               bufs)
+            0
+            0
+        in
         (try Eio.Flow.write t.tcp [ Cstruct.sub t.output 0 n ] with
         | exn -> break t exn);
         drain t;
-        length)
+        taken)
 
   let single_write = send_data
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src

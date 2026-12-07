@@ -785,7 +785,7 @@ module Websocket = struct
   let rec take_waiter waiters =
     match Queue.take_opt waiters with
     | Some (p, u) when Lwt.is_sleeping p -> Some u
-    | Some _ -> take_waiter waiters
+    | Some _ -> (take_waiter [@tailcall]) waiters
     | None -> None
 
   let prune waiters =
@@ -821,7 +821,7 @@ module Websocket = struct
                 match take_waiter pingers with
                 | Some u ->
                   Lwt.wakeup_later u ();
-                  wake_all ()
+                  (wake_all [@tailcall]) ()
                 | None -> ()
               in
               wake_all ())
@@ -833,7 +833,7 @@ module Websocket = struct
                 match take_waiter receivers with
                 | Some u ->
                   Lwt.wakeup_later u None;
-                  wake_receivers ()
+                  (wake_receivers [@tailcall]) ()
                 | None -> ()
               in
               wake_receivers ();
@@ -841,7 +841,7 @@ module Websocket = struct
                 match take_waiter pingers with
                 | Some u ->
                   Lwt.wakeup_later_exn u Closed;
-                  fail_pingers ()
+                  (fail_pingers [@tailcall]) ()
                 | None -> ()
               in
               fail_pingers ();
@@ -949,7 +949,7 @@ module Idle_input = struct
     i < stop
     &&
     match Ache.Bigstring.unsafe_get buf i with
-    | '\r' | '\n' -> has_response_byte buf (i + 1) stop
+    | '\r' | '\n' -> (has_response_byte [@tailcall]) buf (i + 1) stop
     | _ -> true
 end
 

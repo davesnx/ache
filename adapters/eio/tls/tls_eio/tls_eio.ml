@@ -117,7 +117,7 @@ module Raw = struct
     | Some res -> writeout res
     | None ->
       (match read_react t with
-      | None -> single_read t buf
+      | None -> (single_read [@tailcall]) t buf
       | Some res -> writeout res)
 
   let writev t css =
@@ -158,7 +158,7 @@ module Raw = struct
     | _ ->
       let cs = read_react t in
       push_linger t cs;
-      drain_handshake t
+      (drain_handshake [@tailcall]) t
 
   let reneg ?authenticator ?acceptable_cas ?cert ?(drop = true) t =
     match t.state with
