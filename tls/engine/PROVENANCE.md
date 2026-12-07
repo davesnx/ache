@@ -113,3 +113,6 @@ are left out):
   are tail-recursive (`engine.ml`, `reader.ml`, `handshake_common.ml`,
   `handshake_crypto.ml`), and `assemble_records` has one path for any number of
   records. Test: three PSKs in `test/readerwritertests.ml`.
+- 618f088: `Packet.record_header_size` replaces the literal 5, and
+  `decrypt`, `handle_record` and the in-place encrypt loops allocate fewer
+  closures and wrappers per record. Test: `test/into.ml`.

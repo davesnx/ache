@@ -27,9 +27,9 @@ let assemble_hdr_into buf off version content_type len =
 
 let assemble_hdr version (content_type, payload) =
   let len = String.length payload in
-  let buf = Bytes.create (5 + len) in
+  let buf = Bytes.create (record_header_size + len) in
   assemble_hdr_into buf 0 version content_type len;
-  Bytes.blit_string payload 0 buf 5 len;
+  Bytes.blit_string payload 0 buf record_header_size len;
   Bytes.unsafe_to_string buf
 
 type len =

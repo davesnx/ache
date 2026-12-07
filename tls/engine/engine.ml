@@ -199,7 +199,7 @@ module Scratch = struct
     let b = Atomic.exchange (Domain.DLS.get slot) Bytes.empty in
     if Bytes.length b >= len
     then b
-    else Bytes.create (max len ((1 lsl 14) + 2048 + 5))
+    else Bytes.create (max len ((1 lsl 14) + 2048 + Packet.record_header_size))
 
   let give ?(slot = plain) b = Atomic.set (Domain.DLS.get slot) b
 end
@@ -238,6 +238,99 @@ let rec unpad_13 into x = function
       | Some ct -> Ok (Bytes.sub_string x 0 idx, ct)
       | None -> Error (`Fatal (`Unexpected (`Content_type n)))))
 
+let decrypt_12 into (version : tls_version) ctx ty src off len =
+  let seq = ctx.sequence in
+  match ctx.cipher_st with
+  | CBC c ->
+    let record = String.sub src off len in
+    let compute_mac buf = verify_mac seq c.hmac c.hmac_secret ty version buf in
+    (* hmac is computed in this failure branch from the encrypted data, in the
+       successful branch it is decrypted - padding (which is smaller equal than
+       encrypted data) *)
+    (* This comment is borrowed from miTLS, but applies here as well: *)
+    (* We implement standard mitigation for padding oracles. Still, we note a
+       small timing leak here: The time to verify the mac is linear in the
+       plaintext length. *)
+    (* defense against http://lasecwww.epfl.ch/memo/memo_ssl.shtml 1) in
+       https://www.openssl.org/~bodo/tls-cbc.txt *)
+    let mask_decrypt_failure () =
+      let* _ = compute_mac record in
+      Error (`Fatal `Bad_mac)
+    in
+    let dec iv buf =
+      match
+        Crypto.decrypt_cbc ~cipher:c.cipher ~key:c.cipher_secret ~iv buf
+      with
+      | None -> mask_decrypt_failure ()
+      | Some (dec, iv') ->
+        let* msg = compute_mac dec in
+        Ok (msg, iv')
+    in
+    (match c.iv_mode with
+    | Iv iv ->
+      let* msg, iv' = dec iv record in
+      Ok (CBC { c with iv_mode = Iv iv' }, msg)
+    | Random_iv ->
+      if String.length record < Crypto.cbc_block c.cipher
+      then Error (`Fatal (`Decode "MAC underflow"))
+      else
+        let iv, buf = split_str record (Crypto.cbc_block c.cipher) in
+        let* msg, _ = dec iv buf in
+        Ok (CBC c, msg))
+  | AEAD c ->
+    if c.explicit_nonce
+    then
+      let explicit_nonce_len = 8 in
+      if len < explicit_nonce_len
+      then Error (`Fatal (`Decode "MAC underflow"))
+      else
+        let explicit_nonce = String.sub src off explicit_nonce_len in
+        let off = off + explicit_nonce_len
+        and len = len - explicit_nonce_len in
+        let adata =
+          let ver = pair_of_tls_version version in
+          Crypto.pseudo_header seq ty ver (len - Crypto.tag_len c.cipher)
+        and nonce = c.nonce ^ explicit_nonce in
+        match
+          decrypt_aead
+            into
+            ty
+            ~cipher:c.cipher
+            ~key:c.cipher_secret
+            ~nonce
+            ~adata
+            src
+            off
+            len
+        with
+        | None -> Error (`Fatal `Bad_mac)
+        | Some x -> Ok (AEAD c, x)
+    else
+      (* RFC 7905: no explicit nonce, instead TLS 1.3 construction is adapted *)
+      let adata =
+        let ver = pair_of_tls_version version in
+        Crypto.pseudo_header seq ty ver (len - Crypto.tag_len c.cipher)
+      and nonce = Crypto.aead_nonce c.nonce seq in
+      (match
+         decrypt_aead
+           into
+           ty
+           ~cipher:c.cipher
+           ~key:c.cipher_secret
+           ~nonce
+           ~adata
+           src
+           off
+           len
+       with
+      | None -> Error (`Fatal `Bad_mac)
+      | Some x -> Ok (AEAD c, x))
+
+let decrypt_failed ~trial ctx =
+  if trial
+  then Ok (Some ctx, "", Packet.APPLICATION_DATA)
+  else Error (`Fatal `Bad_mac)
+
 let decrypt
       ?(trial = false)
       ~into
@@ -248,98 +341,6 @@ let decrypt
       off
       len
   =
-  let buf () = String.sub src off len in
-
-  let compute_mac seq mac mac_k buf = verify_mac seq mac mac_k ty version buf in
-  (* hmac is computed in this failure branch from the encrypted data, in the
-     successful branch it is decrypted - padding (which is smaller equal than
-     encrypted data) *)
-  (* This comment is borrowed from miTLS, but applies here as well: *)
-  (* We implement standard mitigation for padding oracles. Still, we note a
-     small timing leak here: The time to verify the mac is linear in the
-     plaintext length. *)
-  (* defense against http://lasecwww.epfl.ch/memo/memo_ssl.shtml 1) in
-     https://www.openssl.org/~bodo/tls-cbc.txt *)
-  let mask_decrypt_failure seq mac mac_k buf =
-    let* _ = compute_mac seq mac mac_k buf in
-    Error (`Fatal `Bad_mac)
-  in
-
-  let dec into ctx =
-    let seq = ctx.sequence in
-    match ctx.cipher_st with
-    | CBC c ->
-      let record = buf () in
-      let dec iv buf =
-        match
-          Crypto.decrypt_cbc ~cipher:c.cipher ~key:c.cipher_secret ~iv buf
-        with
-        | None -> mask_decrypt_failure seq c.hmac c.hmac_secret record
-        | Some (dec, iv') ->
-          let* msg = compute_mac seq c.hmac c.hmac_secret dec in
-          Ok (msg, iv')
-      in
-      (match c.iv_mode with
-      | Iv iv ->
-        let* msg, iv' = dec iv record in
-        Ok (CBC { c with iv_mode = Iv iv' }, msg)
-      | Random_iv ->
-        if String.length record < Crypto.cbc_block c.cipher
-        then Error (`Fatal (`Decode "MAC underflow"))
-        else
-          let iv, buf = split_str record (Crypto.cbc_block c.cipher) in
-          let* msg, _ = dec iv buf in
-          Ok (CBC c, msg))
-    | AEAD c ->
-      if c.explicit_nonce
-      then
-        let explicit_nonce_len = 8 in
-        if len < explicit_nonce_len
-        then Error (`Fatal (`Decode "MAC underflow"))
-        else
-          let explicit_nonce = String.sub src off explicit_nonce_len in
-          let off = off + explicit_nonce_len
-          and len = len - explicit_nonce_len in
-          let adata =
-            let ver = pair_of_tls_version version in
-            Crypto.pseudo_header seq ty ver (len - Crypto.tag_len c.cipher)
-          and nonce = c.nonce ^ explicit_nonce in
-          match
-            decrypt_aead
-              into
-              ty
-              ~cipher:c.cipher
-              ~key:c.cipher_secret
-              ~nonce
-              ~adata
-              src
-              off
-              len
-          with
-          | None -> Error (`Fatal `Bad_mac)
-          | Some x -> Ok (AEAD c, x)
-      else
-        (* RFC 7905: no explicit nonce, instead TLS 1.3 construction is
-           adapted *)
-        let adata =
-          let ver = pair_of_tls_version version in
-          Crypto.pseudo_header seq ty ver (len - Crypto.tag_len c.cipher)
-        and nonce = Crypto.aead_nonce c.nonce seq in
-        (match
-           decrypt_aead
-             into
-             ty
-             ~cipher:c.cipher
-             ~key:c.cipher_secret
-             ~nonce
-             ~adata
-             src
-             off
-             len
-         with
-        | None -> Error (`Fatal `Bad_mac)
-        | Some x -> Ok (AEAD c, x))
-  in
   match st, version with
   | None, _ when ty = Packet.APPLICATION_DATA ->
     (* the server can end up in the situation: CH [+early_data +key_share] ;
@@ -347,23 +348,18 @@ let decrypt
        data now disallowed) CH [+key_share] -----> the APP_DATA above cannot be
        decrypted or used, so we drop it. *)
     Ok (None, "", Packet.APPLICATION_DATA)
-  | None, _ -> Ok (st, buf (), ty)
+  | None, _ -> Ok (st, String.sub src off len, ty)
   | Some ctx, `TLS_1_3 ->
     (match ty with
-    | Packet.CHANGE_CIPHER_SPEC -> Ok (st, buf (), ty)
+    | Packet.CHANGE_CIPHER_SPEC -> Ok (st, String.sub src off len, ty)
     | Packet.APPLICATION_DATA ->
       (match ctx.cipher_st with
       | AEAD c ->
         let nonce = Crypto.aead_nonce c.nonce ctx.sequence in
-        let failed () =
-          if trial
-          then Ok (Some ctx, "", Packet.APPLICATION_DATA)
-          else Error (`Fatal `Bad_mac)
-        in
         let adata = Crypto.adata_1_3 len in
         let plen = len - Crypto.tag_len c.cipher in
         if plen < 0
-        then failed ()
+        then decrypt_failed ~trial ctx
         else begin
           let scratch =
             if into != no_into then into.plain else Scratch.take plen
@@ -387,7 +383,7 @@ let decrypt
                   , data
                   , ty )
               | Error e -> Error e
-            else failed ()
+            else decrypt_failed ~trial ctx
           in
           if into == no_into then Scratch.give scratch;
           r
@@ -403,7 +399,7 @@ let decrypt
       in
       Error (`Fatal (`Handshake (`Message msg))))
   | Some ctx, _ ->
-    let* st', msg = dec into ctx in
+    let* st', msg = decrypt_12 into version ctx ty src off len in
     let ctx' = { cipher_st = st'; sequence = Int64.succ ctx.sequence } in
     Ok (Some ctx', msg, ty)
 
@@ -732,15 +728,22 @@ let handle_raw_record
 
 let rec records_length n = function
   | [] -> n
-  | (_, p) :: rs -> (records_length [@tailcall]) (n + 5 + String.length p) rs
+  | (_, p) :: rs ->
+    (records_length [@tailcall])
+      (n + Packet.record_header_size + String.length p)
+      rs
 
 let rec write_records out version off = function
   | [] -> ()
   | (ct, p) :: rs ->
     let len = String.length p in
     Writer.assemble_hdr_into out off version ct len;
-    Bytes.blit_string p 0 out (off + 5) len;
-    (write_records [@tailcall]) out version (off + 5 + len) rs
+    Bytes.blit_string p 0 out (off + Packet.record_header_size) len;
+    (write_records [@tailcall])
+      out
+      version
+      (off + Packet.record_header_size + len)
+      rs
 
 let assemble_records (version : tls_version) rs =
   let version = match version with `TLS_1_3 -> `TLS_1_2 | x -> x in
@@ -817,7 +820,7 @@ let handle_tls state buf =
       then
         let* in_records, off = separate_records buf in
         Ok (in_records, buf, off, None)
-      else if flen + String.length buf < 5
+      else if flen + String.length buf < Packet.record_header_size
       then concat ()
       else
         let byte i =
@@ -825,8 +828,10 @@ let handle_tls state buf =
           then String.get_uint8 state.fragment (state.fragment_off + i)
           else String.get_uint8 buf (i - flen)
         in
-        let rlen = 5 + ((byte 3 lsl 8) lor byte 4) in
-        if rlen > 5 + (1 lsl 14) + 2048 || flen + String.length buf < rlen
+        let rlen = Packet.record_header_size + ((byte 3 lsl 8) lor byte 4) in
+        if
+          rlen > Packet.record_header_size + (1 lsl 14) + 2048
+          || flen + String.length buf < rlen
         then concat ()
         else
           let s = Scratch.take ~slot:Scratch.cipher rlen in
@@ -851,7 +856,7 @@ let handle_tls state buf =
       let left = String.length input - fragment_off in
       if left = 0
       then "", 0
-      else if fragment_off > 5 + (1 lsl 14) + 2048
+      else if fragment_off > Packet.record_header_size + (1 lsl 14) + 2048
       then String.sub input fragment_off left, 0
       else input, fragment_off
     in
@@ -891,30 +896,34 @@ let handle_tls state buf =
     Tracing.debug (fun m -> m "failure %a" pp_failure x);
     Error (x, `Response resp)
 
+let trace_wire_in buf off len =
+  if Tracing.enabled () then Tracing.cs ~tag:"wire-in" (String.sub buf off len)
+
+let not_one_record () =
+  invalid_arg "Tls.Engine.handle_record: not one complete record"
+
 let handle_record state buf ~off ~len into =
   if String.length state.fragment > state.fragment_off
   then invalid_arg "Tls.Engine.handle_record: part of a record is buffered";
   let parsed =
-    if len < 5 || off < 0 || off + len > String.length buf
-    then None
-    else
-      match Reader.parse_record_off buf off with
-      | Ok (`Record ((hdr, poff, plen), next)) when next = off + len ->
-        Some (Ok (hdr, poff, plen))
-      | Error e when 5 + String.get_uint16_be buf (off + 3) = len ->
-        Some (Error (`Fatal e))
-      | Ok _ | Error _ -> None
+    if
+      len < Packet.record_header_size
+      || off < 0
+      || off + len > String.length buf
+    then Ok (`Fragment off)
+    else Reader.parse_record_off buf off
   in
-  if Option.is_some parsed && Tracing.enabled ()
-  then Tracing.cs ~tag:"wire-in" (String.sub buf off len);
   match parsed with
-  | None -> invalid_arg "Tls.Engine.handle_record: not one complete record"
-  | Some (Ok (hdr, _, plen))
-    when hdr.content_type = Packet.APPLICATION_DATA && Bytes.length into < plen
-    ->
-    invalid_arg "Tls.Engine.handle_record: the buffer is too small"
-  | Some (Error e) -> finish state (Error e)
-  | Some (Ok (hdr, poff, plen)) ->
+  | Error e
+    when Packet.record_header_size + String.get_uint16_be buf (off + 3) = len ->
+    trace_wire_in buf off len;
+    finish state (Error (`Fatal e))
+  | Error _ | Ok (`Fragment _) -> not_one_record ()
+  | Ok (`Record (_, next)) when next <> off + len -> not_one_record ()
+  | Ok (`Record ((hdr, poff, plen), _)) ->
+    trace_wire_in buf off len;
+    if hdr.content_type = Packet.APPLICATION_DATA && Bytes.length into < plen
+    then invalid_arg "Tls.Engine.handle_record: the buffer is too small";
     let into = { plain = into; written = -1 } in
     finish
       state
@@ -937,43 +946,38 @@ let max_fragment = 1 lsl 14
 let[@inline] records_13 len =
   if len = 0 then 1 else (len + max_fragment - 1) / max_fragment
 
-let encrypt_13_into
-      (type k)
-      (c : k aead_state)
+let rec encrypt_13_into (c : _ aead_state) scratch seq ty buf off left out pos =
+  let len = Int.min max_fragment left in
+  Bytes.blit_string buf off scratch 0 len;
+  Bytes.set_uint8 scratch len (Packet.content_type_to_int ty);
+  let clen = len + 1 + Crypto.tag_len c.cipher in
+  Writer.assemble_hdr_into out pos `TLS_1_2 Packet.APPLICATION_DATA clen;
+  let nonce = Crypto.aead_nonce c.nonce seq in
+  let adata = Crypto.adata_1_3 clen in
+  Crypto.encrypt_aead_into
+    ~cipher:c.cipher
+    ~key:c.cipher_secret
+    ~nonce
+    ~adata
+    ~src_off:0
+    (Bytes.unsafe_to_string scratch)
+    (len + 1)
+    out
+    (pos + Packet.record_header_size);
+  let pos = pos + Packet.record_header_size + clen in
+  if left > len
+  then
+    (encrypt_13_into [@tailcall])
+      c
       scratch
-      seq
+      (Int64.succ seq)
       ty
       buf
-      off
-      len
+      (off + len)
+      (left - len)
       out
       pos
-  =
-  let tag = Crypto.tag_len c.cipher in
-  let rec chunk seq pos off left =
-    let len = Int.min max_fragment left in
-    Bytes.blit_string buf off scratch 0 len;
-    Bytes.set_uint8 scratch len (Packet.content_type_to_int ty);
-    let clen = len + 1 + tag in
-    Writer.assemble_hdr_into out pos `TLS_1_2 Packet.APPLICATION_DATA clen;
-    let nonce = Crypto.aead_nonce c.nonce seq in
-    let adata = Crypto.adata_1_3 clen in
-    Crypto.encrypt_aead_into
-      ~cipher:c.cipher
-      ~key:c.cipher_secret
-      ~nonce
-      ~adata
-      ~src_off:0
-      (Bytes.unsafe_to_string scratch)
-      (len + 1)
-      out
-      (pos + 5);
-    let pos = pos + 5 + clen in
-    if left > len
-    then (chunk [@tailcall]) (Int64.succ seq) pos (off + len) (left - len)
-    else pos
-  in
-  chunk seq pos off len
+  else pos
 
 let encrypt_records_13 (type k) ctx (c : k aead_state) records =
   let tag = Crypto.tag_len c.cipher in
@@ -981,7 +985,9 @@ let encrypt_records_13 (type k) ctx (c : k aead_state) records =
     | [] -> n
     | (_, buf) :: rest ->
       let len = String.length buf in
-      (length [@tailcall]) (n + len + (records_13 len * (5 + 1 + tag))) rest
+      (length [@tailcall])
+        (n + len + (records_13 len * (Packet.record_header_size + 1 + tag)))
+        rest
   in
   let out = Bytes.create (length 0 records) in
   let scratch = Scratch.take (max_fragment + 1) in
@@ -1043,54 +1049,48 @@ let send_application_data st css =
     Some (send_records st data)
   end
 
-let encrypt_12_aead_into
-      (type k)
-      ctx
-      (c : k aead_state)
+let rec encrypt_12_aead_into (c : _ aead_state) version seq buf off left out pos
+  =
+  let len = Int.min max_fragment left in
+  let explicit = if c.explicit_nonce then 8 else 0 in
+  let clen = explicit + len + Crypto.tag_len c.cipher in
+  Writer.assemble_hdr_into out pos version Packet.APPLICATION_DATA clen;
+  let ver = pair_of_tls_version version in
+  let adata = Crypto.pseudo_header seq Packet.APPLICATION_DATA ver len in
+  let nonce =
+    if c.explicit_nonce
+    then (
+      Bytes.set_int64_be out (pos + Packet.record_header_size) seq;
+      let salt = String.length c.nonce in
+      let nonce = Bytes.create (salt + 8) in
+      Bytes.blit_string c.nonce 0 nonce 0 salt;
+      Bytes.set_int64_be nonce salt seq;
+      Bytes.unsafe_to_string nonce)
+    else Crypto.aead_nonce c.nonce seq
+  in
+  Crypto.encrypt_aead_into
+    ~cipher:c.cipher
+    ~key:c.cipher_secret
+    ~nonce
+    ~adata
+    ~src_off:off
+    buf
+    len
+    out
+    (pos + Packet.record_header_size + explicit);
+  let pos = pos + Packet.record_header_size + clen in
+  if left > len
+  then
+    (encrypt_12_aead_into [@tailcall])
+      c
       version
+      (Int64.succ seq)
       buf
-      off
-      len
+      (off + len)
+      (left - len)
       out
       pos
-  =
-  let tag = Crypto.tag_len c.cipher
-  and ver = pair_of_tls_version version in
-  let rec chunk seq pos off left =
-    let len = Int.min max_fragment left in
-    let explicit = if c.explicit_nonce then 8 else 0 in
-    let clen = explicit + len + tag in
-    Writer.assemble_hdr_into out pos version Packet.APPLICATION_DATA clen;
-    let adata = Crypto.pseudo_header seq Packet.APPLICATION_DATA ver len in
-    let nonce =
-      if c.explicit_nonce
-      then (
-        Bytes.set_int64_be out (pos + 5) seq;
-        let salt = String.length c.nonce in
-        let nonce = Bytes.create (salt + 8) in
-        Bytes.blit_string c.nonce 0 nonce 0 salt;
-        Bytes.set_int64_be nonce salt seq;
-        Bytes.unsafe_to_string nonce)
-      else Crypto.aead_nonce c.nonce seq
-    in
-    Crypto.encrypt_aead_into
-      ~cipher:c.cipher
-      ~key:c.cipher_secret
-      ~nonce
-      ~adata
-      ~src_off:off
-      buf
-      len
-      out
-      (pos + 5 + explicit);
-    let seq = Int64.succ seq
-    and pos = pos + 5 + clen in
-    if left > len
-    then (chunk [@tailcall]) seq pos (off + len) (left - len)
-    else seq, pos
-  in
-  let sequence, pos = chunk ctx.sequence pos off len in
-  Some { ctx with sequence }, pos
+  else pos
 
 let send_application_data_into st buf ~off ~len dst dst_off =
   if off < 0 || len < 0 || off > String.length buf - len
@@ -1113,7 +1113,10 @@ let send_application_data_into st buf ~off ~len dst dst_off =
     let encryptor, n =
       match version, st.encryptor with
       | `TLS_1_3, Some ({ cipher_st = AEAD c; _ } as ctx) ->
-        let n = len + (records * (5 + 1 + Crypto.tag_len c.cipher)) in
+        let n =
+          len
+          + (records * (Packet.record_header_size + 1 + Crypto.tag_len c.cipher))
+        in
         if n > room then too_small ();
         let scratch = Scratch.take (max_fragment + 1) in
         let (_ : int) =
@@ -1134,21 +1137,25 @@ let send_application_data_into st buf ~off ~len dst dst_off =
       | ( ((`TLS_1_0 | `TLS_1_1 | `TLS_1_2) as v)
         , Some ({ cipher_st = AEAD c; _ } as ctx) ) ->
         let per =
-          5 + (if c.explicit_nonce then 8 else 0) + Crypto.tag_len c.cipher
+          Packet.record_header_size
+          + (if c.explicit_nonce then 8 else 0)
+          + Crypto.tag_len c.cipher
         in
         if len + (records * per) > room then too_small ();
-        let encryptor, pos =
-          encrypt_12_aead_into ctx c v buf off len dst dst_off
+        let pos =
+          encrypt_12_aead_into c v ctx.sequence buf off len dst dst_off
         in
-        encryptor, pos - dst_off
+        let sequence = Int64.add ctx.sequence (Int64.of_int records) in
+        Some { ctx with sequence }, pos - dst_off
       | _, enc ->
         let wire_version = match version with `TLS_1_3 -> `TLS_1_2 | v -> v in
         let write pos ty p =
           let plen = String.length p in
-          if pos + 5 + plen > dst_off + room then too_small ();
+          if pos + Packet.record_header_size + plen > dst_off + room
+          then too_small ();
           Writer.assemble_hdr_into dst pos wire_version ty plen;
-          Bytes.blit_string p 0 dst (pos + 5) plen;
-          pos + 5 + plen
+          Bytes.blit_string p 0 dst (pos + Packet.record_header_size) plen;
+          pos + Packet.record_header_size + plen
         in
         let enc, pos =
           match enc with
