@@ -314,6 +314,11 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   action of a timeout, for example `error_handler` with `` `Request_timeout ``,
   runs in a fiber of that timer: it no longer sees the `Eio.Fiber` bindings
   of the code that applied the connection handler.
+- `ache-eio`: a write to a socket first tries `sendmsg(MSG_DONTWAIT)`, so the
+  FIN of a closing response follows its last bytes (decision 0042).
+- `ache-eio`, `ache-lwt`, `ache-miou`: a connection that writes without a wait, such as a
+  stream from flush callbacks to a client that reads fast, lets the other
+  connections of its domain, `stop` and `grace` run (decision 0042).
 - `Server.run` of `ache-lwt` and `ache-miou` ignores `SIGPIPE`, as
   `Eio_main.run` does: before, a write after the client reset the
   connection could kill a server that did not ignore it.
@@ -326,9 +331,10 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   versioning does not cover it.
 - Server and client timeouts use a monotonic clock (`CLOCK_MONOTONIC`), not
   the wall clock, on every runtime, so a step of the wall clock no longer
-  ends connections early. On ache-miou, and on ache-lwt without the libev
-  engine, the runtime's sleep still counts in wall-clock time, so a backward
-  step can still delay a timeout until that sleep ends. `Ache_lwt.Timeout.create`,
+  ends connections early. On ache-miou outside Linux, and on ache-lwt without
+  the libev engine, the runtime's sleep still counts in wall-clock time, so a
+  backward step can still delay a timeout until that sleep ends. The `grace`
+  of ache-miou sleeps that way on Linux too. `Ache_lwt.Timeout.create`,
   `Ache_lwt.Server.create_connection_handler`, `Ache_lwt.Server.run` and
   `Ache_miou.Server.create_connection_handler` take `?clock`
   (`Ache_lwt.Clock`, `Ache_miou.Clock`) for tests. The `Date` header keeps

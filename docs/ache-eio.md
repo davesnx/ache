@@ -676,6 +676,12 @@ direct send took `eio_linux` from about 25k to about 93k requests per
 second, and the server from about 0.4 to 1 busy CPU. httpun-eio uses Eio's
 write and stays at about 23k.
 
+A direct send does not let another fiber run. After 256 KiB without a wait
+(a write below 4 KiB counts as 4 KiB), the write loop calls `Fiber.yield`
+before its next write, so one fast client does not hold up the other
+connections of the domain, `stop` or `grace`. The write timeout does not
+count during that yield.
+
 ### Several domains
 
 `Server.run` starts the same handler on several domains. Each domain opens

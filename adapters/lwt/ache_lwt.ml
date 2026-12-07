@@ -200,6 +200,9 @@ module IO_loop = struct
     ; mutable running : int
     ; mutable read_loop_exited : bool
     ; mutable write_loop_exited : bool
+    ; (* The last write completed without a wait, and the write loop has not
+         yielded since. *)
+      mutable wrote_at_once : bool
     ; read_loop : unit -> unit
     ; read_into :
         Ache.Bigstring.t -> off:int -> len:int -> (int -> unit) -> unit
@@ -371,10 +374,10 @@ module IO_loop = struct
    fun l ->
     let (module H) = l.hooks in
     match H.next_read_operation l.t with
-    | exception exn -> read_failed l exn
+    | exception exn when Lwt.Exception_filter.run exn -> read_failed l exn
     | `Read ->
       (match next_input l with
-      | exception exn -> input_failed l exn
+      | exception exn when Lwt.Exception_filter.run exn -> input_failed l exn
       | reading ->
         (match Lwt.state reading with
         | Lwt.Return n -> input l n
@@ -383,18 +386,18 @@ module IO_loop = struct
     | `Yield ->
       (match H.yield_reader l.t l.read_loop with
       | () -> ()
-      | exception exn -> read_failed l exn)
+      | exception exn when Lwt.Exception_filter.run exn -> read_failed l exn)
     | `Close ->
       (match
          match H.linger with
          | Some lingers when not l.eof -> lingers l.t
          | Some _ | None -> None
        with
-      | exception exn -> read_failed l exn
+      | exception exn when Lwt.Exception_filter.run exn -> read_failed l exn
       | Some arm ->
         (match lingering l arm with
         | () -> ()
-        | exception exn -> read_failed l exn)
+        | exception exn when Lwt.Exception_filter.run exn -> read_failed l exn)
       | None -> read_loop_done l)
 
   and input : type t fd. (t, fd) loop -> int -> unit =
@@ -405,7 +408,7 @@ module IO_loop = struct
       Buffer.get l.read_buffer ~f:(H.read l.t)
     with
     | (_ : int) -> read_step l
-    | exception exn -> input_failed l exn
+    | exception exn when Lwt.Exception_filter.run exn -> input_failed l exn
 
   and input_failed : type t fd. (t, fd) loop -> exn -> unit =
    fun l exn ->
@@ -416,29 +419,37 @@ module IO_loop = struct
       l.eof <- true;
       (match Buffer.get l.read_buffer ~f:(H.read_eof l.t) with
       | (_ : int) -> read_step l
-      | exception exn -> read_failed l exn)
+      | exception exn when Lwt.Exception_filter.run exn -> read_failed l exn)
     | exn -> read_failed l exn
 
   let rec write_step : type t fd. (t, fd) loop -> unit =
    fun l ->
     let (module H) = l.hooks in
     match H.next_write_operation l.t with
-    | exception exn -> write_failed l exn
+    | exception exn when Lwt.Exception_filter.run exn -> write_failed l exn
     | `Write io_vectors ->
-      (match H.writev l.t io_vectors with
-      | exception exn -> write_failed l exn
-      | writing ->
-        (match Lwt.state writing with
-        | Lwt.Return result -> written l result
-        | Lwt.Fail exn -> write_failed l exn
-        | Lwt.Sleep -> Lwt.on_any writing l.on_written l.on_write_failed))
+      let paused = if l.wrote_at_once then body_pause () else Lwt.return_unit in
+      l.wrote_at_once <- false;
+      if Lwt.is_sleeping paused
+      then Lwt.on_success paused l.write_loop
+      else (
+        match H.writev l.t io_vectors with
+        | exception exn when Lwt.Exception_filter.run exn -> write_failed l exn
+        | writing ->
+          (match Lwt.state writing with
+          | Lwt.Return result ->
+            l.wrote_at_once <- true;
+            written l result
+          | Lwt.Fail exn -> write_failed l exn
+          | Lwt.Sleep -> Lwt.on_any writing l.on_written l.on_write_failed))
     | `Yield ->
+      l.wrote_at_once <- false;
       (match
          H.writer_waits l.t;
          H.yield_writer l.t l.write_loop
        with
       | () -> ()
-      | exception exn -> write_failed l exn)
+      | exception exn when Lwt.Exception_filter.run exn -> write_failed l exn)
     | `Close _ ->
       (match
          H.writer_waits l.t;
@@ -456,17 +467,19 @@ module IO_loop = struct
         then (
           l.write_loop_exited <- true;
           loop_exited l)
-      | exception exn -> write_failed l exn)
+      | exception exn when Lwt.Exception_filter.run exn -> write_failed l exn)
 
   and written : type t fd. (t, fd) loop -> [ `Closed | `Ok of int ] -> unit =
    fun l result ->
     let (module H) = l.hooks in
     match H.report_write_result l.t result with
     | () -> write_step l
-    | exception exn -> write_failed l exn
+    | exception exn when Lwt.Exception_filter.run exn -> write_failed l exn
 
   (* A loop that raises, as [Lwt.async] would. *)
-  let run step l = try step l with exn -> !Lwt.async_exception_hook exn
+  let run step l =
+    try step l with
+    | exn when Lwt.Exception_filter.run exn -> !Lwt.async_exception_hook exn
 
   let start : type t fd.
     (module IO with type socket = fd)
@@ -490,6 +503,7 @@ module IO_loop = struct
       ; running = 2
       ; read_loop_exited = false
       ; write_loop_exited = false
+      ; wrote_at_once = false
       ; read_loop = (fun () -> run read_step l)
       ; read_into = (fun buf ~off ~len k -> read_into l buf ~off ~len k)
       ; on_input = (fun n -> input l n)
@@ -1835,7 +1849,7 @@ module Io = struct
       | Lwt.Return (_ : int) -> reading
       | Lwt.Fail exn -> read_failed exn
       | Lwt.Sleep -> Lwt.try_bind (fun () -> reading) read_returned read_failed)
-    | exception exn -> read_failed exn
+    | exception exn when Lwt.Exception_filter.run exn -> read_failed exn
 
   let rec append_iovecs lwt_iovecs = function
     | [] -> ()
@@ -1860,7 +1874,7 @@ module Io = struct
       | Lwt.Return n -> written n
       | Lwt.Fail exn -> write_failed exn
       | Lwt.Sleep -> Lwt.try_bind (fun () -> writing) written write_failed)
-    | exception exn -> write_failed exn
+    | exception exn when Lwt.Exception_filter.run exn -> write_failed exn
 
   let shutdown_receive socket =
     if Lwt_unix.state socket <> Lwt_unix.Closed

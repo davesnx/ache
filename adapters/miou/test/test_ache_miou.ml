@@ -2697,6 +2697,110 @@ let test_aborted_flush_callback_blocks () =
       let (_ : (unit, exn) result) = Miou.await aborted in
       ()))
 
+(* A handler streams from its flush callbacks to a peer that reads fast: each
+   callback takes the output from the socket first, so every write is taken at
+   once. [next ()] is called before each chunk; [false] ends the response. The
+   result is how the stream ended. *)
+let stream_to_fast_peer ?stop ?grace next =
+  let client, server = socket_pair () in
+  let fd = Miou_unix.to_file_descr client in
+  let buffer = Bytes.create 0x10000 in
+  let rec take_output () =
+    match Unix.read fd buffer 0 (Bytes.length buffer) with
+    | 0 -> ()
+    | (_ : int) -> take_output ()
+    | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK), _, _) -> ()
+  in
+  let ended = ref `Streaming in
+  let connection =
+    serve_beside
+      ?stop
+      ?grace
+      ~request_handler:(fun _ reqd ->
+        let body =
+          Request_descriptor.respond_with_streaming
+            reqd
+            (Response.create
+               ~headers:(Headers.of_list [ "transfer-encoding", "chunked" ])
+               `OK)
+        in
+        let chunk = String.make 1024 'x' in
+        let rec write = function
+          | `Closed -> ended := `Closed
+          | `Written ->
+            take_output ();
+            if next ()
+            then (
+              Body.Writer.write_string body chunk;
+              Body.Writer.flush body write)
+            else (
+              ended := `Finished;
+              Body.Writer.close body)
+        in
+        write `Written)
+      server
+  in
+  send client "GET /stream HTTP/1.1\r\nhost: localhost\r\n\r\n";
+  while !ended = `Streaming do
+    Miou_unix.sleep 0.001
+  done;
+  Miou_unix.close client;
+  let (_ : (unit, exn) result) = Miou.await connection in
+  !ended
+
+(* The other request is sent from the first flush callback, when the write task
+   already runs: only a turn that the write task gives up lets it be read. *)
+let test_stream_lets_connections_run () =
+  Miou_unix.run ~domains:0 (fun () ->
+    with_timeout 10.0 (fun () ->
+      let served = ref false
+      and writes = ref 0 in
+      let client, server = socket_pair () in
+      let other =
+        serve_beside
+          ~request_handler:(fun peer reqd ->
+            served := true;
+            request_handler peer reqd)
+          server
+      in
+      settle ();
+      let ended =
+        stream_to_fast_peer (fun () ->
+          if !writes = 1
+          then
+            Alcotest.(check int)
+              "request sent"
+              (String.length get_hello)
+              (Unix.write_substring
+                 (Miou_unix.to_file_descr client)
+                 get_hello
+                 0
+                 (String.length get_hello));
+          incr writes;
+          (not !served) && !writes < 100_000)
+      in
+      Alcotest.(check bool) "the stream finished" true (ended = `Finished);
+      if !writes >= 100_000
+      then Alcotest.fail "no other connection ran during 100000 writes";
+      Miou_unix.close client;
+      let (_ : (unit, exn) result) = Miou.await other in
+      ()))
+
+let test_stop_grace_ends_stream () =
+  Miou_unix.run ~domains:0 (fun () ->
+    with_timeout 10.0 (fun () ->
+      let stop = Miou.Computation.create () in
+      let until = Unix.gettimeofday () +. 5.0 in
+      let ended =
+        stream_to_fast_peer ~stop ~grace:0.1 (fun () ->
+          resolve stop ();
+          Unix.gettimeofday () < until)
+      in
+      Alcotest.(check bool)
+        "the flush callback gets `Closed after grace"
+        true
+        (ended = `Closed)))
+
 let test_head_deadline () =
   let clock, advance = manual_clock () in
   with_server ~clock ~head_timeout:0.5 (fun addr ->
@@ -4801,6 +4905,9 @@ let () =
         ; ( "a request still running after grace is cancelled"
           , `Quick
           , test_stop_grace_cancels_request )
+        ; ( "grace ends a stream to a fast client"
+          , `Quick
+          , test_stop_grace_ends_stream )
         ; ( "a connection after stop is not served"
           , `Quick
           , test_stop_before_connection )
@@ -4857,6 +4964,9 @@ let () =
              flush callback"
           , `Quick
           , test_aborted_flush_callback_blocks )
+        ; ( "a stream to a fast client lets other connections run"
+          , `Quick
+          , test_stream_lets_connections_run )
         ; ( "a body timeout fires while the request's handler blocks"
           , `Quick
           , test_body_timeout_while_handler_blocks )

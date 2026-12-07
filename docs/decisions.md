@@ -575,6 +575,8 @@ elapsed windows that failed on slow CI. The stub adds no dependency, where
 poll engines sleep in wall-clock time, so a backward step can still delay a
 timeout on those until the sleep ends. It needs a Windows path if Windows is
 ever supported. Accepted by the maintainer on 2026-11-30 (audit finding F15).
+Since 2026-12-06 the timeouts of ache-miou wait on a `CLOCK_MONOTONIC` timerfd
+on Linux, so there the limit holds only for `grace`.
 
 ## 0037 — A request head has at most `Config.max_header_fields` field lines (2026-12-04)
 
@@ -639,6 +641,12 @@ to keep them costs most of the gain. A sleeper in Eio 1.3's timer queue
 also costs each event-loop round a polymorphic compare of two `Mtime.t`,
 which the timerfd avoids. The user accepted the change (2026-12-06).
 
+Limit: the timer belongs to the domain. If an exception that escapes the
+scheduler, such as `Sys.Break` from a signal handler, ends an event loop while
+a connection is open, a later `Eio_main.run` in the same domain starts no
+timer fiber and its server timeouts do not fire. Eio has no public name for an
+event loop to tie the timer to, so this is not fixed.
+
 ## 0041 — Server.run grows the minor heap from 8 domains (2026-12-06)
 
 This amends 0039. Without `?minor_heap_words`, `Ache_eio.Server.run` and
@@ -663,3 +671,19 @@ twice the memory (2.2 GiB at 64 domains). Threshold: at 6 domains 2M
 words gave +3 % (eio) and +4 % (miou) requests per second, within the
 noise of about 4 %, for 3.2 times the resident memory; at 4 domains eio's
 user cycles rose 9 %.
+
+## 0042 — Eio socket writes are sent directly, and write loops yield (2026-12-07)
+
+ache-eio first sends with `sendmsg(MSG_DONTWAIT)` and uses Eio's write only
+when the socket is full or fails. Reason: Eio returns to the fiber after the
+client can have the response, so the client closes before the FIN and keeps
+its port in `TIME_WAIT` (docs/ache-eio.md, "Socket writes").
+
+A direct send does not let another fiber run. A handler that streamed from
+flush callbacks to a fast client kept its domain: a second client waited 4.7 s
+of a 5 s stream, and `stop` with `grace` did not end the server. So the write
+loop yields after 256 KiB without a wait, where a write counts as 4 KiB at
+least. The yield comes before a write, never between the last write and the
+FIN. ache-miou and ache-lwt had the same fault before this change: ache-miou
+now yields after 16 writes in a row, and ache-lwt pauses with the 500 us limit
+that its body reads already had.

@@ -77,6 +77,7 @@ a WebSocket keeps idle_timeout and the 101 has no hint	lwt
 a WebSocket read blocked by output gets idle_timeout again	eio,miou
 a WebSocket reads input that came while output blocked it	lwt
 a WebSocket session is cancelled after grace	lwt,miou
+a WebSocket session that cannot be cancelled is left at the grace	lwt
 a body sent at 2048 bytes per wait is not timed out	miou
 a body that makes progress is not timed out	lwt
 a body that trickles 1 byte at a time gets 408	miou
@@ -115,6 +116,7 @@ a head timeout fires while the leader blocks in a pipelined handler	miou
 a head timeout of 1e30 s	eio,miou
 a head timeout's error handler runs in the domain's timer	eio
 a pending stop does not grow with connections or requests	lwt
+a read of a closed descriptor is the end of input	lwt
 a request after the idle timeout is not handled	miou
 a request after the idle timeout is not read, no read cancelled	eio
 a request followed by a half-close gets its response	miou
@@ -123,12 +125,18 @@ a request past the deadline fails before its timer runs	lwt
 a request read whole closes at once with idle_timeout	miou
 a request still running after grace is cancelled	eio,miou
 a request still running at the grace is cancelled	lwt
+a reset before a read is the end of input	lwt
+a reset while a read waits is the end of input	lwt
+a reset while a write waits is not an exception	lwt
 a send loop to a reset peer ends	eio
 a session exception closes with 1011 and goes to the handler	eio
 a session that returns closes with 1000	eio
 a slow error_handler does not delay another idle timeout	miou
 a timeout must be positive	lwt
+a write after a reset is not an exception	lwt
+a write that never waits yields, and the yield is not timed	eio
 a write that starts late in the idle period is closed after write_timeout	eio
+a write to a closed descriptor is not an exception	lwt
 a write to a closed peer does not raise SIGPIPE	miou
 a write_timeout smaller than the clock's resolution does not spin	eio
 after a head timeout, input is dropped until the linger ends	eio
@@ -169,6 +177,7 @@ echo through Ache_eio.Websocket	eio
 expires after its deadline	lwt
 failing shutdown_receive and close end the connection	lwt
 flush calls back with `Closed after writing to a closed peer (EPIPE)	lwt
+grace ends a stream to a fast client	eio,miou
 grace must be positive	lwt
 idle connections close at once	lwt
 idle timeout fires after a connection was cancelled	miou
@@ -225,4 +234,5 @@ without a clock lingering is bounded by the system clock	eio
 without a hint the client keeps the connection	eio,lwt
 without idle_timeout lingering is bounded	eio,miou
 without timeouts lingering is bounded	miou
+write_timeout starts again after the output drains	lwt
 ~idle_timeout:None turns the idle timeout off	miou
