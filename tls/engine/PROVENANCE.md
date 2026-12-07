@@ -109,3 +109,7 @@ are left out):
   portable AES uses lookup tables. Test: `test/default_ciphers.ml`, run as
   is and with `ACHE_TLS_CRYPTO_GCM=generic`.
 - 61c9612, 3d68554: `config.mli` documents the replay risk of `zero_rtt`.
+- 52a6bfc, 81b4aa8: the loops over records, handshake messages and peer lists
+  are tail-recursive (`engine.ml`, `reader.ml`, `handshake_common.ml`,
+  `handshake_crypto.ml`), and `assemble_records` has one path for any number of
+  records. Test: three PSKs in `test/readerwritertests.ml`.
