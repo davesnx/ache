@@ -15,6 +15,7 @@ let check_minor_heap_words ~caller = function
          max_minor_heap_words)
   | Some _ | None -> ()
 
+(* Decision 0041. *)
 let many_domains = 8
 let default_minor_heap_words = 1 lsl 21
 

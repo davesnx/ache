@@ -251,8 +251,11 @@ each task it runs. `Miou_unix.run ~poll:n`, or the environment variable
 domain with no task to run still waits for events at once. In ache's
 benchmark (keep-alive, Miou 0.10.2), `MIOU_POLL=4` gave about 9% more
 requests per second with one domain and 64 connections, from 246k to
-269k, and 6% fewer user instructions per request. With 4 to 64 domains
-and 64 connections per domain, it gave at most 2% more:
+269k, and 6% fewer user instructions per request.
+
+With several domains, use Miou 0.10.3 or later. Up to 0.10.2 the value
+reaches only the first domain, and the others still check after each task.
+ache has no measurement with several domains on 0.10.3:
 
 ```ocaml
 Miou_unix.run ~poll:4 ~domains:(domains - 1) @@ fun () ->
@@ -578,6 +581,10 @@ queued a response:
   running at its deadline, the connection stops as an error does: it
   cancels the read and write tasks, tells the core that the write was
   `Closed`, and shuts the socket down.
+- **Turns.** A write that the socket takes at once does not let another task
+  run. After 16 such writes in a row, the write task calls `Miou.yield`, and
+  a write loop in the connection task or the read task hands over to the
+  write task.
 - **Timers.** The read and write deadlines of a connection are two floats.
   Each domain has one heap of the connections that have a deadline, and
   one ticker task that waits until the earliest. With the monotonic clock
@@ -651,10 +658,12 @@ longer than it announces. The client honours the hint: `n - 2` seconds
 (at most 598) after a response with `Keep-Alive: timeout=n`, an idle
 client connection closes, and `Client.request` on it after that time gets
 `` `Connection_closed `` before anything is written.
-Timeouts read `CLOCK_MONOTONIC` (`Ache_miou.Clock.monotonic`) and sleep
-with `Miou_unix.sleep`. A forward step of the wall clock does not end
-connections early, but `Miou_unix.sleep` counts in wall-clock time, so a
-backward step can delay a timeout until that sleep ends.
+Timeouts read `CLOCK_MONOTONIC` (`Ache_miou.Clock.monotonic`), so a forward
+step of the wall clock does not end connections early. On Linux they wait on
+a timerfd with the same clock. Elsewhere, or when the timerfd cannot be
+created, they sleep with `Miou_unix.sleep`, which counts in wall-clock time,
+so a backward step can delay a timeout until that sleep ends. The `grace` of
+a stop sleeps with `Miou_unix.sleep` on every system.
 `~clock` on `create_connection_handler` or `Server.run` replaces both,
 for tests. When the
 server stops reading while the client may still be sending (`Server_connection.lingers`:

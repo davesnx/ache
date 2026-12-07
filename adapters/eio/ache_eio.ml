@@ -498,9 +498,10 @@ module IO_loop = struct
       | -1 -> Sink.single_write flow bufs
       | n -> n)
 
-  let rec write fd flow = function
-    | [] -> ()
-    | bufs -> write fd flow (Cstruct.shiftv bufs (single_write fd flow bufs))
+  (* The most that a connection writes between two waits, in bytes. A write
+     counts as [min_turn_write] at least, for the work around it. *)
+  let max_turn = 262144
+  let min_turn_write = 4096
 
   let start : type t.
     (module Ache.Runtime.ENGINE with type t = t)
@@ -725,12 +726,35 @@ module IO_loop = struct
        waits, and restarts after [progress_bytes] written. At the deadline the
        timers cancel [write_cancel], around the whole write loop. *)
     let max_write = if Option.is_some fd then max_int else max_timed_write in
+    let turn = ref 0 in
+    (* A write that does not wait leaves no other fiber of the domain a chance
+       to run. The yield comes before a write, never between the last one and
+       the FIN, and the write clock stops during it: the client is not the one
+       that is slow. *)
+    let end_turn () =
+      turn := 0;
+      let deadline = entry.d.write in
+      if deadline = Float.infinity
+      then Fiber.yield ()
+      else
+        let start = now time in
+        entry.d.write <- Float.infinity;
+        Fiber.yield ();
+        set_write timers entry (deadline +. (now time -. start))
+    in
+    let single_write bufs =
+      if !turn >= max_turn then end_turn ();
+      let n = single_write fd flow bufs in
+      turn := !turn + Int.max n min_turn_write;
+      n
+    in
+    let rec write = function
+      | [] -> ()
+      | bufs -> write (Cstruct.shiftv bufs (single_write bufs))
+    in
     let rec write_timed limit bufs len progress =
       let n =
-        single_write
-          fd
-          flow
-          (if len <= max_write then bufs else take max_write bufs)
+        single_write (if len <= max_write then bufs else take max_write bufs)
       in
       if n < len
       then
@@ -753,7 +777,7 @@ module IO_loop = struct
       and cstructs = iovecs_to_cstructs iovecs in
       match
         match write_timeout with
-        | None -> write fd flow cstructs
+        | None -> write cstructs
         | Some limit -> write_timed limit cstructs lenv
       with
       | () -> `Ok lenv
@@ -993,7 +1017,9 @@ module IO_loop = struct
           woken := false;
           Runtime.yield_writer t wake;
           if not !woken
-          then Eio.Private.Single_waiter.await waiter "ache.write" trace_id;
+          then (
+            Eio.Private.Single_waiter.await waiter "ache.write" trace_id;
+            turn := 0);
           write_loop_step ()
         | `Close _ -> shutdown_once `Send
       in

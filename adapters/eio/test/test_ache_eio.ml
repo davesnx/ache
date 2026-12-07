@@ -3861,6 +3861,127 @@ let test_server_run_stop () =
              Eio.Flow.close socket));
       Alcotest.(check bool) "returned" true !returned))
 
+(* A response that writes its next chunk in the flush callback of the last, to a
+   client in another domain that reads as fast as it can. [f] gets a promise
+   resolved with the first chunk. The stream ends by itself only after 10 s. *)
+let with_fast_stream ~grace f =
+  let received = Atomic.make 0
+  and finish = Atomic.make false
+  and ended = ref "running" in
+  let request_handler addr reqd =
+    if (Request_descriptor.request reqd).target <> "/fast"
+    then request_handler addr reqd
+    else
+      let body =
+        Request_descriptor.respond_with_streaming
+          reqd
+          (Response.create
+             ~headers:(Headers.of_list [ "transfer-encoding", "chunked" ])
+             `OK)
+      and chunk = String.make 1024 'x'
+      and limit = Unix.gettimeofday () +. 10. in
+      let rec next = function
+        | `Closed -> ended := "closed"
+        | `Written ->
+          if Atomic.get finish || Unix.gettimeofday () > limit
+          then (
+            ended := if Atomic.get finish then "finished" else "time limit";
+            Body.Writer.close body)
+          else (
+            Body.Writer.write_string body chunk;
+            Body.Writer.flush body next)
+      in
+      next `Written
+  in
+  let client port =
+    let socket = Unix.socket ~cloexec:true PF_INET SOCK_STREAM 0 in
+    Fun.protect ~finally:(fun () -> Unix.close socket) @@ fun () ->
+    Unix.setsockopt_float socket SO_RCVTIMEO 15.;
+    Unix.connect socket (ADDR_INET (Unix.inet_addr_loopback, port));
+    let request =
+      "GET /fast HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n"
+    in
+    ignore (Unix.write_substring socket request 0 (String.length request));
+    let buf = Bytes.create 1048576 in
+    let rec drain () =
+      match Unix.read socket buf 0 (Bytes.length buf) with
+      | 0 -> ()
+      | n ->
+        ignore (Atomic.fetch_and_add received n : int);
+        drain ()
+      | exception Unix.Unix_error _ -> ()
+    in
+    drain ()
+  in
+  Eio_main.run (fun env ->
+    let net = Eio.Stdenv.net env in
+    let listening, on_listen = Eio.Promise.create ()
+    and stop, resolve_stop = Eio.Promise.create () in
+    let stop_server () =
+      ignore (Eio.Promise.try_resolve resolve_stop () : bool)
+    in
+    Eio.Fiber.both
+      (fun () ->
+         Ache_eio.Server.run
+           ~date:false
+           ~stop
+           ~grace
+           ~domains:1
+           ~on_listen:(Eio.Promise.resolve on_listen)
+           ~on_error:ignore
+           ~net
+           ~domain_mgr:(Eio.Stdenv.domain_mgr env)
+           ~request_handler
+           ~error_handler
+           (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))
+      (fun () ->
+         let (`Tcp (_, port) as addr) = Eio.Promise.await listening in
+         let client = Domain.spawn (fun () -> client port) in
+         Fun.protect ~finally:stop_server (fun () ->
+           while Atomic.get received = 0 do
+             Eio_unix.sleep 0.001
+           done;
+           f
+             ~net
+             ~finish:(fun () -> Atomic.set finish true)
+             ~stop:stop_server
+             addr);
+         Eio_unix.run_in_systhread (fun () -> Domain.join client)));
+  !ended
+
+let test_fast_stream_shares_domain () =
+  let ended =
+    with_fast_stream ~grace:5. (fun ~net ~finish ~stop:_ addr ->
+      Eio.Switch.run (fun sw ->
+        let socket = Eio.Net.connect ~sw net addr in
+        let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
+        for _ = 1 to 3 do
+          Eio.Flow.copy_string get_hello socket;
+          Alcotest.(check string)
+            "HTTP status"
+            "HTTP/1.1 200 OK"
+            (Eio.Buf_read.line reader);
+          while Eio.Buf_read.line reader <> "" do
+            ()
+          done;
+          Alcotest.(check string)
+            "body"
+            "hello world"
+            (Eio.Buf_read.take 11 reader)
+        done;
+        finish ()))
+  in
+  Alcotest.(check string) "served during the stream" "finished" ended
+
+let test_stop_ends_fast_stream () =
+  let ended =
+    with_fast_stream ~grace:0.1 (fun ~net:_ ~finish:_ ~stop _ -> stop ())
+  in
+  Alcotest.(check bool)
+    (Printf.sprintf "grace ended the stream (%s)" ended)
+    true
+    (ended <> "time limit" && ended <> "finished")
+
 let post_head target length =
   Printf.sprintf
     "POST %s HTTP/1.1\r\nhost: localhost\r\ncontent-length: %d\r\n\r\n"
@@ -4124,6 +4245,104 @@ let test_small_flow ?write_timeout () =
     Eio.Stream.take connections_done);
   Alcotest.(check int) "two requests" 2 !requests_seen;
   Alcotest.(check int) "no error" 0 (List.length !server_errors)
+
+(* Drops its output and never waits. *)
+module Instant_flow = struct
+  type t =
+    { inner : Eio.Flow.two_way_ty Eio.Resource.t
+    ; written : int ref
+    }
+
+  let read_methods = []
+  let single_read t buf = Eio.Flow.single_read t.inner buf
+
+  let single_write t bufs =
+    let n = Cstruct.lenv bufs in
+    t.written := !(t.written) + n;
+    n
+
+  let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
+  let shutdown t cmd = Eio.Flow.shutdown t.inner cmd
+
+  let wrap written socket =
+    Eio.Resource.T
+      ( { inner = (socket :> Eio.Flow.two_way_ty Eio.Resource.t); written }
+      , Eio.Flow.Pi.two_way
+          (module struct
+            type nonrec t = t
+
+            let read_methods = read_methods
+            let single_read = single_read
+            let single_write = single_write
+            let copy = copy
+            let shutdown = shutdown
+          end) )
+end
+
+(* Time goes to the end of a sleep as soon as the other fibers have had their
+   turn, so a write deadline that counts during a yield always passes. *)
+module Eager_clock = struct
+  type t = float ref
+  type time = float
+
+  let now t = !t
+
+  let sleep_until t time =
+    Eio.Fiber.yield ();
+    t := Float.max !t time
+
+  let make () : float Eio.Time.clock_ty Eio.Resource.t =
+    Eio.Resource.T
+      ( ref 0.
+      , Eio.Time.Pi.clock
+          (module struct
+            type nonrec t = t
+            type nonrec time = time
+
+            let now = now
+            let sleep_until = sleep_until
+          end) )
+end
+
+let test_write_timeout_not_during_yield () =
+  let clock = Eager_clock.make ()
+  and size = 4 * 1048576
+  and written = ref 0
+  and turns = ref 0 in
+  Eio_main.run (fun _env ->
+    Eio.Switch.run (fun sw ->
+      let server, client = Eio_unix.Net.socketpair_stream ~sw () in
+      Eio.Flow.copy_string
+        "GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n"
+        client;
+      Eio.Flow.shutdown client `Send;
+      Eio.Fiber.first
+        (fun () ->
+           Ache_eio.Server.create_connection_handler
+             ~date:false
+             ~clock
+             ~idle_timeout:None
+             ~head_timeout:None
+             ~body_timeout:None
+             ~write_timeout:(Some 0.3)
+             ~request_handler:(fun _ reqd ->
+               Request_descriptor.respond_with_string
+                 reqd
+                 (Response.create
+                    ~headers:
+                      (Headers.of_list [ "content-length", string_of_int size ])
+                    `OK)
+                 (String.make size 'x'))
+             ~error_handler
+             (Instant_flow.wrap written server)
+             (`Unix "socketpair"))
+        (fun () ->
+           while true do
+             if !written > 0 && !written < size then incr turns;
+             Eio.Fiber.yield ()
+           done)));
+  Alcotest.(check bool) "other fibers ran during the write" true (!turns > 0);
+  Alcotest.(check bool) "the whole response is written" true (!written > size)
 
 let test_slow_handler_not_timed_out () =
   later_reqd := None;
@@ -4607,6 +4826,9 @@ let () =
         ; ( "a flow that reads and writes a few bytes per call, write_timeout"
           , `Quick
           , test_small_flow ~write_timeout:10. )
+        ; ( "a write that never waits yields, and the yield is not timed"
+          , `Quick
+          , test_write_timeout_not_during_yield )
         ; ( "a slow handler that reads no body is not timed out"
           , `Quick
           , test_slow_handler_not_timed_out )
@@ -4651,6 +4873,12 @@ let () =
         ; ( "Server.run stops accepting, drains and returns"
           , `Quick
           , test_server_run_stop )
+        ; ( "a stream to a fast client lets other connections run"
+          , `Quick
+          , test_fast_stream_shares_domain )
+        ; ( "grace ends a stream to a fast client"
+          , `Quick
+          , test_stop_ends_fast_stream )
         ] )
     ; ( "websocket"
       , [ "echo through Ache_eio.Websocket", `Quick, test_websocket_echo

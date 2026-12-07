@@ -264,6 +264,10 @@ and starts the two loops:
   step of the wall clock it does not pause for the length of the step, so
   one busy client would hold every other connection and timer for that
   long.
+- **Write turns.** When a write completed without a wait and the core has
+  more to write, the loop calls the pause with the 0.5 ms limit before the
+  next write. So a stream from flush callbacks to a client that reads fast
+  lets other connections run.
 - **TLS.** `ache-lwt-tls` gives the `Lwt_io` channels under the TLS session
   17 KiB buffers, a little more than one full TLS record (16 KiB of data,
   its header and its padding). A large response goes out in about one write
