@@ -283,7 +283,10 @@ module Timers = struct
     | Some fd when Option.is_none t.leader && t.tickers = 0 ->
       t.timerfd <- None;
       t.target <- Float.infinity;
-      Unix.close fd
+      (* Miou 0.10.3 records the descriptors that it added to epoll, and only
+         [Miou_unix.close] clears the record: after [Unix.close], a socket that
+         gets the same number is never added. *)
+      Miou_unix.close (Miou_unix.of_file_descr fd)
     | Some _ | None -> ()
 
   let tick_timerfd t fd =
