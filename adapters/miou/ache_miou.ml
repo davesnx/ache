@@ -551,6 +551,11 @@ struct
     let shutdown = Io.shutdown
     let progress_bytes = Ache.Ache_private.Server_timeouts.progress_bytes
 
+    (* A write that the socket takes at once does not let another task run, and
+       its flush callback may queue the next one: a write loop yields after this
+       many writes in a row. *)
+    let writes_per_turn = 16
+
     (* While no timeout applies to a read that waits, the timer looks again this
        often, so that one that applies again later starts counting. *)
     let phase_recheck = 1.0
@@ -590,9 +595,10 @@ struct
        The first write that would wait starts a write task, which runs the write
        loop from then on, so the main task never waits in a write: the timers,
        the sessions and the write timeout do not wait behind a peer that stops
-       reading. The write task also starts before a step of the loop that may
-       call the application ([write_calls_back]), which may wait. Without
-       [try_writev] or [write_calls_back], the write task starts at once. *)
+       reading. The write task also starts after [writes_per_turn] writes in a
+       row, and before a step of the loop that may call the application
+       ([write_calls_back]), which may wait. Without [try_writev] or
+       [write_calls_back], the write task starts at once. *)
     let start : type t.
       (module Ache.Runtime.ENGINE with type t = t)
       -> read_buffer:Buffer.t
@@ -708,6 +714,7 @@ struct
          all of it is written, and after each [progress_bytes] bytes written. *)
       let write_clock = ref false
       and written = ref 0
+      and writes = ref 0
       and in_writev = ref false in
       (* [fire now] runs the action of the deadlines that passed, in a task of
          the connection (see [run_due]). *)
@@ -955,6 +962,11 @@ struct
             restart_write_clock limit
           | Some _ | None -> ());
           in_writev := true;
+          if !writes = writes_per_turn
+          then (
+            writes := 0;
+            Miou.yield ());
+          incr writes;
           let result = writev socket io_vectors in
           in_writev := false;
           (match write_timeout, result with
@@ -967,6 +979,7 @@ struct
         | `Yield ->
           write_clock := false;
           entry.d.write <- Float.infinity;
+          writes := 0;
           yield Runtime.yield_writer;
           write_loop ()
         | `Close _ ->
@@ -1016,17 +1029,18 @@ struct
             write_ready := true;
             if not (!in_read && read_holds_writer ()) then Signal.wake main
           in
-          let rec write_loop spawn =
+          let rec write_loop spawn writes =
             if write_calls_back t
             then spawn write_task
             else
               match Runtime.next_write_operation t with
+              | `Write _ when writes = writes_per_turn -> spawn write_task
               | `Write io_vectors ->
                 (match try_writev socket io_vectors with
                 | `Would_block -> spawn write_task
                 | (`Ok _ | `Closed) as result ->
                   Runtime.report_write_result t result;
-                  write_loop spawn)
+                  write_loop spawn (writes + 1))
               | `Yield -> Runtime.yield_writer t woken
               | `Close _ ->
                 shutdown_once SHUTDOWN_SEND;
@@ -1036,7 +1050,7 @@ struct
             if !write_ready
             then (
               write_ready := false;
-              match write_loop spawn with
+              match write_loop spawn 0 with
               | () -> ()
               | exception (Miou.Cancelled as exn) -> raise exn
               | exception exn ->

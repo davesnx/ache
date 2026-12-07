@@ -6,13 +6,15 @@ let halve secret =
   String.(sub secret 0 half, sub secret (size - half) half)
 
 let p_hash (hmac, hmac_n) key seed len =
-  let rec expand a to_go =
+  let out = Bytes.create len in
+  let rec expand a off =
     let res = hmac ~key (a ^ seed) in
-    if to_go > hmac_n
-    then res ^ expand (hmac ~key a) (to_go - hmac_n)
-    else String.sub res 0 to_go
+    let n = Int.min hmac_n (len - off) in
+    Bytes.blit_string res 0 out off n;
+    if off + n < len then (expand [@tailcall]) (hmac ~key a) (off + n)
   in
-  expand (hmac ~key seed) len
+  expand (hmac ~key seed) 0;
+  Bytes.unsafe_to_string out
 
 let prf_mac = function
   | `RSA_WITH_AES_256_GCM_SHA384 | `DHE_RSA_WITH_AES_256_GCM_SHA384

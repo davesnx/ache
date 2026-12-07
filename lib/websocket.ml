@@ -627,21 +627,28 @@ let read_payload t bs ~off ~len =
     if t.remaining = 0 then end_frame t;
     n)
 
-let read t bs ~off ~len =
-  let rec go consumed =
-    let off' = off + consumed
-    and len' = len - consumed in
-    match t.reading with
-    | Stopped -> len
-    | Header ->
-      let n = read_header t bs ~off:off' ~len:len' in
-      if n = 0 then consumed else go (consumed + n)
-    | Payload ->
-      if len' = 0
-      then consumed
-      else go (consumed + read_payload t bs ~off:off' ~len:len')
-  in
-  go 0
+let rec read_from t bs ~off ~len consumed =
+  let off' = off + consumed
+  and len' = len - consumed in
+  match t.reading with
+  | Stopped -> len
+  | Header ->
+    let n = read_header t bs ~off:off' ~len:len' in
+    if n = 0
+    then consumed
+    else (read_from [@tailcall]) t bs ~off ~len (consumed + n)
+  | Payload ->
+    if len' = 0
+    then consumed
+    else
+      (read_from [@tailcall])
+        t
+        bs
+        ~off
+        ~len
+        (consumed + read_payload t bs ~off:off' ~len:len')
+
+let read t bs ~off ~len = read_from t bs ~off ~len 0
 
 let read_eof t bs ~off ~len =
   let n = read t bs ~off ~len in
@@ -714,6 +721,16 @@ let next_write_operation t =
     finish t;
     `Close 0
 
+let rec fire_flushes t =
+  if not (Queue.is_empty t.flushes)
+  then
+    let target, k = Queue.peek t.flushes in
+    if target <= t.written
+    then (
+      ignore (Queue.pop t.flushes);
+      k `Written;
+      (fire_flushes [@tailcall]) t)
+
 let report_write_result t = function
   | `Closed -> finish t
   | `Ok n ->
@@ -726,15 +743,7 @@ let report_write_result t = function
       t.inflight <- Bigstring.empty;
       t.inflight_len <- 0;
       t.inflight_off <- 0);
-    let rec fire () =
-      match Queue.peek_opt t.flushes with
-      | Some (target, k) when target <= t.written ->
-        ignore (Queue.pop t.flushes);
-        k `Written;
-        fire ()
-      | _ -> ()
-    in
-    fire ();
+    fire_flushes t;
     wake_reader_unless_blocked t
 
 let yield_writer t k = if t.writing = Closed then k () else t.writer_k <- Some k

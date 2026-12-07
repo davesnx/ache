@@ -64,7 +64,7 @@ let feed_record t buf ~off ~len =
   match t.failure with
   | Some failure -> Error (failure, "")
   | None ->
-    let payload = len - 5 in
+    let payload = len - Tls.Packet.record_header_size in
     if
       len > 0
       && String.get_uint8 buf off = 23
@@ -127,17 +127,20 @@ let has_response_byte t =
     | Seq.Cons (chunk, rest) ->
       let rec from i =
         if i = String.length chunk
-        then scan 0 (rest ())
-        else match chunk.[i] with '\r' | '\n' -> from (i + 1) | _ -> true
+        then (scan [@tailcall]) 0 (rest ())
+        else
+          match chunk.[i] with
+          | '\r' | '\n' -> (from [@tailcall]) (i + 1)
+          | _ -> true
       in
-      from off
+      (from [@tailcall]) off
   in
   let rec scan_decrypted i =
     if i = t.decrypted_end
-    then scan t.plain_off (Queue.to_seq t.plain ())
+    then (scan [@tailcall]) t.plain_off (Queue.to_seq t.plain ())
     else
       match Bytes.get t.decrypted i with
-      | '\r' | '\n' -> scan_decrypted (i + 1)
+      | '\r' | '\n' -> (scan_decrypted [@tailcall]) (i + 1)
       | _ -> true
   in
   scan_decrypted t.decrypted_off
@@ -168,7 +171,7 @@ let coalesce free length iovecs =
         ~dst_off:pos
         ~len:n;
       if src_off + n = len
-      then fill chunk (pos + n) rest 0
+      then (fill [@tailcall]) chunk (pos + n) rest 0
       else iovecs, src_off + n
   in
   let rec chunks acc kept free remaining iovecs src_off =
@@ -185,7 +188,7 @@ let coalesce free length iovecs =
         | [] -> Bytes.create record_size, kept, []
       in
       let iovecs, src_off = fill chunk 0 iovecs src_off in
-      chunks
+      (chunks [@tailcall])
         (Bytes.unsafe_to_string chunk :: acc)
         kept
         free
@@ -196,20 +199,15 @@ let coalesce free length iovecs =
   chunks [] free free length iovecs 0
 
 (* The pooled strings are written again after [send_application_data] returns:
-   tls 2.1.5+copies (davesnx/ocaml-tls 5383176, engine.ml [encrypt_records_13],
-   [encrypt_records], [encrypt]) copies each string with [Bytes.blit_string] or
-   [String.sub] and keeps no reference to it. *)
+   the engine ([encrypt_13_into], [encrypt_records], [encrypt]) copies each
+   string with [Bytes.blit_string] or [String.sub] and keeps no reference to
+   it. *)
 let send_application_data t length iovecs =
-  if length < record_size
-  then
-    let strings, _ = coalesce [] length iovecs in
-    Tls.Engine.send_application_data t.state strings
-  else
-    let pool = Domain.DLS.get pool in
-    let strings, kept = coalesce (Atomic.exchange pool []) length iovecs in
-    let sent = Tls.Engine.send_application_data t.state strings in
-    Atomic.set pool kept;
-    sent
+  let pool = Domain.DLS.get pool in
+  let strings, kept = coalesce (Atomic.exchange pool []) length iovecs in
+  let sent = Tls.Engine.send_application_data t.state strings in
+  Atomic.set pool kept;
+  sent
 
 let send t iovecs =
   if t.close_notify_sent
@@ -265,7 +263,7 @@ let send_into t iovecs buffer ~off ~len =
             data
             ~dst_off:pos
             ~len:n;
-          fill (pos + n) rest
+          (fill [@tailcall]) (pos + n) rest
         | _ -> ()
       in
       fill 0 iovecs;

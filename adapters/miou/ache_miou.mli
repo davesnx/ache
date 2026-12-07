@@ -43,7 +43,8 @@ module Clock : sig
 
   val monotonic : t
   (** [CLOCK_MONOTONIC] and [Miou_unix.sleep]: it does not step when the
-      wall clock is set. It is the default of [create_connection_handler]
+      wall clock is set. On Linux, timeouts with this clock wait on a timerfd
+      in place of [sleep]. It is the default of [create_connection_handler]
       and of [Server.run], and the clock of the clients. *)
 end
 

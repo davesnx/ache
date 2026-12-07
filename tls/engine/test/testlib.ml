@@ -55,6 +55,7 @@ let assert_client_extension_equal a b =
   | `SignatureAlgorithms a, `SignatureAlgorithms b ->
     assert_lists_eq (fun sa sa' -> (Alcotest.check (poly ()) "") sa sa') a b
   | `ALPN a, `ALPN b -> assert_lists_eq (Alcotest.check (poly ()) "") a b
+  | `PreSharedKeys a, `PreSharedKeys b -> (Alcotest.check (poly ()) "") a b
   | _ -> Alcotest.fail "extensions did not match"
 
 let assert_server_extension_equal a b =

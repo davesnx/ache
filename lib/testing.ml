@@ -80,7 +80,7 @@ let run (type c) (module E : Runtime.ENGINE with type t = c) (conn : c) side =
     if read || write
     then (
       if write then side.eof_given <- false;
-      loop ())
+      (loop [@tailcall]) ())
   in
   loop ()
 

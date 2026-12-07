@@ -483,6 +483,16 @@ let rw_handshake_client_hello_vals =
             ; `ALPN [ "h2"; "http/1.1" ]
             ]
         }
+    ; ClientHello
+        { ch with
+          extensions =
+            [ `PreSharedKeys
+                [ ("first", 1l), String.make 32 'a'
+                ; ("second", 2l), String.make 32 'b'
+                ; ("third", 3l), String.make 48 'c'
+                ]
+            ]
+        }
     ])
 
 let rw_handshake_client_hello_tests =

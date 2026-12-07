@@ -678,6 +678,13 @@ let test_upgrade_incomplete_token_reaches_new_protocol () =
 let fail_read = ref false
 let fail_write = ref false
 let fail_shutdown = ref false
+
+(* Writes wait for it. *)
+let write_gate = ref Lwt.return_unit
+
+(* Writes to this socket are dropped and complete at once, as those to a client
+   that reads faster than the server writes. *)
+let instant_socket : Lwt_unix.file_descr option ref = ref None
 let closes = ref 0
 
 module Test_io = struct
@@ -695,7 +702,10 @@ module Test_io = struct
   let writev socket iovecs =
     if !fail_write
     then Lwt.fail (Failure "writev failed")
+    else if Option.fold ~none:false ~some:(( == ) socket) !instant_socket
+    then Lwt.return (`Ok (Iovec.lengthv iovecs))
     else
+      !write_gate >>= fun () ->
       let vectors = Lwt_unix.IO_vectors.create () in
       List.iter
         (fun { Iovec.buffer; off; len } ->
@@ -2566,6 +2576,70 @@ let test_flood_does_not_block_event_loop () =
   if !requests_seen = 0 then Alcotest.fail "no request served";
   if !max_gap > 1.0 then Alcotest.failf "event loop blocked for %.3f s" !max_gap
 
+(* The first connection streams until the second one is served. *)
+let test_stream_does_not_block_event_loop () =
+  fail_read := false;
+  fail_write := false;
+  let served = ref false
+  and starved = ref false in
+  let streaming, start_streaming = Lwt.wait () in
+  let request_handler addr reqd =
+    if (Request_descriptor.request reqd).target <> "/stream"
+    then request_handler addr reqd
+    else
+      let body =
+        Request_descriptor.respond_with_streaming reqd (Response.create `OK)
+      in
+      let until = Unix.gettimeofday () +. 3. in
+      let rec loop () =
+        starved := Unix.gettimeofday () > until;
+        if !served || !starved
+        then Body.Writer.close body
+        else (
+          Body.Writer.write_string body "x";
+          Body.Writer.flush body (function
+            | `Written -> loop ()
+            | `Closed -> ()))
+      in
+      Lwt.wakeup_later start_streaming ();
+      loop ()
+  in
+  Fun.protect
+    ~finally:(fun () -> instant_socket := None)
+    (fun () ->
+       with_server
+         ~connection_handler:
+           (fun
+             ~request_handler:_ ~error_handler socket addr ->
+           if Option.is_none !instant_socket then instant_socket := Some socket;
+           Test_server.create_connection_handler
+             ~date:false
+             ~idle_timeout:None
+             ~request_handler
+             ~error_handler
+             socket
+             addr)
+         (fun connect ->
+            connect () >>= fun first ->
+            settle () >>= fun () ->
+            connect () >>= fun second ->
+            write_all
+              first
+              "GET /stream HTTP/1.1\r\n\
+               host: localhost\r\n\
+               connection: close\r\n\
+               \r\n"
+            >>= fun () ->
+            streaming >>= fun () ->
+            write_all second get_hello >>= fun () ->
+            read_exactly second (String.length hello_response)
+            >>= fun response ->
+            served := true;
+            Alcotest.(check string) "second connection" hello_response response;
+            Alcotest.(check bool) "served after the stream" false !starved;
+            read_all first >>= fun (_ : string) ->
+            Lwt_unix.close first >>= fun () -> Lwt_unix.close second))
+
 let test_timeout_create_must_be_positive () =
   List.iter
     (fun seconds ->
@@ -2757,8 +2831,7 @@ let test_handler_after_stop () =
   Alcotest.(check int) "request handler not called" 0 !requests_seen;
   check_server_sockets_closed ()
 
-let test_drain_grace_cancels_session () =
-  let hold = fst (Lwt.task ()) in
+let drain_grace_session hold ~after_grace =
   ws_hold := hold;
   let stop, stop_now = Lwt.wait () in
   let served = ref [] in
@@ -2803,12 +2876,22 @@ let test_drain_grace_cancels_session () =
            ]
          >>= fun ended ->
          Alcotest.(check bool) "the connection ended" true ended;
-         Alcotest.(check bool)
-           "the grace cancelled the session"
-           true
-           (Lwt.state hold = Lwt.Fail Lwt.Canceled);
+         after_grace ();
          Lwt_unix.close socket));
   check_server_sockets_closed ()
+
+let test_drain_grace_cancels_session () =
+  let hold = fst (Lwt.task ()) in
+  drain_grace_session hold ~after_grace:(fun () ->
+    Alcotest.(check bool)
+      "the grace cancelled the session"
+      true
+      (Lwt.state hold = Lwt.Fail Lwt.Canceled))
+
+let test_drain_grace_leaves_session () =
+  let hold = fst (Lwt.wait ()) in
+  drain_grace_session hold ~after_grace:(fun () ->
+    Alcotest.(check bool) "the session still waits" true (Lwt.is_sleeping hold))
 
 let test_drain_websocket () =
   let ended = wait_ws_end () in
@@ -3520,6 +3603,146 @@ let test_write_timeout () =
     until_flushed () >>= fun () -> Lwt_unix.close socket);
   check_server_sockets_closed ()
 
+let reset socket =
+  Lwt_unix.setsockopt_optint socket Unix.SO_LINGER (Some 0);
+  Lwt_unix.close socket
+
+let check_no_exn () =
+  List.iter
+    (function
+      | `Exn exn ->
+        Alcotest.failf "error_handler got %s" (Printexc.to_string exn)
+      | _ -> ())
+    !server_errors;
+  check_server_sockets_closed ()
+
+let test_reset_while_read_waits () =
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    settle () >>= fun () -> reset socket);
+  check_no_exn ()
+
+(* The connection handler starts when [before] resolves. *)
+let with_late_handler before f =
+  with_server
+    ~connection_handler:(fun ~request_handler ~error_handler socket addr ->
+      before socket >>= fun () ->
+      Ache_lwt.Server.create_connection_handler
+        ~date:false
+        ~request_handler
+        ~error_handler
+        socket
+        addr)
+    f;
+  check_no_exn ()
+
+let test_reset_before_read () =
+  with_late_handler Lwt_unix.wait_read (fun connect ->
+    connect () >>= fun socket ->
+    settle () >>= fun () -> reset socket)
+
+let test_read_closed_descriptor () =
+  with_late_handler Lwt_unix.close (fun connect ->
+    connect () >>= fun socket ->
+    read_all socket >>= fun (_ : string) -> Lwt_unix.close socket)
+
+(* An interim response: the request still waits for its response, so an
+   exception from the write would reach [error_handler]. *)
+let with_interim_write ~size before after =
+  slow_reqd := None;
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket slow_request >>= until_slow >>= fun reqd ->
+    before socket >>= fun () ->
+    Request_descriptor.respond_with_informational
+      reqd
+      (Response.create
+         ~headers:(Headers.of_list [ "x-fill", String.make size 'x' ])
+         (`Code 103));
+    after socket);
+  check_no_exn ()
+
+let test_reset_before_write () =
+  with_interim_write
+    ~size:1
+    (fun socket -> reset socket >>= settle)
+    (fun _ -> Lwt.return_unit)
+
+let test_reset_while_write_waits () =
+  with_interim_write
+    ~size:ws_blocked_size
+    (fun socket ->
+       Lwt_unix.setsockopt_int socket SO_RCVBUF 4096;
+       List.iter
+         (fun socket -> Lwt_unix.setsockopt_int socket SO_SNDBUF 4096)
+         !server_sockets;
+       Lwt.return_unit)
+    (fun socket -> until_server_blocked () >>= fun () -> reset socket)
+
+let test_write_closed_descriptor () =
+  with_interim_write
+    ~size:1
+    (fun _ -> Lwt_list.iter_s Lwt_unix.close !server_sockets)
+    Lwt_unix.close
+
+(* The write clock stops when the output is written: the time until the next
+   write that blocks does not count. *)
+let test_write_timeout_restarts_after_drain () =
+  slow_reqd := None;
+  fail_read := false;
+  fail_write := false;
+  let write_timeout = 0.25 in
+  let clock, advance = manual_clock () in
+  Fun.protect
+    ~finally:(fun () -> write_gate := Lwt.return_unit)
+    (fun () ->
+       with_server
+         ~connection_handler:(fun ~request_handler ~error_handler socket addr ->
+           Test_server.create_connection_handler
+             ~clock
+             ~date:false
+             ~idle_timeout:None
+             ~write_timeout:(Some write_timeout)
+             ~request_handler
+             ~error_handler
+             socket
+             addr)
+         (fun connect ->
+            connect () >>= fun socket ->
+            write_all socket slow_request >>= until_slow >>= fun reqd ->
+            let body =
+              Request_descriptor.respond_with_streaming
+                reqd
+                (Response.create
+                   ~headers:(Headers.of_list [ "content-length", "2" ])
+                   `OK)
+            in
+            settle () >>= fun () ->
+            let write_blocked s =
+              let gate, open_gate = Lwt.wait () in
+              write_gate := gate;
+              let flushed, resolve = Lwt.wait () in
+              Body.Writer.write_string body s;
+              Body.Writer.flush body (Lwt.wakeup_later resolve);
+              settle () >>= fun () ->
+              Alcotest.(check bool) "blocked" true (Lwt.is_sleeping flushed);
+              Alcotest.(check bool) "open" true (server_open ());
+              Lwt.wakeup_later open_gate ();
+              flushed >|= fun result ->
+              Alcotest.(check bool) "written" true (result = `Written)
+            in
+            write_blocked "a" >>= fun () ->
+            settle () >>= fun () ->
+            advance (2. *. write_timeout);
+            settle () >>= fun () ->
+            write_blocked "b" >>= fun () ->
+            Body.Writer.close body;
+            let expected = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nab" in
+            read_exactly socket (String.length expected) >>= fun output ->
+            Alcotest.(check string) "response" expected output;
+            Lwt_unix.close socket));
+  Alcotest.(check int) "no error" 0 (List.length !server_errors)
+
 let test_slow_handler_not_timed_out () =
   slow_reqd := None;
   with_server
@@ -3939,12 +4162,120 @@ let test_server_run_ignores_sigpipe () =
   | WEXITED n -> Alcotest.failf "exit %d" n
   | WSIGNALED n | WSTOPPED n -> Alcotest.failf "signal %d" n
 
+let runtime_exn_env = "ACHE_LWT_TEST_RUNTIME_EXN"
+
+module Overflow = struct
+  type t =
+    { echo : Echo.t
+    ; at : string
+    }
+
+  let overflow t at = if t.at = at then raise Stack_overflow
+
+  let next_read_operation t =
+    overflow t "next_read_operation";
+    if t.at = "yield_reader" then `Yield else Echo.next_read_operation t.echo
+
+  let read t bs ~off ~len =
+    overflow t "read";
+    Echo.read t.echo bs ~off ~len
+
+  let read_eof t bs ~off ~len =
+    overflow t "read_eof";
+    Echo.read_eof t.echo bs ~off ~len
+
+  let yield_reader t k =
+    overflow t "yield_reader";
+    Echo.yield_reader t.echo k
+
+  let next_write_operation t =
+    overflow t "next_write_operation";
+    Echo.next_write_operation t.echo
+
+  let report_write_result t result =
+    overflow t "report_write_result";
+    Echo.report_write_result t.echo result
+
+  let yield_writer t k =
+    overflow t "yield_writer";
+    Echo.yield_writer t.echo k
+
+  let report_exn t exn = Echo.report_exn t.echo exn
+  let is_closed t = Echo.is_closed t.echo
+  let shutdown t = Echo.shutdown t.echo
+end
+
+let runtime_exn_places =
+  [ "request_handler"
+  ; "next_read_operation"
+  ; "read"
+  ; "read_eof"
+  ; "yield_reader"
+  ; "next_write_operation"
+  ; "report_write_result"
+  ; "yield_writer"
+  ]
+
+(* Exits with 0 when the exception leaves [Lwt_main.run], and with 3 when the
+   connection handles it. *)
+let runtime_exn_server at =
+  Lwt.Exception_filter.(set handle_all_except_runtime);
+  let server, client = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  let request_handler (_ : Unix.sockaddr) reqd =
+    if at = "request_handler"
+    then raise Stack_overflow
+    else
+      Request_descriptor.respond_with_upgrade
+        reqd
+        Headers.empty
+        (Runtime.make
+           (module Overflow)
+           { Overflow.echo = Echo.create Echo.send; at })
+  in
+  match
+    run (fun () ->
+      let connection =
+        Ache_lwt.Server.create_connection_handler
+          ~request_handler
+          ~error_handler
+          server
+          (Unix.ADDR_UNIX "")
+      in
+      write_all
+        client
+        "CONNECT localhost:443 HTTP/1.1\r\nhost: localhost:443\r\n\r\nx"
+      >>= fun () ->
+      Lwt_unix.shutdown client Unix.SHUTDOWN_SEND;
+      connection)
+  with
+  | () -> exit 3
+  | exception Stack_overflow -> exit 0
+
+(* In a child process: [Lwt_main.run] cannot run again after the exception left
+   it. *)
+let test_runtime_exn at () =
+  let child =
+    Unix.create_process_env
+      Sys.executable_name
+      [| Sys.executable_name |]
+      (Array.append (Unix.environment ()) [| runtime_exn_env ^ "=" ^ at |])
+      Unix.stdin
+      Unix.stdout
+      Unix.stderr
+  in
+  match wait_child child with
+  | WEXITED 0 -> ()
+  | WEXITED 3 -> Alcotest.fail "the connection handled Stack_overflow"
+  | WEXITED n -> Alcotest.failf "exit %d" n
+  | WSIGNALED n | WSTOPPED n -> Alcotest.failf "signal %d" n
+
 let () =
   Option.iter
     (fun port ->
        sigpipe_server (int_of_string port);
        exit 0)
     (Sys.getenv_opt sigpipe_server_env);
+  Option.iter runtime_exn_server (Sys.getenv_opt runtime_exn_env);
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   Alcotest.run
     "ache-lwt loopback"
@@ -3965,6 +4296,9 @@ let () =
         ; ( "a flooding client does not block the event loop"
           , `Quick
           , test_flood_does_not_block_event_loop )
+        ; ( "a stream to a fast client lets other connections run"
+          , `Quick
+          , test_stream_does_not_block_event_loop )
         ; "101 upgrade to an echo protocol", `Quick, test_upgrade
         ; ( "CONNECT tunnel gets the bytes sent with the head"
           , `Quick
@@ -4037,6 +4371,24 @@ let () =
           , test_websocket_peer_reset )
         ; "read failure ends the connection", `Quick, test_read_failure
         ; "write failure ends the connection", `Quick, test_write_failure
+        ; ( "a reset before a read is the end of input"
+          , `Quick
+          , test_reset_before_read )
+        ; ( "a reset while a read waits is the end of input"
+          , `Quick
+          , test_reset_while_read_waits )
+        ; ( "a read of a closed descriptor is the end of input"
+          , `Quick
+          , test_read_closed_descriptor )
+        ; ( "a write after a reset is not an exception"
+          , `Quick
+          , test_reset_before_write )
+        ; ( "a reset while a write waits is not an exception"
+          , `Quick
+          , test_reset_while_write_waits )
+        ; ( "a write to a closed descriptor is not an exception"
+          , `Quick
+          , test_write_closed_descriptor )
         ; "request handler exception", `Quick, test_handler_exception
         ; "late error response", `Quick, test_late_error_response
         ; ( "client shutdown closes the socket once"
@@ -4139,6 +4491,9 @@ let () =
         ; ( "a WebSocket session is cancelled after grace"
           , `Quick
           , test_drain_grace_cancels_session )
+        ; ( "a WebSocket session that cannot be cancelled is left at the grace"
+          , `Quick
+          , test_drain_grace_leaves_session )
         ; "grace must be positive", `Quick, test_grace_must_be_positive
         ; "Server.run stops and drains", `Quick, test_server_run_stop
         ; ( "Server.run: a write to a closed peer does not raise SIGPIPE"
@@ -4206,6 +4561,9 @@ let () =
         ; ( "a client that stops reading is closed at write_timeout"
           , `Quick
           , test_write_timeout )
+        ; ( "write_timeout starts again after the output drains"
+          , `Quick
+          , test_write_timeout_restarts_after_drain )
         ; ( "a slow handler that reads no body is not timed out"
           , `Quick
           , test_slow_handler_not_timed_out )
@@ -4264,4 +4622,8 @@ let () =
           , `Quick
           , test_timeout_create_must_be_positive )
         ] )
+    ; ( "Stack_overflow leaves Lwt_main.run"
+      , List.map
+          (fun at -> "raised in " ^ at, `Quick, test_runtime_exn at)
+          runtime_exn_places )
     ]

@@ -34,6 +34,27 @@ let test_remove () =
     ~expect:[ "c", "d" ]
     (Headers.remove (Headers.of_list [ "c", "d"; "a", "b" ]) "a")
 
+let test_replace_remove_matches () =
+  let headers =
+    Headers.of_list [ "a", "1"; "B", "2"; "c", "3"; "b", "4"; "d", "5" ]
+  in
+  check
+    "replace sets the last match and drops the others"
+    ~expect:[ "a", "1"; "c", "3"; "b", "x"; "d", "5" ]
+    (Headers.replace headers "b" "x");
+  check
+    "remove drops every match"
+    ~expect:[ "a", "1"; "c", "3"; "d", "5" ]
+    (Headers.remove headers "b");
+  Alcotest.(check bool)
+    "replace of an absent name keeps the headers"
+    true
+    (Headers.replace headers "z" "x" == headers);
+  Alcotest.(check bool)
+    "remove of an absent name keeps the headers"
+    true
+    (Headers.remove headers "z" == headers)
+
 let test_ci_equal () =
   let string_of_char x = String.init 1 (fun _ -> x) in
   let ascii = Array.init (0xff + 1) ~f:Char.chr |> Array.to_list in
@@ -91,6 +112,7 @@ let tests =
   [ "remove", `Quick, test_remove
   ; "add_list keeps the order", `Quick, test_add_list_keeps_order
   ; "replace", `Quick, test_replace
+  ; "replace and remove matches", `Quick, test_replace_remove_matches
   ; "CI equal", `Quick, test_ci_equal
   ; "iter and fold order", `Quick, test_iter_fold_order
   ]

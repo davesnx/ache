@@ -46,7 +46,7 @@ let parse_version = catch parse_version_exn
 let parse_any_version = catch parse_any_version_exn
 
 let parse_record_off buf off =
-  if String.length buf - off < 5
+  if String.length buf - off < record_header_size
   then Ok (`Fragment off)
   else
     let typ = String.get_uint8 buf off
@@ -56,13 +56,17 @@ let parse_record_off buf off =
       (* 2 ^ 14 + 2048 for TLSCiphertext 2 ^ 14 + 1024 for TLSCompressed 2 ^ 14
          for TLSPlaintext *)
       Error (`Record_overflow x)
-    | x when 5 + x > String.length buf - off -> Ok (`Fragment off)
+    | x when record_header_size + x > String.length buf - off ->
+      Ok (`Fragment off)
     | x ->
       (match tls_any_version_of_pair version, int_to_content_type typ with
       | None, _ -> Error (`Protocol_version (`Unknown_record version))
       | _, None -> Error (`Unexpected (`Content_type typ))
       | Some version, Some content_type ->
-        Ok (`Record (({ content_type; version }, off + 5, x), off + 5 + x)))
+        Ok
+          (`Record
+              ( ({ content_type; version }, off + record_header_size, x)
+              , off + record_header_size + x )))
 
 let parse_record buf off =
   match parse_record_off buf off with
@@ -111,16 +115,17 @@ let rec parse_count_list parsef buf acc = function
   | 0 -> List.rev acc, buf
   | n ->
     (match parsef buf with
-    | Some elem, buf' -> parse_count_list parsef buf' (elem :: acc) (pred n)
-    | None, buf' -> parse_count_list parsef buf' acc (pred n))
+    | Some elem, buf' ->
+      (parse_count_list [@tailcall]) parsef buf' (elem :: acc) (pred n)
+    | None, buf' -> (parse_count_list [@tailcall]) parsef buf' acc (pred n))
 
 let rec parse_list parsef buf acc =
   match String.length buf with
   | 0 -> List.rev acc
   | _ ->
     (match parsef buf with
-    | Some elem, buf' -> parse_list parsef buf' (elem :: acc)
-    | None, buf' -> parse_list parsef buf' acc)
+    | Some elem, buf' -> (parse_list [@tailcall]) parsef buf' (elem :: acc)
+    | None, buf' -> (parse_list [@tailcall]) parsef buf' acc)
 
 let parse_compression_method buf =
   let cm = String.get_uint8 buf 0 in
@@ -283,7 +288,13 @@ let parse_client_presharedkeys buf =
   let binders =
     parse_list parse_binder (String.sub buf (4 + id_len) binders_len) []
   in
-  let id_binder = List.combine identities binders in
+  let rec combine acc ids bs =
+    match ids, bs with
+    | [], [] -> List.rev acc
+    | id :: ids, b :: bs -> (combine [@tailcall]) ((id, b) :: acc) ids bs
+    | _ -> invalid_arg "List.combine"
+  in
+  let id_binder = combine [] identities binders in
   if String.length buf <> 4 + binders_len + id_len
   then raise_trailing_bytes "psk"
   else id_binder
@@ -333,7 +344,7 @@ let parse_client_extension raw =
           let idx = pred n in
           if String.get_uint8 buf idx <> 0
           then raise_unknown "bad padding in padding extension"
-          else check idx
+          else (check [@tailcall]) idx
       in
       check len
     | Some SIGNATURE_ALGORITHMS ->

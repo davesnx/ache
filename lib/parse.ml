@@ -169,7 +169,7 @@ let[@inline] get bs stop i =
 
 let rec skip_tail table bs stop i =
   if i < stop && is table (Bigstring.unsafe_get bs i)
-  then skip_tail table bs stop (i + 1)
+  then (skip_tail [@tailcall]) table bs stop (i + 1)
   else i
 
 let rec skip table bs stop i =
@@ -183,7 +183,7 @@ let rec skip table bs stop i =
   then i + 2
   else if not (is table (Bigstring.unsafe_get bs (i + 3)))
   then i + 3
-  else skip table bs stop (i + 4)
+  else (skip [@tailcall]) table bs stop (i + 4)
 
 let[@inline] zero_bytes x =
   Int64.logand
@@ -233,7 +233,7 @@ let[@inline] skip_field_run o bs stop i =
 
 let rec skip_zeros bs stop i =
   if i < stop && Bigstring.unsafe_get bs i = '0'
-  then skip_zeros bs stop (i + 1)
+  then (skip_zeros [@tailcall]) bs stop (i + 1)
   else i
 
 let fail o message =
@@ -308,7 +308,7 @@ let version ~eof o bs stop p where =
 let rec same bs off s i =
   i = String.length s
   || (Bigstring.unsafe_get bs (off + i) = String.unsafe_get s i
-     && same bs off s (i + 1))
+     && (same [@tailcall]) bs off s (i + 1))
 
 external string_get64 : string -> int -> int64 = "%caml_string_get64u"
 external string_get32 : string -> int -> int32 = "%caml_string_get32u"
@@ -321,7 +321,7 @@ let rec same_words bs off s i last =
       (string_get64 s last)
   else
     Int64.equal (Bigstring.unsafe_get_int64_ne bs (off + i)) (string_get64 s i)
-    && same_words bs off s (i + 8) last
+    && (same_words [@tailcall]) bs off s (i + 8) last
 
 (* Whether the bytes at [off] are [s], exactly. *)
 let same_at bs off s =
@@ -437,7 +437,7 @@ let status_line ~eof o bs off stop =
 
 let rec trim_end bs off i =
   if i > off && is space (Bigstring.unsafe_get bs (i - 1))
-  then trim_end bs off (i - 1)
+  then (trim_end [@tailcall]) bs off (i - 1)
   else i
 
 (* Field names that most requests and responses carry, as clients spell them. A
@@ -627,7 +627,7 @@ let rec fields ~eof ~obs_fold o bs p stop where =
   then end_line ~eof o bs stop p where
   else
     let p = field_line ~eof ~obs_fold o bs p stop in
-    if p < 0 then p else fields ~eof ~obs_fold o bs p stop where
+    if p < 0 then p else (fields [@tailcall]) ~eof ~obs_fold o bs p stop where
 
 let rec quoted_string ~eof o bs stop p where =
   let p = skip_run o run_qdtext bs stop p in
@@ -635,7 +635,7 @@ let rec quoted_string ~eof o bs stop p where =
   | '"' -> p + 1
   | '\\' ->
     if is quoted_pair_char (get bs stop (p + 1))
-    then quoted_string ~eof o bs stop (p + 2) where
+    then (quoted_string [@tailcall]) ~eof o bs stop (p + 2) where
     else (
       if p + 1 >= stop then o.run <- run_escape;
       unexpected ~eof o bs stop (p + 1) where)
@@ -649,14 +649,14 @@ let rec continue_run run bs i stop =
   else if run = run_escape
   then
     if is quoted_pair_char (Bigstring.unsafe_get bs i)
-    then continue_run run_qdtext bs (i + 1) stop
+    then (continue_run [@tailcall]) run_qdtext bs (i + 1) stop
     else 0
   else
     let j = skip (Array.unsafe_get runs run) bs stop i in
     if j >= stop
     then run
     else if run = run_qdtext && Bigstring.unsafe_get bs j = '\\'
-    then continue_run run_escape bs (j + 1) stop
+    then (continue_run [@tailcall]) run_escape bs (j + 1) stop
     else 0
 
 (* RFC 9112 §7.1.1 chunk-ext *)
@@ -684,13 +684,15 @@ let rec chunk_ext ~eof o bs stop p where =
             if get bs stop value = '"'
             then
               let p = quoted_string ~eof o bs stop (value + 1) where in
-              if p < 0 then p else chunk_ext ~eof o bs stop p where
+              if p < 0
+              then p
+              else (chunk_ext [@tailcall]) ~eof o bs stop p where
             else
               let value_end = skip_run o run_tchar bs stop value in
               if value_end = value
               then unexpected ~eof o bs stop value where
-              else chunk_ext ~eof o bs stop value_end where
-        | _ -> chunk_ext ~eof o bs stop name_end where)
+              else (chunk_ext [@tailcall]) ~eof o bs stop value_end where
+        | _ -> (chunk_ext [@tailcall]) ~eof o bs stop name_end where)
   | _ -> p
 
 (* 15 hex digits keep the size below 2^60, so it fits an Int64 and an int. *)
@@ -764,7 +766,7 @@ module Grammar = struct
   (* RFC 9112 §2.2: empty lines before a response are discarded. *)
   let rec empty_lines o bs stop p =
     let q = empty_line o bs stop p "status-line" in
-    if q > p then empty_lines o bs stop q else q
+    if q > p then (empty_lines [@tailcall]) o bs stop q else q
 
   let response =
     run
@@ -1083,7 +1085,11 @@ module Reader = struct
     | Ended -> p
     | _ ->
       let q = line t bs p stop in
-      if q = partial then p else if q < 0 then q else lines t bs q stop
+      if q = partial
+      then p
+      else if q < 0
+      then q
+      else (lines [@tailcall]) t bs q stop
 
   let save t bs off len =
     let size = t.buffered + len in
@@ -1316,7 +1322,7 @@ module Reader = struct
     if
       (n > 0 || t.state != previous)
       && (len > 0 || (more = Complete && in_message t.state))
-    then read_loop t bs ~off:(off + n) ~len more consumed
+    then (read_loop [@tailcall]) t bs ~off:(off + n) ~len more consumed
     else consumed
 
   let read_with_more t bs ~off ~len more =

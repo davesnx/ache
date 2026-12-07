@@ -84,14 +84,14 @@ module Case_insensitive = struct
   let rec words_equal x y i last =
     if i >= last
     then word_equal x y last
-    else word_equal x y i && words_equal x y (i + 8) last
+    else word_equal x y i && (words_equal [@tailcall]) x y (i + 8) last
 
   let rec bytes_equal x y i len =
     i >= len
     || (char_code_equal_ci
           (Char.code (String.unsafe_get x i))
           (Char.code (String.unsafe_get y i))
-       && bytes_equal x y (i + 1) len)
+       && (bytes_equal [@tailcall]) x y (i + 1) len)
 
   let equal_same_length x y len =
     if len >= 8
@@ -109,7 +109,8 @@ let ci_equal = Case_insensitive.equal
 
 let rec skip t len =
   match t with
-  | (name', _) :: t' when String.length name' <> len -> skip t' len
+  | (name', _) :: t' when String.length name' <> len ->
+    (skip [@tailcall]) t' len
   | _ -> t
 
 let rec find t name len =
@@ -118,7 +119,7 @@ let rec find t name len =
   | (name', _) :: t' as t ->
     if Case_insensitive.equal_same_length name name' len
     then t
-    else find t' name len
+    else (find [@tailcall]) t' name len
 
 let mem t name =
   match find t name (String.length name) with [] -> false | _ :: _ -> true
@@ -128,11 +129,13 @@ let add_list t ls = List.rev_append ls t
 
 let add_multi =
   let rec loop_outer t lss =
-    match lss with [] -> t | (n, vs) :: lss' -> loop_inner t n vs lss'
+    match lss with
+    | [] -> t
+    | (n, vs) :: lss' -> (loop_inner [@tailcall]) t n vs lss'
   and loop_inner t n vs lss =
     match vs with
-    | [] -> loop_outer t lss
-    | v :: vs' -> loop_inner ((n, v) :: t) n vs' lss
+    | [] -> (loop_outer [@tailcall]) t lss
+    | v :: vs' -> (loop_inner [@tailcall]) ((n, v) :: t) n vs' lss
   in
   loop_outer
 
@@ -142,24 +145,27 @@ let add_unless_exists t name value =
 exception Local
 
 let replace t name value =
-  let rec loop t needle nv seen =
+  let[@tail_mod_cons] rec loop t needle nv seen =
     match t with
     | [] -> if not seen then raise Local else []
     | ((name, _) as nv') :: t ->
       if Case_insensitive.equal needle name
-      then if seen then loop t needle nv true else nv :: loop t needle nv true
-      else nv' :: loop t needle nv seen
+      then
+        if seen
+        then (loop [@tailcall]) t needle nv true
+        else nv :: (loop [@tailcall]) t needle nv true
+      else nv' :: (loop [@tailcall]) t needle nv seen
   in
   try loop t name (name, value) false with Local -> t
 
 let remove t name =
-  let rec loop s needle seen =
+  let[@tail_mod_cons] rec loop s needle seen =
     match s with
     | [] -> if not seen then raise Local else []
     | ((name, _) as nv') :: s' ->
       if Case_insensitive.equal needle name
-      then loop s' needle true
-      else nv' :: loop s' needle seen
+      then (loop [@tailcall]) s' needle true
+      else nv' :: (loop [@tailcall]) s' needle seen
   in
   try loop t name false with Local -> t
 
@@ -175,7 +181,7 @@ let get_exn t name =
 
 let rec find_all t name len acc =
   match find t name len with
-  | (_, v) :: t' -> find_all t' name len (v :: acc)
+  | (_, v) :: t' -> (find_all [@tailcall]) t' name len (v :: acc)
   | [] -> acc
 
 let get_multi t name = find_all t name (String.length name) []
