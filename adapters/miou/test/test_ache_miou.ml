@@ -3286,10 +3286,19 @@ let domain_handler (_ : Unix.sockaddr) reqd =
        `OK)
     body
 
-let test_server_run_domains ~domains ?minor_heap_words ~minor_heap_size () =
+let test_server_run_domains
+      ~domains
+      ?caller_minor_heap
+      ?minor_heap_words
+      ~minor_heap_size
+      ()
+  =
   Fun.protect ~finally:(fun () ->
     Gc.set { (Gc.get ()) with minor_heap_size = default_minor_heap_size })
   @@ fun () ->
+  Option.iter
+    (fun n -> Gc.set { (Gc.get ()) with minor_heap_size = n })
+    caller_minor_heap;
   server_errors := [];
   Miou_unix.run
     ~domains:(Int.max 1 (domains - 1))
@@ -4943,12 +4952,36 @@ let () =
           , test_idle_connection_timers_bounded )
         ] )
     ; ( "minor heap"
-      , [ ( "Server.run with 6 domains keeps the minor heap"
+      , [ ( "Server.run with 7 domains keeps the minor heap"
           , `Quick
           , fun () ->
               test_server_run_domains
-                ~domains:6
+                ~domains:7
                 ~minor_heap_size:default_minor_heap_size
+                () )
+        ; ( "Server.run with 8 domains gives each 2M words"
+          , `Quick
+          , fun () ->
+              test_server_run_domains
+                ~domains:8
+                ~minor_heap_size:
+                  (Int.max default_minor_heap_size (2 * 1024 * 1024))
+                () )
+        ; ( "Server.run ~minor_heap_words wins with 8 domains"
+          , `Quick
+          , fun () ->
+              test_server_run_domains
+                ~domains:8
+                ~minor_heap_words:(512 * 1024)
+                ~minor_heap_size:(512 * 1024)
+                () )
+        ; ( "Server.run with 8 domains does not shrink the caller's minor heap"
+          , `Quick
+          , fun () ->
+              test_server_run_domains
+                ~domains:8
+                ~caller_minor_heap:(8 * 1024 * 1024)
+                ~minor_heap_size:(8 * 1024 * 1024)
                 () )
         ; ( "Server.run with 1 domain keeps the minor heap"
           , `Quick

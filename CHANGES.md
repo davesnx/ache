@@ -294,8 +294,15 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   keep-alive request cost 141% (eio) to 457% (miou) more user instructions
   at 64 domains than at 1, and with 4M words at most 2% more. A size
   outside 1 to 2^28 words (OCaml 4.14's `Minor_heap_max`) raises
-  `Invalid_argument`. Without `?minor_heap_words`, `run` does not change
-  the GC settings. A size within the bound can still fail: the runtime reserves
+  `Invalid_argument`. Without `?minor_heap_words`, `run` with 8 or more
+  domains grows the minor heap of each serving domain to 2M words (16 MiB
+  on 64-bit), or to the calling domain's size when that is larger; it
+  never shrinks a minor heap. At 64 domains, keep-alive, 2M words cost 6%
+  (eio) and 66% (miou) fewer user instructions per request than 256k
+  words, and about 13 MiB more resident memory per domain. With fewer than
+  8 domains, `run` does not change the GC settings: there 2M words gave at
+  most 4% more requests per second for about three times the resident
+  memory. A size within the bound can still fail: the runtime reserves
   `minor_heap_words * 8` bytes of address space for each of its max
   domains (128 by default) and aborts the process if it cannot.
 

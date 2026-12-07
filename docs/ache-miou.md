@@ -194,16 +194,31 @@ let () =
 ### Set the minor heap size
 
 In OCaml 5, a minor collection stops every domain, and it runs when the
-first minor heap of any domain fills. With the runtime's default minor heap
-of 256k words per domain, a keep-alive request costs 15% more user
-instructions at 8 domains than at 1 in ache's benchmark, and 457% more at 64
-domains. With a minor heap of 4M words, it costs 1% more at 64 domains.
+first minor heap of any domain fills. The more domains, the more often this
+happens with the runtime's default minor heap of 256k words per domain.
 
-`run` does not change the GC settings. With 4 domains and a hello-world
-handler, a minor heap of 1M words per domain added 25 MB of resident memory
-and no requests per second in ache's benchmark. When your workload gains
-from a larger minor heap, `~minor_heap_words` sets that size in each domain
-that `run` serves on, the calling domain too, also with one domain:
+With 8 or more domains and no `~minor_heap_words`, `run` grows the minor
+heap of each domain that it serves on, the calling domain too, to 2M words
+(16 MiB on 64-bit), or to the calling domain's size when that is larger.
+It never shrinks a minor heap. In ache's benchmark (keep-alive, 12-byte
+responses, median of 3), 2M words against 256k words changed the cost per
+request as follows:
+
+| Domains | User instructions | User cycles | Requests/s | p99 | Peak RSS |
+| --- | --- | --- | --- | --- | --- |
+| 8 | -14% | -1% | +3% | 2.2 to 1.1 ms | 50 to 162 MiB |
+| 64 | -66% | -35% | +20% | 9.0 to 3.1 ms | 367 to 1247 MiB |
+
+With 2M words, a request costs as many user instructions at 64 domains as
+at 4. 4M words cost at most 0.5% fewer user instructions and 5% fewer
+user cycles than 2M, for twice the memory. At 64 domains the client, not
+the server, limited requests per second.
+
+With fewer than 8 domains, `run` does not change the GC settings: at 4 and
+6 domains, 2M words gave at most 4% more requests per second and about
+three times the resident memory. When your workload gains from another size,
+`~minor_heap_words` sets that size in each domain that `run` serves on,
+the calling domain too, at any domain count, also with one domain:
 
 ```ocaml
 Ache_miou.Server.run ~domains ~minor_heap_words:(1024 * 1024) (* ... *)
@@ -227,6 +242,29 @@ so at most 1 MiB. The default `Config` uses two sizes, 4 KiB read buffers
 and 1 KiB write buffers, so 320 KiB. With these buffers and 4M words, a
 connection that closes after one request costs 16-21% more at 8 domains
 than at 1, mostly in Miou's scheduler.
+
+### Poll less often under load
+
+By default, Miou checks for I/O events (`epoll_pwait2` on Linux) after
+each task it runs. `Miou_unix.run ~poll:n`, or the environment variable
+`MIOU_POLL=n`, lets a busy domain run `n` tasks between two checks. A
+domain with no task to run still waits for events at once. In ache's
+benchmark (keep-alive, Miou 0.10.2), `MIOU_POLL=4` gave about 9% more
+requests per second with one domain and 64 connections, from 246k to
+269k, and 6% fewer user instructions per request. With 4 to 64 domains
+and 64 connections per domain, it gave at most 2% more:
+
+```ocaml
+Miou_unix.run ~poll:4 ~domains:(domains - 1) @@ fun () ->
+Ache_miou.Server.run ~domains (* ... *)
+```
+
+```sh
+$ MIOU_POLL=4 dune exec examples/miou/miou_multicore_server.exe -- 8080 8
+```
+
+The cost is latency: a busy domain sees new I/O up to `n` tasks later.
+`Server.run` does not set it; the value belongs to your `Miou_unix.run`.
 
 ### One process per core
 
@@ -469,7 +507,8 @@ scheduler, and a task stays on its domain.
 The server handler runs in a task for each accepted socket, the
 connection task. It creates the core connection, starts the read loop in a
 child task and runs the write loop itself while the socket takes each write
-at once:
+at once. The read task runs the write loop too, after input that may have
+queued a response:
 
 ```
  accept loop ── Miou.async: one task per accepted socket
@@ -478,6 +517,7 @@ at once:
  connection task: starts sessions, runs timeout actions, may lead the ticker
   ├─ read task  ── Miou_unix.read into the read buffer
   │  writes ───── one sendmsg for all buffers, in the connection task
+  │                or in the read task after the input of a request
   ├─ write task ── from the first write that would wait or may call the
   │                application (always on Make (Io), such as
   │                ache-miou-tls)
@@ -494,14 +534,18 @@ at once:
   the callback when it has work.
 - **Writes.** The connection task sends all the buffers of one `Write`
   with one `sendmsg` (a C stub in `adapters/miou/ache_miou_stubs.c`) that
-  does not wait. A task costs a `Miou.async`, about a quarter of a closed
-  connection on Miou 0.10.2. When the socket buffer is full (or the file
-  descriptor is not a socket), the connection task starts the write task,
-  which runs the write loop from then on: it waits until the socket can be
+  does not wait. After a read gives the core input, the read task does the
+  same, so a response that needs no wait goes out without waking the
+  connection task. On the server's HTTP/1 read, output that the core queues
+  during the read does not wake the connection task either. A task costs a
+  `Miou.async`, about a quarter of a closed connection on Miou 0.10.2. When
+  the socket buffer is full (or the file descriptor is not a socket), the
+  connection task starts the write task (the read task asks it to), which
+  runs the write loop from then on: it waits until the socket can be
   written, and on a file descriptor that is not a socket writes each buffer
-  in turn. So the connection task never waits in a write, and the timers,
-  the sessions and the write timeout of a connection whose peer stops
-  reading still run. A server or client of `Make (Io)` has no write that
+  in turn. So neither the connection task nor the read task waits in a
+  write, and the timers, the sessions and the write timeout of a connection
+  whose peer stops reading still run. A server or client of `Make (Io)` has no write that
   does not wait, and starts the write task at once.
 - **Reads.** The server's read task reads with `Miou_unix.read` into free
   space in the read buffer, then gives the new bytes to the core. It has
@@ -528,18 +572,20 @@ at once:
   then (`on_error`, then 408 or a close), if the phase is still
   `` `Body ``.
 - **Write clock.** Before a write, the write task starts the clock if it
-  is not running (a write of the connection task does not wait, so it needs
-  no clock); it stops it when the core has nothing more to write, and
-  starts it again after each 2048 bytes written. If the clock is still
+  is not running (a write of the connection task or of the read task does
+  not wait, so it needs no clock); it stops it when the core has nothing
+  more to write, and starts it again after each 2048 bytes written. If the clock is still
   running at its deadline, the connection stops as an error does: it
   cancels the read and write tasks, tells the core that the write was
   `Closed`, and shuts the socket down.
 - **Timers.** The read and write deadlines of a connection are two floats.
   Each domain has one heap of the connections that have a deadline, and
-  one ticker task that sleeps until the earliest, at most 0.5 s at a time.
-  A domain thus has one sleep in Miou's timer heap, whatever its number of
-  connections. A deadline that moves later does not touch the heap. When a
-  connection's time comes, the ticker wakes its connection task, which runs
+  one ticker task that waits until the earliest. With the monotonic clock
+  on Linux, the ticker waits on a timerfd set to that deadline, so Miou's
+  timer heap holds no sleep for it. Elsewhere it sleeps at most 0.5 s at a
+  time, so a domain has one sleep in Miou's timer heap, whatever its
+  number of connections. A deadline that moves later does not touch the
+  heap. When a connection's time comes, the ticker wakes its connection task, which runs
   the action of the deadlines that passed in a task of its own, one at a
   time, and then takes its place in the heap again at its next deadline.
   The ticker runs no action, so an action that waits, such as an
@@ -547,8 +593,8 @@ at once:
   must be awaited by the task that started it, so the ticker is a child of
   one connection task, the leader. When the leader ends, it cancels the
   ticker, and another connection that has a deadline starts one. A
-  cancelled sleep stays in Miou's timer heap until it ends, so the ticker
-  never sleeps longer than 0.5 s.
+  cancelled sleep stays in Miou's timer heap until it ends, which is why
+  the ticker without a timerfd never sleeps longer than 0.5 s.
 - **Errors.** The core gets an exception from a read, a write or a
   handler, and gives it to `error_handler` as `` `Exn ``. If
   `error_handler` raises, or the core raises when it gets the exception,

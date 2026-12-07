@@ -1795,7 +1795,7 @@ module Server = struct
     Common.check_minor_heap_words
       ~caller:"Ache_miou.Server.run"
       minor_heap_words;
-    let set_minor_heap = Common.minor_heap_setter minor_heap_words in
+    let set_minor_heap = Common.minor_heap_setter ~domains minor_heap_words in
     let socket =
       match addr with
       | Unix.ADDR_UNIX _ ->

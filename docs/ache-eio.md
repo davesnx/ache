@@ -172,16 +172,31 @@ let () =
 ### Set the minor heap size
 
 In OCaml 5, a minor collection stops every domain, and it runs when the
-first minor heap of any domain fills. With the runtime's default minor heap
-of 256k words per domain, a keep-alive request costs 23% more user
-instructions at 8 domains than at 1 in ache's benchmark, and 141% more at 64
-domains. With a minor heap of 4M words, it costs 2% more at 64 domains.
+first minor heap of any domain fills. The more domains, the more often this
+happens with the runtime's default minor heap of 256k words per domain.
 
-`run` does not change the GC settings. With 4 domains and a hello-world
-handler, a minor heap of 1M words per domain added 25 MB of resident memory
-and no requests per second in ache's benchmark. When your workload gains
-from a larger minor heap, `~minor_heap_words` sets that size in each domain
-that `run` serves on, the calling domain too, also with one domain:
+With 8 or more domains and no `~minor_heap_words`, `run` grows the minor
+heap of each domain that it serves on, the calling domain too, to 2M words
+(16 MiB on 64-bit), or to the calling domain's size when that is larger.
+It never shrinks a minor heap. In ache's benchmark (keep-alive, 12-byte
+responses, median of 3), 2M words against 256k words changed the cost per
+request as follows:
+
+| Domains | User instructions | User cycles | Requests/s | p99 | Peak RSS |
+| --- | --- | --- | --- | --- | --- |
+| 8 | -8% | +3% | +4% | 3.5 to 1.6 ms | 51 to 166 MiB |
+| 64 | -6% | -20% | -2% | 2.5 to 2.9 ms | 360 to 1207 MiB |
+
+With 2M words, a request costs as many user instructions at 64 domains as
+at 4. 4M words cost at most 0.5% fewer user instructions and 5% fewer
+user cycles than 2M, for twice the memory. At 64 domains the client, not
+the server, limited requests per second.
+
+With fewer than 8 domains, `run` does not change the GC settings: at 4 and
+6 domains, 2M words gave at most 4% more requests per second and about
+three times the resident memory. When your workload gains from another size,
+`~minor_heap_words` sets that size in each domain that `run` serves on,
+the calling domain too, at any domain count, also with one domain:
 
 ```ocaml
 Ache_eio.Server.run ~domains ~minor_heap_words:(1024 * 1024) (* ... *)

@@ -106,14 +106,8 @@ module IO_loop = struct
     include Ache.Runtime.ENGINE
 
     val reader : t -> reader
-
-    (* Before a socket read of the read loop starts. *)
     val starts : t -> unit
-
-    (* The read waits. *)
     val waits : t -> unit
-
-    (* The read returned this many bytes. *)
     val returned : t -> int -> unit
 
     (* The read returned without a wait. *)
@@ -987,7 +981,6 @@ struct
       | `None
       ]
 
-    (* The options of a handler, shared by its connections. *)
     type settings =
       { config : Ache.Config.t
       ; clock : Clock.t

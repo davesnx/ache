@@ -15,8 +15,16 @@ let check_minor_heap_words ~caller = function
          max_minor_heap_words)
   | Some _ | None -> ()
 
-let minor_heap_setter = function
+let many_domains = 8
+let default_minor_heap_words = 1 lsl 21
+
+let minor_heap_setter ~domains = function
   | Some n -> fun () -> Gc.set { (Gc.get ()) with minor_heap_size = n }
+  | None when domains >= many_domains ->
+    let n = Int.max default_minor_heap_words (Gc.get ()).minor_heap_size in
+    fun () ->
+      if (Gc.get ()).minor_heap_size < n
+      then Gc.set { (Gc.get ()) with minor_heap_size = n }
   | None -> ignore
 
 (* Bytes other than empty lines, or the end of input, that wait on [fd]. On a
