@@ -406,7 +406,7 @@ let rec _next_read_operation t =
           operation
         | _ -> `Yield))
     | Ready -> Reader.next t.reader
-    | Complete -> _final_read_operation_for t reqd
+    | Complete -> (_final_read_operation_for [@tailcall]) t reqd
 
 and _final_read_operation_for t reqd =
   if not (Request_descriptor.persistent_connection reqd)
@@ -429,7 +429,7 @@ and _final_read_operation_for t reqd =
       `Read
     | (`Start | `Error _), Complete ->
       advance_request_queue t;
-      _next_read_operation t
+      (_next_read_operation [@tailcall]) t
 
 let next_read_operation t =
   match _next_read_operation t with
@@ -520,7 +520,7 @@ let rec _next_write_operation t =
     | Ready ->
       Request_descriptor.flush_response_body reqd;
       Writer.next t.writer
-    | Complete -> _final_write_operation_for t reqd
+    | Complete -> (_final_write_operation_for [@tailcall]) t reqd
 
 and _final_write_operation_for t reqd =
   if not (Request_descriptor.persistent_connection reqd)
@@ -546,7 +546,7 @@ and _final_write_operation_for t reqd =
     | Complete ->
       advance_request_queue t;
       wakeup_reader t;
-      _next_write_operation t
+      (_next_write_operation [@tailcall]) t
 
 let next_write_operation t = _next_write_operation t
 

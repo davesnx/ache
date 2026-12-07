@@ -114,7 +114,7 @@ let[@inline always] in_class s i cls =
 
 let rec skip_class_bytes s i stop cls =
   if i < stop && in_class s i cls
-  then skip_class_bytes s (i + 1) stop cls
+  then (skip_class_bytes [@tailcall]) s (i + 1) stop cls
   else i
 
 (* [stop] must not exceed [String.length s]. *)
@@ -125,7 +125,7 @@ let rec skip_class s i stop cls =
     && in_class s (i + 1) cls
     && in_class s (i + 2) cls
     && in_class s (i + 3) cls
-  then skip_class s (i + 4) stop cls
+  then (skip_class [@tailcall]) s (i + 4) stop cls
   else skip_class_bytes s i stop cls
 
 (* RFC 3986 §3.2.2: the end of the uri-host that starts [s], or -1. *)
@@ -200,7 +200,7 @@ let has_valid_authority target =
     let start = scheme_end + 3 in
     let rec stop i =
       if i < length && target.[i] <> '/' && target.[i] <> '?'
-      then stop (i + 1)
+      then (stop [@tailcall]) (i + 1)
       else i
     in
     let stop = stop start in
@@ -300,7 +300,7 @@ let rec scan_fields t fields ~hosts ~host ~has_transfer_encoding content_lengths
   | (name, value) :: fields ->
     (match String.length name with
     | 4 when Headers.ci_equal name "host" ->
-      scan_fields
+      (scan_fields [@tailcall])
         t
         fields
         ~hosts:(hosts + 1)
@@ -308,7 +308,7 @@ let rec scan_fields t fields ~hosts ~host ~has_transfer_encoding content_lengths
         ~has_transfer_encoding
         content_lengths
     | 14 when Headers.ci_equal name "content-length" ->
-      scan_fields
+      (scan_fields [@tailcall])
         t
         fields
         ~hosts
@@ -316,7 +316,7 @@ let rec scan_fields t fields ~hosts ~host ~has_transfer_encoding content_lengths
         ~has_transfer_encoding
         (value :: content_lengths)
     | 17 when Headers.ci_equal name "transfer-encoding" ->
-      scan_fields
+      (scan_fields [@tailcall])
         t
         fields
         ~hosts
@@ -324,7 +324,13 @@ let rec scan_fields t fields ~hosts ~host ~has_transfer_encoding content_lengths
         ~has_transfer_encoding:true
         content_lengths
     | _ ->
-      scan_fields t fields ~hosts ~host ~has_transfer_encoding content_lengths)
+      (scan_fields [@tailcall])
+        t
+        fields
+        ~hosts
+        ~host
+        ~has_transfer_encoding
+        content_lengths)
 
 (* [seen] holds the [Message.Seen] bits of [t]'s fields and [host] the value of
    its last Host field, as the parser recorded them. Without Content-Length and

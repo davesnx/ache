@@ -1861,6 +1861,33 @@ let test_request_pipelining_single_read () =
   Body.Writer.close body';
   Alcotest.(check bool) "Writer woken up" true !writer_woken_up
 
+let test_finished_pipelined_responses_wake_writer () =
+  let request' = Request.create `GET "/" in
+  let response =
+    Response.create ~headers:(Headers.of_list [ "content-length", "0" ]) `OK
+  in
+  let t = create ~config:pipelining () in
+  for _ = 1 to 3 do
+    Body.Writer.close
+      (request
+         t
+         request'
+         ~response_handler:(default_response_handler response)
+         ~error_handler:no_error_handler)
+  done;
+  let req_string = request_to_string request' in
+  write_string t (req_string ^ req_string ^ req_string);
+  let resp_string = response_to_string response in
+  read_string t (resp_string ^ resp_string ^ resp_string);
+  let wakeups = ref 0 in
+  let rec on_wakeup () =
+    incr wakeups;
+    yield_writer t on_wakeup
+  in
+  yield_writer t on_wakeup;
+  reader_ready t;
+  Alcotest.(check int) "one wakeup per finished response" 3 !wakeups
+
 let test_flush_response_before_shutdown () =
   let request' = Request.create `GET "/" ~headers:Headers.encoding_chunked in
   let response_handler _response _body = assert false in
@@ -2576,6 +2603,9 @@ let tests =
   ; ( "request pipelining both responses in single buffer"
     , `Quick
     , test_request_pipelining_single_read )
+  ; ( "finished pipelined responses each wake the writer"
+    , `Quick
+    , test_finished_pipelined_responses_wake_writer )
   ; ( "shutting down closes request bodies"
     , `Quick
     , test_flush_response_before_shutdown )
