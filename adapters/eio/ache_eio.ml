@@ -95,12 +95,12 @@ module Timers = struct
     ; mutable joined : bool (* counted in [live] *)
     ; mutable removed : bool
     ; mutable fired : bool (* a deadline passed, and [on_due] has yet to run *)
-    ; mutable on_due : unit -> unit (* forks the action *)
+    ; mutable on_due : unit -> unit
     }
 
   type ticker =
     { mutable sleeping : Eio.Cancel.t option
-    ; mutable target : float (* the ticker wakes then *)
+    ; mutable target : float
     ; mutable retiring : bool
     }
 
@@ -170,7 +170,6 @@ module Timers = struct
     ; on_due = ignore
     }
 
-  (* Fills the free slots of a heap. *)
   let empty = entry ()
 
   let[@inline] place t i e =
@@ -222,7 +221,6 @@ module Timers = struct
         then sift_up t i last
         else sift_down t i last)
 
-  (* The ticker wakes at [at] at the latest. *)
   let rearm t k at =
     k.target <- at;
     match t.timerfd with
@@ -418,7 +416,6 @@ module IO_loop = struct
         | Eio.Io (Eio.Net.E (Connection_reset _), _) ) ->
       raise End_of_file
 
-  (* A deadline earlier than the key of [entry] schedules it. *)
   let[@inline] set_read timers (entry : Timers.entry) deadline =
     entry.d.read <- deadline;
     if deadline < entry.d.key
