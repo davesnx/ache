@@ -76,6 +76,5 @@ differ. `make test-promote` updates them.
 
 ## Decisions
 
-Design decisions are in [docs/decisions.md](docs/decisions.md). A change that
-a later reader would question adds a numbered entry with its reason and date.
-Code cites the number.
+The maintainers keep a log of design decisions outside the repository. Code
+cites its entries by number.

@@ -48,7 +48,7 @@ ache needs OCaml 5.3 or later.
 ## TLS
 
 TLS uses the `ache-tls` package, which also holds the symmetric ciphers of
-[mirage-crypto](https://github.com/mirage/mirage-crypto) (decision 0031):
+[mirage-crypto](https://github.com/mirage/mirage-crypto):
 `ache-eio-tls` runs `ache-eio` over `Tls_eio`, `ache-lwt-tls` runs
 `ache-lwt` over `Tls_lwt`, and `ache-miou-tls` runs `ache-miou` over the
 protocol engine of `ache-tls` (`Tls.Engine`), with the exceptions of
