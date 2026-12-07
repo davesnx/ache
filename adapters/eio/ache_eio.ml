@@ -1468,7 +1468,7 @@ module Server = struct
     if domains < 1
     then invalid_arg "Ache_eio.Server.run: domains must be at least 1";
     Common.check_minor_heap_words ~caller:"Ache_eio.Server.run" minor_heap_words;
-    let set_minor_heap = Common.minor_heap_setter minor_heap_words in
+    let set_minor_heap = Common.minor_heap_setter ~domains minor_heap_words in
     let handler =
       create_connection_handler
         ?config

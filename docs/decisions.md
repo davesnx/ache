@@ -606,6 +606,8 @@ through `Int64` and limits decimal digits by `Sys.int_size`.
 
 ## 0039 — Server.run does not change the minor heap (2026-12-06)
 
+Amended by 0041 for 8 or more domains.
+
 This supersedes 0033. `Ache_eio.Server.run` and `Ache_miou.Server.run`
 no longer grow the minor heap of their domains. Without
 `?minor_heap_words` they do not change the GC settings at any domain
@@ -636,3 +638,28 @@ API to copy fiber bindings to another fiber, and forking one per connection
 to keep them costs most of the gain. A sleeper in Eio 1.3's timer queue
 also costs each event-loop round a polymorphic compare of two `Mtime.t`,
 which the timerfd avoids. The user accepted the change (2026-12-06).
+
+## 0041 — Server.run grows the minor heap from 8 domains (2026-12-06)
+
+This amends 0039. Without `?minor_heap_words`, `Ache_eio.Server.run` and
+`Ache_miou.Server.run` with 8 or more domains set each serving domain's
+minor heap to 2M words, or to the calling domain's size when that is
+larger; they never shrink a minor heap. With 1 to 7 domains they do not
+change the GC settings, as 0039 says. An explicit `?minor_heap_words` sets
+that size at any domain count.
+
+Reason: the user asked for a default again, but only with many domains, so
+that 1 to 7 domains keep a low resident memory. Measured on the branch of
+task 161 against 1ea6941, keep-alive `/fixed/12`, wrk with 64 connections
+per domain, median of 3, interleaved (.workplace/docs/perf-1.0/161): at 64
+domains 2M words cost 6 % (eio) and 66 % (miou) fewer user instructions
+and 20 % and 35 % fewer user cycles per request, p99 2.5 -> 2.9 ms (eio)
+and 9.0 -> 3.1 ms (miou), peak resident memory 360 -> 1207 MiB and 367 ->
+1247 MiB. At 8 domains: -8 % and -14 % user instructions, +4 % and +3 %
+requests per second, 51 -> 166 MiB and 50 -> 162 MiB. At 4 domains the
+branch matches the base (29 and 28 MiB). Size: 4M words cost at most
+0.5 % fewer user instructions and 5 % fewer user cycles than 2M, for
+twice the memory (2.2 GiB at 64 domains). Threshold: at 6 domains 2M
+words gave +3 % (eio) and +4 % (miou) requests per second, within the
+noise of about 4 %, for 3.2 times the resident memory; at 4 domains eio's
+user cycles rose 9 %.
