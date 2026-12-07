@@ -6,10 +6,8 @@ are in [ache.md](ache.md).
 ## Quick start
 
 The same server and client as in [ache-eio](ache-eio.md#quick-start), with
-`ache-miou`. As with Lwt, `Ache_miou.Server.run` ignores `SIGPIPE`, and an
-application that serves with `create_connection_handler`, as below, must
-ignore it itself. The server runs each connection in its own task, made
-with `Miou.async ~orphans`, closes the socket when the handler returns, and
+`ache-miou`. As with Lwt, the application must ignore `SIGPIPE`. The server
+runs each connection in its own task, made with `Miou.async ~orphans`, closes the socket when the handler returns, and
 collects ended tasks with `Miou.care`. The client calls `Client.shutdown`
 from the task that called `Client.create_connection`, because Miou requires
 a task to await the tasks it created.
@@ -644,7 +642,7 @@ not temporary occurs, all the loops stop.
 
 ## Runtime notes
 
-Without `Server.run`, the application must ignore `SIGPIPE`. `Ache_miou.Server` and
+The application must ignore `SIGPIPE`. `Ache_miou.Server` and
 `Ache_miou.Client` use `Miou_unix.file_descr`, and `ache-miou-tls` a TLS
 socket. For another socket type, implement `Ache_miou.IO` and apply
 `Ache_miou.Make`. Run the server handler in

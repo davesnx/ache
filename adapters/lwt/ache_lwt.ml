@@ -1951,7 +1951,6 @@ module Server = struct
       ; "close_timeout", close_timeout
       ];
     positive "grace" grace;
-    if not Sys.win32 then Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
     let handler =
       create_reporting_connection_handler
         ?config
