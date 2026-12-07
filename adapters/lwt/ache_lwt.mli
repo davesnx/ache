@@ -374,12 +374,12 @@ end
     [create_connection_handler] raises [Invalid_argument] when applied to a
     socket if a timeout or [grace] is not positive.
 
-    {!module-Server.run} ignores [SIGPIPE]. Otherwise the application must ignore
-    it, for example with [Sys.set_signal Sys.sigpipe Sys.Signal_ignore],
-    before it serves connections or runs a client: a write to a peer that
-    closed the connection kills the process. With [SIGPIPE] ignored, that
-    write ends the connection and pending [Body.Writer.flush] callbacks get
-    [`Closed]. *)
+    The application must ignore [SIGPIPE], for example with
+    [Sys.set_signal Sys.sigpipe Sys.Signal_ignore], before it serves
+    connections or runs a client. Otherwise a write to a peer that closed the
+    connection kills the process. With [SIGPIPE] ignored, that write ends the
+    connection and pending [Body.Writer.flush] callbacks get [`Closed]. ache
+    does not change signal handlers. *)
 module Server : sig
   include
     Server with type socket = Lwt_unix.file_descr and type addr = Unix.sockaddr
@@ -414,9 +414,6 @@ module Server : sig
       picked, and connections made from then on are accepted unless [stop]
       has resolved. It is called even when [stop] resolved before [run]
       started.
-
-      [run] ignores [SIGPIPE] for the whole process: the setting stays after
-      [run] returns, and child processes inherit it.
 
       When [tcp_nodelay] is [true], [run] sets [TCP_NODELAY] on each
       accepted socket before it is served, so that small writes are sent at

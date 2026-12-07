@@ -319,9 +319,6 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - `ache-eio`, `ache-lwt`, `ache-miou`: a connection that writes without a wait, such as a
   stream from flush callbacks to a client that reads fast, lets the other
   connections of its domain, `stop` and `grace` run (decision 0042).
-- `Server.run` of `ache-lwt` and `ache-miou` ignores `SIGPIPE`, as
-  `Eio_main.run` does: before, a write after the client reset the
-  connection could kill a server that did not ignore it.
 - `ache-tls`: on a CPU without AES instructions that ache uses (arm64), the
   default cipher lists put ChaCha20-Poly1305 first. The portable AES uses
   lookup tables and is not constant-time. The server's order decides the
