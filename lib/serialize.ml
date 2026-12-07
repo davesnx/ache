@@ -241,6 +241,8 @@ let put buf p s =
   Bigstring.unsafe_blit_from_string s ~src_off:0 buf ~dst_off:p ~len;
   p + len
 
+let put_line buf p line = if String.length line = 0 then p else put buf p line
+
 let put_crlf buf p =
   Bigstring.unsafe_set_int16_ne buf p crlf_ne;
   p + 2
@@ -306,7 +308,7 @@ let write_response_with
     let p = put_crlf buf (put buf (p + 1) reason) in
     let p = p + fields_length in
     put_fields_before buf p (Headers.to_rev_list headers);
-    let stop = put_crlf buf (put buf (put buf p date) keep_alive) in
+    let stop = put_crlf buf (put_line buf (put_line buf p date) keep_alive) in
     assert (stop - pos = len);
     advance t len)
   else write_head_slowly t response ~date ~keep_alive
