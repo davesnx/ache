@@ -26,9 +26,11 @@ let assemble_hdr_into buf off version content_type len =
   Bytes.set_uint16_be buf (off + 3) len
 
 let assemble_hdr version (content_type, payload) =
-  let buf = Bytes.create 5 in
-  assemble_hdr_into buf 0 version content_type (String.length payload);
-  Bytes.unsafe_to_string buf ^ payload
+  let len = String.length payload in
+  let buf = Bytes.create (5 + len) in
+  assemble_hdr_into buf 0 version content_type len;
+  Bytes.blit_string payload 0 buf 5 len;
+  Bytes.unsafe_to_string buf
 
 type len =
   | One

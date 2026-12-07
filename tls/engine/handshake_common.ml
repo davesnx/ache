@@ -257,8 +257,7 @@ end
 
 module GroupSet = Set.Make (Group)
 
-(* Set.of_list appeared only in 4.02, for 4.01 compatibility *)
-let of_list xs = List.fold_right GroupSet.add xs GroupSet.empty
+let of_list = GroupSet.of_list
 
 let client_hello_valid version (ch : client_hello) =
   (* match ch.version with | TLS_1_0 -> if List.mem
