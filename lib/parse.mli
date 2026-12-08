@@ -46,6 +46,9 @@ module Reader : sig
   (** While the handler of {!request} runs, [is_paused t] is
       [may_switch_protocols] of its request. *)
 
+  val connection : request -> string list
+  (** The values of the [Connection] fields of the last request head read. *)
+
   val request :
      max_header_size:int
     -> max_header_fields:int

@@ -291,58 +291,32 @@ let check_received
   then Ok (`Fixed 0L)
   else received_framing t ~has_transfer_encoding content_lengths
 
-(* One pass over the fields for Host, Transfer-Encoding and Content-Length. The
-   fields are in reverse order, so consing gives the received order. *)
-let rec scan_fields t fields ~hosts ~host ~has_transfer_encoding content_lengths
-  =
+(* One pass over the fields for Host, Transfer-Encoding, Content-Length and
+   Connection. The fields are in reverse order, so consing gives the received
+   order. Byte 0 of an empty string is its padding. *)
+let rec scan_fields t connection fields hosts host coded lengths =
   match fields with
-  | [] -> check_received t ~hosts ~host ~has_transfer_encoding content_lengths
+  | [] ->
+    if t.version.major <> 1
+    then Error `Http_version_not_supported
+    else check_received t ~hosts ~host ~has_transfer_encoding:coded lengths
   | (name, value) :: fields ->
-    (match String.length name with
-    | 4 when Headers.ci_equal name "host" ->
-      (scan_fields [@tailcall])
-        t
-        fields
-        ~hosts:(hosts + 1)
-        ~host:value
-        ~has_transfer_encoding
-        content_lengths
-    | 14 when Headers.ci_equal name "content-length" ->
-      (scan_fields [@tailcall])
-        t
-        fields
-        ~hosts
-        ~host
-        ~has_transfer_encoding
-        (value :: content_lengths)
-    | 17 when Headers.ci_equal name "transfer-encoding" ->
-      (scan_fields [@tailcall])
-        t
-        fields
-        ~hosts
-        ~host
-        ~has_transfer_encoding:true
-        content_lengths
-    | _ ->
-      (scan_fields [@tailcall])
-        t
-        fields
-        ~hosts
-        ~host
-        ~has_transfer_encoding
-        content_lengths)
+    (match String.length name, String.unsafe_get name 0 with
+    | 4, ('h' | 'H') when Headers.ci_equal name "host" ->
+      scan_fields t connection fields (hosts + 1) value coded lengths
+    | 10, ('c' | 'C') when Headers.ci_equal name "connection" ->
+      connection := value :: !connection;
+      scan_fields t connection fields hosts host coded lengths
+    | 14, ('c' | 'C') when Headers.ci_equal name "content-length" ->
+      scan_fields t connection fields hosts host coded (value :: lengths)
+    | 17, ('t' | 'T') when Headers.ci_equal name "transfer-encoding" ->
+      scan_fields t connection fields hosts host true lengths
+    | _ -> scan_fields t connection fields hosts host coded lengths)
 
-let received_body_length ({ version; headers; _ } as t) =
-  if version.major <> 1
-  then Error `Http_version_not_supported
-  else
-    scan_fields
-      t
-      (Headers.to_rev_list headers)
-      ~hosts:0
-      ~host:""
-      ~has_transfer_encoding:false
-      []
+(* Sets [connection] to the values of [t]'s Connection fields. *)
+let received_body_length ~connection t =
+  connection := [];
+  scan_fields t connection (Headers.to_rev_list t.headers) 0 "" false []
 
 let persistent_connection { version; headers; _ } =
   Message.persistent_connection version headers
