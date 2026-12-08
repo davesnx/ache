@@ -3,32 +3,21 @@ open State
 open Handshake_common
 open Config
 
-let state_version state =
-  match state.protocol_version with
-  | #tls_before_13 as v -> v
-  | _ -> assert false
-
 let default_client_hello config =
   let host =
     match config.peer_name with None -> [] | Some x -> [ `Hostname x ]
   in
   let version = max_protocol_version config.protocol_versions in
-  let ecc_groups =
-    match List.filter Config.elliptic_curve config.groups with
-    | [] -> []
-    | xs ->
-      [ `ECPointFormats; `SupportedGroups (List.map group_to_named_group xs) ]
-  in
   let extensions, secrets =
     match version with
-    | `TLS_1_0 | `TLS_1_1 -> ecc_groups, []
     | `TLS_1_2 ->
-      `SignatureAlgorithms config.signature_algorithms :: ecc_groups, []
+      ( [ `SignatureAlgorithms config.signature_algorithms
+        ; `ECPointFormats
+        ; `SupportedGroups config.groups
+        ]
+      , [] )
     | `TLS_1_3 ->
-      let sig_alg =
-        config.signature_algorithms (* TODO: filter deprecated ones *)
-      and groups = List.map group_to_named_group config.groups
-      and secrets, keyshares =
+      let secrets, keyshares =
         (* OTOH, we could send all the keyshares (but this is pretty substantial size) *)
         (* instead we pick the first two groups and send keyshares *)
         let rec gen c gs acc =
@@ -39,7 +28,7 @@ let default_client_hello config =
             | [] -> List.rev acc (* TODO log? complain? *)
             | g :: gs' ->
               let priv, share = Handshake_crypto13.dh_gen_key g in
-              let acc' = ((g, priv), (group_to_named_group g, share)) :: acc in
+              let acc' = ((g, priv), (g, share)) :: acc in
               gen (pred c) gs' acc')
         in
         List.split (gen 2 config.groups [])
@@ -53,8 +42,8 @@ let default_client_hello config =
       in
       let exts =
         point_format
-        @ [ `SignatureAlgorithms sig_alg
-          ; `SupportedGroups groups
+        @ [ `SignatureAlgorithms config.signature_algorithms
+          ; `SupportedGroups config.groups
           ; `KeyShare keyshares
           ; `SupportedVersions supported_versions
           ]
@@ -79,8 +68,7 @@ let default_client_hello config =
     { client_version = (version :> tls_any_version)
     ; client_random = Mirage_crypto_rng.generate 32
     ; sessionid
-    ; ciphersuites =
-        List.map Ciphersuite.ciphersuite_to_any_ciphersuite config.ciphers
+    ; ciphersuites = (config.ciphers :> Ciphersuite.offered list)
     ; extensions = (`ExtendedMasterSecret :: host) @ extensions @ alpn
     }
   in
@@ -103,17 +91,12 @@ let common_server_hello_validation
   let* () =
     guard
       (List.mem sh.ciphersuite config.ciphers)
-      (`Error (`NoConfiguredCiphersuite [ sh.ciphersuite ]))
-  in
-  let requested =
-    if List.mem Packet.TLS_EMPTY_RENEGOTIATION_INFO_SCSV ch.ciphersuites
-    then `SecureRenegotiation "" :: ch.extensions
-    else ch.extensions
+      (`Fatal (`Illegal_parameter "not an offered ciphersuite"))
   in
   let* () =
     guard
       (server_hello_valid sh
-      && server_exts_subset_of_client sh.extensions requested)
+      && server_exts_subset_of_client sh.extensions ch.extensions)
       (`Fatal `Unsupported_extension)
   in
   let* () =
@@ -124,6 +107,11 @@ let common_server_hello_validation
   in
   validate_reneg (get_secure_renegotiation sh.extensions)
 
+let ciphersuite12 (sh : server_hello) =
+  Option.to_result
+    ~none:(`Fatal (`Illegal_parameter "not a TLS 1.2 ciphersuite"))
+    (Ciphersuite.ciphersuite_to_ciphersuite12 sh.ciphersuite)
+
 let common_server_hello_machina
       state
       (sh : server_hello)
@@ -131,7 +119,7 @@ let common_server_hello_machina
       raw
       log
   =
-  let cipher = sh.ciphersuite in
+  let* cipher = ciphersuite12 sh in
   let session_id = Option.value ~default:"" sh.sessionid in
   let extended_ms =
     List.mem `ExtendedMasterSecret ch.extensions
@@ -139,7 +127,7 @@ let common_server_hello_machina
   in
   let alpn_protocol = get_alpn_protocol sh in
   let session =
-    let session = empty_session in
+    let session = empty_session cipher in
     let common_session_data =
       { session.common_session_data with
         client_random = ch.client_random
@@ -147,38 +135,20 @@ let common_server_hello_machina
       ; alpn_protocol
       }
     in
-    { session with
-      common_session_data
-    ; ciphersuite = cipher
-    ; session_id
-    ; extended_ms
-    ; client_version = ch.client_version
-    }
+    { session with common_session_data; session_id; extended_ms }
   in
   let state = { state with protocol_version = sh.server_version } in
-  match Ciphersuite.ciphersuite_kex cipher with
-  | #Ciphersuite.key_exchange_algorithm_dhe ->
-    let machina = Client (AwaitCertificate_DHE (session, log @ [ raw ])) in
-    Ok ({ state with machina }, [])
-  | `RSA ->
-    let machina = Client (AwaitCertificate_RSA (session, log @ [ raw ])) in
-    Ok ({ state with machina }, [])
+  let machina = Client (AwaitCertificate (session, log @ [ raw ])) in
+  Ok ({ state with machina }, [])
 
 let answer_server_hello state (ch : client_hello) sh secrets raw log =
-  let validate_version requested (lo, _) server_version =
-    guard
-      (version_ge requested server_version && server_version >= lo)
-      (`Error (`NoConfiguredVersions [ server_version ]))
-  in
-
   let cfg = state.config in
-  let* () = common_server_hello_validation cfg None sh ch in
   let* () =
-    validate_version
-      ch.client_version
-      state.config.protocol_versions
-      sh.server_version
+    guard
+      (supported_protocol_version cfg.protocol_versions sh.server_version)
+      (`Error (`NoConfiguredVersions [ sh.server_version ]))
   in
+  let* () = common_server_hello_validation cfg None sh ch in
 
   let* () =
     if max_protocol_version state.config.protocol_versions = `TLS_1_3
@@ -216,7 +186,7 @@ let answer_server_hello state (ch : client_hello) sh secrets raw log =
 
   let state = { state with protocol_version = sh.server_version } in
   match sh.server_version with
-  | #tls13 ->
+  | `TLS_1_3 ->
     Handshake_client13.answer_server_hello
       state
       ch
@@ -224,11 +194,12 @@ let answer_server_hello state (ch : client_hello) sh secrets raw log =
       secrets
       raw
       (String.concat "" log)
-  | #tls_before_13 as v ->
+  | `TLS_1_2 ->
     (match state.config.cached_session with
     | Some epoch when epoch_matches epoch ->
+      let* cipher = ciphersuite12 sh in
       let session =
-        let session = session_of_epoch epoch in
+        let session = session_of_epoch cipher epoch in
         let common_session_data =
           { session.common_session_data with
             client_random = ch.client_random
@@ -237,10 +208,10 @@ let answer_server_hello state (ch : client_hello) sh secrets raw log =
               (match epoch.own_certificate with [] -> false | _ -> true)
           }
         in
-        { session with common_session_data; client_version = ch.client_version }
+        { session with common_session_data }
       in
       let client_ctx, server_ctx =
-        Handshake_crypto.initialise_crypto_ctx v session
+        Handshake_crypto.initialise_crypto_ctx session
       in
       let machina =
         AwaitServerChangeCipherSpecResume
@@ -265,7 +236,7 @@ let answer_server_hello_renegotiate state session (ch : client_hello) sh raw log
   in
   common_server_hello_machina state sh ch raw log
 
-let answer_certificate_RSA state (session : session_data) cs raw log =
+let answer_certificate state (session : session_data) cs raw log =
   let cfg = state.config in
   let* ( peer_certificate
        , received_certificates
@@ -274,7 +245,7 @@ let answer_certificate_RSA state (session : session_data) cs raw log =
     =
     validate_chain cfg.authenticator cs cfg.ip cfg.peer_name
   in
-  let* () = validate_server_keyusage peer_certificate `RSA in
+  let* () = validate_server_keyusage peer_certificate in
   let session =
     let common_session_data =
       { session.common_session_data with
@@ -286,78 +257,13 @@ let answer_certificate_RSA state (session : session_data) cs raw log =
     in
     { session with common_session_data }
   in
-  let* version =
-    match session.client_version with
-    | `TLS_1_3 -> Ok `TLS_1_2
-    | #tls_before_13 as v -> Ok v
-    | _ -> assert false
-  in
-  let buf = Bytes.create (2 + 46) in
-  let _ver = Writer.assemble_protocol_version ~buf version in
-  Mirage_crypto_rng.generate_into buf ~off:2 46;
-  let premaster = Bytes.unsafe_to_string buf in
-  let* k = peer_key peer_certificate in
-  match k with
-  | `RSA key ->
-    let kex = Mirage_crypto_pk.Rsa.PKCS1.encrypt ~key premaster in
-    let kex = Writer.assemble_client_dh_key_exchange kex in
-    let machina =
-      AwaitCertificateRequestOrServerHelloDone
-        (session, kex, premaster, log @ [ raw ])
-    in
-    Ok ({ state with machina = Client machina }, [])
-  | _ -> Error (`Fatal (`Bad_certificate "not an RSA certificate"))
-
-let answer_certificate_DHE state (session : session_data) cs raw log =
-  let cfg = state.config in
-  let* ( peer_certificate
-       , received_certificates
-       , peer_certificate_chain
-       , trust_anchor )
-    =
-    validate_chain cfg.authenticator cs cfg.ip cfg.peer_name
-  in
-  let* () = validate_server_keyusage peer_certificate `FFDHE in
-  let session =
-    let common_session_data =
-      { session.common_session_data with
-        received_certificates
-      ; peer_certificate
-      ; peer_certificate_chain
-      ; trust_anchor
-      }
-    in
-    { session with common_session_data }
-  in
-  let machina = AwaitServerKeyExchange_DHE (session, log @ [ raw ]) in
+  let machina = AwaitServerKeyExchange (session, log @ [ raw ]) in
   Ok ({ state with machina = Client machina }, [])
 
-let answer_server_key_exchange_DHE state (session : session_data) kex raw log =
-  let* group, shared, raw_dh_params, leftover =
-    if Ciphersuite.ecdhe session.ciphersuite
-    then
-      let* g, share, raw, left =
-        map_reader_error (Reader.parse_ec_parameters kex)
-      in
-      Ok (`Ec g, share, raw, left)
-    else
-      let unpack_dh dh_params =
-        Result.map_error
-          (function `Msg m -> `Fatal (`Decode m))
-          (Crypto.dh_params_unpack dh_params)
-      in
-      let* dh_params, raw_dh_params, leftover =
-        map_reader_error (Reader.parse_dh_parameters kex)
-      in
-      let* group, shared = unpack_dh dh_params in
-      let* () =
-        guard
-          (Mirage_crypto_pk.Dh.modulus_size group >= Config.min_dh_size)
-          (`Fatal (`Handshake (`BadDH "too small")))
-      in
-      Ok (`Finite_field group, shared, raw_dh_params, leftover)
+let answer_server_key_exchange state (session : session_data) kex raw log =
+  let* group, share, raw_dh_params, leftover =
+    map_reader_error (Reader.parse_ec_parameters kex)
   in
-
   let sigdata =
     String.concat
       ""
@@ -375,37 +281,9 @@ let answer_server_key_exchange_DHE state (session : session_data) kex raw log =
       session.common_session_data.peer_certificate
   in
 
-  let* pms, kex =
-    let open Tls_ec in
-    let map_ecdh_error =
-      Result.map_error (fun e -> `Fatal (`Handshake (`BadECDH e)))
-    in
-    match group with
-    | `Finite_field g ->
-      let secret, client_share = Mirage_crypto_pk.Dh.gen_key g in
-      let* pms =
-        Option.to_result
-          ~none:(`Fatal (`Handshake (`BadDH "invalid FF")))
-          (Mirage_crypto_pk.Dh.shared secret shared)
-      in
-      Ok (pms, Writer.assemble_client_dh_key_exchange client_share)
-    | `Ec `P256 ->
-      let secret, client_share = P256.Dh.gen_key () in
-      let* pms = map_ecdh_error (P256.Dh.key_exchange secret shared) in
-      Ok (pms, Writer.assemble_client_ec_key_exchange client_share)
-    | `Ec `P384 ->
-      let secret, client_share = P384.Dh.gen_key () in
-      let* pms = map_ecdh_error (P384.Dh.key_exchange secret shared) in
-      Ok (pms, Writer.assemble_client_ec_key_exchange client_share)
-    | `Ec `P521 ->
-      let secret, client_share = P521.Dh.gen_key () in
-      let* pms = map_ecdh_error (P521.Dh.key_exchange secret shared) in
-      Ok (pms, Writer.assemble_client_ec_key_exchange client_share)
-    | `Ec `X25519 ->
-      let secret, client_share = X25519.gen_key () in
-      let* pms = map_ecdh_error (X25519.key_exchange secret shared) in
-      Ok (pms, Writer.assemble_client_ec_key_exchange client_share)
-  in
+  let secret, client_share = Handshake_crypto13.dh_gen_key group in
+  let* pms = Handshake_crypto13.dh_shared secret share in
+  let kex = Writer.assemble_client_ec_key_exchange client_share in
   let machina =
     AwaitCertificateRequestOrServerHelloDone (session, kex, pms, log @ [ raw ])
   in
@@ -415,17 +293,7 @@ let answer_certificate_request state (session : session_data) cr kex pms raw log
   =
   let cfg = state.config in
   let* _types, sigalgs, _cas =
-    match state_version state with
-    | `TLS_1_0 | `TLS_1_1 ->
-      let* types, cas =
-        map_reader_error (Reader.parse_certificate_request cr)
-      in
-      Ok (types, None, cas)
-    | `TLS_1_2 ->
-      let* types, sigalgs, cas =
-        map_reader_error (Reader.parse_certificate_request_1_2 cr)
-      in
-      Ok (types, Some sigalgs, cas)
+    map_reader_error (Reader.parse_certificate_request_1_2 cr)
   in
   (* TODO: respect _types and _cas, multiple client certificates *)
   let own_certificate, own_private_key =
@@ -444,7 +312,7 @@ let answer_certificate_request state (session : session_data) cr kex pms raw log
     { session with common_session_data }
   in
   let machina =
-    AwaitServerHelloDone (session, sigalgs, kex, pms, log @ [ raw ])
+    AwaitServerHelloDone (session, Some sigalgs, kex, pms, log @ [ raw ])
   in
   Ok ({ state with machina = Client machina }, [])
 
@@ -495,11 +363,7 @@ let answer_server_hello_done
   let to_fin = raws @ Option.to_list cert_verify in
 
   let master_secret =
-    Handshake_crypto.derive_master_secret
-      (state_version state)
-      session
-      premaster
-      raws
+    Handshake_crypto.derive_master_secret session premaster raws
   in
   let session =
     let common_session_data =
@@ -507,13 +371,10 @@ let answer_server_hello_done
     in
     { session with common_session_data }
   in
-  let client_ctx, server_ctx =
-    Handshake_crypto.initialise_crypto_ctx (state_version state) session
-  in
+  let client_ctx, server_ctx = Handshake_crypto.initialise_crypto_ctx session in
 
   let checksum =
     Handshake_crypto.finished
-      (state_version state)
       session.ciphersuite
       master_secret
       "client finished"
@@ -549,7 +410,6 @@ let answer_server_hello_done
 let answer_server_finished state (session : session_data) client_verify fin log =
   let computed =
     Handshake_crypto.finished
-      (state_version state)
       session.ciphersuite
       session.common_session_data.master_secret
       "server finished"
@@ -571,7 +431,6 @@ let answer_server_finished_resume state (session : session_data) fin raw log =
   let client, server =
     let checksum =
       Handshake_crypto.finished
-        (state_version state)
         session.ciphersuite
         session.common_session_data.master_secret
     in
@@ -662,14 +521,11 @@ let handle_handshake cs hs buf =
       (String.concat "" log)
   | AwaitServerHelloRenegotiate (session, ch, log), ServerHello sh ->
     answer_server_hello_renegotiate hs session ch sh buf log
-  | AwaitCertificate_RSA (session, log), Certificate cs ->
+  | AwaitCertificate (session, log), Certificate cs ->
     let* cs = map_reader_error (Reader.parse_certificates cs) in
-    answer_certificate_RSA hs session cs buf log
-  | AwaitCertificate_DHE (session, log), Certificate cs ->
-    let* cs = map_reader_error (Reader.parse_certificates cs) in
-    answer_certificate_DHE hs session cs buf log
-  | AwaitServerKeyExchange_DHE (session, log), ServerKeyExchange kex ->
-    answer_server_key_exchange_DHE hs session kex buf log
+    answer_certificate hs session cs buf log
+  | AwaitServerKeyExchange (session, log), ServerKeyExchange kex ->
+    answer_server_key_exchange hs session kex buf log
   | ( AwaitCertificateRequestOrServerHelloDone (session, kex, pms, log)
     , CertificateRequest cr ) ->
     answer_certificate_request hs session cr kex pms buf log

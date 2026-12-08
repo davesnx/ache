@@ -1,28 +1,18 @@
 open Packet
 open Core
 
-let assemble_protocol_version_int buf off version =
-  let major, minor = pair_of_tls_version version in
-  Bytes.set_uint8 buf off major;
-  Bytes.set_uint8 buf (off + 1) minor
+let assemble_protocol_version_into buf off version =
+  Bytes.set_uint8 buf off 3;
+  Bytes.set_uint8 buf (off + 1) (minor_version version)
 
-let assemble_protocol_version ?(buf = Bytes.create 2) version =
-  assemble_protocol_version_int buf 0 version;
-  Bytes.unsafe_to_string buf
-
-let assemble_any_protocol_version_into buf off version =
-  let major, minor = pair_of_tls_any_version version in
-  Bytes.set_uint8 buf off major;
-  Bytes.set_uint8 buf (off + 1) minor
-
-let assemble_any_protocol_version version =
+let assemble_protocol_version version =
   let buf = Bytes.create 2 in
-  assemble_any_protocol_version_into buf 0 version;
+  assemble_protocol_version_into buf 0 version;
   Bytes.unsafe_to_string buf
 
 let assemble_hdr_into buf off version content_type len =
   Bytes.set_uint8 buf off (content_type_to_int content_type);
-  assemble_protocol_version_int buf (off + 1) version;
+  assemble_protocol_version_into buf (off + 1) version;
   Bytes.set_uint16_be buf (off + 3) len
 
 let assemble_hdr version (content_type, payload) =
@@ -76,16 +66,15 @@ let assemble_compression_method m =
 let assemble_compression_methods ms =
   assemble_list One assemble_compression_method ms
 
-let assemble_any_ciphersuite c =
+let assemble_uint16 n =
   let buf = Bytes.create 2 in
-  Bytes.set_uint16_be buf 0 (any_ciphersuite_to_int c);
+  Bytes.set_uint16_be buf 0 n;
   Bytes.unsafe_to_string buf
 
-let assemble_any_ciphersuites cs = assemble_list Two assemble_any_ciphersuite cs
+let assemble_offered_ciphersuites cs =
+  assemble_list Two (fun c -> assemble_uint16 (Ciphersuite.offered_to_id c)) cs
 
-let assemble_ciphersuite c =
-  let acs = Ciphersuite.ciphersuite_to_any_ciphersuite c in
-  assemble_any_ciphersuite acs
+let assemble_ciphersuite c = assemble_uint16 (Ciphersuite.suite c).id
 
 let assemble_hostname host =
   let host = Domain_name.to_string host in
@@ -100,9 +89,7 @@ let assemble_hostname host =
 let assemble_hostnames hosts = assemble_list Two assemble_hostname hosts
 
 let assemble_hash_signature sigalg =
-  let buf = Bytes.create 2 in
-  Bytes.set_uint16_be buf 0 (signature_alg_to_int (to_signature_alg sigalg));
-  Bytes.unsafe_to_string buf
+  assemble_uint16 (signature_scheme sigalg).id
 
 let assemble_signature_algorithms s =
   assemble_list Two assemble_hash_signature s
@@ -121,9 +108,6 @@ let assemble_cas cas =
   in
   assemble_list Two ass cas
 
-let assemble_certificate_request ts cas =
-  assemble_certificate_types ts ^ assemble_cas cas
-
 let assemble_certificate_request_1_2 ts sigalgs cas =
   String.concat
     ""
@@ -132,18 +116,11 @@ let assemble_certificate_request_1_2 ts sigalgs cas =
     ; assemble_cas cas
     ]
 
-let assemble_named_group g =
-  let buf = Bytes.create 2 in
-  Bytes.set_uint16_be buf 0 (named_group_to_int g);
-  Bytes.unsafe_to_string buf
+let assemble_group g = assemble_uint16 (group_to_id g)
+let assemble_supported_groups groups = assemble_list Two assemble_group groups
 
-let assemble_group g = assemble_named_group (group_to_named_group g)
-
-let assemble_supported_groups groups =
-  assemble_list Two assemble_named_group groups
-
-let assemble_keyshare_entry (ng, ks) =
-  let g = assemble_named_group ng in
+let assemble_keyshare_entry (g, ks) =
+  let g = assemble_group g in
   let l = Bytes.create 2 in
   Bytes.set_uint16_be l 0 (String.length ks);
   String.concat "" [ g; Bytes.unsafe_to_string l; ks ]
@@ -175,7 +152,7 @@ let assemble_alpn_protocols protocols =
   assemble_list Two assemble_alpn_protocol protocols
 
 let assemble_supported_versions vs =
-  assemble_list One assemble_any_protocol_version vs
+  assemble_list One assemble_protocol_version vs
 
 let assemble_extension = function
   | `SecureRenegotiation x ->
@@ -262,9 +239,7 @@ let assemble_server_extension e =
   | `Hostname -> "", SERVER_NAME
   | `ALPN protocol ->
     assemble_alpn_protocols [ protocol ], APPLICATION_LAYER_PROTOCOL_NEGOTIATION
-  | `KeyShare (g, ks) ->
-    let ng = group_to_named_group g in
-    assemble_keyshare_entry (ng, ks), KEY_SHARE
+  | `KeyShare (g, ks) -> assemble_keyshare_entry (g, ks), KEY_SHARE
   | `PreSharedKey id ->
     let data = Bytes.create 2 in
     Bytes.set_uint16_be data 0 id;
@@ -280,8 +255,7 @@ let assemble_encrypted_extension e =
   | `ALPN protocol ->
     assemble_alpn_protocols [ protocol ], APPLICATION_LAYER_PROTOCOL_NEGOTIATION
   | `SupportedGroups groups ->
-    ( assemble_supported_groups (List.map group_to_named_group groups)
-    , SUPPORTED_GROUPS )
+    assemble_supported_groups groups, SUPPORTED_GROUPS
   | `EarlyDataIndication -> "", EARLY_DATA
   | _ -> invalid_arg "unknown extension"
 
@@ -318,9 +292,9 @@ let assemble_client_hello (cl : client_hello) : string =
     | `TLS_1_3 -> `TLS_1_2 (* keep 0x03 0x03 on wire *)
     | x -> x
   in
-  let v = assemble_any_protocol_version version in
+  let v = assemble_protocol_version version in
   let sid = assemble_sid cl.sessionid in
-  let css = assemble_any_ciphersuites cl.ciphersuites in
+  let css = assemble_offered_ciphersuites cl.ciphersuites in
   (* compression methods, completely useless *)
   let cms = assemble_compression_methods [ NULL ] in
   let bbuf = String.concat "" [ v; cl.client_random; sid; css; cms ] in
@@ -406,26 +380,10 @@ let assemble_server_hello (sh : server_hello) : string =
   in
   String.concat "" [ v; sh.server_random; sid; cs; cm; extensions ]
 
-let assemble_dh_parameters p =
-  let plen, glen, yslen =
-    String.length p.dh_p, String.length p.dh_g, String.length p.dh_Ys
-  in
-  let buf = Bytes.create (2 + 2 + 2 + plen + glen + yslen) in
-  Bytes.set_uint16_be buf 0 plen;
-  Bytes.blit_string p.dh_p 0 buf 2 plen;
-  Bytes.set_uint16_be buf (2 + plen) glen;
-  Bytes.blit_string p.dh_g 0 buf (4 + plen) glen;
-  Bytes.set_uint16_be buf (4 + plen + glen) yslen;
-  Bytes.blit_string p.dh_Ys 0 buf (6 + plen + glen) yslen;
-  Bytes.unsafe_to_string buf
-
-let assemble_ec_parameters named_curve point =
+let assemble_ec_parameters group point =
   let hdr = Bytes.create 4 in
-  Bytes.set_uint8 hdr 0 (ec_curve_type_to_int NAMED_CURVE);
-  Bytes.set_uint16_be
-    hdr
-    1
-    (named_group_to_int (group_to_named_group named_curve));
+  Bytes.set_uint8 hdr 0 named_curve;
+  Bytes.set_uint16_be hdr 1 (group_to_id group);
   Bytes.set_uint8 hdr 3 (String.length point);
   Bytes.unsafe_to_string hdr ^ point
 
@@ -466,13 +424,6 @@ let assemble_session_ticket (se : session_ticket) =
     ; exts
     ]
 
-let assemble_client_dh_key_exchange kex =
-  let len = String.length kex in
-  let buf = Bytes.create (len + 2) in
-  Bytes.set_uint16_be buf 0 len;
-  Bytes.blit_string kex 0 buf 2 len;
-  Bytes.unsafe_to_string buf
-
 let assemble_client_ec_key_exchange kex =
   let len = String.length kex in
   let buf = Bytes.create (len + 1) in
@@ -489,7 +440,7 @@ let assemble_hello_retry_request hrr =
   in
   let v = assemble_protocol_version version in
   let sid = assemble_sid hrr.sessionid in
-  let cs = assemble_ciphersuite (hrr.ciphersuite :> Ciphersuite.ciphersuite) in
+  let cs = assemble_ciphersuite hrr.ciphersuite in
   (* useless compression method *)
   let cm = String.make 1 '\x00' in
   let extensions =

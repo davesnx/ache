@@ -26,12 +26,10 @@ are left out):
   `Alcotest.fail`, and a test function takes `()`. `key_derivation` uses
   `Tls_crypto.AES.GCM`.
 - a20ee8d: formatted with ache's `.ocamlformat`.
-- 5334f90: fixed the CBC record MAC for writes over 16384 bytes: `encrypt` (engine.ml)
-  computed the MAC over the whole write, not over the record. The bug is in
-  upstream 2.1.5. Test: "CBC writes over 16384 bytes" in `test/cbc_large_write.ml`.
-- `test/transcript.ml` checks that the engine writes the same bytes for 8
+- `test/transcript.ml` checks that the engine writes the same bytes for 5
   cipher suites as before the changes below; its expected digests come from
-  the engine at a20ee8d.
+  the engine at a20ee8d, and for TLS 1.3 from ce693bb with the four curves as
+  the groups (task 170).
 - 76c18d1: fewer instructions per record (task 115): `Tracing` (core.ml) and the
   record path of engine.ml make a debug message only when the `tls.tracing`
   source is at level Debug; `handle_raw_record`, `handle_tls`,
@@ -48,7 +46,8 @@ are left out):
   derives the client early-traffic context only when it accepts 0-RTT data.
   For SHA-256 suites, HKDF and HMAC use `Tls_crypto.SHA256` in place of
   `kdf.hkdf` and Digestif. Test: `test/handshake13.ml`, whose expected
-  output comes from the engine before this change, run with both SHA-256
+  output comes from the engine before this change (since task 170: from
+  ce693bb with the four curves as the client's groups), run with both SHA-256
   paths.
 - 3ab127a, 11e8965: records into the caller's buffers (task 138): `Engine.handle_record`
   decrypts one complete record into a buffer the caller gives, and
@@ -58,14 +57,6 @@ are left out):
   for input and output, and after a failure clears the buffer and stops.
   Test: `test/into.ml`. `Engine.seal_inner_13`, hidden from the documentation,
   lets `test/into.ml` seal a TLS 1.3 record with any inner plaintext.
-- e2cf522: fixed the TLS 1.0 client handshake: a client whose highest version is
-  TLS 1.0 sends `TLS_EMPTY_RENEGOTIATION_INFO_SCSV` in place of the
-  `renegotiation_info` extension, and refused the server's
-  `renegotiation_info` answer with `Unsupported_extension`
-  (`handshake_client.ml`, `common_server_hello_validation`). RFC 5746
-  section 3.4 gives the SCSV the meaning of an empty extension, so the
-  answer is now accepted. The bug is in upstream 2.1.5. Test: the TLS 1.0
-  suite of `test/into.ml`.
 - 9255658: the engine rejects a handshake message that declares more than
   256 KiB (`engine.ml`), so a peer cannot make it buffer 16 MiB. Test:
   `test/regression.ml`.
@@ -116,3 +107,15 @@ are left out):
 - 618f088: `Packet.record_header_size` replaces the literal 5, and
   `decrypt`, `handle_record` and the in-place encrypt loops allocate fewer
   closures and wrappers per record. Test: `test/into.ml`.
+- Task 170: only TLS 1.3, and TLS 1.2 with ECDHE and AEAD suites. TLS 1.0 and
+  1.1, CBC, 3DES, CCM, finite-field DHE, static RSA, and MD5, SHA-1 and SHA-224
+  signatures are removed. `Ciphersuite.ciphersuite`, `Core.group` and
+  `Core.signature_algorithm` are closed types with one table each. A server's
+  suite, version or group that the client cannot have offered gets
+  `illegal_parameter` or `protocol_version`, not `decode_error`, and so does a
+  removed signature algorithm (RFC 9155, `illegal_parameter`). The fixes
+  5334f90 (CBC records) and e2cf522 (TLS 1.0 clients) went with the code.
+  Test: `test/refused.ml`, which also covers the downgrade marks,
+  TLS_FALLBACK_SCSV, RFC 5746, refused renegotiation, skipped early data, bad
+  key shares, and changed signatures, Finished messages and suites.
+  `Engine.rewrite_next` is for these tests.

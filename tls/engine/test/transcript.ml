@@ -75,12 +75,7 @@ let transcript version cipher =
       assert (resp = None);
       from, towards
   in
-  let sizes =
-    match cipher with
-    | `ECDHE_RSA_WITH_AES_128_CBC_SHA | `DHE_RSA_WITH_AES_256_CBC_SHA ->
-      [ 0; 1; 100; 16384 ]
-    | _ -> [ 0; 1; 100; 16384; 16385; 40000 ]
-  in
+  let sizes = [ 0; 1; 100; 16384; 16385; 40000 ] in
   let payload n = String.init n (fun i -> Char.chr (i land 0xff)) in
   let server, client =
     List.fold_left
@@ -104,7 +99,7 @@ let transcript version cipher =
         let client, server = send client server [ payload 300 ] in
         let server, client = send server client [ payload 300 ] in
         server, client)
-    | _ -> server, client
+    | `TLS_1_2, _ -> server, client
   in
   let _client, wire = E.send_close_notify client in
   let _server, _ = handle server wire in
@@ -114,19 +109,12 @@ let cases =
   [ "TLS 1.3 AES-128-GCM", (`TLS_1_3, `TLS_1_3), `AES_128_GCM_SHA256
   ; "TLS 1.3 AES-256-GCM", (`TLS_1_3, `TLS_1_3), `AES_256_GCM_SHA384
   ; "TLS 1.3 CHACHA20-POLY1305", (`TLS_1_3, `TLS_1_3), `CHACHA20_POLY1305_SHA256
-  ; "TLS 1.3 AES-128-CCM", (`TLS_1_3, `TLS_1_3), `AES_128_CCM_SHA256
   ; ( "TLS 1.2 ECDHE-AES-128-GCM"
     , (`TLS_1_2, `TLS_1_2)
     , `ECDHE_RSA_WITH_AES_128_GCM_SHA256 )
   ; ( "TLS 1.2 ECDHE-CHACHA20-POLY1305"
     , (`TLS_1_2, `TLS_1_2)
     , `ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 )
-  ; ( "TLS 1.2 ECDHE-AES-128-CBC-SHA"
-    , (`TLS_1_2, `TLS_1_2)
-    , `ECDHE_RSA_WITH_AES_128_CBC_SHA )
-  ; ( "TLS 1.1 DHE-AES-256-CBC-SHA"
-    , (`TLS_1_1, `TLS_1_1)
-    , `DHE_RSA_WITH_AES_256_CBC_SHA )
   ]
 
 let () =

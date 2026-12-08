@@ -5,28 +5,25 @@
     layer security} in OCaml.  TLS is a widely used security protocol
     which establishes an end-to-end secure channel (with optional
     (mutual) authentication) between two endpoints.  It uses TCP/IP as
-    transport.  This library supports all four versions of TLS:
-    {{:https://tools.ietf.org/html/rfc8446}1.3, RFC8446},
-    {{:https://tools.ietf.org/html/rfc5246}1.2, RFC5246},
-    {{:https://tools.ietf.org/html/rfc4346}1.1, RFC4346}, and
-    {{:https://tools.ietf.org/html/rfc2246}1.0, RFC2246}.  SSL, the
-    previous protocol definition, is not supported.
+    transport.  This library supports
+    {{:https://tools.ietf.org/html/rfc8446}TLS 1.3, RFC 8446}, and
+    {{:https://tools.ietf.org/html/rfc5246}TLS 1.2, RFC 5246}, only with ECDHE
+    key exchange and AEAD ciphers (AES-GCM and ChaCha20-Poly1305). TLS 1.0,
+    TLS 1.1 and SSL are not supported. A TLS 1.2 client must send the
+    [signature_algorithms] and [supported_groups] extensions.
 
-    TLS is algorithmically agile: protocol version, key exchange
-    algorithm, symmetric cipher, and message authentication code are
-    negotiated upon connection.
+    TLS is algorithmically agile: the protocol version, the group, the
+    signature algorithm and the cipher are negotiated upon connection.
 
     This library implements several extensions of TLS,
-    {{:https://tools.ietf.org/html/rfc3268}AES ciphers},
     {{:https://tools.ietf.org/html/rfc4366}TLS extensions} (such as
     server name indication, SNI),
     {{:https://tools.ietf.org/html/rfc5746}Renegotiation extension},
     {{:https://tools.ietf.org/html/rfc7627}Session Hash and Extended
     Master Secret Extension}.
 
-    This library does not contain insecure cipher suites (such as
-    single DES, export ciphers, ...).  It does not expose the server
-    time in the server random, requires secure renegotiation.
+    This library does not expose the server time in the server random, and
+    requires secure renegotiation.
 
     This library consists of a core, implemented in a purely
     functional matter ({!Engine}, this module), and effectful parts: the
@@ -81,6 +78,7 @@ type fatal =
       ]
   | `Bad_certificate of string
   | `Missing_extension of string
+  | `Illegal_parameter of string
   | `Bad_mac
   | `Record_overflow of int
   | `Unsupported_extension
@@ -228,6 +226,13 @@ val channel_binding :
     (unless the uniqueness is ensured via another path). *)
 
 (**/**)
+
+val rewrite_next : state -> (string -> string) -> string -> string
+(** For tests: [rewrite_next state f record] is [record], the next one that
+    [state] reads, with [f] applied to its content and sealed again under
+    [state]'s read keys. [state] does not change.
+
+    @raise Invalid_argument when [state] can't open [record]. *)
 
 val seal_inner_13 : state -> string -> string
 (** For tests: [inner] as the whole TLSInnerPlaintext of the next TLS 1.3

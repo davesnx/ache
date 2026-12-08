@@ -13,36 +13,28 @@ let answer_client_hello ~hrr state ch raw =
   Tracing.debug (fun m -> m "version %a" pp_tls_version `TLS_1_3);
 
   let ciphers =
-    List.filter_map Ciphersuite.any_ciphersuite_to_ciphersuite13 ch.ciphersuites
+    List.filter_map
+      (fun c ->
+         Option.bind
+           (Ciphersuite.offered_to_ciphersuite c)
+           Ciphersuite.ciphersuite_to_ciphersuite13)
+      ch.ciphersuites
   in
 
   let* groups =
-    let* gs =
-      Option.to_result
-        ~none:(`Fatal (`Missing_extension "supported group"))
-        (Utils.map_find
-           ~f:(function `SupportedGroups gs -> Some gs | _ -> None)
-           ch.extensions)
-    in
-    Ok (List.filter_map Core.named_group_to_group gs)
+    Option.to_result
+      ~none:(`Fatal (`Missing_extension "supported group"))
+      (Utils.map_find
+         ~f:(function `SupportedGroups gs -> Some gs | _ -> None)
+         ch.extensions)
   in
 
   let* keyshares =
-    let* ks =
-      Option.to_result
-        ~none:(`Fatal (`Missing_extension "key share"))
-        (Utils.map_find
-           ~f:(function `KeyShare ks -> Some ks | _ -> None)
-           ch.extensions)
-    in
-    List.fold_left
-      (fun acc (g, ks) ->
-         let* acc = acc in
-         match Core.named_group_to_group g with
-         | None -> Ok acc
-         | Some g -> Ok ((g, ks) :: acc))
-      (Ok [])
-      ks
+    Option.to_result
+      ~none:(`Fatal (`Missing_extension "key share"))
+      (Utils.map_find
+         ~f:(function `KeyShare ks -> Some ks | _ -> None)
+         ch.extensions)
   in
 
   let base_server_hello ?epoch cipher extensions =
@@ -77,7 +69,10 @@ let answer_client_hello ~hrr state ch raw =
     ( Utils.first_match (List.map fst keyshares) config.Config.groups
     , Utils.first_match ciphers (Config.ciphers13 config) )
   with
-  | _, None -> Error (`Error (`NoConfiguredCiphersuite ciphers))
+  | _, None ->
+    Error
+      (`Error
+          (`NoConfiguredCiphersuite (ciphers :> Ciphersuite.ciphersuite list)))
   | None, Some cipher ->
     if hrr
     then
@@ -95,9 +90,7 @@ let answer_client_hello ~hrr state ch raw =
         Error (`Fatal (`Handshake (`Message "no supported group found")))
       | Some group ->
         let cookie =
-          let module H =
-            (val Digestif.module_of_hash' (Ciphersuite.hash13 cipher))
-          in
+          let module H = (val Ciphersuite.(digest (suite cipher).hash)) in
           H.(to_raw_string (digest_string raw))
         in
         let hrr =
@@ -161,16 +154,14 @@ let answer_client_hello ~hrr state ch raw =
           let hs_buf = Writer.assemble_handshake (HelloRetryRequest hrr) in
           Ok
             (Transcript.of_string
-               (Ciphersuite.hash13 cipher)
+               (Ciphersuite.suite cipher).hash
                (String.concat "" [ hash_hdr; c; hs_buf ]))
-        else Ok (Transcript.init (Ciphersuite.hash13 cipher))
+        else Ok (Transcript.init (Ciphersuite.suite cipher).hash)
       in
 
       let hostname = hostname ch in
       let hlen =
-        let module H =
-          (val Digestif.module_of_hash' (Ciphersuite.hash13 cipher))
-        in
+        let module H = (val Ciphersuite.(digest (suite cipher).hash)) in
         H.digest_size
       in
 
@@ -211,9 +202,7 @@ let answer_client_hello ~hrr state ch raw =
               (* need to verify binder, do the obf_age computations + checking,
                  and use the resumption secret as input and Ok the idx *)
               (match
-                 Ciphersuite.(
-                   any_ciphersuite_to_ciphersuite13
-                     (ciphersuite_to_any_ciphersuite old_epoch.ciphersuite))
+                 Ciphersuite.ciphersuite_to_ciphersuite13 old_epoch.ciphersuite
                with
               | None -> no_resume
               | Some c' ->
@@ -641,7 +630,7 @@ let answer_client_certificate_verify
 let answer_client_finished state fin client_fini dec_ctx st raw transcript =
   match state.session with
   | Some (`TLS13 session) ->
-    let hash = Ciphersuite.hash13 session.ciphersuite13 in
+    let hash = (Ciphersuite.suite session.ciphersuite13).hash in
     let data = finished hash client_fini transcript in
     let* () =
       guard

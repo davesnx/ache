@@ -4,23 +4,6 @@
 open Core
 open Tls_crypto
 
-type hmac_key = string
-
-(* initialisation vector style, depending on TLS version *)
-type iv_mode =
-  | Iv of string (* traditional CBC (reusing last cipherblock) *)
-  | Random_iv (* TLS 1.1 and higher explicit IV (we use random) *)
-
-type 'k cbc_cipher = (module Block.CBC with type key = 'k)
-
-type 'k cbc_state =
-  { cipher : 'k cbc_cipher
-  ; cipher_secret : 'k
-  ; iv_mode : iv_mode
-  ; hmac : Digestif.hash'
-  ; hmac_secret : hmac_key
-  }
-
 type nonce = string
 type 'k aead_cipher = (module AEAD with type key = 'k)
 
@@ -33,9 +16,7 @@ type 'k aead_state =
   }
 
 (* state of a symmetric cipher *)
-type cipher_st =
-  | CBC : 'k cbc_state -> cipher_st
-  | AEAD : 'k aead_state -> cipher_st
+type cipher_st = AEAD : 'k aead_state -> cipher_st
 
 (* context of a TLS connection (both in and out has each one of these) *)
 type crypto_context =
@@ -47,8 +28,7 @@ type crypto_context =
 type hs_log = string list
 
 type dh_secret =
-  [ `Finite_field of Mirage_crypto_pk.Dh.secret
-  | `P256 of Tls_ec.P256.Dh.secret
+  [ `P256 of Tls_ec.P256.Dh.secret
   | `P384 of Tls_ec.P384.Dh.secret
   | `P521 of Tls_ec.P521.Dh.secret
   | `X25519 of Tls_ec.X25519.secret
@@ -74,10 +54,7 @@ type common_session_data =
 
 type session_data =
   { common_session_data : common_session_data
-  ; client_version : tls_any_version
-    (* version in client hello (needed in RSA client key exchange) *)
-  ; ciphersuite : Ciphersuite.ciphersuite
-  ; group : group option
+  ; ciphersuite : Ciphersuite.ciphersuite12
   ; renegotiation : reneg_params (* renegotiation data *)
   ; session_id : string
   ; extended_ms : bool
@@ -88,14 +65,9 @@ type session_data =
 type server_handshake_state =
   | AwaitClientHello (* initial state *)
   | AwaitClientHelloRenegotiate
-  | AwaitClientCertificate_RSA of session_data * hs_log
-  | AwaitClientCertificate_DHE of session_data * dh_secret * hs_log
-  | AwaitClientKeyExchange_RSA of session_data * hs_log
-    (* server hello done is sent, and RSA key exchange used, waiting for a
-       client key exchange message *)
-  | AwaitClientKeyExchange_DHE of session_data * dh_secret * hs_log
-    (* server hello done is sent, and DHE_RSA key exchange used, waiting for
-       client key exchange *)
+  | AwaitClientCertificate of session_data * dh_secret * hs_log
+  | AwaitClientKeyExchange of session_data * dh_secret * hs_log
+    (* server hello done is sent, waiting for client key exchange *)
   | AwaitClientCertificateVerify of
       session_data * crypto_context * crypto_context * hs_log
   | AwaitClientChangeCipherSpec of
@@ -125,12 +97,8 @@ type client_handshake_state =
       session_data
       * client_hello
       * hs_log (* client hello is sent, handshake_params are half-filled *)
-  | AwaitCertificate_RSA of
-      session_data * hs_log (* certificate expected with RSA key exchange *)
-  | AwaitCertificate_DHE of
-      session_data * hs_log (* certificate expected with DHE key exchange *)
-  | AwaitServerKeyExchange_DHE of
-      session_data * hs_log (* server key exchange expected with DHE *)
+  | AwaitCertificate of session_data * hs_log
+  | AwaitServerKeyExchange of session_data * hs_log
   | AwaitCertificateRequestOrServerHelloDone of
       session_data * string * string * hs_log
     (* server hello done expected, client key exchange and premastersecret are
@@ -165,7 +133,7 @@ type transcript =
 type kdf =
   { secret : string
   ; cipher : Ciphersuite.ciphersuite13
-  ; hash : Digestif.hash'
+  ; hash : Ciphersuite.hash
   }
 
 (* TODO needs log of CH..CF for post-handshake auth *)
@@ -345,6 +313,7 @@ type fatal =
       ]
   | `Bad_certificate of string
   | `Missing_extension of string
+  | `Illegal_parameter of string
   | `Bad_mac
   | `Record_overflow of int
   | `Unsupported_extension
@@ -356,7 +325,7 @@ let pp_protocol_version ppf = function
   | `None_supported vs ->
     Fmt.pf
       ppf
-      "none supported, client provided %a"
+      "none supported, peer provided %a"
       Fmt.(list ~sep:(any ", ") pp_tls_any_version)
       vs
   | `Unknown_record (maj, min) ->
@@ -381,6 +350,7 @@ let pp_fatal ppf = function
   | `Handshake h -> Fmt.pf ppf "handshake error: %a" pp_handshake_error h
   | `Bad_certificate msg -> Fmt.pf ppf "bad certificate: %s" msg
   | `Missing_extension msg -> Fmt.pf ppf "missing extension: %s" msg
+  | `Illegal_parameter msg -> Fmt.pf ppf "illegal parameter: %s" msg
   | `Bad_mac -> Fmt.string ppf "MAC mismatch"
   | `Record_overflow n -> Fmt.pf ppf "record overflow %u" n
   | `Unsupported_extension -> Fmt.string ppf "unsupported extension"
@@ -398,7 +368,8 @@ let pp_failure ppf = function
   | `Fatal f -> pp_fatal ppf f
   | `Alert a -> Fmt.pf ppf "alert %s" (Packet.alert_type_to_string a)
 
-let common_data_to_epoch common is_server peer_name =
+let common_data_to_epoch common is_server peer_name protocol_version ciphersuite
+  =
   let own_random, peer_random =
     if is_server
     then common.server_random, common.client_random
@@ -407,8 +378,8 @@ let common_data_to_epoch common is_server peer_name =
   let epoch : epoch_data =
     { side = (if is_server then `Server else `Client)
     ; state = `Established
-    ; protocol_version = `TLS_1_0
-    ; ciphersuite = `DHE_RSA_WITH_AES_256_CBC_SHA
+    ; protocol_version
+    ; ciphersuite
     ; peer_random
     ; peer_certificate = common.peer_certificate
     ; peer_certificate_chain = common.peer_certificate_chain
@@ -432,23 +403,29 @@ let common_data_to_epoch common is_server peer_name =
 let epoch_of_session server peer_name protocol_version = function
   | `TLS (session : session_data) ->
     let epoch =
-      common_data_to_epoch session.common_session_data server peer_name
+      common_data_to_epoch
+        session.common_session_data
+        server
+        peer_name
+        protocol_version
+        (session.ciphersuite :> Ciphersuite.ciphersuite)
     in
     { epoch with
-      protocol_version
-    ; ciphersuite = session.ciphersuite
-    ; session_id = session.session_id
+      session_id = session.session_id
     ; extended_ms = session.extended_ms
     ; tls_unique = Some session.tls_unique
     }
   | `TLS13 (session : session_data13) ->
     let epoch : epoch_data =
-      common_data_to_epoch session.common_session_data13 server peer_name
+      common_data_to_epoch
+        session.common_session_data13
+        server
+        peer_name
+        protocol_version
+        (session.ciphersuite13 :> Ciphersuite.ciphersuite)
     in
     { epoch with
-      protocol_version
-    ; ciphersuite = (session.ciphersuite13 :> Ciphersuite.ciphersuite)
-    ; extended_ms = true
+      extended_ms = true
     ; (* RFC 8446, Appendix D, last paragraph *)
       state = session.state
     ; exporter_master_secret = session.exporter_master_secret

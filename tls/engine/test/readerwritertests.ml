@@ -3,12 +3,12 @@ open Testlib
 
 let readerwriter_version v () =
   let buf = Writer.assemble_protocol_version v in
-  match Reader.parse_version buf with
+  match Reader.parse_any_version buf with
   | Ok ver ->
     (Alcotest.check (poly ()) "") v ver;
     (* lets get crazy and do it one more time *)
     let buf' = Writer.assemble_protocol_version v in
-    (match Reader.parse_version buf' with
+    (match Reader.parse_any_version buf' with
     | Ok ver' -> (Alcotest.check (poly ()) "") v ver'
     | Error _ -> Alcotest.fail "read and write version broken")
   | Error _ -> Alcotest.fail "read and write version broken"
@@ -17,11 +17,11 @@ let version_tests =
   [ Alcotest.test_case
       "ReadWrite version TLS-1.0"
       `Quick
-      (readerwriter_version `TLS_1_0)
+      (readerwriter_version (`Unsupported 1))
   ; Alcotest.test_case
       "ReadWrite version TLS-1.1"
       `Quick
-      (readerwriter_version `TLS_1_1)
+      (readerwriter_version (`Unsupported 2))
   ; Alcotest.test_case
       "ReadWrite version TLS-1.2"
       `Quick
@@ -56,23 +56,7 @@ let header_tests =
   [ Alcotest.test_case
       "ReadWrite header"
       `Quick
-      (readerwriter_header (`TLS_1_0, Packet.HANDSHAKE, a))
-  ; Alcotest.test_case
-      "ReadWrite header"
-      `Quick
-      (readerwriter_header (`TLS_1_1, Packet.HANDSHAKE, a))
-  ; Alcotest.test_case
-      "ReadWrite header"
-      `Quick
       (readerwriter_header (`TLS_1_2, Packet.HANDSHAKE, a))
-  ; Alcotest.test_case
-      "ReadWrite header"
-      `Quick
-      (readerwriter_header (`TLS_1_0, Packet.APPLICATION_DATA, a))
-  ; Alcotest.test_case
-      "ReadWrite header"
-      `Quick
-      (readerwriter_header (`TLS_1_1, Packet.APPLICATION_DATA, a))
   ; Alcotest.test_case
       "ReadWrite header"
       `Quick
@@ -80,23 +64,7 @@ let header_tests =
   ; Alcotest.test_case
       "ReadWrite header"
       `Quick
-      (readerwriter_header (`TLS_1_0, Packet.CHANGE_CIPHER_SPEC, a))
-  ; Alcotest.test_case
-      "ReadWrite header"
-      `Quick
-      (readerwriter_header (`TLS_1_1, Packet.CHANGE_CIPHER_SPEC, a))
-  ; Alcotest.test_case
-      "ReadWrite header"
-      `Quick
       (readerwriter_header (`TLS_1_2, Packet.CHANGE_CIPHER_SPEC, a))
-  ; Alcotest.test_case
-      "ReadWrite header"
-      `Quick
-      (readerwriter_header (`TLS_1_0, Packet.ALERT, a))
-  ; Alcotest.test_case
-      "ReadWrite header"
-      `Quick
-      (readerwriter_header (`TLS_1_1, Packet.ALERT, a))
   ; Alcotest.test_case
       "ReadWrite header"
       `Quick
@@ -177,78 +145,6 @@ let rw_alert_tests =
          (readerwriter_alert f))
     rw_alert_tests
 
-let assert_dh_eq a b =
-  Core.(assert_cs_eq a.dh_p b.dh_p);
-  Core.(assert_cs_eq a.dh_g b.dh_g);
-  Core.(assert_cs_eq a.dh_Ys b.dh_Ys)
-
-let readerwriter_dh_params params () =
-  let buf = Writer.assemble_dh_parameters params in
-  match Reader.parse_dh_parameters buf with
-  | Ok (p, raw, rst) ->
-    (Alcotest.check (poly ()) "") (String.length rst) 0;
-    assert_dh_eq p params;
-    (Alcotest.check (poly ()) "") buf raw;
-    (* lets get crazy and do it one more time *)
-    let buf' = Writer.assemble_dh_parameters p in
-    (match Reader.parse_dh_parameters buf' with
-    | Ok (p', raw', rst') ->
-      (Alcotest.check (poly ()) "") (String.length rst') 0;
-      assert_dh_eq p' params;
-      (Alcotest.check (poly ()) "") buf raw'
-    | Error _ -> Alcotest.fail "inner read and write dh params broken")
-  | Error _ -> Alcotest.fail "read and write dh params broken"
-
-let rw_dh_params =
-  let a =
-    list_to_cstruct [ 0; 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15 ]
-  in
-  let emp = list_to_cstruct [] in
-  Core.
-    [ { dh_p = emp; dh_g = emp; dh_Ys = emp }
-    ; { dh_p = a; dh_g = emp; dh_Ys = emp }
-    ; { dh_p = emp; dh_g = a; dh_Ys = emp }
-    ; { dh_p = emp; dh_g = emp; dh_Ys = a }
-    ; { dh_p = a ^ a; dh_g = a ^ a; dh_Ys = a ^ a }
-    ]
-
-let rw_dh_tests =
-  List.mapi
-    (fun i f ->
-       Alcotest.test_case
-         ("RW dh_param " ^ string_of_int i)
-         `Quick
-         (readerwriter_dh_params f))
-    rw_dh_params
-
-let readerwriter_digitally_signed params () =
-  let buf = Writer.assemble_digitally_signed params in
-  match Reader.parse_digitally_signed buf with
-  | Ok params' ->
-    assert_cs_eq params params';
-    (* lets get crazy and do it one more time *)
-    let buf' = Writer.assemble_digitally_signed params' in
-    (match Reader.parse_digitally_signed buf' with
-    | Ok params'' -> assert_cs_eq params params''
-    | Error _ -> Alcotest.fail "inner read and write digitally signed broken")
-  | Error _ -> Alcotest.fail "read and write digitally signed broken"
-
-let rw_ds_params =
-  let a =
-    list_to_cstruct [ 0; 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15 ]
-  in
-  let emp = list_to_cstruct [] in
-  [ a; a ^ a; emp; emp ^ a ]
-
-let rw_ds_tests =
-  List.mapi
-    (fun i f ->
-       Alcotest.test_case
-         ("RW digitally signed " ^ string_of_int i)
-         `Quick
-         (readerwriter_digitally_signed f))
-    rw_ds_params
-
 let readerwriter_digitally_signed_1_2 (sigalg, params) () =
   let buf = Writer.assemble_digitally_signed_1_2 sigalg params in
   match Reader.parse_digitally_signed_1_2 buf with
@@ -277,10 +173,7 @@ let rw_ds_1_2_params =
   let emp = list_to_cstruct [] in
   let cs = [ a; a ^ a; emp; emp ^ a ] in
   let sig_algs =
-    [ `RSA_PKCS1_MD5
-    ; `RSA_PKCS1_SHA1
-    ; `RSA_PKCS1_SHA224
-    ; `RSA_PKCS1_SHA256
+    [ `RSA_PKCS1_SHA256
     ; `RSA_PKCS1_SHA384
     ; `RSA_PKCS1_SHA512
     ; `RSA_PSS_RSAENC_SHA256
@@ -395,29 +288,27 @@ let rw_handshake_client_hello_vals =
       }
     in
     [ ClientHello ch
-    ; ClientHello { ch with client_version = `TLS_1_0 }
-    ; ClientHello { ch with client_version = `TLS_1_1 }
+    ; ClientHello { ch with client_version = `Unsupported 1 }
+    ; ClientHello { ch with client_version = `Unsupported 2 }
     ; ClientHello
-        { ch with ciphersuites = [ Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA ] }
+        { ch with ciphersuites = [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256 ] }
     ; ClientHello
         { ch with
           ciphersuites =
-            Packet.
-              [ TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_RSA_WITH_AES_256_CBC_SHA
-              ]
+            [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            ; `ECDHE_RSA_WITH_AES_256_GCM_SHA384
+            ; `ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+            ]
         }
     ; ClientHello { ch with sessionid = Some (list_to_cstruct rnd) }
     ; ClientHello { ch with sessionid = Some client_random }
     ; ClientHello
         { ch with
           ciphersuites =
-            Packet.
-              [ TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_RSA_WITH_AES_256_CBC_SHA
-              ]
+            [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            ; `ECDHE_RSA_WITH_AES_256_GCM_SHA384
+            ; `ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+            ]
         ; sessionid = Some client_random
         }
     ; ClientHello { ch with extensions = [ make_hostname_ext "foobar" ] }
@@ -426,7 +317,7 @@ let rw_handshake_client_hello_vals =
         { ch with
           extensions =
             [ make_hostname_ext "foobarblubb"
-            ; `SupportedGroups Packet.[ SECP521R1; SECP384R1 ]
+            ; `SupportedGroups [ `P521; `P384 ]
             ]
         }
     ; ClientHello { ch with extensions = [ `ALPN [ "h2"; "http/1.1" ] ] }
@@ -434,51 +325,48 @@ let rw_handshake_client_hello_vals =
         { ch with
           extensions =
             [ make_hostname_ext "foobarblubb"
-            ; `SupportedGroups Packet.[ SECP521R1; SECP384R1 ]
-            ; `SignatureAlgorithms [ `RSA_PKCS1_MD5 ]
+            ; `SupportedGroups [ `P521; `P384 ]
+            ; `SignatureAlgorithms [ `RSA_PKCS1_SHA256 ]
             ; `ALPN [ "h2"; "http/1.1" ]
             ]
         }
     ; ClientHello
         { ch with
           ciphersuites =
-            Packet.
-              [ TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_RSA_WITH_AES_256_CBC_SHA
-              ]
+            [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            ; `ECDHE_RSA_WITH_AES_256_GCM_SHA384
+            ; `ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+            ]
         ; sessionid = Some client_random
         ; extensions = [ make_hostname_ext "foobarblubb" ]
         }
     ; ClientHello
         { ch with
           ciphersuites =
-            Packet.
-              [ TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_RSA_WITH_AES_256_CBC_SHA
-              ]
+            [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            ; `ECDHE_RSA_WITH_AES_256_GCM_SHA384
+            ; `ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+            ]
         ; sessionid = Some client_random
         ; extensions =
             [ make_hostname_ext "foobarblubb"
-            ; `SupportedGroups Packet.[ SECP521R1; SECP384R1 ]
-            ; `SignatureAlgorithms [ `RSA_PKCS1_SHA1; `RSA_PKCS1_SHA512 ]
+            ; `SupportedGroups [ `P521; `P384 ]
+            ; `SignatureAlgorithms [ `RSA_PKCS1_SHA256; `RSA_PKCS1_SHA512 ]
             ; `ALPN [ "h2"; "http/1.1" ]
             ]
         }
     ; ClientHello
         { ch with
           ciphersuites =
-            Packet.
-              [ TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_RSA_WITH_AES_256_CBC_SHA
-              ]
+            [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            ; `ECDHE_RSA_WITH_AES_256_GCM_SHA384
+            ; `ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+            ]
         ; sessionid = Some client_random
         ; extensions =
             [ make_hostname_ext "foobarblubb"
-            ; `SupportedGroups Packet.[ SECP521R1; SECP384R1 ]
-            ; `SignatureAlgorithms [ `RSA_PKCS1_MD5; `RSA_PKCS1_SHA256 ]
+            ; `SupportedGroups [ `P521; `P384 ]
+            ; `SignatureAlgorithms [ `RSA_PKCS1_SHA384; `RSA_PKCS1_SHA256 ]
             ; `SecureRenegotiation client_random
             ; `ALPN [ "h2"; "http/1.1" ]
             ]
@@ -532,13 +420,11 @@ let rw_handshake_server_hello_vals =
       { server_version = `TLS_1_2
       ; server_random
       ; sessionid = None
-      ; ciphersuite = `RSA_WITH_AES_256_CCM
+      ; ciphersuite = `ECDHE_RSA_WITH_AES_128_GCM_SHA256
       ; extensions = []
       }
     in
     [ ServerHello sh
-    ; ServerHello { sh with server_version = `TLS_1_0 }
-    ; ServerHello { sh with server_version = `TLS_1_1 }
     ; ServerHello { sh with sessionid = Some server_random }
     ; ServerHello
         { sh with sessionid = Some server_random; extensions = [ `Hostname ] }
@@ -568,8 +454,6 @@ let readerwriter_tests =
   version_tests
   @ header_tests
   @ rw_alert_tests
-  @ rw_dh_tests
-  @ rw_ds_tests
   @ rw_ds_1_2_tests
   @ rw_handshake_no_data_tests
   @ rw_handshake_cstruct_data_tests

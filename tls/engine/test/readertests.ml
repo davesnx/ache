@@ -20,12 +20,12 @@ let parse_any_version_too_short () =
   | Error _ -> ()
 
 let any_version_parser_tests =
-  [ good_any_version_parser 3 0 `SSL_3
-  ; good_any_version_parser 3 1 `TLS_1_0
-  ; good_any_version_parser 3 2 `TLS_1_1
+  [ good_any_version_parser 3 0 (`Unsupported 0)
+  ; good_any_version_parser 3 1 (`Unsupported 1)
+  ; good_any_version_parser 3 2 (`Unsupported 2)
   ; good_any_version_parser 3 3 `TLS_1_2
   ; good_any_version_parser 3 4 `TLS_1_3
-  ; good_any_version_parser 3 42 (`TLS_1_X 42)
+  ; good_any_version_parser 3 42 (`Unsupported 42)
   ; bad_any_version_parser 2 4
   ; bad_any_version_parser 4 4
   ; bad_any_version_parser 0 2
@@ -37,43 +37,6 @@ let any_version_tests =
     (fun i f ->
        Alcotest.test_case ("Parse any version " ^ string_of_int i) `Quick f)
     any_version_parser_tests
-
-let good_version_parser major minor result () =
-  let ver = list_to_cstruct [ major; minor ] in
-  match Reader.parse_version ver with
-  | Ok v -> (Alcotest.check (poly ()) "") v result
-  | Error _ -> Alcotest.fail "Version parser broken"
-
-let bad_version_parser major minor () =
-  let ver = list_to_cstruct [ major; minor ] in
-  match Reader.parse_version ver with
-  | Ok _ -> Alcotest.fail "Version parser broken"
-  | Error _ -> ()
-
-let parse_version_too_short () =
-  let ver = list_to_cstruct [ 0 ] in
-  match Reader.parse_version ver with
-  | Ok _ -> Alcotest.fail "Version parser broken"
-  | Error _ -> ()
-
-let version_parser_tests =
-  [ good_version_parser 3 1 `TLS_1_0
-  ; good_version_parser 3 2 `TLS_1_1
-  ; good_version_parser 3 3 `TLS_1_2
-  ; good_version_parser 3 4 `TLS_1_3
-  ; bad_version_parser 3 0
-  ; bad_version_parser 3 42
-  ; bad_version_parser 2 4
-  ; bad_version_parser 4 4
-  ; bad_version_parser 0 2
-  ; parse_version_too_short
-  ]
-
-let version_tests =
-  List.mapi
-    (fun i f ->
-       Alcotest.test_case ("Parse version " ^ string_of_int i) `Quick f)
-    version_parser_tests
 
 let good_record_parser (bytes, result) () =
   let buf = list_to_cstruct bytes in
@@ -97,15 +60,17 @@ let good_records =
   let empty = "" in
   [ ( [ 20; 3; 1; 0; 0 ]
     , `Record
-        (({ content_type = CHANGE_CIPHER_SPEC; version = `TLS_1_0 }, empty), 5)
-    )
+        ( ( { content_type = CHANGE_CIPHER_SPEC; version = `Unsupported 1 }
+          , empty )
+        , 5 ) )
   ; ( [ 21; 3; 2; 0; 0 ]
-    , `Record (({ content_type = ALERT; version = `TLS_1_1 }, empty), 5) )
+    , `Record (({ content_type = ALERT; version = `Unsupported 2 }, empty), 5) )
   ; ( [ 22; 3; 3; 0; 0 ]
     , `Record (({ content_type = HANDSHAKE; version = `TLS_1_2 }, empty), 5) )
   ; ( [ 23; 3; 0; 0; 0 ]
-    , `Record (({ content_type = APPLICATION_DATA; version = `SSL_3 }, empty), 5)
-    )
+    , `Record
+        ( ({ content_type = APPLICATION_DATA; version = `Unsupported 0 }, empty)
+        , 5 ) )
   ; [ 16; 3; 1; 0; 0 ], `UnknownContent 16
   ; [ 19; 3; 1; 0; 0 ], `UnknownContent 19
   ; [ 20; 5; 1; 0; 0 ], `UnknownVersion (5, 1)
@@ -114,8 +79,9 @@ let good_records =
   ; [], `Fragment empty
   ; ( [ 20; 3; 1; 0; 0; 0 ]
     , `Record
-        (({ content_type = CHANGE_CIPHER_SPEC; version = `TLS_1_0 }, empty), 5)
-    )
+        ( ( { content_type = CHANGE_CIPHER_SPEC; version = `Unsupported 1 }
+          , empty )
+        , 5 ) )
   ; [ 0; 0; 0; 255; 255 ], `Overflow 65535
   ; [ 0; 0; 0; 72; 1 ], `Overflow 18433
   ]
@@ -192,2682 +158,6 @@ let bad_alerts_tests =
   [ Alcotest.test_case "short alert" `Quick alert_too_small
   ; Alcotest.test_case "short alert 2" `Quick alert_too_small2
   ]
-
-let good_dhparams =
-  [ [ 0x01
-    ; 0x00
-    ; 0xf6
-    ; 0x42
-    ; 0x57
-    ; 0xb7
-    ; 0x08
-    ; 0x7f
-    ; 0x08
-    ; 0x17
-    ; 0x72
-    ; 0xa2
-    ; 0xba
-    ; 0xd6
-    ; 0xa9
-    ; 0x42
-    ; 0xf3
-    ; 0x05
-    ; 0xe8
-    ; 0xf9
-    ; 0x53
-    ; 0x11
-    ; 0x39
-    ; 0x4f
-    ; 0xb6
-    ; 0xf1
-    ; 0x6e
-    ; 0xb9
-    ; 0x4b
-    ; 0x38
-    ; 0x20
-    ; 0xda
-    ; 0x01
-    ; 0xa7
-    ; 0x56
-    ; 0xa3
-    ; 0x14
-    ; 0xe9
-    ; 0x8f
-    ; 0x40
-    ; 0x55
-    ; 0xf3
-    ; 0xd0
-    ; 0x07
-    ; 0xc6
-    ; 0xcb
-    ; 0x43
-    ; 0xa9
-    ; 0x94
-    ; 0xad
-    ; 0xf7
-    ; 0x4c
-    ; 0x64
-    ; 0x86
-    ; 0x49
-    ; 0xf8
-    ; 0x0c
-    ; 0x83
-    ; 0xbd
-    ; 0x65
-    ; 0xe9
-    ; 0x17
-    ; 0xd4
-    ; 0xa1
-    ; 0xd3
-    ; 0x50
-    ; 0xf8
-    ; 0xf5
-    ; 0x59
-    ; 0x5f
-    ; 0xdc
-    ; 0x76
-    ; 0x52
-    ; 0x4f
-    ; 0x3d
-    ; 0x3d
-    ; 0x8d
-    ; 0xdb
-    ; 0xce
-    ; 0x99
-    ; 0xe1
-    ; 0x57
-    ; 0x92
-    ; 0x59
-    ; 0xcd
-    ; 0xfd
-    ; 0xb8
-    ; 0xae
-    ; 0x74
-    ; 0x4f
-    ; 0xc5
-    ; 0xfc
-    ; 0x76
-    ; 0xbc
-    ; 0x83
-    ; 0xc5
-    ; 0x47
-    ; 0x30
-    ; 0x61
-    ; 0xce
-    ; 0x7c
-    ; 0xc9
-    ; 0x66
-    ; 0xff
-    ; 0x15
-    ; 0xf9
-    ; 0xbb
-    ; 0xfd
-    ; 0x91
-    ; 0x5e
-    ; 0xc7
-    ; 0x01
-    ; 0xaa
-    ; 0xd3
-    ; 0x5b
-    ; 0x9e
-    ; 0x8d
-    ; 0xa0
-    ; 0xa5
-    ; 0x72
-    ; 0x3a
-    ; 0xd4
-    ; 0x1a
-    ; 0xf0
-    ; 0xbf
-    ; 0x46
-    ; 0x00
-    ; 0x58
-    ; 0x2b
-    ; 0xe5
-    ; 0xf4
-    ; 0x88
-    ; 0xfd
-    ; 0x58
-    ; 0x4e
-    ; 0x49
-    ; 0xdb
-    ; 0xcd
-    ; 0x20
-    ; 0xb4
-    ; 0x9d
-    ; 0xe4
-    ; 0x91
-    ; 0x07
-    ; 0x36
-    ; 0x6b
-    ; 0x33
-    ; 0x6c
-    ; 0x38
-    ; 0x0d
-    ; 0x45
-    ; 0x1d
-    ; 0x0f
-    ; 0x7c
-    ; 0x88
-    ; 0xb3
-    ; 0x1c
-    ; 0x7c
-    ; 0x5b
-    ; 0x2d
-    ; 0x8e
-    ; 0xf6
-    ; 0xf3
-    ; 0xc9
-    ; 0x23
-    ; 0xc0
-    ; 0x43
-    ; 0xf0
-    ; 0xa5
-    ; 0x5b
-    ; 0x18
-    ; 0x8d
-    ; 0x8e
-    ; 0xbb
-    ; 0x55
-    ; 0x8c
-    ; 0xb8
-    ; 0x5d
-    ; 0x38
-    ; 0xd3
-    ; 0x34
-    ; 0xfd
-    ; 0x7c
-    ; 0x17
-    ; 0x57
-    ; 0x43
-    ; 0xa3
-    ; 0x1d
-    ; 0x18
-    ; 0x6c
-    ; 0xde
-    ; 0x33
-    ; 0x21
-    ; 0x2c
-    ; 0xb5
-    ; 0x2a
-    ; 0xff
-    ; 0x3c
-    ; 0xe1
-    ; 0xb1
-    ; 0x29
-    ; 0x40
-    ; 0x18
-    ; 0x11
-    ; 0x8d
-    ; 0x7c
-    ; 0x84
-    ; 0xa7
-    ; 0x0a
-    ; 0x72
-    ; 0xd6
-    ; 0x86
-    ; 0xc4
-    ; 0x03
-    ; 0x19
-    ; 0xc8
-    ; 0x07
-    ; 0x29
-    ; 0x7a
-    ; 0xca
-    ; 0x95
-    ; 0x0c
-    ; 0xd9
-    ; 0x96
-    ; 0x9f
-    ; 0xab
-    ; 0xd0
-    ; 0x0a
-    ; 0x50
-    ; 0x9b
-    ; 0x02
-    ; 0x46
-    ; 0xd3
-    ; 0x08
-    ; 0x3d
-    ; 0x66
-    ; 0xa4
-    ; 0x5d
-    ; 0x41
-    ; 0x9f
-    ; 0x9c
-    ; 0x7c
-    ; 0xbd
-    ; 0x89
-    ; 0x4b
-    ; 0x22
-    ; 0x19
-    ; 0x26
-    ; 0xba
-    ; 0xab
-    ; 0xa2
-    ; 0x5e
-    ; 0xc3
-    ; 0x55
-    ; 0xe9
-    ; 0x32
-    ; 0x0b
-    ; 0x3b
-    ; 0x00
-    ; 0x01
-    ; 0x02
-    ; 0x01
-    ; 0x00
-    ; 0x54
-    ; 0x7d
-    ; 0x06
-    ; 0xfb
-    ; 0x28
-    ; 0xe3
-    ; 0x64
-    ; 0x86
-    ; 0x53
-    ; 0x6e
-    ; 0xf0
-    ; 0xfc
-    ; 0xdc
-    ; 0x57
-    ; 0xb6
-    ; 0x86
-    ; 0xae
-    ; 0xa7
-    ; 0x20
-    ; 0xbc
-    ; 0xac
-    ; 0x76
-    ; 0x38
-    ; 0xf5
-    ; 0x64
-    ; 0x02
-    ; 0x9d
-    ; 0x19
-    ; 0x1a
-    ; 0xfe
-    ; 0x4d
-    ; 0x0d
-    ; 0x5a
-    ; 0xd3
-    ; 0xc6
-    ; 0x76
-    ; 0x9b
-    ; 0x33
-    ; 0x8d
-    ; 0x3a
-    ; 0x96
-    ; 0xcc
-    ; 0x3f
-    ; 0x72
-    ; 0xdf
-    ; 0x1d
-    ; 0x19
-    ; 0xd2
-    ; 0x61
-    ; 0x41
-    ; 0x95
-    ; 0x3a
-    ; 0x2d
-    ; 0x83
-    ; 0x7f
-    ; 0x4e
-    ; 0xbb
-    ; 0x48
-    ; 0xf4
-    ; 0x77
-    ; 0x05
-    ; 0xd3
-    ; 0x23
-    ; 0xff
-    ; 0x49
-    ; 0xd8
-    ; 0xc8
-    ; 0x70
-    ; 0x0a
-    ; 0x69
-    ; 0xd4
-    ; 0xf7
-    ; 0x64
-    ; 0xfa
-    ; 0x86
-    ; 0x8c
-    ; 0x94
-    ; 0x96
-    ; 0x41
-    ; 0x14
-    ; 0xf1
-    ; 0x6e
-    ; 0x6f
-    ; 0x09
-    ; 0x21
-    ; 0x2b
-    ; 0xd5
-    ; 0xfa
-    ; 0x52
-    ; 0x56
-    ; 0xf4
-    ; 0x44
-    ; 0x25
-    ; 0x29
-    ; 0xb2
-    ; 0x51
-    ; 0x4e
-    ; 0x57
-    ; 0xd7
-    ; 0x8b
-    ; 0xcb
-    ; 0x70
-    ; 0x3b
-    ; 0x94
-    ; 0x4f
-    ; 0x2b
-    ; 0xe2
-    ; 0xa7
-    ; 0xfc
-    ; 0xaa
-    ; 0x09
-    ; 0xd0
-    ; 0x82
-    ; 0x9e
-    ; 0xa8
-    ; 0x17
-    ; 0xbe
-    ; 0x84
-    ; 0xf0
-    ; 0x1a
-    ; 0xae
-    ; 0xe1
-    ; 0x97
-    ; 0x14
-    ; 0x7b
-    ; 0x74
-    ; 0xd4
-    ; 0x12
-    ; 0xf8
-    ; 0x96
-    ; 0xbe
-    ; 0xa9
-    ; 0x2e
-    ; 0xdd
-    ; 0xbe
-    ; 0x28
-    ; 0xcd
-    ; 0xe8
-    ; 0x9f
-    ; 0x67
-    ; 0x31
-    ; 0x98
-    ; 0xcb
-    ; 0x74
-    ; 0xae
-    ; 0xd4
-    ; 0x50
-    ; 0xa5
-    ; 0x77
-    ; 0xc4
-    ; 0xc1
-    ; 0x39
-    ; 0x9c
-    ; 0xcd
-    ; 0xc2
-    ; 0x8a
-    ; 0xfe
-    ; 0xe2
-    ; 0x77
-    ; 0x1c
-    ; 0x09
-    ; 0x75
-    ; 0x3e
-    ; 0xf7
-    ; 0x96
-    ; 0x6a
-    ; 0x92
-    ; 0x96
-    ; 0x06
-    ; 0x1e
-    ; 0x8d
-    ; 0x22
-    ; 0xdd
-    ; 0x58
-    ; 0xfe
-    ; 0x3d
-    ; 0x84
-    ; 0x56
-    ; 0x09
-    ; 0x17
-    ; 0xe2
-    ; 0x50
-    ; 0xb1
-    ; 0xf6
-    ; 0x61
-    ; 0x54
-    ; 0x6e
-    ; 0x5e
-    ; 0x94
-    ; 0xca
-    ; 0xf0
-    ; 0x40
-    ; 0x68
-    ; 0x84
-    ; 0xeb
-    ; 0xc1
-    ; 0x0c
-    ; 0x43
-    ; 0x3e
-    ; 0xbc
-    ; 0xb3
-    ; 0x0e
-    ; 0x81
-    ; 0x4d
-    ; 0xc0
-    ; 0x21
-    ; 0xdb
-    ; 0x97
-    ; 0xc6
-    ; 0x8b
-    ; 0x27
-    ; 0x10
-    ; 0x5c
-    ; 0xae
-    ; 0xe3
-    ; 0x6e
-    ; 0x66
-    ; 0x85
-    ; 0xaf
-    ; 0xff
-    ; 0x19
-    ; 0x8b
-    ; 0xf8
-    ; 0xd5
-    ; 0x93
-    ; 0x4b
-    ; 0xd2
-    ; 0xd8
-    ; 0x7c
-    ; 0x64
-    ; 0x04
-    ; 0xed
-    ; 0xce
-    ; 0x88
-    ; 0xce
-    ; 0xb8
-    ; 0x2c
-    ; 0x4f
-    ; 0xe0
-    ; 0xf5
-    ; 0x0d
-    ; 0x3a
-    ; 0xeb
-    ; 0x78
-    ; 0xee
-    ; 0xcf
-    ; 0x1a
-    ; 0xd1
-    ; 0x02
-    ; 0xcf
-    ; 0x0f
-    ; 0x68
-    ; 0xed
-    ; 0xd2
-    ; 0xca
-    ; 0xf6
-    ]
-  ; [ 0x01
-    ; 0x00
-    ; 0xf6
-    ; 0x42
-    ; 0x57
-    ; 0xb7
-    ; 0x08
-    ; 0x7f
-    ; 0x08
-    ; 0x17
-    ; 0x72
-    ; 0xa2
-    ; 0xba
-    ; 0xd6
-    ; 0xa9
-    ; 0x42
-    ; 0xf3
-    ; 0x05
-    ; 0xe8
-    ; 0xf9
-    ; 0x53
-    ; 0x11
-    ; 0x39
-    ; 0x4f
-    ; 0xb6
-    ; 0xf1
-    ; 0x6e
-    ; 0xb9
-    ; 0x4b
-    ; 0x38
-    ; 0x20
-    ; 0xda
-    ; 0x01
-    ; 0xa7
-    ; 0x56
-    ; 0xa3
-    ; 0x14
-    ; 0xe9
-    ; 0x8f
-    ; 0x40
-    ; 0x55
-    ; 0xf3
-    ; 0xd0
-    ; 0x07
-    ; 0xc6
-    ; 0xcb
-    ; 0x43
-    ; 0xa9
-    ; 0x94
-    ; 0xad
-    ; 0xf7
-    ; 0x4c
-    ; 0x64
-    ; 0x86
-    ; 0x49
-    ; 0xf8
-    ; 0x0c
-    ; 0x83
-    ; 0xbd
-    ; 0x65
-    ; 0xe9
-    ; 0x17
-    ; 0xd4
-    ; 0xa1
-    ; 0xd3
-    ; 0x50
-    ; 0xf8
-    ; 0xf5
-    ; 0x59
-    ; 0x5f
-    ; 0xdc
-    ; 0x76
-    ; 0x52
-    ; 0x4f
-    ; 0x3d
-    ; 0x3d
-    ; 0x8d
-    ; 0xdb
-    ; 0xce
-    ; 0x99
-    ; 0xe1
-    ; 0x57
-    ; 0x92
-    ; 0x59
-    ; 0xcd
-    ; 0xfd
-    ; 0xb8
-    ; 0xae
-    ; 0x74
-    ; 0x4f
-    ; 0xc5
-    ; 0xfc
-    ; 0x76
-    ; 0xbc
-    ; 0x83
-    ; 0xc5
-    ; 0x47
-    ; 0x30
-    ; 0x61
-    ; 0xce
-    ; 0x7c
-    ; 0xc9
-    ; 0x66
-    ; 0xff
-    ; 0x15
-    ; 0xf9
-    ; 0xbb
-    ; 0xfd
-    ; 0x91
-    ; 0x5e
-    ; 0xc7
-    ; 0x01
-    ; 0xaa
-    ; 0xd3
-    ; 0x5b
-    ; 0x9e
-    ; 0x8d
-    ; 0xa0
-    ; 0xa5
-    ; 0x72
-    ; 0x3a
-    ; 0xd4
-    ; 0x1a
-    ; 0xf0
-    ; 0xbf
-    ; 0x46
-    ; 0x00
-    ; 0x58
-    ; 0x2b
-    ; 0xe5
-    ; 0xf4
-    ; 0x88
-    ; 0xfd
-    ; 0x58
-    ; 0x4e
-    ; 0x49
-    ; 0xdb
-    ; 0xcd
-    ; 0x20
-    ; 0xb4
-    ; 0x9d
-    ; 0xe4
-    ; 0x91
-    ; 0x07
-    ; 0x36
-    ; 0x6b
-    ; 0x33
-    ; 0x6c
-    ; 0x38
-    ; 0x0d
-    ; 0x45
-    ; 0x1d
-    ; 0x0f
-    ; 0x7c
-    ; 0x88
-    ; 0xb3
-    ; 0x1c
-    ; 0x7c
-    ; 0x5b
-    ; 0x2d
-    ; 0x8e
-    ; 0xf6
-    ; 0xf3
-    ; 0xc9
-    ; 0x23
-    ; 0xc0
-    ; 0x43
-    ; 0xf0
-    ; 0xa5
-    ; 0x5b
-    ; 0x18
-    ; 0x8d
-    ; 0x8e
-    ; 0xbb
-    ; 0x55
-    ; 0x8c
-    ; 0xb8
-    ; 0x5d
-    ; 0x38
-    ; 0xd3
-    ; 0x34
-    ; 0xfd
-    ; 0x7c
-    ; 0x17
-    ; 0x57
-    ; 0x43
-    ; 0xa3
-    ; 0x1d
-    ; 0x18
-    ; 0x6c
-    ; 0xde
-    ; 0x33
-    ; 0x21
-    ; 0x2c
-    ; 0xb5
-    ; 0x2a
-    ; 0xff
-    ; 0x3c
-    ; 0xe1
-    ; 0xb1
-    ; 0x29
-    ; 0x40
-    ; 0x18
-    ; 0x11
-    ; 0x8d
-    ; 0x7c
-    ; 0x84
-    ; 0xa7
-    ; 0x0a
-    ; 0x72
-    ; 0xd6
-    ; 0x86
-    ; 0xc4
-    ; 0x03
-    ; 0x19
-    ; 0xc8
-    ; 0x07
-    ; 0x29
-    ; 0x7a
-    ; 0xca
-    ; 0x95
-    ; 0x0c
-    ; 0xd9
-    ; 0x96
-    ; 0x9f
-    ; 0xab
-    ; 0xd0
-    ; 0x0a
-    ; 0x50
-    ; 0x9b
-    ; 0x02
-    ; 0x46
-    ; 0xd3
-    ; 0x08
-    ; 0x3d
-    ; 0x66
-    ; 0xa4
-    ; 0x5d
-    ; 0x41
-    ; 0x9f
-    ; 0x9c
-    ; 0x7c
-    ; 0xbd
-    ; 0x89
-    ; 0x4b
-    ; 0x22
-    ; 0x19
-    ; 0x26
-    ; 0xba
-    ; 0xab
-    ; 0xa2
-    ; 0x5e
-    ; 0xc3
-    ; 0x55
-    ; 0xe9
-    ; 0x32
-    ; 0x0b
-    ; 0x3b
-    ; 0x00
-    ; 0x01
-    ; 0x02
-    ; 0x01
-    ; 0x00
-    ; 0x7d
-    ; 0x17
-    ; 0xb3
-    ; 0xc8
-    ; 0x40
-    ; 0xcd
-    ; 0xa0
-    ; 0x75
-    ; 0x5b
-    ; 0xa4
-    ; 0xe1
-    ; 0xed
-    ; 0xef
-    ; 0xd3
-    ; 0xed
-    ; 0x74
-    ; 0x8e
-    ; 0x3c
-    ; 0xd5
-    ; 0x37
-    ; 0x17
-    ; 0xe2
-    ; 0x2b
-    ; 0x3d
-    ; 0x4e
-    ; 0x20
-    ; 0x2b
-    ; 0xf4
-    ; 0xdc
-    ; 0x83
-    ; 0x5a
-    ; 0x8b
-    ; 0x86
-    ; 0xed
-    ; 0x7b
-    ; 0xa3
-    ; 0x8d
-    ; 0xfa
-    ; 0xb4
-    ; 0x3a
-    ; 0x72
-    ; 0x95
-    ; 0xca
-    ; 0x5a
-    ; 0xd9
-    ; 0xf9
-    ; 0x27
-    ; 0x08
-    ; 0x10
-    ; 0xec
-    ; 0x9b
-    ; 0x9b
-    ; 0x86
-    ; 0xad
-    ; 0xbe
-    ; 0xfe
-    ; 0x77
-    ; 0xcb
-    ; 0xf7
-    ; 0xf6
-    ; 0x03
-    ; 0x35
-    ; 0x9f
-    ; 0x16
-    ; 0x97
-    ; 0x72
-    ; 0x6e
-    ; 0x92
-    ; 0xb8
-    ; 0xd7
-    ; 0xd3
-    ; 0x09
-    ; 0x58
-    ; 0x1d
-    ; 0xd0
-    ; 0x8a
-    ; 0xeb
-    ; 0x16
-    ; 0xa9
-    ; 0x71
-    ; 0x9a
-    ; 0xf8
-    ; 0xb6
-    ; 0xc8
-    ; 0xcc
-    ; 0x63
-    ; 0x52
-    ; 0x8d
-    ; 0x8f
-    ; 0x93
-    ; 0x23
-    ; 0x1b
-    ; 0xa8
-    ; 0xfe
-    ; 0x3c
-    ; 0x17
-    ; 0x9b
-    ; 0xe6
-    ; 0x64
-    ; 0x3d
-    ; 0xab
-    ; 0x57
-    ; 0x0c
-    ; 0xb1
-    ; 0x17
-    ; 0x71
-    ; 0xc1
-    ; 0x40
-    ; 0x72
-    ; 0xc9
-    ; 0x42
-    ; 0x43
-    ; 0x68
-    ; 0x39
-    ; 0xa5
-    ; 0x7f
-    ; 0x63
-    ; 0x03
-    ; 0x7e
-    ; 0xff
-    ; 0xd6
-    ; 0x11
-    ; 0xe1
-    ; 0x1a
-    ; 0xe1
-    ; 0xd9
-    ; 0x2f
-    ; 0xa3
-    ; 0x4a
-    ; 0x93
-    ; 0x4f
-    ; 0x09
-    ; 0x79
-    ; 0xbd
-    ; 0x78
-    ; 0xf3
-    ; 0xf4
-    ; 0xe1
-    ; 0x44
-    ; 0x7d
-    ; 0xaf
-    ; 0x7b
-    ; 0xd7
-    ; 0x82
-    ; 0x11
-    ; 0xc9
-    ; 0xd9
-    ; 0x91
-    ; 0x01
-    ; 0x9a
-    ; 0x2c
-    ; 0xcb
-    ; 0xd1
-    ; 0x41
-    ; 0xcc
-    ; 0xf5
-    ; 0x5c
-    ; 0x9f
-    ; 0xb5
-    ; 0xa2
-    ; 0x7c
-    ; 0x8b
-    ; 0x2d
-    ; 0xf6
-    ; 0x16
-    ; 0xab
-    ; 0x68
-    ; 0x99
-    ; 0x99
-    ; 0x33
-    ; 0x80
-    ; 0x72
-    ; 0xee
-    ; 0xce
-    ; 0x13
-    ; 0xea
-    ; 0x3f
-    ; 0x62
-    ; 0xca
-    ; 0xfc
-    ; 0x56
-    ; 0xd6
-    ; 0x6d
-    ; 0xa2
-    ; 0x8a
-    ; 0xfe
-    ; 0xdf
-    ; 0x71
-    ; 0x7a
-    ; 0x82
-    ; 0x39
-    ; 0xd1
-    ; 0x5d
-    ; 0x09
-    ; 0x27
-    ; 0x26
-    ; 0x26
-    ; 0x5c
-    ; 0x6e
-    ; 0xab
-    ; 0x28
-    ; 0xb2
-    ; 0xa1
-    ; 0x6f
-    ; 0xb9
-    ; 0x08
-    ; 0x25
-    ; 0xd0
-    ; 0xa1
-    ; 0x68
-    ; 0x25
-    ; 0x31
-    ; 0xae
-    ; 0x4a
-    ; 0xef
-    ; 0x62
-    ; 0x99
-    ; 0xb6
-    ; 0x4d
-    ; 0xd2
-    ; 0xa9
-    ; 0x27
-    ; 0x20
-    ; 0x99
-    ; 0xc4
-    ; 0xdc
-    ; 0x44
-    ; 0x81
-    ; 0x0c
-    ; 0xc0
-    ; 0xfe
-    ; 0xa9
-    ; 0xab
-    ; 0xc9
-    ; 0xe8
-    ; 0x26
-    ; 0x00
-    ; 0x60
-    ; 0x40
-    ; 0x0e
-    ; 0xb4
-    ; 0x07
-    ; 0xfc
-    ; 0xcf
-    ; 0x7f
-    ; 0x93
-    ; 0xc5
-    ; 0x20
-    ; 0x10
-    ; 0x49
-    ; 0x72
-    ; 0xd2
-    ; 0x9b
-    ; 0x4b
-    ; 0x70
-    ; 0x03
-    ]
-  ; [ 0x01
-    ; 0x00
-    ; 0xf6
-    ; 0x42
-    ; 0x57
-    ; 0xb7
-    ; 0x08
-    ; 0x7f
-    ; 0x08
-    ; 0x17
-    ; 0x72
-    ; 0xa2
-    ; 0xba
-    ; 0xd6
-    ; 0xa9
-    ; 0x42
-    ; 0xf3
-    ; 0x05
-    ; 0xe8
-    ; 0xf9
-    ; 0x53
-    ; 0x11
-    ; 0x39
-    ; 0x4f
-    ; 0xb6
-    ; 0xf1
-    ; 0x6e
-    ; 0xb9
-    ; 0x4b
-    ; 0x38
-    ; 0x20
-    ; 0xda
-    ; 0x01
-    ; 0xa7
-    ; 0x56
-    ; 0xa3
-    ; 0x14
-    ; 0xe9
-    ; 0x8f
-    ; 0x40
-    ; 0x55
-    ; 0xf3
-    ; 0xd0
-    ; 0x07
-    ; 0xc6
-    ; 0xcb
-    ; 0x43
-    ; 0xa9
-    ; 0x94
-    ; 0xad
-    ; 0xf7
-    ; 0x4c
-    ; 0x64
-    ; 0x86
-    ; 0x49
-    ; 0xf8
-    ; 0x0c
-    ; 0x83
-    ; 0xbd
-    ; 0x65
-    ; 0xe9
-    ; 0x17
-    ; 0xd4
-    ; 0xa1
-    ; 0xd3
-    ; 0x50
-    ; 0xf8
-    ; 0xf5
-    ; 0x59
-    ; 0x5f
-    ; 0xdc
-    ; 0x76
-    ; 0x52
-    ; 0x4f
-    ; 0x3d
-    ; 0x3d
-    ; 0x8d
-    ; 0xdb
-    ; 0xce
-    ; 0x99
-    ; 0xe1
-    ; 0x57
-    ; 0x92
-    ; 0x59
-    ; 0xcd
-    ; 0xfd
-    ; 0xb8
-    ; 0xae
-    ; 0x74
-    ; 0x4f
-    ; 0xc5
-    ; 0xfc
-    ; 0x76
-    ; 0xbc
-    ; 0x83
-    ; 0xc5
-    ; 0x47
-    ; 0x30
-    ; 0x61
-    ; 0xce
-    ; 0x7c
-    ; 0xc9
-    ; 0x66
-    ; 0xff
-    ; 0x15
-    ; 0xf9
-    ; 0xbb
-    ; 0xfd
-    ; 0x91
-    ; 0x5e
-    ; 0xc7
-    ; 0x01
-    ; 0xaa
-    ; 0xd3
-    ; 0x5b
-    ; 0x9e
-    ; 0x8d
-    ; 0xa0
-    ; 0xa5
-    ; 0x72
-    ; 0x3a
-    ; 0xd4
-    ; 0x1a
-    ; 0xf0
-    ; 0xbf
-    ; 0x46
-    ; 0x00
-    ; 0x58
-    ; 0x2b
-    ; 0xe5
-    ; 0xf4
-    ; 0x88
-    ; 0xfd
-    ; 0x58
-    ; 0x4e
-    ; 0x49
-    ; 0xdb
-    ; 0xcd
-    ; 0x20
-    ; 0xb4
-    ; 0x9d
-    ; 0xe4
-    ; 0x91
-    ; 0x07
-    ; 0x36
-    ; 0x6b
-    ; 0x33
-    ; 0x6c
-    ; 0x38
-    ; 0x0d
-    ; 0x45
-    ; 0x1d
-    ; 0x0f
-    ; 0x7c
-    ; 0x88
-    ; 0xb3
-    ; 0x1c
-    ; 0x7c
-    ; 0x5b
-    ; 0x2d
-    ; 0x8e
-    ; 0xf6
-    ; 0xf3
-    ; 0xc9
-    ; 0x23
-    ; 0xc0
-    ; 0x43
-    ; 0xf0
-    ; 0xa5
-    ; 0x5b
-    ; 0x18
-    ; 0x8d
-    ; 0x8e
-    ; 0xbb
-    ; 0x55
-    ; 0x8c
-    ; 0xb8
-    ; 0x5d
-    ; 0x38
-    ; 0xd3
-    ; 0x34
-    ; 0xfd
-    ; 0x7c
-    ; 0x17
-    ; 0x57
-    ; 0x43
-    ; 0xa3
-    ; 0x1d
-    ; 0x18
-    ; 0x6c
-    ; 0xde
-    ; 0x33
-    ; 0x21
-    ; 0x2c
-    ; 0xb5
-    ; 0x2a
-    ; 0xff
-    ; 0x3c
-    ; 0xe1
-    ; 0xb1
-    ; 0x29
-    ; 0x40
-    ; 0x18
-    ; 0x11
-    ; 0x8d
-    ; 0x7c
-    ; 0x84
-    ; 0xa7
-    ; 0x0a
-    ; 0x72
-    ; 0xd6
-    ; 0x86
-    ; 0xc4
-    ; 0x03
-    ; 0x19
-    ; 0xc8
-    ; 0x07
-    ; 0x29
-    ; 0x7a
-    ; 0xca
-    ; 0x95
-    ; 0x0c
-    ; 0xd9
-    ; 0x96
-    ; 0x9f
-    ; 0xab
-    ; 0xd0
-    ; 0x0a
-    ; 0x50
-    ; 0x9b
-    ; 0x02
-    ; 0x46
-    ; 0xd3
-    ; 0x08
-    ; 0x3d
-    ; 0x66
-    ; 0xa4
-    ; 0x5d
-    ; 0x41
-    ; 0x9f
-    ; 0x9c
-    ; 0x7c
-    ; 0xbd
-    ; 0x89
-    ; 0x4b
-    ; 0x22
-    ; 0x19
-    ; 0x26
-    ; 0xba
-    ; 0xab
-    ; 0xa2
-    ; 0x5e
-    ; 0xc3
-    ; 0x55
-    ; 0xe9
-    ; 0x32
-    ; 0x0b
-    ; 0x3b
-    ; 0x00
-    ; 0x01
-    ; 0x02
-    ; 0x01
-    ; 0x00
-    ; 0x4e
-    ; 0x72
-    ; 0x1e
-    ; 0x54
-    ; 0x1d
-    ; 0x3b
-    ; 0x3c
-    ; 0xad
-    ; 0xc7
-    ; 0x42
-    ; 0xf4
-    ; 0x2b
-    ; 0xcc
-    ; 0xce
-    ; 0xc9
-    ; 0x71
-    ; 0x4a
-    ; 0x85
-    ; 0xa1
-    ; 0x21
-    ; 0xda
-    ; 0x81
-    ; 0x40
-    ; 0x6a
-    ; 0xeb
-    ; 0x8a
-    ; 0x0a
-    ; 0x0f
-    ; 0xca
-    ; 0x73
-    ; 0x32
-    ; 0x5f
-    ; 0xa9
-    ; 0x5c
-    ; 0x24
-    ; 0x21
-    ; 0x1d
-    ; 0x1d
-    ; 0xd6
-    ; 0x10
-    ; 0xe0
-    ; 0x7f
-    ; 0x9e
-    ; 0xc4
-    ; 0x86
-    ; 0x2f
-    ; 0xa3
-    ; 0xcc
-    ; 0xc2
-    ; 0x60
-    ; 0x5d
-    ; 0xed
-    ; 0x7f
-    ; 0x7d
-    ; 0xb7
-    ; 0xa2
-    ; 0x96
-    ; 0x4f
-    ; 0xe6
-    ; 0x81
-    ; 0x1b
-    ; 0x29
-    ; 0xf9
-    ; 0xf4
-    ; 0xc1
-    ; 0x00
-    ; 0x46
-    ; 0x68
-    ; 0x4d
-    ; 0x72
-    ; 0x0e
-    ; 0x36
-    ; 0x21
-    ; 0xc3
-    ; 0x46
-    ; 0xf2
-    ; 0x81
-    ; 0x83
-    ; 0xed
-    ; 0x30
-    ; 0x89
-    ; 0x3f
-    ; 0xd8
-    ; 0x98
-    ; 0x39
-    ; 0xe5
-    ; 0x46
-    ; 0x90
-    ; 0xeb
-    ; 0x68
-    ; 0xe6
-    ; 0x3b
-    ; 0x8f
-    ; 0xc5
-    ; 0xd3
-    ; 0xa7
-    ; 0xfe
-    ; 0x87
-    ; 0xd7
-    ; 0x14
-    ; 0x33
-    ; 0x5b
-    ; 0x70
-    ; 0x82
-    ; 0x82
-    ; 0x57
-    ; 0x2f
-    ; 0xd8
-    ; 0xb2
-    ; 0x91
-    ; 0xc3
-    ; 0xe5
-    ; 0x19
-    ; 0x15
-    ; 0x5b
-    ; 0x76
-    ; 0xe6
-    ; 0x94
-    ; 0x1a
-    ; 0xe9
-    ; 0x11
-    ; 0x2c
-    ; 0xa5
-    ; 0x57
-    ; 0x55
-    ; 0xf0
-    ; 0x20
-    ; 0x36
-    ; 0xc9
-    ; 0xe1
-    ; 0x32
-    ; 0x94
-    ; 0x26
-    ; 0x47
-    ; 0xb8
-    ; 0x10
-    ; 0x40
-    ; 0xc0
-    ; 0x47
-    ; 0xf6
-    ; 0x66
-    ; 0x53
-    ; 0x49
-    ; 0xe3
-    ; 0x85
-    ; 0xe1
-    ; 0x0e
-    ; 0x1e
-    ; 0xba
-    ; 0xc0
-    ; 0xb8
-    ; 0x97
-    ; 0x8b
-    ; 0x16
-    ; 0x8e
-    ; 0x48
-    ; 0x71
-    ; 0xdd
-    ; 0x88
-    ; 0x3a
-    ; 0x8b
-    ; 0x21
-    ; 0x89
-    ; 0xeb
-    ; 0x28
-    ; 0x8d
-    ; 0xaa
-    ; 0x97
-    ; 0xcf
-    ; 0x4a
-    ; 0x45
-    ; 0xa4
-    ; 0xb8
-    ; 0x7d
-    ; 0x0f
-    ; 0x1e
-    ; 0x29
-    ; 0xc1
-    ; 0xe2
-    ; 0xc3
-    ; 0x75
-    ; 0x43
-    ; 0xb5
-    ; 0xbf
-    ; 0xcf
-    ; 0x14
-    ; 0xa4
-    ; 0xea
-    ; 0x3e
-    ; 0xe5
-    ; 0x94
-    ; 0x0c
-    ; 0x32
-    ; 0x8a
-    ; 0x91
-    ; 0xcb
-    ; 0x47
-    ; 0x7f
-    ; 0x23
-    ; 0x5b
-    ; 0xe9
-    ; 0x79
-    ; 0x96
-    ; 0x7c
-    ; 0xdb
-    ; 0xbc
-    ; 0x32
-    ; 0xce
-    ; 0x96
-    ; 0xb5
-    ; 0x34
-    ; 0x68
-    ; 0x94
-    ; 0xbf
-    ; 0x4f
-    ; 0xd7
-    ; 0x16
-    ; 0x74
-    ; 0x4c
-    ; 0x52
-    ; 0xf2
-    ; 0x04
-    ; 0xfb
-    ; 0x6a
-    ; 0xe6
-    ; 0xb9
-    ; 0x07
-    ; 0x7c
-    ; 0x8f
-    ; 0x62
-    ; 0xdf
-    ; 0x13
-    ; 0xb7
-    ; 0x3e
-    ; 0xd6
-    ; 0x85
-    ; 0x12
-    ; 0x46
-    ; 0xfd
-    ; 0xb8
-    ; 0x2b
-    ; 0x30
-    ; 0x5e
-    ; 0x16
-    ; 0x25
-    ; 0x8e
-    ; 0x2a
-    ; 0x20
-    ; 0x01
-    ; 0x07
-    ; 0xe8
-    ; 0x5f
-    ; 0x0d
-    ; 0x77
-    ; 0x08
-    ; 0xd5
-    ]
-  ; [ 0x00
-    ; 0x80
-    ; 0xbb
-    ; 0xbc
-    ; 0x2d
-    ; 0xca
-    ; 0xd8
-    ; 0x46
-    ; 0x74
-    ; 0x90
-    ; 0x7c
-    ; 0x43
-    ; 0xfc
-    ; 0xf5
-    ; 0x80
-    ; 0xe9
-    ; 0xcf
-    ; 0xdb
-    ; 0xd9
-    ; 0x58
-    ; 0xa3
-    ; 0xf5
-    ; 0x68
-    ; 0xb4
-    ; 0x2d
-    ; 0x4b
-    ; 0x08
-    ; 0xee
-    ; 0xd4
-    ; 0xeb
-    ; 0x0f
-    ; 0xb3
-    ; 0x50
-    ; 0x4c
-    ; 0x6c
-    ; 0x03
-    ; 0x02
-    ; 0x76
-    ; 0xe7
-    ; 0x10
-    ; 0x80
-    ; 0x0c
-    ; 0x5c
-    ; 0xcb
-    ; 0xba
-    ; 0xa8
-    ; 0x92
-    ; 0x26
-    ; 0x14
-    ; 0xc5
-    ; 0xbe
-    ; 0xec
-    ; 0xa5
-    ; 0x65
-    ; 0xa5
-    ; 0xfd
-    ; 0xf1
-    ; 0xd2
-    ; 0x87
-    ; 0xa2
-    ; 0xbc
-    ; 0x04
-    ; 0x9b
-    ; 0xe6
-    ; 0x77
-    ; 0x80
-    ; 0x60
-    ; 0xe9
-    ; 0x1a
-    ; 0x92
-    ; 0xa7
-    ; 0x57
-    ; 0xe3
-    ; 0x04
-    ; 0x8f
-    ; 0x68
-    ; 0xb0
-    ; 0x76
-    ; 0xf7
-    ; 0xd3
-    ; 0x6c
-    ; 0xc8
-    ; 0xf2
-    ; 0x9b
-    ; 0xa5
-    ; 0xdf
-    ; 0x81
-    ; 0xdc
-    ; 0x2c
-    ; 0xa7
-    ; 0x25
-    ; 0xec
-    ; 0xe6
-    ; 0x62
-    ; 0x70
-    ; 0xcc
-    ; 0x9a
-    ; 0x50
-    ; 0x35
-    ; 0xd8
-    ; 0xce
-    ; 0xce
-    ; 0xef
-    ; 0x9e
-    ; 0xa0
-    ; 0x27
-    ; 0x4a
-    ; 0x63
-    ; 0xab
-    ; 0x1e
-    ; 0x58
-    ; 0xfa
-    ; 0xfd
-    ; 0x49
-    ; 0x88
-    ; 0xd0
-    ; 0xf6
-    ; 0x5d
-    ; 0x14
-    ; 0x67
-    ; 0x57
-    ; 0xda
-    ; 0x07
-    ; 0x1d
-    ; 0xf0
-    ; 0x45
-    ; 0xcf
-    ; 0xe1
-    ; 0x6b
-    ; 0x9b
-    ; 0x00
-    ; 0x01
-    ; 0x02
-    ; 0x00
-    ; 0x80
-    ; 0x4a
-    ; 0x2d
-    ; 0x33
-    ; 0x76
-    ; 0x4d
-    ; 0x32
-    ; 0x70
-    ; 0xf1
-    ; 0x94
-    ; 0x1a
-    ; 0xc1
-    ; 0x35
-    ; 0x63
-    ; 0x97
-    ; 0x62
-    ; 0xca
-    ; 0xcc
-    ; 0xd6
-    ; 0x2d
-    ; 0xfd
-    ; 0x23
-    ; 0x2d
-    ; 0x3a
-    ; 0x71
-    ; 0x03
-    ; 0xc4
-    ; 0x9d
-    ; 0x42
-    ; 0x93
-    ; 0x78
-    ; 0x8c
-    ; 0x32
-    ; 0xc4
-    ; 0x8b
-    ; 0x0d
-    ; 0xad
-    ; 0xdd
-    ; 0xe2
-    ; 0x30
-    ; 0x96
-    ; 0xf1
-    ; 0xb9
-    ; 0xef
-    ; 0x16
-    ; 0x72
-    ; 0x2e
-    ; 0x6d
-    ; 0x1f
-    ; 0xb9
-    ; 0x92
-    ; 0x5d
-    ; 0x17
-    ; 0xc5
-    ; 0x0f
-    ; 0x2b
-    ; 0x07
-    ; 0xc8
-    ; 0xae
-    ; 0xf7
-    ; 0x60
-    ; 0x3d
-    ; 0x53
-    ; 0x62
-    ; 0x2e
-    ; 0xb5
-    ; 0xe3
-    ; 0x0b
-    ; 0x20
-    ; 0x67
-    ; 0xb1
-    ; 0xdf
-    ; 0x57
-    ; 0x14
-    ; 0x59
-    ; 0xff
-    ; 0xca
-    ; 0xe6
-    ; 0x72
-    ; 0x5d
-    ; 0xd7
-    ; 0x1a
-    ; 0x98
-    ; 0x1e
-    ; 0xa1
-    ; 0x2b
-    ; 0xce
-    ; 0xf7
-    ; 0x9e
-    ; 0xcf
-    ; 0x45
-    ; 0x41
-    ; 0xa4
-    ; 0xa8
-    ; 0xdc
-    ; 0x98
-    ; 0xf7
-    ; 0x0d
-    ; 0x98
-    ; 0xf3
-    ; 0x47
-    ; 0x7a
-    ; 0xe3
-    ; 0x25
-    ; 0x41
-    ; 0x02
-    ; 0x31
-    ; 0x26
-    ; 0x1f
-    ; 0x4d
-    ; 0xbb
-    ; 0x36
-    ; 0xcd
-    ; 0xcc
-    ; 0x64
-    ; 0x74
-    ; 0xae
-    ; 0xb5
-    ; 0x19
-    ; 0xd9
-    ; 0xa3
-    ; 0xd6
-    ; 0x89
-    ; 0x6f
-    ; 0x9d
-    ; 0x02
-    ; 0xd4
-    ; 0x52
-    ; 0xdd
-    ]
-  ; [ 0x00
-    ; 0x80
-    ; 0xbb
-    ; 0xbc
-    ; 0x2d
-    ; 0xca
-    ; 0xd8
-    ; 0x46
-    ; 0x74
-    ; 0x90
-    ; 0x7c
-    ; 0x43
-    ; 0xfc
-    ; 0xf5
-    ; 0x80
-    ; 0xe9
-    ; 0xcf
-    ; 0xdb
-    ; 0xd9
-    ; 0x58
-    ; 0xa3
-    ; 0xf5
-    ; 0x68
-    ; 0xb4
-    ; 0x2d
-    ; 0x4b
-    ; 0x08
-    ; 0xee
-    ; 0xd4
-    ; 0xeb
-    ; 0x0f
-    ; 0xb3
-    ; 0x50
-    ; 0x4c
-    ; 0x6c
-    ; 0x03
-    ; 0x02
-    ; 0x76
-    ; 0xe7
-    ; 0x10
-    ; 0x80
-    ; 0x0c
-    ; 0x5c
-    ; 0xcb
-    ; 0xba
-    ; 0xa8
-    ; 0x92
-    ; 0x26
-    ; 0x14
-    ; 0xc5
-    ; 0xbe
-    ; 0xec
-    ; 0xa5
-    ; 0x65
-    ; 0xa5
-    ; 0xfd
-    ; 0xf1
-    ; 0xd2
-    ; 0x87
-    ; 0xa2
-    ; 0xbc
-    ; 0x04
-    ; 0x9b
-    ; 0xe6
-    ; 0x77
-    ; 0x80
-    ; 0x60
-    ; 0xe9
-    ; 0x1a
-    ; 0x92
-    ; 0xa7
-    ; 0x57
-    ; 0xe3
-    ; 0x04
-    ; 0x8f
-    ; 0x68
-    ; 0xb0
-    ; 0x76
-    ; 0xf7
-    ; 0xd3
-    ; 0x6c
-    ; 0xc8
-    ; 0xf2
-    ; 0x9b
-    ; 0xa5
-    ; 0xdf
-    ; 0x81
-    ; 0xdc
-    ; 0x2c
-    ; 0xa7
-    ; 0x25
-    ; 0xec
-    ; 0xe6
-    ; 0x62
-    ; 0x70
-    ; 0xcc
-    ; 0x9a
-    ; 0x50
-    ; 0x35
-    ; 0xd8
-    ; 0xce
-    ; 0xce
-    ; 0xef
-    ; 0x9e
-    ; 0xa0
-    ; 0x27
-    ; 0x4a
-    ; 0x63
-    ; 0xab
-    ; 0x1e
-    ; 0x58
-    ; 0xfa
-    ; 0xfd
-    ; 0x49
-    ; 0x88
-    ; 0xd0
-    ; 0xf6
-    ; 0x5d
-    ; 0x14
-    ; 0x67
-    ; 0x57
-    ; 0xda
-    ; 0x07
-    ; 0x1d
-    ; 0xf0
-    ; 0x45
-    ; 0xcf
-    ; 0xe1
-    ; 0x6b
-    ; 0x9b
-    ; 0x00
-    ; 0x01
-    ; 0x02
-    ; 0x00
-    ; 0x80
-    ; 0x0c
-    ; 0x00
-    ; 0xda
-    ; 0x79
-    ; 0x24
-    ; 0x02
-    ; 0x33
-    ; 0x29
-    ; 0xf5
-    ; 0x81
-    ; 0xc4
-    ; 0x67
-    ; 0x5a
-    ; 0x03
-    ; 0x2b
-    ; 0xbf
-    ; 0xaf
-    ; 0xd6
-    ; 0x76
-    ; 0xdd
-    ; 0x26
-    ; 0xdc
-    ; 0xd4
-    ; 0x38
-    ; 0x35
-    ; 0xc1
-    ; 0x7f
-    ; 0x3a
-    ; 0x9e
-    ; 0x02
-    ; 0x31
-    ; 0x73
-    ; 0x17
-    ; 0xf2
-    ; 0x68
-    ; 0x5f
-    ; 0xd4
-    ; 0xf0
-    ; 0x6a
-    ; 0x97
-    ; 0x51
-    ; 0xb2
-    ; 0x42
-    ; 0xb4
-    ; 0x8d
-    ; 0x35
-    ; 0x89
-    ; 0x29
-    ; 0x96
-    ; 0x27
-    ; 0xf7
-    ; 0x89
-    ; 0x59
-    ; 0x9b
-    ; 0x93
-    ; 0xb0
-    ; 0x4f
-    ; 0x85
-    ; 0x28
-    ; 0xfa
-    ; 0x10
-    ; 0xe7
-    ; 0x15
-    ; 0x09
-    ; 0x71
-    ; 0x10
-    ; 0x36
-    ; 0x01
-    ; 0x60
-    ; 0xcf
-    ; 0xe0
-    ; 0x37
-    ; 0xbb
-    ; 0xfd
-    ; 0xcd
-    ; 0xc3
-    ; 0x9e
-    ; 0x27
-    ; 0xf8
-    ; 0xf4
-    ; 0x90
-    ; 0xcd
-    ; 0x87
-    ; 0xd9
-    ; 0x5c
-    ; 0x92
-    ; 0x08
-    ; 0x44
-    ; 0x32
-    ; 0xb5
-    ; 0x2b
-    ; 0xe2
-    ; 0xa5
-    ; 0x72
-    ; 0xde
-    ; 0x97
-    ; 0x0c
-    ; 0x4f
-    ; 0xc7
-    ; 0x60
-    ; 0x8d
-    ; 0xe7
-    ; 0xcf
-    ; 0x64
-    ; 0xba
-    ; 0x7e
-    ; 0x0d
-    ; 0x0f
-    ; 0x91
-    ; 0x58
-    ; 0x0d
-    ; 0x47
-    ; 0x6c
-    ; 0x3f
-    ; 0xb8
-    ; 0x4f
-    ; 0xb9
-    ; 0x02
-    ; 0xc5
-    ; 0xcc
-    ; 0x72
-    ; 0x33
-    ; 0x33
-    ; 0xde
-    ; 0xf2
-    ; 0x8f
-    ; 0x6b
-    ; 0x8c
-    ]
-  ; [ 0x00
-    ; 0x80
-    ; 0xbb
-    ; 0xbc
-    ; 0x2d
-    ; 0xca
-    ; 0xd8
-    ; 0x46
-    ; 0x74
-    ; 0x90
-    ; 0x7c
-    ; 0x43
-    ; 0xfc
-    ; 0xf5
-    ; 0x80
-    ; 0xe9
-    ; 0xcf
-    ; 0xdb
-    ; 0xd9
-    ; 0x58
-    ; 0xa3
-    ; 0xf5
-    ; 0x68
-    ; 0xb4
-    ; 0x2d
-    ; 0x4b
-    ; 0x08
-    ; 0xee
-    ; 0xd4
-    ; 0xeb
-    ; 0x0f
-    ; 0xb3
-    ; 0x50
-    ; 0x4c
-    ; 0x6c
-    ; 0x03
-    ; 0x02
-    ; 0x76
-    ; 0xe7
-    ; 0x10
-    ; 0x80
-    ; 0x0c
-    ; 0x5c
-    ; 0xcb
-    ; 0xba
-    ; 0xa8
-    ; 0x92
-    ; 0x26
-    ; 0x14
-    ; 0xc5
-    ; 0xbe
-    ; 0xec
-    ; 0xa5
-    ; 0x65
-    ; 0xa5
-    ; 0xfd
-    ; 0xf1
-    ; 0xd2
-    ; 0x87
-    ; 0xa2
-    ; 0xbc
-    ; 0x04
-    ; 0x9b
-    ; 0xe6
-    ; 0x77
-    ; 0x80
-    ; 0x60
-    ; 0xe9
-    ; 0x1a
-    ; 0x92
-    ; 0xa7
-    ; 0x57
-    ; 0xe3
-    ; 0x04
-    ; 0x8f
-    ; 0x68
-    ; 0xb0
-    ; 0x76
-    ; 0xf7
-    ; 0xd3
-    ; 0x6c
-    ; 0xc8
-    ; 0xf2
-    ; 0x9b
-    ; 0xa5
-    ; 0xdf
-    ; 0x81
-    ; 0xdc
-    ; 0x2c
-    ; 0xa7
-    ; 0x25
-    ; 0xec
-    ; 0xe6
-    ; 0x62
-    ; 0x70
-    ; 0xcc
-    ; 0x9a
-    ; 0x50
-    ; 0x35
-    ; 0xd8
-    ; 0xce
-    ; 0xce
-    ; 0xef
-    ; 0x9e
-    ; 0xa0
-    ; 0x27
-    ; 0x4a
-    ; 0x63
-    ; 0xab
-    ; 0x1e
-    ; 0x58
-    ; 0xfa
-    ; 0xfd
-    ; 0x49
-    ; 0x88
-    ; 0xd0
-    ; 0xf6
-    ; 0x5d
-    ; 0x14
-    ; 0x67
-    ; 0x57
-    ; 0xda
-    ; 0x07
-    ; 0x1d
-    ; 0xf0
-    ; 0x45
-    ; 0xcf
-    ; 0xe1
-    ; 0x6b
-    ; 0x9b
-    ; 0x00
-    ; 0x01
-    ; 0x02
-    ; 0x00
-    ; 0x80
-    ; 0x7e
-    ; 0x8f
-    ; 0xc7
-    ; 0x38
-    ; 0x8a
-    ; 0xf8
-    ; 0xdd
-    ; 0x7a
-    ; 0xb2
-    ; 0x0a
-    ; 0x07
-    ; 0xdd
-    ; 0x00
-    ; 0xfb
-    ; 0x63
-    ; 0x58
-    ; 0x85
-    ; 0xde
-    ; 0xc7
-    ; 0x6a
-    ; 0xe0
-    ; 0x0a
-    ; 0x51
-    ; 0x06
-    ; 0x7b
-    ; 0x3e
-    ; 0xfd
-    ; 0xac
-    ; 0xfe
-    ; 0xe2
-    ; 0x7a
-    ; 0xf7
-    ; 0x3f
-    ; 0xcb
-    ; 0xb2
-    ; 0xfc
-    ; 0x30
-    ; 0x45
-    ; 0xfa
-    ; 0x2b
-    ; 0x74
-    ; 0xb7
-    ; 0x2f
-    ; 0xf5
-    ; 0xf9
-    ; 0x52
-    ; 0xef
-    ; 0x93
-    ; 0x3f
-    ; 0xdb
-    ; 0x7e
-    ; 0x00
-    ; 0xe7
-    ; 0xd4
-    ; 0xa4
-    ; 0x20
-    ; 0xbe
-    ; 0x2d
-    ; 0x6f
-    ; 0xde
-    ; 0x28
-    ; 0x6c
-    ; 0x74
-    ; 0x8b
-    ; 0x23
-    ; 0xc6
-    ; 0x14
-    ; 0xdc
-    ; 0xb9
-    ; 0x24
-    ; 0xca
-    ; 0x87
-    ; 0xe0
-    ; 0xe9
-    ; 0x5e
-    ; 0xb0
-    ; 0x4e
-    ; 0x55
-    ; 0x74
-    ; 0x54
-    ; 0x4d
-    ; 0x8a
-    ; 0x21
-    ; 0x26
-    ; 0x62
-    ; 0x28
-    ; 0x2a
-    ; 0xe6
-    ; 0xb1
-    ; 0x29
-    ; 0xdc
-    ; 0xcd
-    ; 0xda
-    ; 0x27
-    ; 0xc4
-    ; 0xcd
-    ; 0x8d
-    ; 0xd3
-    ; 0x47
-    ; 0x40
-    ; 0x05
-    ; 0x1f
-    ; 0xbb
-    ; 0x80
-    ; 0xef
-    ; 0xa0
-    ; 0xf4
-    ; 0x5a
-    ; 0x22
-    ; 0x7c
-    ; 0x4a
-    ; 0xe5
-    ; 0xb0
-    ; 0x59
-    ; 0x68
-    ; 0xa5
-    ; 0x3e
-    ; 0xbb
-    ; 0x6f
-    ; 0x62
-    ; 0x30
-    ; 0x20
-    ; 0xc1
-    ; 0x43
-    ; 0x91
-    ; 0xd2
-    ; 0x79
-    ; 0xf5
-    ]
-  ; [ 0x00
-    ; 0x80
-    ; 0xbb
-    ; 0xbc
-    ; 0x2d
-    ; 0xca
-    ; 0xd8
-    ; 0x46
-    ; 0x74
-    ; 0x90
-    ; 0x7c
-    ; 0x43
-    ; 0xfc
-    ; 0xf5
-    ; 0x80
-    ; 0xe9
-    ; 0xcf
-    ; 0xdb
-    ; 0xd9
-    ; 0x58
-    ; 0xa3
-    ; 0xf5
-    ; 0x68
-    ; 0xb4
-    ; 0x2d
-    ; 0x4b
-    ; 0x08
-    ; 0xee
-    ; 0xd4
-    ; 0xeb
-    ; 0x0f
-    ; 0xb3
-    ; 0x50
-    ; 0x4c
-    ; 0x6c
-    ; 0x03
-    ; 0x02
-    ; 0x76
-    ; 0xe7
-    ; 0x10
-    ; 0x80
-    ; 0x0c
-    ; 0x5c
-    ; 0xcb
-    ; 0xba
-    ; 0xa8
-    ; 0x92
-    ; 0x26
-    ; 0x14
-    ; 0xc5
-    ; 0xbe
-    ; 0xec
-    ; 0xa5
-    ; 0x65
-    ; 0xa5
-    ; 0xfd
-    ; 0xf1
-    ; 0xd2
-    ; 0x87
-    ; 0xa2
-    ; 0xbc
-    ; 0x04
-    ; 0x9b
-    ; 0xe6
-    ; 0x77
-    ; 0x80
-    ; 0x60
-    ; 0xe9
-    ; 0x1a
-    ; 0x92
-    ; 0xa7
-    ; 0x57
-    ; 0xe3
-    ; 0x04
-    ; 0x8f
-    ; 0x68
-    ; 0xb0
-    ; 0x76
-    ; 0xf7
-    ; 0xd3
-    ; 0x6c
-    ; 0xc8
-    ; 0xf2
-    ; 0x9b
-    ; 0xa5
-    ; 0xdf
-    ; 0x81
-    ; 0xdc
-    ; 0x2c
-    ; 0xa7
-    ; 0x25
-    ; 0xec
-    ; 0xe6
-    ; 0x62
-    ; 0x70
-    ; 0xcc
-    ; 0x9a
-    ; 0x50
-    ; 0x35
-    ; 0xd8
-    ; 0xce
-    ; 0xce
-    ; 0xef
-    ; 0x9e
-    ; 0xa0
-    ; 0x27
-    ; 0x4a
-    ; 0x63
-    ; 0xab
-    ; 0x1e
-    ; 0x58
-    ; 0xfa
-    ; 0xfd
-    ; 0x49
-    ; 0x88
-    ; 0xd0
-    ; 0xf6
-    ; 0x5d
-    ; 0x14
-    ; 0x67
-    ; 0x57
-    ; 0xda
-    ; 0x07
-    ; 0x1d
-    ; 0xf0
-    ; 0x45
-    ; 0xcf
-    ; 0xe1
-    ; 0x6b
-    ; 0x9b
-    ; 0x00
-    ; 0x01
-    ; 0x02
-    ; 0x00
-    ; 0x80
-    ; 0x73
-    ; 0x47
-    ; 0x2a
-    ; 0xde
-    ; 0x22
-    ; 0x94
-    ; 0x39
-    ; 0x77
-    ; 0x46
-    ; 0x25
-    ; 0xe2
-    ; 0x2d
-    ; 0x4f
-    ; 0x8d
-    ; 0x9e
-    ; 0x99
-    ; 0x10
-    ; 0xa2
-    ; 0x1a
-    ; 0xd6
-    ; 0xf1
-    ; 0xe6
-    ; 0x25
-    ; 0x7f
-    ; 0x76
-    ; 0xbe
-    ; 0x87
-    ; 0xf6
-    ; 0xff
-    ; 0xce
-    ; 0x7d
-    ; 0xd7
-    ; 0xd2
-    ; 0xee
-    ; 0xc5
-    ; 0x01
-    ; 0x0b
-    ; 0x14
-    ; 0xa1
-    ; 0xda
-    ; 0x0a
-    ; 0x56
-    ; 0x4f
-    ; 0xff
-    ; 0x8c
-    ; 0xdd
-    ; 0x84
-    ; 0x7c
-    ; 0xd8
-    ; 0xcc
-    ; 0xa8
-    ; 0xc1
-    ; 0xc3
-    ; 0xa1
-    ; 0xbf
-    ; 0x15
-    ; 0x38
-    ; 0xc9
-    ; 0x4f
-    ; 0xc3
-    ; 0x7b
-    ; 0xde
-    ; 0xf3
-    ; 0x37
-    ; 0xf3
-    ; 0x2f
-    ; 0x8e
-    ; 0x72
-    ; 0x4d
-    ; 0xfb
-    ; 0x69
-    ; 0xc6
-    ; 0x4d
-    ; 0xe4
-    ; 0x84
-    ; 0x46
-    ; 0x64
-    ; 0xe1
-    ; 0xb5
-    ; 0x02
-    ; 0xe8
-    ; 0xf9
-    ; 0xbd
-    ; 0x94
-    ; 0xbf
-    ; 0x40
-    ; 0x5e
-    ; 0x1f
-    ; 0xb6
-    ; 0x39
-    ; 0xb9
-    ; 0x0b
-    ; 0x1a
-    ; 0x79
-    ; 0xf1
-    ; 0xa6
-    ; 0x3d
-    ; 0xee
-    ; 0x7a
-    ; 0x02
-    ; 0xff
-    ; 0x62
-    ; 0x0d
-    ; 0xc6
-    ; 0x1e
-    ; 0xfb
-    ; 0x5a
-    ; 0xcd
-    ; 0x36
-    ; 0xee
-    ; 0x6d
-    ; 0x67
-    ; 0x5f
-    ; 0x81
-    ; 0xf4
-    ; 0xde
-    ; 0x62
-    ; 0x15
-    ; 0xb6
-    ; 0x9a
-    ; 0xf3
-    ; 0x24
-    ; 0xa2
-    ; 0xb3
-    ; 0x95
-    ; 0xdf
-    ; 0x6a
-    ; 0xa2
-    ]
-  ]
-
-let good_dh_param_parser xs () =
-  let buf = list_to_cstruct xs in
-  match Reader.parse_dh_parameters buf with
-  | Error _ -> Alcotest.fail "dh params parser broken"
-  | Ok (_, _, rst) -> (Alcotest.check (poly ()) "") 0 (String.length rst)
-
-let good_dh_params_tests =
-  List.mapi
-    (fun i f ->
-       Alcotest.test_case
-         ("Parse good dh_param " ^ string_of_int i)
-         `Quick
-         (good_dh_param_parser f))
-    good_dhparams
-
-let bad_dh_param_parser buf () =
-  match Reader.parse_dh_parameters buf with
-  | Error _ -> ()
-  | Ok (_, _, rst) ->
-    if String.length rst = 0 then Alcotest.fail "dh params parser broken"
-
-let bad_dh_params_tests =
-  let param = list_to_cstruct (List.hd good_dhparams) in
-  let l = String.length param in
-  let bad_params =
-    [ param ^ String.make 1 '\x00'
-    ; String.sub param 2 20
-    ; String.sub param 0 20
-    ; list_to_cstruct [ 2 ] ^ param
-    ; list_to_cstruct [ 0 ] ^ param
-    ; list_to_cstruct [ 0; 1 ] ^ param
-    ; list_to_cstruct [ 0; 0 ] ^ param
-    ; list_to_cstruct [ 0xff; 0xff ] ^ param
-    ; list_to_cstruct [ 0; 0xff ] ^ param
-    ; String.sub param 1 (String.length param - 1)
-    ; String.sub param 0 (pred l)
-    ]
-  in
-  let lastparam = list_to_cstruct (List.nth good_dhparams 5) in
-  let l = String.length lastparam in
-  let more_bad =
-    [ String.sub lastparam 0 130
-      ^ list_to_cstruct [ 0; 5; 1 ]
-      ^ String.sub lastparam 130 (l - 130)
-    ; String.sub lastparam 0 133
-      ^ list_to_cstruct [ 0; 5; 1 ]
-      ^ String.sub lastparam 133 (l - 133)
-    ]
-  in
-  List.mapi
-    (fun i f ->
-       Alcotest.test_case
-         ("Parse bad dh_param " ^ string_of_int i)
-         `Quick
-         (bad_dh_param_parser f))
-    (bad_params @ more_bad)
 
 let good_digitally_signed_1_2 =
   [ [ 0x06
@@ -4209,8 +1499,8 @@ let bad_dss_1_2 =
   ; list_to_cstruct [ 8 ] ^ String.sub ds 1 (String.length ds - 1)
   ; list_to_cstruct [ 1; 7 ] ^ String.sub ds 2 (String.length ds - 2)
   ; list_to_cstruct [ 7; 2 ] ^ String.sub ds 2 (String.length ds - 2)
-  ; list_to_cstruct [ 1; 1; 1; 0xff ] ^ String.sub ds 4 (String.length ds - 4)
-  ; list_to_cstruct [ 1; 1; 0xff; 0 ] ^ String.sub ds 4 (String.length ds - 4)
+  ; list_to_cstruct [ 4; 1; 1; 0xff ] ^ String.sub ds 4 (String.length ds - 4)
+  ; list_to_cstruct [ 4; 1; 0xff; 0 ] ^ String.sub ds 4 (String.length ds - 4)
   ; ds ^ String.make 1 '\x00'
   ]
 
@@ -4227,52 +1517,6 @@ let bad_digitally_signed_1_2_tests =
          `Quick
          (bad_digitally_signed_1_2_parser f))
     bad_dss_1_2
-
-let good_digitally_signed_parser xs () =
-  let buf =
-    let b = list_to_cstruct xs in
-    String.sub b 2 (String.length b - 2)
-  in
-  match Reader.parse_digitally_signed buf with
-  | Error _ -> Alcotest.fail "digitally signed parser broken"
-  | Ok _ -> ()
-
-let good_digitally_signed_tests =
-  List.mapi
-    (fun i f ->
-       Alcotest.test_case
-         ("Parse good digitally signed " ^ string_of_int i)
-         `Quick
-         (good_digitally_signed_parser f))
-    good_digitally_signed_1_2
-
-let bad_dss =
-  let ds =
-    let buf = list_to_cstruct (List.hd good_digitally_signed_1_2) in
-    String.sub buf 2 (String.length buf - 2)
-  in
-  let l = String.length ds in
-  [ list_to_cstruct [ 0xff; 0xff ] ^ ds
-  ; list_to_cstruct [ 0xff; 0xff ] ^ String.sub ds 2 (String.length ds - 2)
-  ; String.sub ds 2 (String.length ds - 2)
-  ; String.sub ds 0 (pred l)
-  ; list_to_cstruct [ 1; 1 ] ^ String.sub ds 2 (String.length ds - 2)
-  ; ds ^ String.make 1 '\x00'
-  ]
-
-let bad_digitally_signed_parser buf () =
-  match Reader.parse_digitally_signed buf with
-  | Error _ -> ()
-  | Ok _ -> Alcotest.fail "digitally signed parser broken"
-
-let bad_digitally_signed_tests =
-  List.mapi
-    (fun i f ->
-       Alcotest.test_case
-         ("Parse bad digitally signed " ^ string_of_int i)
-         `Quick
-         (bad_digitally_signed_parser f))
-    bad_dss
 
 let good_handshake_hdrs =
   let data = [ 0; 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11 ] in
@@ -9921,15 +7165,15 @@ let good_client_hellos =
     ; ( [ 1; 0; 0; 38; 3; 0 ]
         @ rand
         @ [ (* session id *) 0; (* cipher *) 0; 0; (* comp *) 0 (* exts *) ]
-      , { ch with client_version = `SSL_3 } )
+      , { ch with client_version = `Unsupported 0 } )
     ; ( [ 1; 0; 0; 38; 3; 1 ]
         @ rand
         @ [ (* session id *) 0; (* cipher *) 0; 0; (* comp *) 0 (* exts *) ]
-      , { ch with client_version = `TLS_1_0 } )
+      , { ch with client_version = `Unsupported 1 } )
     ; ( [ 1; 0; 0; 38; 3; 2 ]
         @ rand
         @ [ (* session id *) 0; (* cipher *) 0; 0; (* comp *) 0 (* exts *) ]
-      , { ch with client_version = `TLS_1_1 } )
+      , { ch with client_version = `Unsupported 2 } )
     ; ( [ 1; 0; 0; 38; 3; 4 ]
         @ rand
         @ [ (* session id *) 0; (* cipher *) 0; 0; (* comp *) 0 (* exts *) ]
@@ -9937,7 +7181,7 @@ let good_client_hellos =
     ; ( [ 1; 0; 0; 38; 3; 5 ]
         @ rand
         @ [ (* session id *) 0; (* cipher *) 0; 0; (* comp *) 0 (* exts *) ]
-      , { ch with client_version = `TLS_1_X 5 } )
+      , { ch with client_version = `Unsupported 5 } )
     ; (* well-formed compression (not available in higher layer) *)
       ( [ 1; 0; 0; 39; 3; 3 ]
         @ rand
@@ -9964,12 +7208,12 @@ let good_client_hellos =
           ; (* cipher *)
             0
           ; 2
-          ; 0
-          ; 0x0A
+          ; 0xC0
+          ; 0x2F
           ; (* comp *)
             0 (* exts *)
           ]
-      , { ch with ciphersuites = [ Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA ] } )
+      , { ch with ciphersuites = [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256 ] } )
     ; ( [ 1; 0; 0; 42; 3; 3 ]
         @ rand
         @ [ (* session id *)
@@ -9977,19 +7221,18 @@ let good_client_hellos =
           ; (* cipher *)
             0
           ; 4
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x16
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x30
           ; (* comp *)
             0 (* exts *)
           ]
       , { ch with
           ciphersuites =
-            Packet.
-              [ TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA
-              ]
+            [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            ; `ECDHE_RSA_WITH_AES_256_GCM_SHA384
+            ]
         } )
     ; (* ignore unknown ciphersuite *)
       ( [ 1; 0; 0; 42; 3; 3 ]
@@ -9999,14 +7242,14 @@ let good_client_hellos =
           ; (* cipher *)
             0
           ; 4
-          ; 0
-          ; 0x0A
+          ; 0xC0
+          ; 0x2F
           ; 0
           ; 0x47
           ; (* comp *)
             0 (* exts *)
           ]
-      , { ch with ciphersuites = [ Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA ] } )
+      , { ch with ciphersuites = [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256 ] } )
     ; (* ignore unknown compression method *)
       ( [ 1; 0; 0; 40; 3; 3 ]
         @ rand
@@ -10039,10 +7282,10 @@ let good_client_hellos =
           ; (* cipher *)
             0
           ; 4
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x16
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x30
           ; (* comp *)
             2
           ; 0
@@ -10050,10 +7293,9 @@ let good_client_hellos =
           ]
       , { ch with
           ciphersuites =
-            Packet.
-              [ TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA
-              ]
+            [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            ; `ECDHE_RSA_WITH_AES_256_GCM_SHA384
+            ]
         } )
     ; (* session id *)
       ( [ 1; 0; 0; 41; 3; 3 ]
@@ -10081,10 +7323,10 @@ let good_client_hellos =
           ; (* cipher *)
             0
           ; 4
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x16
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x30
           ; (* comp *)
             2
           ; 0
@@ -10092,10 +7334,9 @@ let good_client_hellos =
           ]
       , { ch with
           ciphersuites =
-            Packet.
-              [ TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA
-              ]
+            [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            ; `ECDHE_RSA_WITH_AES_256_GCM_SHA384
+            ]
         ; sessionid = Some (list_to_cstruct [ 1; 2; 3 ])
         } )
     ; (* extensions *)
@@ -10238,7 +7479,7 @@ let good_client_hellos =
           ; 0
           ; 25
           ]
-      , { ch with extensions = [ `SupportedGroups [ Packet.SECP521R1 ] ] } )
+      , { ch with extensions = [ `SupportedGroups [ `P521 ] ] } )
     ; (* two supported groups *)
       ( [ 1; 0; 0; 50; 3; 3 ]
         @ rand
@@ -10263,9 +7504,7 @@ let good_client_hellos =
           ; 0
           ; 24
           ]
-      , { ch with
-          extensions = [ `SupportedGroups Packet.[ SECP521R1; SECP384R1 ] ]
-        } )
+      , { ch with extensions = [ `SupportedGroups [ `P521; `P384 ] ] } )
     ; (* three supported groups, one unknown *)
       ( [ 1; 0; 0; 52; 3; 3 ]
         @ rand
@@ -10292,9 +7531,7 @@ let good_client_hellos =
           ; 0
           ; 24
           ]
-      , { ch with
-          extensions = [ `SupportedGroups Packet.[ SECP521R1; SECP384R1 ] ]
-        } )
+      , { ch with extensions = [ `SupportedGroups [ `P521; `P384 ] ] } )
     ; (* secure renegotiation *)
       ( [ 1; 0; 0; 47; 3; 3 ]
         @ rand
@@ -10380,10 +7617,11 @@ let good_client_hellos =
           ; 4
           ; 0
           ; 2
-          ; 1
+          ; 4
           ; 1
           ]
-      , { ch with extensions = [ `SignatureAlgorithms [ `RSA_PKCS1_MD5 ] ] } )
+      , { ch with extensions = [ `SignatureAlgorithms [ `RSA_PKCS1_SHA256 ] ] }
+      )
     ; ( [ 1; 0; 0; 50; 3; 3 ]
         @ rand
         @ [ (* session id *)
@@ -10402,14 +7640,14 @@ let good_client_hellos =
           ; 6
           ; 0
           ; 4
-          ; 2
+          ; 6
           ; 1
-          ; 1
+          ; 4
           ; 1
           ]
       , { ch with
           extensions =
-            [ `SignatureAlgorithms [ `RSA_PKCS1_SHA1; `RSA_PKCS1_MD5 ] ]
+            [ `SignatureAlgorithms [ `RSA_PKCS1_SHA512; `RSA_PKCS1_SHA256 ] ]
         } )
     ; (* unknown one *)
       ( [ 1; 0; 0; 52; 3; 3 ]
@@ -10432,14 +7670,14 @@ let good_client_hellos =
           ; 6
           ; 42
           ; 42
-          ; 2
+          ; 6
           ; 1
-          ; 1
+          ; 4
           ; 1
           ]
       , { ch with
           extensions =
-            [ `SignatureAlgorithms [ `RSA_PKCS1_SHA1; `RSA_PKCS1_MD5 ] ]
+            [ `SignatureAlgorithms [ `RSA_PKCS1_SHA512; `RSA_PKCS1_SHA256 ] ]
         } )
     ; (* ALPN *)
       ( [ 1; 0; 0; 58; 3; 3 ]
@@ -10670,7 +7908,7 @@ let good_client_hellos =
         (* 0x00; 0x23; 0x00; 0x00; (* sessionticket_tls *) 0x00; 0x0f; 0x00;
            0x01; 0x01 (* heartbeat *) *)
       , { ch with
-          client_version = `TLS_1_0
+          client_version = `Unsupported 1
         ; client_random =
             list_to_cstruct
               [ 0x7c
@@ -10706,24 +7944,9 @@ let good_client_hellos =
               ; 0xcb
               ; 0x18
               ]
-        ; ciphersuites =
-            Packet.
-              [ TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
-              ; TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA
-              ; TLS_DHE_RSA_WITH_AES_256_CBC_SHA
-              ; TLS_RSA_WITH_AES_256_CBC_SHA
-              ; TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
-              ; TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA
-              ; TLS_DHE_RSA_WITH_AES_128_CBC_SHA
-              ; TLS_RSA_WITH_AES_128_CBC_SHA
-              ; TLS_EMPTY_RENEGOTIATION_INFO_SCSV
-              ]
+        ; ciphersuites = [ `EMPTY_RENEGOTIATION_INFO_SCSV ]
         ; extensions =
-            [ `SupportedGroups Packet.[ SECP521R1; SECP384R1; SECP256R1 ]
+            [ `SupportedGroups [ `P521; `P384; `P256 ]
             ; `ALPN [ "h2"; "http/1.1" ]
             ]
         } )
@@ -11237,46 +8460,16 @@ let good_client_hellos =
               ; 0x27
               ]
         ; ciphersuites =
-            Packet.
-              [ TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
-              ; TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
-              ; TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384
-              ; TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384
-              ; TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
-              ; TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA
-              ; TLS_DHE_RSA_WITH_AES_256_GCM_SHA384
-              ; TLS_DHE_RSA_WITH_AES_256_CBC_SHA256
-              ; TLS_DHE_RSA_WITH_AES_256_CBC_SHA
-              ; TLS_RSA_WITH_AES_256_GCM_SHA384
-              ; TLS_RSA_WITH_AES_256_CBC_SHA256
-              ; TLS_RSA_WITH_AES_256_CBC_SHA
-              ; TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-              ; TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-              ; TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256
-              ; TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256
-              ; TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
-              ; TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA
-              ; TLS_DHE_RSA_WITH_AES_128_GCM_SHA256
-              ; TLS_DHE_RSA_WITH_AES_128_CBC_SHA256
-              ; TLS_DHE_RSA_WITH_AES_128_CBC_SHA
-              ; TLS_RSA_WITH_AES_128_GCM_SHA256
-              ; TLS_RSA_WITH_AES_128_CBC_SHA256
-              ; TLS_RSA_WITH_AES_128_CBC_SHA
-              ; TLS_EMPTY_RENEGOTIATION_INFO_SCSV
-              ]
+            [ `ECDHE_RSA_WITH_AES_256_GCM_SHA384
+            ; `ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+            ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            ; `ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+            ; `EMPTY_RENEGOTIATION_INFO_SCSV
+            ]
         ; extensions =
-            [ `SupportedGroups Packet.[ SECP521R1; SECP384R1; SECP256R1 ]
+            [ `SupportedGroups [ `P521; `P384; `P256 ]
             ; `SignatureAlgorithms
-                [ `RSA_PKCS1_SHA512
-                ; `RSA_PKCS1_SHA384
-                ; `RSA_PKCS1_SHA256
-                ; `RSA_PKCS1_SHA224
-                ; `RSA_PKCS1_SHA1
-                ]
+                [ `RSA_PKCS1_SHA512; `RSA_PKCS1_SHA384; `RSA_PKCS1_SHA256 ]
             ; `Padding 203
             ; `ALPN [ "h2"; "http/1.1" ]
             ]
@@ -11451,25 +8644,12 @@ let good_client_hellos =
               ; 0xc1
               ; 0xae
               ]
-        ; ciphersuites =
-            Packet.
-              [ TLS_RSA_WITH_AES_256_CBC_SHA
-              ; TLS_DHE_RSA_WITH_AES_256_CBC_SHA
-              ; TLS_RSA_WITH_AES_128_CBC_SHA
-              ; TLS_DHE_RSA_WITH_AES_128_CBC_SHA
-              ; TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA
-              ; TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ]
+        ; ciphersuites = []
         ; extensions =
             [ `SecureRenegotiation ""
             ; make_hostname_ext "example.com"
             ; `SignatureAlgorithms
-                [ `RSA_PKCS1_SHA512
-                ; `RSA_PKCS1_SHA384
-                ; `RSA_PKCS1_SHA256
-                ; `RSA_PKCS1_SHA1
-                ; `RSA_PKCS1_MD5
-                ]
+                [ `RSA_PKCS1_SHA512; `RSA_PKCS1_SHA384; `RSA_PKCS1_SHA256 ]
             ; `ALPN [ "h2"; "http/1.1" ]
             ]
         } )
@@ -12170,7 +9350,7 @@ let good_server_hellos =
       { server_version = `TLS_1_2
       ; server_random
       ; sessionid = None
-      ; ciphersuite = `RSA_WITH_AES_128_CCM
+      ; ciphersuite = `ECDHE_RSA_WITH_AES_128_GCM_SHA256
       ; extensions = []
       }
     in
@@ -12181,33 +9361,11 @@ let good_server_hellos =
             0
           ; (* cipher *)
             0xc0
-          ; 0x9c
+          ; 0x2f
           ; (* comp *)
             0 (* exts *)
           ]
       , sh )
-    ; ( [ 2; 0; 0; 38; 3; 1 ]
-        @ rand
-        @ [ (* session id *)
-            0
-          ; (* cipher *)
-            0xc0
-          ; 0x9c
-          ; (* comp *)
-            0 (* exts *)
-          ]
-      , { sh with server_version = `TLS_1_0 } )
-    ; ( [ 2; 0; 0; 38; 3; 2 ]
-        @ rand
-        @ [ (* session id *)
-            0
-          ; (* cipher *)
-            0xc0
-          ; 0x9c
-          ; (* comp *)
-            0 (* exts *)
-          ]
-      , { sh with server_version = `TLS_1_1 } )
     ; (* session id *)
       ( [ 2; 0; 0; 41; 3; 3 ]
         @ rand
@@ -12218,7 +9376,7 @@ let good_server_hellos =
           ; 3
           ; (* cipher *)
             0xc0
-          ; 0x9c
+          ; 0x2f
           ; (* comp *)
             0 (* exts *)
           ]
@@ -12230,11 +9388,11 @@ let good_server_hellos =
             0
           ; (* cipher *)
             0xc0
-          ; 0x9d
+          ; 0x30
           ; (* comp *)
             0 (* exts *)
           ]
-      , { sh with ciphersuite = `RSA_WITH_AES_256_CCM } )
+      , { sh with ciphersuite = `ECDHE_RSA_WITH_AES_256_GCM_SHA384 } )
     ; (* extensions *)
       (* empty *)
       ( [ 2; 0; 0; 40; 3; 3 ]
@@ -12243,7 +9401,7 @@ let good_server_hellos =
             0
           ; (* cipher *)
             0xc0
-          ; 0x9c
+          ; 0x2f
           ; (* comp *)
             0
           ; (* exts *)
@@ -12258,7 +9416,7 @@ let good_server_hellos =
             0
           ; (* cipher *)
             0xc0
-          ; 0x9c
+          ; 0x2f
           ; (* comp *)
             0
           ; (* exts *)
@@ -12277,7 +9435,7 @@ let good_server_hellos =
             0
           ; (* cipher *)
             0xc0
-          ; 0x9c
+          ; 0x2f
           ; (* comp *)
             0
           ; (* exts *)
@@ -12377,7 +9535,7 @@ let good_server_hellos =
         ; 0xa2
         ; 0xb4
         ; 0x70
-        ; 0x00
+        ; 0xc0
         ; 0x2f
         ; (* cipher *)
           0x00
@@ -12408,7 +9566,7 @@ let good_server_hellos =
         ; 0x32
         ]
       , { sh with
-          ciphersuite = `RSA_WITH_AES_128_CBC_SHA
+          ciphersuite = `ECDHE_RSA_WITH_AES_128_GCM_SHA256
         ; server_random =
             list_to_cstruct
               [ 0x53
@@ -12553,7 +9711,7 @@ let good_server_hellos =
         ; 0x23
         ; 0xf5
         ; 0x94
-        ; 0x00
+        ; 0xc0
         ; 0x2f
         ; 0x00
         ; 0x00
@@ -12569,7 +9727,7 @@ let good_server_hellos =
         ; 0x00
         ]
       , { sh with
-          ciphersuite = `RSA_WITH_AES_128_CBC_SHA
+          ciphersuite = `ECDHE_RSA_WITH_AES_128_GCM_SHA256
         ; server_random =
             list_to_cstruct
               [ 0x53
@@ -12672,46 +9830,78 @@ let bad_server_hellos =
   (* I rolled the dice 16 times *)
   let rnd = [ 0; 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15 ] in
   let rand = rnd @ rnd in
-  [ [ 2; 0; 0; 38; 3; 0 ]
+  [ [ 2; 0; 0; 38; 3; 1 ] @ rand @ [ 0; 0xc0; 0x2f; 0 ]
+  ; [ 2; 0; 0; 38; 3; 2 ] @ rand @ [ 0; 0xc0; 0x2f; 0 ]
+  ; [ 2; 0; 0; 38; 3; 3 ] @ rand @ [ 0; 0xc0; 0x9c; 0 ]
+  ; [ 2; 0; 0; 38; 3; 0 ]
     @ rand
-    @ [ (* session id *) 0; (* cipher *) 0; 0; (* comp *) 0 (* exts *) ]
+    @ [ (* session id *) 0; (* cipher *) 0xc0; 0x2f; (* comp *) 0 (* exts *) ]
   ; [ 2; 0; 0; 38; 3; 4 ]
     @ rand
-    @ [ (* session id *) 0; (* cipher *) 0; 0; (* comp *) 0 (* exts *) ]
+    @ [ (* session id *) 0; (* cipher *) 0xc0; 0x2f; (* comp *) 0 (* exts *) ]
   ; [ 2; 0; 0; 30; 4; 3 ]
     @ rand
-    @ [ (* session id *) 0; (* cipher *) 0; 0; (* comp *) 0 (* exts *) ]
+    @ [ (* session id *) 0; (* cipher *) 0xc0; 0x2f; (* comp *) 0 (* exts *) ]
   ; [ 2; 0; 0; 38; 4; 3 ]
     @ rand
-    @ [ (* session id *) 0; (* cipher *) 0; 0; (* comp *) 0 (* exts *) ]
+    @ [ (* session id *) 0; (* cipher *) 0xc0; 0x2f; (* comp *) 0 (* exts *) ]
   ; [ 2; 0; 0; 44; 3; 3 ]
     @ rand
-    @ [ (* session id *) 0; (* cipher *) 0; 0; (* comp *) 0 (* exts *) ]
+    @ [ (* session id *) 0; (* cipher *) 0xc0; 0x2f; (* comp *) 0 (* exts *) ]
   ; [ 2; 0; 0; 38; 3; 3 ]
     @ rand
     @ [ (* session id *) 0; (* cipher *) 0xFF; 0xFF; (* comp *) 0 (* exts *) ]
   ; [ 2; 0; 0; 38; 3; 3 ]
     @ rand
-    @ [ (* session id *) 0; (* cipher *) 0; 0; (* comp *) 42 (* exts *) ]
+    @ [ (* session id *) 0; (* cipher *) 0xc0; 0x2f; (* comp *) 42 (* exts *) ]
   ; (* session id *)
     [ 2; 0; 0; 40; 3; 3 ]
     @ rand
-    @ [ (* session id *) 3; 1; 2; (* cipher *) 0; 0; (* comp *) 0 (* exts *) ]
+    @ [ (* session id *)
+        3
+      ; 1
+      ; 2
+      ; (* cipher *)
+        0xc0
+      ; 0x2f
+      ; (* comp *)
+        0 (* exts *)
+      ]
   ; (* extensions *)
     (* empty *)
     [ 2; 0; 0; 40; 3; 3 ]
     @ rand
-    @ [ (* session id *) 0; (* cipher *) 0; 0; (* comp *) 0; (* exts *) 0; 1 ]
-  ; [ 2; 0; 0; 41; 3; 3 ]
-    @ rand
-    @ [ (* session id *) 0; (* cipher *) 0; 0; (* comp *) 0; (* exts *) 0; 1 ]
+    @ [ (* session id *)
+        0
+      ; (* cipher *)
+        0xc0
+      ; 0x2f
+      ; (* comp *)
+        0
+      ; (* exts *)
+        0
+      ; 1
+      ]
   ; [ 2; 0; 0; 41; 3; 3 ]
     @ rand
     @ [ (* session id *)
         0
       ; (* cipher *)
+        0xc0
+      ; 0x2f
+      ; (* comp *)
         0
-      ; 0
+      ; (* exts *)
+        0
+      ; 1
+      ]
+  ; [ 2; 0; 0; 41; 3; 3 ]
+    @ rand
+    @ [ (* session id *)
+        0
+      ; (* cipher *)
+        0xc0
+      ; 0x2f
       ; (* comp *)
         0
       ; (* exts *)
@@ -12725,8 +9915,8 @@ let bad_server_hellos =
     @ [ (* session id *)
         0
       ; (* cipher *)
-        0
-      ; 0
+        0xc0
+      ; 0x2f
       ; (* comp *)
         0
       ; (* exts *)
@@ -12764,16 +9954,11 @@ let bad_server_hellos_tests =
 
 let reader_tests =
   any_version_tests
-  @ version_tests
   @ good_records_tests
   @ good_alert_tests
   @ bad_alerts_tests
-  @ good_dh_params_tests
-  @ bad_dh_params_tests
   @ good_digitally_signed_1_2_tests
   @ bad_digitally_signed_1_2_tests
-  @ good_digitally_signed_tests
-  @ bad_digitally_signed_tests
   @ good_handshake_hdr_tests
   @ good_handshake_no_data_tests
   @ bad_handshake_no_data_tests
