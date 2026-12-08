@@ -30,6 +30,7 @@
   test_testing
   test_trailers
   test_rejection
+  test_connection_states
   test_seen_fields
   test_config
   test_alloc)

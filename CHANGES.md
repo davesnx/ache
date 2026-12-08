@@ -331,6 +331,14 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - A server `error_handler` that answers a rejected request after the
   connection closed no longer gets `Failure "cannot write to closed writer"`:
   its response is dropped, as for an error in a request that was handled.
+- After a request handler, an `on_eof` or a response handler raised at the end
+  of a message and the caller goes on, the connection reads the next message.
+  Before, it took no more bytes when the message had no body, and it took the
+  first bytes of the next message as body after a `Content-Length` body.
+- The exceptions for a bad error response name
+  `ache.Server_connection.error_handler`, also when the error is in a request
+  that was handled. Before, those named
+  `ache.Request_descriptor.respond_with_streaming`.
 - `Ache.Ache_private` is documented as outside the public API: semantic
   versioning does not cover it.
 - `Ache.Ache_private.Parse.Reader.t` has one type parameter, the error, no

@@ -794,7 +794,7 @@ module Reader = struct
     | Chunk_cr
     | Chunk_lf
     | Trailers
-    | Trailers_done
+    | Body_done
     | Until_close
 
   type 'error state =
@@ -972,11 +972,11 @@ module Reader = struct
             ->
             t.state <- Failed (`Parse "empty transfer-encoding", None)
           | `No_body | `Fixed 0L ->
+            t.state <- Between_messages;
             Response_descriptor.handle_response
               respd
               response
-              (Body.Reader.create_empty ());
-            t.state <- Between_messages
+              (Body.Reader.create_empty ())
           | (`Fixed _ | `Chunked | `Close_delimited) as encoding ->
             let body = create_body t in
             t.state <-
@@ -1034,7 +1034,7 @@ module Reader = struct
       else q
     | Body (body, Trailers) when get bs stop p = '\r' ->
       let q = end_line ~eof:false o bs stop p "trailer section" in
-      if q >= 0 then t.state <- Body (body, Trailers_done);
+      if q >= 0 then t.state <- Body (body, Body_done);
       q
     | Body (_, Trailers) -> field_line ~eof:false ~obs_fold:false o bs p stop
     | Body (body, Chunk_size) ->
@@ -1045,7 +1045,7 @@ module Reader = struct
     | Body
         ( _
         , ( Fixed _ | Chunk_size_done | Chunk_data _ | Chunk_cr | Chunk_lf
-          | Trailers_done | Until_close ) )
+          | Body_done | Until_close ) )
     | Failed _ | Cancelled ->
       p
 
@@ -1066,7 +1066,7 @@ module Reader = struct
     | Body
         ( _
         , ( Fixed _ | Chunk_size_done | Chunk_data _ | Chunk_cr | Chunk_lf
-          | Trailers_done | Until_close ) )
+          | Body_done | Until_close ) )
     | Failed _ | Cancelled ->
       false
 
@@ -1088,8 +1088,11 @@ module Reader = struct
     if Bigstring.length t.buffer > 4096 then t.buffer <- Bigstring.empty
 
   let finish t body =
-    Body.Reader.close body;
-    t.state <- Between_messages
+    match Body.Reader.close body with
+    | () -> t.state <- Between_messages
+    | exception exn ->
+      t.state <- Body (body, Body_done);
+      raise exn
 
   let body t =
     match t.state with
@@ -1116,7 +1119,7 @@ module Reader = struct
       else if t.out.size = 0
       then t.state <- Body (body, Trailers)
       else t.state <- Body (body, Chunk_data (Int64.of_int t.out.size))
-    | Body (body, Trailers_done) ->
+    | Body (body, Body_done) ->
       (match t.out.fields with
       | [] -> ()
       | fields ->
@@ -1261,7 +1264,15 @@ module Reader = struct
 
   let step t bs ~off ~len more =
     match t.state with
-    | Failed _ | Head_done | Body (_, (Chunk_size_done | Trailers_done)) -> 0
+    | Failed _ | Body (_, Chunk_size_done) -> 0
+    (* A callback of the application raised at the end of this message. *)
+    | Body (_, Body_done) ->
+      t.state <- Between_messages;
+      0
+    | Head_done when t.request ->
+      t.state <- Between_messages;
+      0
+    | Head_done -> 0
     | Cancelled -> len
     | Between_messages when len = 0 || t.paused -> 0
     | Between_messages ->

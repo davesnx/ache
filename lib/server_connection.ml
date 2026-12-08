@@ -244,13 +244,7 @@ let create
 
 let reject ?request t error =
   let error_handler ?request:_ error start_response =
-    t.error_handler ?request error (fun headers ->
-      match t.state with
-      | Rejecting reqd when Option.is_none (Request_descriptor.response reqd) ->
-        start_response headers
-      | Idle | Serving _ | Rejecting _ | Upgraded _ ->
-        failwith
-          "ache.Server_connection.error_handler: response already started")
+    t.error_handler ?request error start_response
   in
   let reqd =
     Request_descriptor.create
@@ -566,12 +560,14 @@ let shutdown t =
     Engine.shutdown engine
 
 let body_timed_out t =
-  current t (fun reqd ->
-    match
-      Request_descriptor.response reqd, Request_descriptor.error_code reqd
-    with
+  match t.state with
+  | Serving reqd | Upgraded (reqd, _) ->
+    (match
+       Request_descriptor.response reqd, Request_descriptor.error_code reqd
+     with
     | None, None -> Request_descriptor.report_error reqd `Request_timeout
     | _ -> shutdown t)
+  | Idle | Rejecting _ -> ()
 
 let idle_timeout t =
   match t.idle_timeout with
