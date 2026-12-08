@@ -834,6 +834,7 @@ module Reader = struct
     ; mutable closed : bool
     ; mutable wakeup : Optional_thunk.t
     ; mutable spare_body_buffer : Bigstring.t
+    ; connection : string list ref
     }
 
   type request = (Request.t, request_error) t
@@ -858,9 +859,11 @@ module Reader = struct
     ; closed = false
     ; wakeup = Optional_thunk.none
     ; spare_body_buffer = Bigstring.empty
+    ; connection = ref []
     }
 
   let is_paused t = t.paused
+  let connection t = !(t.connection)
   let is_closed t = t.closed
   let resume t = t.paused <- false
   let pause t = t.paused <- true
@@ -893,22 +896,26 @@ module Reader = struct
 
   (* RFC 9110 §7.8, §9.3.6: the connection may stop carrying HTTP/1.1 after the
      response to this request. *)
-  let asks_to_upgrade (request : Request.t) =
-    Headers.mem request.headers "upgrade"
-    && Message.has_member
-         (Headers.get_multi request.headers "connection")
-         "upgrade"
+  let asks_to_upgrade (request : Request.t) options =
+    Message.has_member options "upgrade"
+    && Headers.mem request.headers "upgrade"
+
+  let may_switch (request : Request.t) options =
+    request.meth = `CONNECT || asks_to_upgrade request options
 
   let may_switch_protocols (request : Request.t) =
-    request.meth = `CONNECT || asks_to_upgrade request
+    may_switch request (Headers.get_multi request.headers "connection")
 
   let request ~max_header_size ~max_header_fields handler =
     let on_head t =
       let o = t.out in
       let request = request_of o in
       o.fields <- [];
-      t.paused <- may_switch_protocols request;
-      match Request.received_body_length request with
+      let length =
+        Request.received_body_length ~connection:t.connection request
+      in
+      t.paused <- may_switch request !(t.connection);
+      match length with
       | Error error -> t.state <- Fail (`Invalid_request (request, error))
       | Ok (`Fixed 0L) ->
         handler request (Body.Reader.create_empty ());
@@ -948,7 +955,10 @@ module Reader = struct
         let request = Response_descriptor.request respd in
         if response.Response.status = `Switching_protocols
         then
-          if asks_to_upgrade request
+          if
+            asks_to_upgrade
+              request
+              (Headers.get_multi request.headers "connection")
           then
             Response_descriptor.handle_response
               respd

@@ -112,13 +112,15 @@ let accepts_trailers headers =
 let at_least_v1_1 ({ major; minor } : Version.t) =
   major > 1 || (major = 1 && minor >= 1)
 
-let persistent_connection version headers =
-  match Headers.get_multi headers "connection" with
+let persistent version = function
   | [] -> at_least_v1_1 version
   | options ->
     if has_member options "close"
     then false
     else at_least_v1_1 version || has_member options "keep-alive"
+
+let persistent_connection version headers =
+  persistent version (Headers.get_multi headers "connection")
 
 let is_digit = function '0' .. '9' -> true | _ -> false
 
