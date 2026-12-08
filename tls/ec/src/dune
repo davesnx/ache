@@ -50,3 +50,18 @@
   (progn
    (run ar rcs libache_tls_fiat_adx.a %{deps})
    (run %{cc} -shared -o dllache_tls_fiat_adx.so %{deps}))))
+
+(subdir
+ native
+ (rule
+  (with-stdout-to
+   p256_tables_64.h
+   (run ../../gen_tables/gen_tables.exe p256)))
+ (rule
+  (with-stdout-to
+   p384_tables_64.h
+   (run ../../gen_tables/gen_tables.exe p384)))
+ (rule
+  (with-stdout-to
+   p521_tables_64.h
+   (run ../../gen_tables/gen_tables.exe p521))))

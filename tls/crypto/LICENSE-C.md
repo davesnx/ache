@@ -29,7 +29,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## src/native/ghash_ctmul.c, src/native/ghash_generic.c
+## src/native/ghash_generic.c
 
 ```
 Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>
@@ -67,7 +67,7 @@ author.
 
 ## Other files
 
-poly1305-donna.c and poly1305-donna-{32,64}.h name
-https://github.com/floodyberry/poly1305-donna.git as their source;
-chacha.c and chacha_generic.c name https://github.com/abeaumont/ocaml-chacha.git.
-They carry no license notice of their own.
+poly1305-donna-64.h names https://github.com/floodyberry/poly1305-donna.git
+as its source; chacha_generic.c names
+https://github.com/abeaumont/ocaml-chacha.git. They carry no license notice
+of their own.

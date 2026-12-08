@@ -26,28 +26,7 @@
 #define BITFN_H
 #include <stdint.h>
 
-# if (defined(__i386__))
-#  define ARCH_HAS_SWAP32
-static inline uint32_t bitfn_swap32(uint32_t a)
-{
-	__asm__ ("bswap %0" : "=r" (a) : "0" (a));
-	return a;
-}
-/**********************************************************/
-# elif (defined(__arm__))
-#  define ARCH_HAS_SWAP32
-static inline uint32_t bitfn_swap32(uint32_t a)
-{
-	uint32_t tmp = a;
-	__asm__ volatile ("eor %1, %0, %0, ror #16\n"
-	                  "bic %1, %1, #0xff0000\n"
-	                  "mov %0, %0, ror #8\n"
-	                  "eor %0, %0, %1, lsr #8\n"
-	                  : "=r" (a), "=r" (tmp) : "0" (a), "1" (tmp));
-	return a;
-}
-/**********************************************************/
-# elif defined(__x86_64__)
+# if defined(__x86_64__)
 #  define ARCH_HAS_SWAP32
 #  define ARCH_HAS_SWAP64
 static inline uint32_t bitfn_swap32(uint32_t a)
@@ -121,8 +100,8 @@ static inline void array_copy64(uint64_t *d, const uint64_t *s, uint32_t nb)
 	while (nb--) *d++ = *s++;
 }
 
-#if defined(_MSC_VER) || defined(__BYTE_ORDER__)
-#if defined(_MSC_VER) || (__ORDER_LITTLE_ENDIAN__ == __BYTE_ORDER__)
+#if defined(__BYTE_ORDER__)
+#if (__ORDER_LITTLE_ENDIAN__ == __BYTE_ORDER__)
 
 # define be32_to_cpu(a) bitfn_swap32(a)
 # define cpu_to_be32(a) bitfn_swap32(a)
