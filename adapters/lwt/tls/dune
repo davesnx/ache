@@ -11,6 +11,6 @@
   lwt
   lwt.unix
   ache-tls
-  ache-lwt-tls.tls-lwt
+  mirage-crypto-rng.unix
   ache-tls.session
   unix))

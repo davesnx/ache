@@ -1,5 +1,4 @@
-(** TLS for [ache-lwt], with {{:https://github.com/mirleft/ocaml-tls}ocaml-tls}
-    ([tls-lwt]).
+(** TLS for [ache-lwt], with {{:https://github.com/mirleft/ocaml-tls}ocaml-tls}.
 
     A server:
     {[
@@ -21,8 +20,9 @@
         fd
     ]}
 
-    [tls-lwt] seeds the random number generator when it is linked. OpenSSL
-    ([lwt_ssl]) is not supported. *)
+    This library seeds the random number generator when it is linked, with
+    [Mirage_crypto_rng_unix.use_default ()]. OpenSSL ([lwt_ssl]) is not
+    supported. *)
 
 type socket
 (** A TLS session on a connected [Lwt_unix.file_descr]. *)
@@ -44,11 +44,16 @@ exception Truncated
     Only {!module-Client.request} sees the framing of a response: a client built with
     [Ache_lwt.Make (Io)] does not detect truncation. *)
 
+exception Tls_failure of Tls.Engine.failure
+(** The TLS engine ended the session: [`Alert] is an alert that the peer sent,
+    and [`Error (`AuthenticationFailure _)] a certificate that was rejected. It
+    is the same exception in [ache-eio-tls], [ache-lwt-tls] and
+    [ache-miou-tls]. *)
+
 val server_of_fd : Tls.Config.server -> Lwt_unix.file_descr -> socket Lwt.t
 (** [server_of_fd config fd] does the server side of the TLS handshake on [fd].
-    When the handshake fails, it closes [fd] and fails with the exception of
-    [tls-lwt] ([End_of_file], [Tls_lwt.Tls_alert], [Tls_lwt.Tls_failure], or a
-    [Unix.Unix_error]). It fails with [Invalid_argument] if [config] has
+    When the handshake fails, it closes [fd] and fails with [End_of_file],
+    {!Tls_failure} or a [Unix.Unix_error]. It fails with [Invalid_argument] if [config] has
     a non-zero [zero_rtt]. *)
 
 type peer =
@@ -73,9 +78,8 @@ val client_of_fd :
   -> socket Lwt.t
 (** [client_of_fd config ~peer fd] does the client side of the TLS handshake on
     [fd]. When the handshake fails, for example because the certificate is not
-    valid for [peer], the promise fails with the exception of [tls-lwt]
-    ([Tls_lwt.Tls_failure (`Error (`AuthenticationFailure _))] for a rejected
-    certificate) and [fd] is closed. *)
+    valid for [peer], the promise fails with the exceptions of
+    {!server_of_fd} and [fd] is closed. *)
 
 val epoch : socket -> (Tls.Core.epoch_data, unit) result
 (** The parameters of the TLS session, such as the peer certificate and the

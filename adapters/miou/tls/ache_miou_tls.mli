@@ -19,10 +19,7 @@
     ]}
 
     The TLS session runs the protocol engine of ocaml-tls ([Tls.Engine]) on
-    the file descriptor, and fails with the exceptions of [tls-miou-unix]. It
-    does not use [Tls_miou_unix.t]: that session does not tell the end of TCP
-    from a [close_notify] alert (see {!Truncated}), and it closes the file
-    descriptor itself. Here the caller owns the file descriptor, as with
+    the file descriptor. The caller owns the file descriptor, as with
     {!Ache_miou}: it closes it after the server handler returns or after
     {!module-Client.shutdown}, and also when a handshake fails.
 
@@ -48,11 +45,16 @@ exception Truncated
     request that got no byte of its response gets [`Connection_closed]. A
     server never raises [Truncated]: a request body has an explicit length. *)
 
+exception Tls_failure of Tls.Engine.failure
+(** The TLS engine ended the session: [`Alert] is an alert that the peer sent,
+    and [`Error (`AuthenticationFailure _)] a certificate that was rejected. It
+    is the same exception in [ache-eio-tls], [ache-lwt-tls] and
+    [ache-miou-tls]. *)
+
 val server_of_fd : Tls.Config.server -> Miou_unix.file_descr -> socket
 (** [server_of_fd config fd] does the server side of the TLS handshake on [fd].
     When the handshake fails, it raises [End_of_file] (the peer closed),
-    [Tls_miou_unix.Tls_alert], [Tls_miou_unix.Tls_failure], or a
-    [Unix.Unix_error]. It has no time limit.
+    {!Tls_failure} or a [Unix.Unix_error]. It has no time limit.
 
     Raises [Invalid_argument] if [config] has a non-zero [zero_rtt]. *)
 
@@ -78,9 +80,7 @@ val client_of_fd :
   -> socket
 (** [client_of_fd config ~peer fd] does the client side of the TLS handshake on
     [fd]. When the handshake fails, for example because the certificate is not
-    valid for [peer], it raises the exceptions of {!server_of_fd}
-    ([Tls_miou_unix.Tls_failure (`Error (`AuthenticationFailure _))] for a
-    rejected certificate). *)
+    valid for [peer], it raises the exceptions of {!server_of_fd}. *)
 
 val epoch : socket -> (Tls.Core.epoch_data, unit) result
 (** The parameters of the TLS session, such as the peer certificate and the

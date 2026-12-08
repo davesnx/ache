@@ -274,9 +274,7 @@ TLS is provided by `ache-tls` together with one runtime package:
 
 Key points when using TLS with ache:
 
-- **Module compatibility.** `ache-tls` defines the `Tls` module, and each
-  runtime TLS package provides its own runtime module (`ache-eio-tls.tls-eio`,
-  `ache-lwt-tls.tls-lwt`, `ache-miou-tls.tls-miou-unix`). Do not link `ache-tls`
+- **Module compatibility.** `ache-tls` defines the `Tls` module. Do not link it
   together with opam's `tls`, `tls-eio`, `tls-lwt`, or `tls-miou-unix` packages.
   Certificates still come from `x509` and random numbers from
   `mirage-crypto-rng`.

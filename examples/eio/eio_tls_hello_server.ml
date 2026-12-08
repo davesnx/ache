@@ -18,6 +18,10 @@ let error_handler _client_address ?request:_ error start_response =
     (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
+let get_ok = function
+  | Ok value -> value
+  | Error (`Msg message) -> failwith message
+
 let () =
   let port = int_of_string Sys.argv.(1) in
   let cert = Sys.argv.(2)
@@ -25,15 +29,14 @@ let () =
   Mirage_crypto_rng_unix.use_default ();
   Eio_main.run @@ fun env ->
   let fs = Eio.Stdenv.fs env in
-  let certificate =
-    X509_eio.private_of_pems
-      ~cert:Eio.Path.(fs / cert)
-      ~priv_key:Eio.Path.(fs / key)
+  let certificates =
+    get_ok (X509.Certificate.decode_pem_multiple Eio.Path.(load (fs / cert)))
+  and private_key =
+    get_ok (X509.Private_key.decode_pem Eio.Path.(load (fs / key)))
   in
   let tls =
-    match Tls.Config.server ~certificates:(`Single certificate) () with
-    | Ok tls -> tls
-    | Error (`Msg message) -> failwith message
+    get_ok
+      (Tls.Config.server ~certificates:(`Single (certificates, private_key)) ())
   in
   Eio.Switch.run @@ fun sw ->
   let socket =

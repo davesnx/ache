@@ -8,12 +8,16 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - TLS: the new package `ache-tls` holds ocaml-tls (module `Tls`) and the
   symmetric ciphers of mirage-crypto (module `Tls_crypto`) as ache code.
   `ache-eio-tls`, `ache-lwt-tls` and `ache-miou-tls` depend on it, no longer
-  on `tls`, `tls-eio`, `tls-lwt` or `tls-miou-unix`, and install `Tls_eio`
-  and `X509_eio` (`ache-eio-tls.tls-eio`), `Tls_lwt` and `X509_lwt`
-  (`ache-lwt-tls.tls-lwt`), or `Tls_miou_unix`
-  (`ache-miou-tls.tls-miou-unix`). Replace `tls`, `tls-eio`, `tls-lwt` and
-  `tls-miou-unix` in dune `libraries` with these names. A program cannot
-  link them with the `tls` packages of opam.
+  on `tls`, `tls-eio`, `tls-lwt` or `tls-miou-unix`. Replace `tls` in dune
+  `libraries` with `ache-tls`, and remove the other three. A program cannot
+  link `ache-tls` with the `tls` packages of opam.
+- TLS: `Tls_eio`, `X509_eio`, `Tls_lwt`, `X509_lwt` and `Tls_miou_unix` have no
+  replacement in ache. Read certificates and keys with `X509`, as the TLS
+  examples do.
+- TLS: a failed session raises `Ache_eio_tls.Tls_failure`,
+  `Ache_lwt_tls.Tls_failure` or `Ache_miou_tls.Tls_failure`, which are one
+  exception. An alert from the peer is ``Tls_failure (`Alert alert)``; it was
+  `Tls_alert alert`.
 - `Ache_eio_tls.Server.create_connection_handler`,
   `Ache_lwt_tls.server_of_fd`,
   `Ache_lwt_tls.Server.create_connection_handler_with_fd`,
@@ -21,7 +25,7 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `Ache_miou_tls.Server.create_connection_handler_with_fd` raise
   `Invalid_argument` for a server TLS configuration with a non-zero
   `zero_rtt`. TLS 1.3 early data can be replayed, and ache does not check
-  it. `Tls_eio`, `Tls_lwt` and `Tls_miou_unix` accept it, as upstream does.
+  it.
 - `ache-lwt` and `ache-lwt-tls`: the connection handler takes the socket,
   then the client address, as on Eio and Miou. Pass it to
   `Lwt_io.establish_server_with_client_socket` as

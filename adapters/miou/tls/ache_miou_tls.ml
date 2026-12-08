@@ -1,4 +1,5 @@
 exception Truncated
+exception Tls_failure = Tls_session.Tls_failure
 exception Write_timeout
 
 type socket =
@@ -95,10 +96,7 @@ let feed t = function
   | Ok response -> Option.iter (send_bounded t) response
   | Error (failure, response) ->
     send_bounded t response;
-    raise
-      (match failure with
-      | `Alert alert -> Tls_miou_unix.Tls_alert alert
-      | failure -> Tls_miou_unix.Tls_failure failure)
+    raise (Tls_failure failure)
 
 let pull t =
   match
@@ -151,10 +149,7 @@ let input_waiting t =
   match Tls_input.poll t.input t.session ~ready ~feed:(feed t) fd with
   | () | (exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) ->
     Tls_session.waiting t.session
-  | exception
-      ( Unix.Unix_error _ | Tls_miou_unix.Tls_alert _
-      | Tls_miou_unix.Tls_failure _ ) ->
-    true
+  | exception (Unix.Unix_error _ | Tls_failure _) -> true
 
 module Io = struct
   type nonrec socket = socket

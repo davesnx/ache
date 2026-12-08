@@ -565,6 +565,112 @@ module Direct = struct
   let try_bind f ok error = match f () with x -> ok x | exception e -> error e
 end
 
+module type RAW_IO = sig
+  type 'a io
+
+  val return : 'a -> 'a io
+  val bind : 'a io -> ('a -> 'b io) -> 'b io
+
+  type socket
+
+  val read : socket -> bytes -> int io
+  val write : socket -> string -> unit io
+end
+
+module Raw (Io : RAW_IO) = struct
+  open Io
+
+  let ( let* ) = bind
+
+  type raw =
+    { socket : socket
+    ; mutable state : Tls.Engine.state
+    ; mutable received : string
+    ; mutable ending : [ `Tcp_eof | `Close_notify ] option
+    }
+
+  let raw_pull raw =
+    let buf = Bytes.create 0x4000 in
+    let* n = read raw.socket buf in
+    if n = 0
+    then (
+      raw.ending <- Some `Tcp_eof;
+      return ())
+    else
+      match Tls.Engine.handle_tls raw.state (Bytes.sub_string buf 0 n) with
+      | Ok (state, eof, `Response response, `Data data) ->
+        raw.state <- state;
+        Option.iter (fun data -> raw.received <- raw.received ^ data) data;
+        if Option.is_some eof then raw.ending <- Some `Close_notify;
+        Option.fold ~none:(return ()) ~some:(write raw.socket) response
+      | Error (failure, _) ->
+        Alcotest.failf "raw TLS peer: %s" (Tls.Engine.string_of_failure failure)
+
+  let rec raw_pull_until raw ready =
+    if ready () || Option.is_some raw.ending
+    then return ()
+    else
+      let* () = raw_pull raw in
+      raw_pull_until raw ready
+
+  let raw_handshake socket state =
+    let raw = { socket; state; received = ""; ending = None } in
+    let ready () = not (Tls.Engine.handshake_in_progress raw.state) in
+    let* () = raw_pull_until raw ready in
+    if ready () then return raw else Alcotest.fail "raw handshake cut"
+
+  let raw_client socket =
+    let state, init =
+      Tls.Engine.client (Tls.Config.peer client_config localhost)
+    in
+    let* () = write socket init in
+    raw_handshake socket state
+
+  let raw_server socket = raw_handshake socket (Tls.Engine.server server_config)
+
+  let raw_write raw s =
+    match Tls.Engine.send_application_data raw.state [ s ] with
+    | Some (state, data) ->
+      raw.state <- state;
+      write raw.socket data
+    | None -> Alcotest.fail "raw TLS peer not ready"
+
+  let raw_key_update raw =
+    match Tls.Engine.key_update ~request:true raw.state with
+    | Ok (state, data) ->
+      raw.state <- state;
+      write raw.socket data
+    | Error failure -> Alcotest.fail (Tls.Engine.string_of_failure failure)
+
+  let raw_close_notify raw =
+    let state, data = Tls.Engine.send_close_notify raw.state in
+    raw.state <- state;
+    write raw.socket data
+
+  let raw_take raw n =
+    let* () = raw_pull_until raw (fun () -> String.length raw.received >= n) in
+    let n = min n (String.length raw.received) in
+    let taken = String.sub raw.received 0 n in
+    raw.received <- String.sub raw.received n (String.length raw.received - n);
+    return taken
+
+  let raw_read_until_eof raw =
+    let* () = raw_pull_until raw (fun () -> false) in
+    let* output = raw_take raw (String.length raw.received) in
+    return (output, Option.get raw.ending)
+
+  let raw_read_head raw =
+    let rec go last =
+      if last = "\r\n\r\n"
+      then return ()
+      else
+        let* next = raw_take raw 1 in
+        if next = "" then Alcotest.fail "no request head";
+        go (String.sub last 1 3 ^ next)
+    in
+    go "    "
+end
+
 module type RUNTIME = sig
   type 'a io
 

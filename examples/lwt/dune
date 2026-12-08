@@ -16,8 +16,9 @@
   domain-name
   lwt
   lwt.unix
+  ptime.clock.os
   ache-tls
-  ache-lwt-tls.tls-lwt)
+  x509)
  (names lwt_tls_hello_server lwt_tls_hello_client))
 
 (alias
