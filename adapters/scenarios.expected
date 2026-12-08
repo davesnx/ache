@@ -12,7 +12,7 @@ Server.run does not change SIGPIPE	lwt,miou
 Server.run gives on_error what report_exn raises after a read fails	lwt
 Server.run gives on_error what report_exn raises after a write fails	lwt
 Server.run keeps serving after EMFILE on accept	miou
-Server.run keeps serving after accept errors	eio
+Server.run keeps serving after accept errors	eio,lwt
 Server.run on_listen gives the port that port 0 got	lwt
 Server.run raises before on_listen when a domain cannot start	eio,miou
 Server.run raises the exception of on_listen: 1 domain	eio,miou
@@ -42,15 +42,8 @@ WebSocket close handshake from the client: FIN at once	lwt,miou
 WebSocket close handshake from the server: FIN at once	lwt,miou
 WebSocket close timeout after a pong to a client that then stays silent	lwt
 WebSocket close timeout closes the server socket of a client that keeps sending	lwt
-WebSocket close timeout for a silent client and an idle timeout	lwt
-WebSocket close timeout for a silent client and no idle timeout	lwt
 WebSocket close timeout with the callback API	lwt
-WebSocket close timeout: no linger after it	miou
-WebSocket close timeout: pong after close, then a silent client	miou
-WebSocket close timeout: silent client, idle timeout 30 s	miou
-WebSocket close timeout: silent client, no idle timeout	miou
 WebSocket connection waits for its session	lwt
-WebSocket gets close 1001	lwt
 WebSocket ping timeout	miou
 WebSocket ping timeout and Closed	lwt
 WebSocket receive backpressure	miou
@@ -62,30 +55,17 @@ WebSocket session exception goes to Server.run on_error	lwt
 WebSocket session that fails with Lwt.Canceled closes 1011	lwt
 WebSocket upgrade outside a server	miou
 WebSocket upgrades of two waiting handlers	miou
-a WebSocket gets close 1001	miou
-a WebSocket idle after blocked output closes with 1001	lwt
 a WebSocket keeps idle_timeout and the 101 has no hint	lwt
-a WebSocket read blocked by output gets idle_timeout again	eio,miou
 a WebSocket reads input that came while output blocked it	lwt
 a WebSocket session is cancelled after grace	lwt,miou
 a WebSocket session that cannot be cancelled is left at the grace	lwt
-a body sent at 2048 bytes per wait is not timed out	miou
-a body that makes progress is not timed out	lwt
-a body that trickles 1 byte at a time gets 408	miou
-a body that trickles in times out	eio
 a body timeout fires while the request's handler blocks	miou
-a body trickle times out though each gap is shorter	lwt
-a body with 2048 bytes per wait is not timed out	eio
 a cancelled connection gives its read buffer back	eio,miou
 a client that sends after a 408 reads it, then the end of input	lwt
 a client that stops reading 1 MiB writes is closed after write_timeout	eio
 a client that stops reading 1 MiB writes is closed after write_timeout, idle_timeout longer	eio
-a client that stops reading is closed after write_timeout	eio,miou
-a client that stops reading is closed at write_timeout	lwt
 a closed connection gives its buffers to the pool	eio,miou
 a closing response is on the wire before the writer yields	eio
-a connection after stop is not served	miou
-a connection handled after stop is closed unread	lwt
 a drained WebSocket ends without the client's answer	miou
 a failing All shutdown ends the connection	eio
 a failing Receive shutdown ends the connection	eio
@@ -98,7 +78,6 @@ a half-close does not cut a large response (idle_timeout)	miou
 a half-closed Connection: close request answered later	eio
 a half-closed HTTP/1.0 request answered later	eio
 a half-closed request gets all of a 16 MiB streamed response	eio,lwt
-a handler applied after stop reads no request	eio
 a head timeout fires while a leading client blocks in a flush callback	miou
 a head timeout fires while an aborted connection blocks in a flush callback	miou
 a head timeout fires while short connections keep ending	miou
@@ -108,7 +87,6 @@ a head timeout of 1e30 s	eio,miou
 a head timeout's error handler runs in the domain's timer	eio
 a pending stop does not grow with connections or requests	lwt
 a read of a closed descriptor is the end of input	lwt
-a request after the idle timeout is not handled	miou
 a request after the idle timeout is not read, no read cancelled	eio
 a request followed by a half-close gets its response	miou
 a request past the deadline closes first, before the timer	eio
@@ -129,15 +107,12 @@ a write to a closed descriptor is not an exception	lwt
 a write to a closed peer does not raise SIGPIPE	miou
 a write_timeout smaller than the clock's resolution does not spin	eio
 after a head timeout, input is dropped until the linger ends	eio
-an idle connection closes at once	eio,miou
 an idle connection closes at once, no clock	eio
-an idle connection closes at once: idle_timeout	miou
 an idle deadline later than write_timeout is kept	eio
-body bytes that arrive at the body timeout are not delivered	eio
 body read stops end with their read	eio
-body_timeout with late ticks: a tenth late at most	lwt
 bytes a new protocol leaves unread stay before the next read	eio
 bytes sent before a delayed 101 reach the new protocol	eio,miou
+bytes that a socket takes at once count for write_timeout	eio
 cancelled receive loses no message	eio
 cancelled receive, then close	eio
 cancelled receives keep memory bounded	eio
@@ -164,7 +139,6 @@ failing shutdown_receive and close end the connection	lwt
 flush calls back with `Closed after writing to a closed peer (EPIPE)	lwt
 grace ends a stream to a fast client	eio,miou
 grace must be positive	lwt
-idle connections close at once	lwt
 idle timeout fires after a connection was cancelled	miou
 incomplete head is rejected	eio,lwt
 input after a head timeout is not handled	miou

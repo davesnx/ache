@@ -546,36 +546,6 @@ let manual_clock () =
 
 (* The read that waits when the session closes has no idle limit: the close
    timeout must still apply to a client that then sends nothing. *)
-let test_websocket_close_timeout_silent_client ?idle_timeout () =
-  let ended = wait_ws_end () in
-  with_server ?idle_timeout ~close_timeout:0.2 (fun connect ->
-    connect () >>= fun socket ->
-    write_all socket (ws_handshake "/ws-echo") >>= fun () ->
-    read_head socket >>= fun head ->
-    Alcotest.(check string) "101" ws_101 head;
-    write_all socket (ws_frame 0x1 "close-me") >>= fun () ->
-    read_ws_frame socket >>= fun close ->
-    Alcotest.(check (pair int string)) "close 1001" (0x88, "\x03\xe9") close;
-    let started = Unix.gettimeofday () in
-    Lwt.pick
-      [ (read_all socket >|= fun rest -> Some rest)
-      ; (Lwt_unix.sleep 2.5 >|= fun () -> None)
-      ]
-    >>= fun rest ->
-    Alcotest.(check (option string))
-      (Printf.sprintf
-         "end of input within 2.5 s (after %.2f s)"
-         (Unix.gettimeofday () -. started))
-      (Some "")
-      rest;
-    ended >>= fun result ->
-    Alcotest.(check (result string reject))
-      "close resolved without the client's close frame"
-      (Ok "closed, no client close")
-      result;
-    Lwt_unix.close socket);
-  check_server_sockets_closed ()
-
 (* After the server's close frame, a ping from the client still gets a pong; the
    client then sends nothing and keeps its socket open, and the close timeout
    ends the connection. *)
@@ -1775,27 +1745,6 @@ let respond_done reqd =
     (Response.create ~headers:(Headers.of_list [ "content-length", "4" ]) `OK)
     "done"
 
-let test_drain_idle () =
-  let stop, stop_now = Lwt.wait () in
-  with_server
-    ~clock:(fst (manual_clock ()))
-    ~stop
-    (fun connect ->
-       connect () >>= fun fresh ->
-       connect () >>= fun used ->
-       write_all used get_hello >>= fun () ->
-       read_exactly used (String.length hello_response) >>= fun first ->
-       Alcotest.(check string) "keep-alive response" hello_response first;
-       Lwt_unix.sleep 0.05 >>= fun () ->
-       Lwt.wakeup_later stop_now ();
-       read_all fresh >>= fun fresh_output ->
-       read_all used >>= fun used_output ->
-       Alcotest.(check string) "new connection: nothing written" "" fresh_output;
-       Alcotest.(check string) "keep-alive: nothing more" "" used_output;
-       Lwt_unix.close fresh >>= fun () -> Lwt_unix.close used);
-  Alcotest.(check int) "no error" 0 (List.length !server_errors);
-  check_server_sockets_closed ()
-
 let test_drain_grace_cancels () =
   slow_reqd := None;
   let stop, stop_now = Lwt.wait () in
@@ -1837,19 +1786,6 @@ let test_drain_grace_cancels () =
   check_server_sockets_closed ();
   (* The handler responds after the connection was cancelled. *)
   respond_done (Option.get !slow_reqd)
-
-let test_handler_after_stop () =
-  with_server ~stop:Lwt.return_unit (fun connect ->
-    connect () >>= fun socket ->
-    Lwt.catch
-      (fun () -> write_all socket get_hello)
-      (fun (_ : exn) -> Lwt.return_unit)
-    >>= fun () ->
-    read_all_or_reset socket >>= fun output ->
-    Alcotest.(check string) "no response" "" output;
-    Lwt_unix.close socket);
-  Alcotest.(check int) "request handler not called" 0 !requests_seen;
-  check_server_sockets_closed ()
 
 let drain_grace_session hold ~after_grace =
   ws_hold := hold;
@@ -1913,25 +1849,6 @@ let test_drain_grace_leaves_session () =
   drain_grace_session hold ~after_grace:(fun () ->
     Alcotest.(check bool) "the session still waits" true (Lwt.is_sleeping hold))
 
-let test_drain_websocket () =
-  let ended = wait_ws_end () in
-  let stop, stop_now = Lwt.wait () in
-  with_server ~stop ~grace:5. (fun connect ->
-    connect () >>= fun socket ->
-    write_all socket (ws_handshake "/ws-echo") >>= fun () ->
-    read_head socket >>= fun head ->
-    Alcotest.(check string) "101" ws_101 head;
-    Lwt.wakeup_later stop_now ();
-    read_ws_frame socket >>= fun close ->
-    Alcotest.(check (pair int string)) "close 1001" (0x88, "\x03\xe9") close;
-    (* A drain closes at once, without waiting for the client's close frame:
-       sending one could meet a closed socket and a reset. *)
-    Lwt_unix.shutdown socket Unix.SHUTDOWN_SEND;
-    read_all socket >>= fun rest ->
-    Alcotest.(check string) "then end of input" "" rest;
-    ended >>= fun (_ : (string, exn) result) -> Lwt_unix.close socket);
-  check_server_sockets_closed ()
-
 let free_port () =
   let socket = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
   Fun.protect
@@ -1975,6 +1892,57 @@ let test_server_run_websocket_session_exception () =
     "on_error gets the session's exception"
     true
     (!errors = [ Ws_session_failed ])
+
+let test_server_run_survives_accept_errors () =
+  let out_r, out_w = Unix.pipe ~cloexec:true () in
+  let child =
+    Unix.create_process
+      "/bin/sh"
+      [| "/bin/sh"; "-c"; "ulimit -n 48 && exec ./accept_error_server.exe" |]
+      Unix.stdin
+      out_w
+      Unix.stderr
+  in
+  Unix.close out_w;
+  let output =
+    Lwt_io.of_fd ~mode:Lwt_io.input (Lwt_unix.of_unix_file_descr out_r)
+  in
+  Lwt_main.run
+    (Lwt.finalize
+       (fun () ->
+          Lwt_unix.with_timeout 20. (fun () ->
+            Lwt_io.read_line output >>= fun line ->
+            let port = Scanf.sscanf line "listening %d" Fun.id in
+            let connect () =
+              let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
+              Lwt_unix.connect
+                socket
+                (ADDR_INET (Unix.inet_addr_loopback, port))
+              >|= fun () -> socket
+            in
+            let check_served name socket =
+              let ok = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok" in
+              write_all socket get_hello >>= fun () ->
+              read_exactly socket (String.length ok) >|= fun response ->
+              Alcotest.(check string) name ok response
+            in
+            connect () >>= fun first ->
+            check_served "before" first >>= fun () ->
+            Lwt_list.map_s connect (List.init 96 (fun _ -> ())) >>= fun flood ->
+            Lwt_io.read_line output >>= fun line ->
+            Alcotest.(check string)
+              "on_error"
+              "on_error Unix.Unix_error(Unix.EMFILE, \"accept\", \"\")"
+              line;
+            check_served "a live connection after it" first >>= fun () ->
+            Lwt_list.iter_s Lwt_unix.close flood >>= fun () ->
+            connect () >>= fun fresh ->
+            check_served "a new connection after it" fresh >>= fun () ->
+            Lwt_unix.close fresh >>= fun () -> Lwt_unix.close first))
+       (fun () ->
+          Unix.kill child Sys.sigkill;
+          let (_ : int * Unix.process_status) = Unix.waitpid [] child in
+          Lwt_io.close output))
 
 let test_server_run_stop () =
   slow_reqd := None;
@@ -2232,66 +2200,8 @@ let count_request ?(target = "/count") length =
 
 (* The server lingers after its response (RFC 9112 9.6): the trickle does not
    make it reset the connection, so the response always arrives. *)
-let test_body_trickle_times_out () =
-  List.iter
-    (fun (target, expected) ->
-       body_cut := false;
-       let clock, advance = manual_clock () in
-       with_server ~clock ~body_timeout:1.25 (fun connect ->
-         connect () >>= fun socket ->
-         write_all socket (count_request ~target 100) >>= fun () ->
-         let rec trickle n =
-           if n = 0
-           then Lwt.return_unit
-           else
-             write_all socket "b" >>= fun () ->
-             settle () >>= fun () ->
-             advance 0.125;
-             settle () >>= fun () -> trickle (n - 1)
-         in
-         trickle 9 >>= fun () ->
-         Alcotest.(check bool)
-           (target ^ ": body read after 9 ticks")
-           false
-           !body_cut;
-         let rec drip () =
-           write_all socket "b" >>= fun () -> Lwt_unix.sleep 0.05 >>= drip
-         in
-         let writer = Lwt.catch drip (fun (_ : exn) -> Lwt.return_unit) in
-         settle () >>= fun () ->
-         advance 0.125;
-         read_all socket >>= fun output ->
-         Alcotest.(check bool)
-           (target ^ ": " ^ expected)
-           true
-           (String.starts_with ~prefix:expected output);
-         Lwt.cancel writer;
-         Lwt_unix.close socket);
-       Alcotest.(check bool) (target ^ ": on_error") true !body_cut)
-    [ "/count", "HTTP/1.1 408 Request Timeout\r\n"
-    ; "/count-started", "HTTP/1.1 200 OK\r\n"
-    ]
-
 (* Each tick of the body clock wakes up half a tick late: the 1.25 s
    [body_timeout] still runs out by 1.375 s, a tenth late. *)
-let test_body_timeout_late_ticks () =
-  let clock, advance = manual_clock () in
-  with_server ~clock ~body_timeout:1.25 (fun connect ->
-    connect () >>= fun socket ->
-    write_all socket (count_request 100) >>= fun () ->
-    settle () >>= fun () ->
-    advance_ticks advance ~ticks:6 ~tick:0.1875 >>= fun () ->
-    Alcotest.(check bool) "open at 1.125 s" false (readable socket);
-    advance 0.1875;
-    settle () >>= fun () ->
-    Alcotest.(check bool) "answered at 1.3125 s" true (readable socket);
-    read_all socket >>= fun output ->
-    Alcotest.(check bool)
-      "408 at 1.3125 s"
-      true
-      (String.starts_with ~prefix:"HTTP/1.1 408 Request Timeout\r\n" output);
-    Lwt_unix.close socket)
-
 let response_408 = "HTTP/1.1 408 Request Timeout\r\nconnection: close\r\n\r\n"
 
 let server_open () =
@@ -2375,37 +2285,6 @@ let test_linger_ends_at_end_of_input () =
 
 (* 2100 bytes every 8 ticks of 0.125 s, 6 times: 6 s in all, more than the 1.25
    s [body_timeout]. *)
-let test_body_progress_not_timed_out () =
-  body_cut := false;
-  let clock, advance = manual_clock () in
-  with_server ~clock ~body_timeout:1.25 (fun connect ->
-    connect () >>= fun socket ->
-    write_all socket (count_request 12_600) >>= fun () ->
-    let chunk = String.make 2_100 'b' in
-    let rec until_received bytes =
-      if !count_received >= bytes
-      then Lwt.return_unit
-      else Lwt_unix.sleep 0.001 >>= fun () -> until_received bytes
-    in
-    let rec send n =
-      if n = 0
-      then Lwt.return_unit
-      else
-        settle () >>= fun () ->
-        advance_ticks advance ~ticks:8 ~tick:0.125 >>= fun () ->
-        write_all socket chunk >>= fun () ->
-        until_received ((7 - n) * 2_100) >>= fun () -> send (n - 1)
-    in
-    send 6 >>= fun () ->
-    read_all_or_reset socket >>= fun output ->
-    Alcotest.(check bool)
-      "200 with the byte count"
-      true
-      (String.starts_with ~prefix:"HTTP/1.1 200 OK\r\n" output
-      && String.ends_with ~suffix:"\r\n\r\n12600" output);
-    Lwt_unix.close socket);
-  Alcotest.(check bool) "no on_error" false !body_cut
-
 (* The server's socket stays unwritable: its write waits for the client. *)
 let until_server_blocked () =
   let writable () =
@@ -2424,48 +2303,6 @@ let until_server_blocked () =
       poll (if !server_sockets = [] || writable () then 0 else unwritable + 1)
   in
   poll 0
-
-let test_write_timeout () =
-  let flushed, resolve_flushed = Lwt.wait () in
-  stream_flush_closed := Some resolve_flushed;
-  let manual, advance = manual_clock () in
-  let wakes = ref [] in
-  let clock =
-    { manual with
-      Ache_lwt.Clock.sleep =
-        (fun seconds ->
-          wakes := (manual.now () +. seconds) :: !wakes;
-          manual.sleep seconds)
-    }
-  in
-  with_server ~clock ~write_timeout:0.25 (fun connect ->
-    connect () >>= fun socket ->
-    Lwt_unix.setsockopt_int socket Unix.SO_RCVBUF 4096;
-    write_all socket "GET /stream HTTP/1.1\r\nhost: localhost\r\n\r\n"
-    >>= fun () ->
-    until_server_blocked () >>= fun () ->
-    Alcotest.(check (list (float 0.)))
-      "the write clock wakes at write_timeout"
-      [ 0.25 ]
-      (List.sort_uniq compare !wakes);
-    advance (0.25 -. step);
-    settle () >>= fun () ->
-    Alcotest.(check bool)
-      "flush waits 1/64 s before write_timeout"
-      true
-      (Lwt.is_sleeping flushed);
-    (* Bytes that the kernel moves after the probe restart the write clock. *)
-    let rec until_flushed () =
-      if not (Lwt.is_sleeping flushed)
-      then Lwt.return_unit
-      else if manual.now () > 1.5
-      then Alcotest.failf "flush still waits at %.3f s" (manual.now ())
-      else (
-        advance step;
-        settle () >>= until_flushed)
-    in
-    until_flushed () >>= fun () -> Lwt_unix.close socket);
-  check_server_sockets_closed ()
 
 let reset socket =
   Lwt_unix.setsockopt_optint socket Unix.SO_LINGER (Some 0);
@@ -2727,23 +2564,6 @@ let with_blocked_websocket f =
 
 (* The read that resumes after the output is read gets the idle timeout again: a
    silent client gets 1001 then, not while the output was blocked. *)
-let test_websocket_idle_after_blocked_output () =
-  with_blocked_websocket (fun socket ~advance ~read_blocked_output ~within:_ ->
-    read_blocked_output () >>= fun () ->
-    settle () >>= fun () ->
-    advance (blocked_idle_timeout -. step);
-    settle () >>= fun () ->
-    Alcotest.(check bool)
-      "open 1/64 s before idle_timeout after the output"
-      false
-      (readable socket);
-    advance step;
-    read_ws_frame socket >|= fun close ->
-    Alcotest.(check (pair int string))
-      "close 1001 at idle_timeout after the output"
-      (0x88, "\x03\xe9")
-      close)
-
 (* Input that arrives while the reads wait for the output is read when they
    start again, without more input: the next frame is its echo, not the 1001 of
    the idle timeout. *)
@@ -3045,12 +2865,6 @@ let () =
         ; ( "a stream to a fast client lets other connections run"
           , `Quick
           , test_stream_does_not_block_event_loop )
-        ; ( "WebSocket close timeout for a silent client and no idle timeout"
-          , `Quick
-          , test_websocket_close_timeout_silent_client ?idle_timeout:None )
-        ; ( "WebSocket close timeout for a silent client and an idle timeout"
-          , `Quick
-          , test_websocket_close_timeout_silent_client ~idle_timeout:30. )
         ; ( "WebSocket close timeout after a pong to a client that then stays \
              silent"
           , `Quick
@@ -3138,9 +2952,6 @@ let () =
         ; ( "response while a body read waits, no body_timeout: stays open"
           , `Quick
           , test_respond_while_body_read_pending_untimed )
-        ; ( "body_timeout with late ticks: a tenth late at most"
-          , `Quick
-          , test_body_timeout_late_ticks )
         ; "a timeout must be positive", `Quick, test_timeout_must_be_positive
         ; ( "when the timeout arguments are checked"
           , `Quick
@@ -3165,14 +2976,9 @@ let () =
           , test_idle_connection_timers_bounded )
         ] )
     ; ( "drain"
-      , [ "idle connections close at once", `Quick, test_drain_idle
-        ; ( "a request still running at the grace is cancelled"
+      , [ ( "a request still running at the grace is cancelled"
           , `Quick
           , test_drain_grace_cancels )
-        ; ( "a connection handled after stop is closed unread"
-          , `Quick
-          , test_handler_after_stop )
-        ; "WebSocket gets close 1001", `Quick, test_drain_websocket
         ; ( "a WebSocket session is cancelled after grace"
           , `Quick
           , test_drain_grace_cancels_session )
@@ -3181,6 +2987,9 @@ let () =
           , test_drain_grace_leaves_session )
         ; "grace must be positive", `Quick, test_grace_must_be_positive
         ; "Server.run stops and drains", `Quick, test_server_run_stop
+        ; ( "Server.run keeps serving after accept errors"
+          , `Quick
+          , test_server_run_survives_accept_errors )
         ; ( "Server.run does not change SIGPIPE"
           , `Quick
           , test_server_run_keeps_sigpipe )
@@ -3213,10 +3022,7 @@ let () =
           , test_pending_stop_bounded )
         ] )
     ; ( "in-progress timeouts"
-      , [ ( "a body trickle times out though each gap is shorter"
-          , `Quick
-          , test_body_trickle_times_out )
-        ; ( "a client that sends after a 408 reads it, then the end of input"
+      , [ ( "a client that sends after a 408 reads it, then the end of input"
           , `Quick
           , test_body_timeout_linger )
         ; ( "the linger ends at idle_timeout though the client sends"
@@ -3225,18 +3031,9 @@ let () =
         ; ( "the linger ends at the client's end of input"
           , `Quick
           , test_linger_ends_at_end_of_input )
-        ; ( "a body that makes progress is not timed out"
-          , `Quick
-          , test_body_progress_not_timed_out )
-        ; ( "a client that stops reading is closed at write_timeout"
-          , `Quick
-          , test_write_timeout )
         ; ( "write_timeout starts again after the output drains"
           , `Quick
           , test_write_timeout_restarts_after_drain )
-        ; ( "a WebSocket idle after blocked output closes with 1001"
-          , `Quick
-          , test_websocket_idle_after_blocked_output )
         ; ( "a WebSocket reads input that came while output blocked it"
           , `Quick
           , test_websocket_input_while_blocked )

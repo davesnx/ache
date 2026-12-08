@@ -18,12 +18,30 @@ module Counted_io = struct
     { fd : Miou_unix.file_descr
     ; fault : fault
     ; closed : string -> unit
+    ; wait : float -> unit
+    ; mutable reads : int
+    ; mutable slow : slow_write list
     }
 
   let read t buffer ~off ~len =
     match t.fault with
     | Read_fails -> failwith "read failed"
-    | No_fault | Write_fails ->
+    | Endless_input { input; yields } when t.reads > 0 ->
+      if yields then Miou.yield ();
+      t.reads <- t.reads + 1;
+      if (not yields) && t.reads > endless_reads
+      then raise End_of_file
+      else
+        let len = Int.min len (String.length input) in
+        Ache.Bigstring.blit_from_string
+          input
+          ~src_off:0
+          buffer
+          ~dst_off:off
+          ~len;
+        len
+    | No_fault | Write_fails | Endless_input _ | Slow_writes _ ->
+      t.reads <- t.reads + 1;
       (match Miou_unix.read_bigstring t.fd buffer ~off ~len with
       | 0 -> raise End_of_file
       | n -> n
@@ -33,16 +51,24 @@ module Counted_io = struct
   let writev t iovecs =
     match t.fault with
     | Write_fails -> failwith "write failed"
-    | No_fault | Read_fails ->
-      (match
-         List.iter
-           (fun { Ache.Iovec.buffer; off; len } ->
-              Miou_unix.write_bigstring t.fd buffer ~off ~len)
-           iovecs
-       with
-      | () -> `Ok (Ache.Iovec.lengthv iovecs)
-      | exception Unix.Unix_error ((EPIPE | ECONNRESET | ENOTCONN), _, _) ->
-        `Closed)
+    | No_fault | Read_fails | Endless_input _ | Slow_writes _ ->
+      let write iovecs =
+        match
+          List.iter
+            (fun { Ache.Iovec.buffer; off; len } ->
+               Miou_unix.write_bigstring t.fd buffer ~off ~len)
+            iovecs
+        with
+        | () -> `Ok (Ache.Iovec.lengthv iovecs)
+        | exception Unix.Unix_error ((EPIPE | ECONNRESET | ENOTCONN), _, _) ->
+          `Closed
+      in
+      (match t.slow with
+      | [] -> write iovecs
+      | { wait; most } :: slow ->
+        t.slow <- slow;
+        if wait > 0. then t.wait wait;
+        write (Ache_test_helpers.take_iovecs most iovecs))
 
   let shutdown t command =
     List.iter
@@ -128,7 +154,16 @@ let with_server
            match io with
            | System_io -> serve (module Ache_miou.Server) fd addr
            | Counted_io fault ->
-             serve (module Counted.Server) { fd; fault; closed } addr);
+             serve
+               (module Counted.Server)
+               { fd
+               ; fault
+               ; closed
+               ; wait = manual.sleep
+               ; reads = 0
+               ; slow = (match fault with Slow_writes slow -> slow | _ -> [])
+               }
+               addr);
       connection.returned <- true
     in
     let listening = Miou_unix.of_file_descr listening in
@@ -202,7 +237,10 @@ let client io ~closed fd =
   in
   match io with
   | System_io -> make (module Ache_miou.Client) fd
-  | Counted_io fault -> make (module Counted.Client) { fd; fault; closed }
+  | Counted_io fault ->
+    make
+      (module Counted.Client)
+      { fd; fault; closed; wait = sleep; reads = 0; slow = [] }
 
 module Ws = struct
   include Ache_miou.Websocket

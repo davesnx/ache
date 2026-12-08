@@ -70,12 +70,12 @@ module type Server = sig
         arrived. The time spent in these waits adds up, and starts again from
         zero at each request and after each 2048 bytes of the body, so a
         peer that sends a few bytes at a time does not keep it from running
-        out. When it reaches [body_timeout], the body fails ([on_error]
-        runs); then [error_handler] gets [`Request_timeout] (408) if no
-        response has started, and otherwise the connection closes after the
-        output that waits.
-      - [write_timeout] (default [Some 60.]): while output waits to be
-        written, the time adds up, and starts again from zero when all of it
+        out. When it reaches [body_timeout], [error_handler] gets
+        [`Request_timeout] (408) if no response has started, and otherwise the
+        connection closes after the output that waits; then the body fails
+        ([on_error] runs).
+      - [write_timeout] (default [Some 60.]): the time in which a write
+        waits for the peer adds up, and starts again from zero when all output
         is written and after each 2048 bytes written. When it reaches
         [write_timeout], for example because the peer stopped reading, the
         write is dropped, the flushes that wait get [`Closed], and the
@@ -91,7 +91,8 @@ module type Server = sig
         reading at once, so the close timeout does not apply to it.
 
       While the request handler runs and waits for nothing from the peer, no
-      timeout applies.
+      timeout applies. Input that comes after the deadline of a read is
+      dropped, also when the action of the timeout has not run yet.
 
       [date] defaults to [true]: each response that is not 1xx and has no
       [Date] field gets [Date] with the current time (RFC 9110 §6.6.1), as
@@ -142,8 +143,8 @@ module type Server = sig
       its WebSocket sessions are cancelled, the socket is shut down, and the
       handler returns. A request handler that still runs is cancelled with
       them. Without [grace], the handler waits for the connection to end. A
-      handler applied to a socket after [stop] is resolved returns at once
-      and reads nothing. [grace] without [stop] does nothing.
+      handler applied to a socket after [stop] is resolved shuts it down,
+      reads nothing and returns at once. [grace] without [stop] does nothing.
 
       The handler waits for [stop] in a task of the connection, so [drain]
       runs in the domain of the connection.

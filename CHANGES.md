@@ -67,6 +67,27 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   The default does nothing.
 - `Websocket.close` on `ache-eio`, `ache-lwt` and `ache-miou` takes the code
   as `~code`, as `Ache.Websocket.close` does.
+- `ache-eio`, `ache-lwt` and `ache-miou`, and their TLS packages: the server
+  timeouts, the lingering close and the graceful stop follow one set of rules.
+  - Input that comes after the deadline of a read is dropped, also when the
+    timer has not run yet (Eio, Miou).
+  - The time limit of a lingering close counts from the end of the output,
+    and the idle time of a WebSocket from the end of the output that held up
+    its reads (Eio, Miou).
+  - `body_timeout` is exact; it could run out a tenth late (Lwt).
+  - `write_timeout` adds up the time in which writes wait for the peer, until
+    2048 bytes or all output is written; each write had its own clock (Eio).
+    It does not count the time of flush callbacks and request handlers, nor
+    the yields of the writer (Lwt, Miou).
+  - A body timeout calls `error_handler` once, and the client gets the 408 when
+    `error_handler` waits while more of the body arrives (Eio, Miou).
+  - A peer that sends without a pause does not extend a lingering close, nor
+    hold up the other connections meanwhile (Miou).
+  - A handler applied after `stop` shuts down its socket (Miou).
+  - `Server.run` stops when the listening socket is not usable, and tries
+    again after any other accept error: at once after an error about one
+    connection, else after 0.1 s. On Lwt, an accept that failed at once, as
+    with `EMFILE`, ended it.
 - `Ache_lwt.IO` needs `shutdown_send`. The Lwt server now lingers before it
   closes, as ache-eio does: it shuts down its send side, reads and drops
   input until the client's end of input or `idle_timeout` (2 s without it),
@@ -148,8 +169,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `idle_timeout`: `body_timeout` bounds it.
 - `ache-lwt`, `ache-lwt-tls`: the server timeouts are on by default and
   take a `float option`: `?idle_timeout` (60 s), `?head_timeout` (30 s),
-  and the new `?body_timeout` (60 s, request body progress, counted in
-  shared ticks of a tenth) and `?write_timeout` (60 s, write progress);
+  and the new `?body_timeout` (60 s, request body progress) and
+  `?write_timeout` (60 s, write progress);
   `None` turns one off. An idle WebSocket is closed with code 1001 after
   `idle_timeout`. A request body left unread after its response is bounded
   by `body_timeout`, no longer by `idle_timeout` (or dropped at once).

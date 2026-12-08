@@ -153,9 +153,8 @@ module Server : sig
       [2 * RLIMIT_NOFILE] bytes for each domain when it starts: lower
       [ulimit -n] (for example to 65536) where it is very large.
 
-      When [accept] fails because the process or the system has no free file
-      descriptors or memory ([EMFILE], [ENFILE], [ENOBUFS], [ENOMEM]),
-      [on_error] is called with the [Unix.Unix_error], in the accept loop of
+      When [accept] fails with an error that can go away, for example
+      [EMFILE], [ENFILE], [ENOBUFS] or [ENOMEM], [on_error] is called with the [Unix.Unix_error], in the accept loop of
       that domain, and the loop waits 0.1 s and accepts again. For accept
       errors about one connection ([ECONNABORTED], [EPERM], and network
       errors), [on_error] is called the same way, and the loop accepts again
@@ -180,9 +179,10 @@ module Server : sig
       ended.
 
       Without [stop], [run] does not return. Cancelling its task stops all
-      domains at once, with their connections. If [on_error] raises, or a
-      listen or another accept error occurs in one domain, [run] cancels all
-      domains and raises the exception.
+      domains at once, with their connections. If [on_error] raises, a
+      listen fails, or an accept fails because the listening socket is not
+      usable ([EBADF], [EINVAL], [ENOTSOCK] or [EFAULT]) in one
+      domain, [run] cancels all domains and raises the exception.
 
       Raises [Invalid_argument]
         if [domains] is less than 1 or more than the domains available, if

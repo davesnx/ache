@@ -9,10 +9,29 @@ type timeouts =
   ; close : float option
   }
 
+type slow_write =
+  { wait : float
+  ; most : int
+  }
+
 type fault =
   | No_fault
   | Read_fails
   | Write_fails
+  | Endless_input of
+      { input : string
+      ; yields : bool
+      }
+  | Slow_writes of slow_write list
+
+(* [Endless_input]: after the first read, each read finds that input at once,
+   and with [yields] lets other Miou tasks run: the read loop of Miou does not.
+   [Slow_writes]: the first writes wait that long on the clock of the server, or
+   not at all for 0, and take at most that many bytes. *)
+
+(* Without [yields], the input ends after this many reads, more than a server
+   does that lets the test run. *)
+let endless_reads = 5_000_000
 
 type io =
   | System_io
@@ -125,6 +144,8 @@ type _ step =
   | Stop : manual step
   | Quiet : float -> manual step
   | Advance : float -> manual step
+  | Send_late : float * string -> manual step
+  | Unserved : string -> manual step
   | Readable_after : float -> real step
 
 type _ ending =
@@ -132,6 +153,7 @@ type _ ending =
   | Server_cuts : float -> manual ending
   | Server_fails : _ ending
   | Server_lingers : float -> manual ending
+  | Server_aborts : float -> manual ending
   | Client_closes : _ ending
   | Client_resets : _ ending
 
@@ -250,6 +272,22 @@ let error_500 =
 
 let hello = Request "/hello"
 
+(* More than the socket buffers of both sides hold. *)
+let big_message_size = 16 * 1024 * 1024
+
+let big_message =
+  let head = Bytes.make 10 '\x7f' in
+  Bytes.set head 0 '\x81';
+  Bytes.set_int64_be head 2 (Int64.of_int big_message_size);
+  Bytes.to_string head ^ String.make big_message_size 'x'
+
+let slow_reader name ?(server = server) steps ending events =
+  { name
+  ; server
+  ; peer = Raw (Small_buffer, Manual_clock (steps, ending))
+  ; events
+  }
+
 (* These run a second time on IO that counts the calls that end the
    connection. *)
 let counted_cases =
@@ -334,24 +372,72 @@ let http_cases =
       ]
       Server_closes
       [ hello ]
-  ; { (raw
-         "a server close with a pipelined request unread lingers"
-         []
-         Client_closes
-         [ Request "/big-close" ])
-      with
-      peer =
-        Raw
-          ( Small_buffer
-          , Manual_clock
-              ( [ Send (get "/big-close")
-                ; Settle
-                ; Send get_hello
-                ; Expect (ok_close (String.make big_close_size 'x'))
-                ; End_of_input
-                ]
-              , Client_closes ) )
-    }
+  ; slow_reader
+      "a server close with a pipelined request unread lingers"
+      [ Send (get "/big-close")
+      ; Settle
+      ; Send get_hello
+      ; Expect (ok_close (String.make big_close_size 'x'))
+      ; End_of_input
+      ]
+      Client_closes
+      [ Request "/big-close" ]
+  ; raw
+      "a peer that always has input ready does not hold the linger"
+      ~server:
+        { server with
+          io = Counted_io (Endless_input { input = "x"; yields = false })
+        }
+      [ Send "BAD\r\n\r\n"
+      ; Expect "HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n"
+      ]
+      (Server_lingers linger)
+      [ Failed `Bad_request ]
+  ; slow_reader
+      "the linger counts from the end of the output"
+      [ Send (get "/big-close")
+      ; Advance 1.
+      ; Expect (ok_close (String.make big_close_size 'x'))
+      ]
+      (Server_lingers linger)
+      [ Request "/big-close" ]
+  ; raw
+      "stop: an idle connection closes at once"
+      [ Send get_hello; Expect hello_response; Stop ]
+      Server_closes
+      [ hello ]
+  ; raw
+      "stop: an idle connection closes at once, with the timeouts on"
+      ~server:
+        (timeouts
+           { idle = Some 30.
+           ; head = Some 30.
+           ; body = Some 30.
+           ; write = Some 30.
+           ; close = Some 30.
+           })
+      [ Send get_hello
+      ; Expect
+          "HTTP/1.1 200 OK\r\n\
+           content-length: 11\r\n\
+           Keep-Alive: timeout=30\r\n\
+           \r\n\
+           hello world"
+      ; Stop
+      ]
+      Server_closes
+      [ hello ]
+  ; raw
+      "stop: a connection handled after it is not served"
+      [ Send (get "/later")
+      ; Stop
+      ; Unserved get_hello
+      ; Resume
+      ; Expect (ok_close "late")
+      ; End_of_input
+      ]
+      Client_closes
+      [ Request "/later" ]
   ; raw
       "a request in flight finishes with connection: close"
       [ Send (get "/later")
@@ -478,6 +564,49 @@ let upgrade_cases =
       Server_closes
       [ Request "/ws-echo"; Session (Close_returned None) ]
   ; raw
+      "WebSocket close timeout: it ends a read that waits with a longer one"
+      ~server:(timeouts { off with idle = Some 30.; close = Some 0.25 })
+      (after_101
+         [ Send (ws_frame 0x1 "close-me")
+         ; Expect (ws_out 0x8 "\x03\xe9")
+         ; Quiet (0.25 -. step)
+         ; Advance step
+         ]
+         "/ws-echo")
+      Server_closes
+      [ Request "/ws-echo"; Session (Close_returned None) ]
+  ; raw
+      "WebSocket close timeout: the client always has input ready"
+      ~server:
+        { (timeouts { off with close = Some 0.25 }) with
+          io =
+            Counted_io
+              (Endless_input { input = ws_frame 0xA ""; yields = true })
+        }
+      [ Send (ws_handshake "/ws-echo" ^ ws_frame 0x1 "close-me")
+      ; Expect (ws_101 ^ ws_out 0x8 "\x03\xe9")
+      ; Quiet (0.25 -. step)
+      ; Advance step
+      ]
+      Server_closes
+      [ Request "/ws-echo"; Session (Close_returned None) ]
+  ; raw
+      "WebSocket close without a close timeout waits for the client"
+      ~server:(timeouts { off with idle = Some 0.5 })
+      (after_101
+         [ Send (ws_frame 0x1 "close-me")
+         ; Expect (ws_out 0x8 "\x03\xe9")
+         ; Quiet 0.5
+         ; Quiet 1.
+         ; Quiet 1.
+         ; Send (ws_frame 0x8 "\x0f\xa0done")
+         ]
+         "/ws-echo")
+      Server_closes
+      [ Request "/ws-echo"
+      ; Session (Close_returned (Some { code = 4000; reason = "done" }))
+      ]
+  ; raw
       "WebSocket session that returns closes 1000"
       (after_101
          [ Expect (ws_out 0x1 "hi" ^ ws_out 0x8 "\x03\xe8")
@@ -486,6 +615,25 @@ let upgrade_cases =
          "/ws-return")
       Server_closes
       [ Request "/ws-return" ]
+  ; raw
+      "stop: a WebSocket gets close 1001"
+      (after_101 [ Stop; Expect (ws_out 0x8 "\x03\xe9") ] "/ws-echo")
+      (Server_lingers linger)
+      [ Request "/ws-echo"; Session (Receive_none None) ]
+  ; raw
+      "a WebSocket that its output held up gets idle_timeout again"
+      ~server:(timeouts { off with idle = Some 0.5 })
+      (after_101
+         [ Send (ws_frame 0x1 "big")
+         ; Advance 0.5
+         ; Expect big_message
+         ; Quiet (0.5 -. step)
+         ; Advance step
+         ; Expect (ws_out 0x8 "\x03\xe9")
+         ]
+         "/ws-echo")
+      (Server_lingers 0.5)
+      [ Request "/ws-echo"; Session (Receive_none None) ]
   ; raw
       "an idle WebSocket closes with 1001"
       ~server:(timeouts { off with idle = Some 0.25 })
@@ -600,6 +748,177 @@ let timeout_cases =
       ]
       Client_closes
       [ Request "/echo" ]
+  ; raw
+      "a request that comes with the idle deadline is not handled"
+      ~server:(timeouts { off with idle = Some 0.25 })
+      [ Quiet (0.25 -. step); Send_late (step, get_hello) ]
+      (Server_cuts 0.)
+      []
+  ; raw
+      "a head completed at its deadline gets 408"
+      ~server:(timeouts { off with head = Some 0.25 })
+      [ Send "GET /hello HTTP/1.1\r\n"
+      ; Quiet (0.25 -. step)
+      ; Send_late (step, "host: localhost\r\n\r\n")
+      ; Expect timeout_408
+      ]
+      (Server_lingers linger)
+      [ Failed `Request_timeout ]
+  ; raw
+      "body bytes that come with the body deadline are not delivered"
+      ~server:(timeouts { off with body = Some 0.25 })
+      [ Send (body_request "/partial" 100 "in time")
+      ; Quiet (0.25 -. step)
+      ; Send_late (step, String.make 93 'x')
+      ; Expect timeout_408
+      ]
+      (Server_lingers linger)
+      [ Request "/partial"; Failed `Request_timeout; Body_cut "in time" ]
+  ; raw
+      "the body clock adds up the waits, without the time between them"
+      ~server:(timeouts { off with body = Some 0.25 })
+      [ Send (body_request "/read-on-resume" 100 "a")
+      ; Quiet 1.
+      ; Resume
+      ; Quiet 0.1875
+      ; Send "b"
+      ; Quiet 1.
+      ; Resume
+      ; Quiet (0.0625 -. step)
+      ; Advance step
+      ; Expect timeout_408
+      ]
+      (Server_lingers linger)
+      [ Request "/read-on-resume"
+      ; Failed `Request_timeout
+      ; Body_cut "/read-on-resume"
+      ]
+  ; raw
+      "a body that trickles in gets 408"
+      ~server:(timeouts { off with body = Some 0.25 })
+      [ Send (body_request "/partial" 100 "a")
+      ; Quiet 0.125
+      ; Send "b"
+      ; Quiet (0.125 -. step)
+      ; Send "c"
+      ; Advance step
+      ; Expect timeout_408
+      ]
+      (Server_lingers linger)
+      [ Request "/partial"; Failed `Request_timeout; Body_cut "abc" ]
+  ; raw
+      "2048 bytes of a body start its clock again"
+      ~server:(timeouts { off with body = Some 0.25 })
+      [ Send (body_request "/partial" 5000 "")
+      ; Quiet (0.25 -. step)
+      ; Send (String.make 2048 'x')
+      ; Quiet (0.25 -. step)
+      ; Advance step
+      ; Expect timeout_408
+      ]
+      (Server_lingers linger)
+      [ Request "/partial"
+      ; Failed `Request_timeout
+      ; Body_cut (String.make 2048 'x')
+      ]
+  ; raw
+      "a body timeout is handled once, and more body is dropped meanwhile"
+      ~server:(timeouts { off with body = Some 0.25 })
+      [ Send (body_request "/partial-then-wait" 100_000 "abc")
+      ; Advance 0.25
+      ; Send "late"
+      ; Advance 0.25
+      ; Send (String.make 4096 'x')
+      ; Advance 0.25
+      ; Resume
+      ; Expect timeout_408
+      ]
+      (Server_lingers linger)
+      [ Request "/partial-then-wait"; Failed `Request_timeout; Body_cut "abc" ]
+  ; raw
+      "write_timeout does not count a flush callback and a pipelined handler"
+      ~server:
+        { (timeouts { off with write = Some 0.25 }) with
+          io = Counted_io No_fault
+        }
+      [ Send (get "/flush-then-wait" ^ get "/block")
+      ; Expect "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nla"
+      ; Quiet 0.5
+      ; Resume
+      ; Expect "te"
+      ; Quiet 0.5
+      ; Resume
+      ; Expect (ok "late")
+      ; Half_close
+      ]
+      Server_closes
+      [ Request "/flush-then-wait"; Request "/block" ]
+  ; raw
+      "body bytes that need no wait count as progress"
+      ~server:
+        { (timeouts { off with body = Some 0.25 }) with
+          config = { Config.default with read_buffer_size = 1024 }
+        }
+      [ Send (body_request "/partial" 5000 "")
+      ; Quiet 0.1875
+      ; Send (String.make 3000 'x')
+      ; Quiet (0.25 -. step)
+      ; Advance step
+      ; Expect timeout_408
+      ]
+      (Server_lingers linger)
+      [ Request "/partial"
+      ; Failed `Request_timeout
+      ; Body_cut (String.make 3000 'x')
+      ]
+  ; raw
+      "bytes written without a wait count as progress"
+      ~server:
+        { (timeouts { off with write = Some 0.25 }) with
+          io =
+            Counted_io
+              (Slow_writes
+                 [ { wait = 0.1875; most = 1000 }
+                 ; { wait = 0.; most = 100_000 }
+                 ; { wait = 0.1875; most = max_int }
+                 ])
+        }
+      [ Send (get "/big-close")
+      ; Advance 0.125
+      ; Advance 0.0625
+      ; Advance 0.125
+      ; Advance 0.0625
+      ; Expect (ok_close (String.make big_close_size 'x'))
+      ]
+      (Server_lingers linger)
+      [ Request "/big-close" ]
+  ; raw
+      "write_timeout starts from zero when all output is written"
+      ~server:
+        { (timeouts { off with write = Some 0.25 }) with
+          io =
+            Counted_io
+              (Slow_writes
+                 [ { wait = 0.1875; most = max_int }
+                 ; { wait = 0.1875; most = max_int }
+                 ])
+        }
+      [ Send get_hello
+      ; Advance 0.1875
+      ; Expect hello_response
+      ; Send get_hello
+      ; Advance 0.125
+      ; Advance 0.0625
+      ; Expect hello_response
+      ]
+      Client_closes
+      [ hello; hello ]
+  ; slow_reader
+      "a client that stops reading is cut at write_timeout, with no linger"
+      ~server:(timeouts { off with write = Some 0.25 })
+      [ Send (get "/stream") ]
+      (Server_aborts 0.25)
+      [ Request "/stream"; Flush_closed ]
   ; raw
       "no timeout configured"
       [ Send get_hello
@@ -820,6 +1139,9 @@ module Make (D : DRIVER) = struct
       | Some (Text "bye-reason") ->
         D.Ws.close ~reason:"done here" ws ~code:4000;
         closed ()
+      | Some (Text "big") ->
+        D.Ws.send_text ws (String.make big_message_size 'x');
+        loop ()
       | Some (Text s) ->
         D.Ws.send_text ws s;
         loop ()
@@ -900,6 +1222,13 @@ module Make (D : DRIVER) = struct
       | Ok () -> ()
       | Error _ -> Alcotest.fail "handshake rejected"
     in
+    let block f =
+      let released = ref false in
+      hold (fun () -> released := true);
+      D.in_handler (fun () ->
+        until (fun () -> !released);
+        f ())
+    in
     log t (Request target);
     match meth, target with
     | `CONNECT, _ ->
@@ -911,12 +1240,14 @@ module Make (D : DRIVER) = struct
     | `GET, "/raise" -> failwith "handler failed"
     | `GET, "/raise-later" -> raise Respond_later
     | _, "/later" -> hold (fun () -> respond "late")
-    | `GET, "/block" ->
-      let released = ref false in
-      hold (fun () -> released := true);
-      D.in_handler (fun () ->
-        until (fun () -> !released);
-        respond "late")
+    | `GET, "/block" -> block (fun () -> respond "late")
+    | `GET, "/flush-then-wait" ->
+      let out = stream [ "content-length", "4" ] in
+      Body.Writer.write_string out "la";
+      Body.Writer.flush out (fun _ ->
+        block (fun () ->
+          Body.Writer.write_string out "te";
+          Body.Writer.close out))
     | `GET, "/big-close" ->
       respond
         ~headers:[ "connection", "close" ]
@@ -960,7 +1291,13 @@ module Make (D : DRIVER) = struct
         ~on_bytes:(fun s next ->
           Body.Writer.write_string out s;
           Body.Writer.flush out (fun _ -> next ()))
-    | `POST, ("/partial" | "/respond-in-parts") ->
+    | `POST, "/read-on-resume" ->
+      read_body
+        body
+        ~on_eof:(fun () -> respond "done")
+        ~on_error:(fun () -> log t (Body_cut target))
+        ~on_bytes:(fun (_ : string) next -> hold next)
+    | `POST, ("/partial" | "/partial-then-wait" | "/respond-in-parts") ->
       let received = Buffer.create 16 in
       read_body
         body
@@ -980,11 +1317,17 @@ module Make (D : DRIVER) = struct
             Body.Writer.close out))
     | _ -> respond target
 
-  let error_handler t ?request:_ error start_response =
+  let error_handler t ?request error start_response =
     let respond () = Body.Writer.close (start_response Headers.empty) in
     log t (Failed (Server_connection.error_status error));
-    match error with
-    | `Exn Respond_later -> Queue.add respond t.held
+    match error, request with
+    | `Exn Respond_later, _ -> Queue.add respond t.held
+    | _, Some { Request.target = "/partial-then-wait"; _ } ->
+      let released = ref false in
+      Queue.add (fun () -> released := true) t.held;
+      D.in_handler (fun () ->
+        until (fun () -> !released);
+        respond ())
     | _ -> respond ()
 
   let listen () =
@@ -1059,6 +1402,11 @@ module Make (D : DRIVER) = struct
     control.advance seconds;
     settle t
 
+  let with_socket addr f =
+    let socket = connect addr in
+    f socket;
+    Unix.close socket
+
   let run_step (type c) t control socket index (step : c step) =
     let label what = Printf.sprintf "step %d: %s" index what in
     match step with
@@ -1076,13 +1424,26 @@ module Make (D : DRIVER) = struct
       until (fun () -> not (Queue.is_empty t.held));
       (Queue.take t.held) ()
     | Stop ->
-      until (fun () -> not (Queue.is_empty t.held));
+      settle t;
       control.stop ();
       settle t
     | Quiet seconds ->
       advance t control seconds;
       Alcotest.(check bool) (label "nothing to read") false (readable socket)
     | Advance seconds -> advance t control seconds
+    | Send_late (seconds, s) ->
+      (* The server runs neither its read nor its timer between the two. *)
+      settle t;
+      write socket s;
+      control.advance seconds;
+      settle t
+    | Unserved s ->
+      with_socket (Unix.getpeername socket) (fun socket ->
+        (try write socket s with Unix.Unix_error _ -> ());
+        Alcotest.(check string)
+          (label "no response")
+          ""
+          (take_or_reset socket 1))
     | Readable_after seconds ->
       let since = Unix.gettimeofday () in
       until (fun () -> readable socket);
@@ -1093,6 +1454,12 @@ module Make (D : DRIVER) = struct
   let until_returned t = until (fun () -> returned t)
 
   let run_ending (type c) t control socket (ending : c ending) =
+    let ends_after label seconds =
+      advance t control (seconds -. step);
+      Alcotest.(check bool) label false (returned t);
+      control.advance step;
+      until_returned t
+    in
     match ending with
     | Server_closes ->
       check_end "end of input" socket;
@@ -1109,10 +1476,10 @@ module Make (D : DRIVER) = struct
       Unix.close socket
     | Server_lingers seconds ->
       check_end "end of input" socket;
-      settle t;
-      Alcotest.(check bool) "the server lingers" false (returned t);
-      control.advance seconds;
-      until_returned t;
+      ends_after "the server lingers" seconds;
+      Unix.close socket
+    | Server_aborts seconds ->
+      ends_after "the write waits" seconds;
       Unix.close socket
     | Client_closes -> Unix.close socket
     | Client_resets ->
@@ -1290,11 +1657,6 @@ module Make (D : DRIVER) = struct
       "second requests not sent"
       (List.map (fun _ -> "") stray_cases)
       (Domain.join server)
-
-  let with_socket addr f =
-    let socket = connect addr in
-    f socket;
-    Unix.close socket
 
   let with_reset addr =
     with_socket addr (fun socket ->

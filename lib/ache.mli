@@ -819,11 +819,10 @@ module Server_connection : sig
         response is complete and the rest of the body has not arrived (the
         connection drops it to find the next request). The peer must make
         progress; the runtimes give it their body timeout and restart it
-        only after enough bytes. [expire] calls the body's [on_error]; then,
-        when no response has started, it calls [error_handler] with
-        [`Request_timeout] (408) and closes the connection after the error
-        response, and otherwise it closes the connection after its pending
-        output.
+        only after enough bytes. When no response has started, [expire] calls
+        [error_handler] with [`Request_timeout] (408) and closes the connection
+        after the error response; otherwise it closes the connection after its
+        pending output. It then calls the body's [on_error].
       - [Some (`Idle, close)] or [Some (`Close, abort)] on a connection
         upgraded with {!Websocket.upgrade}: see {!Websocket.read_timeout}.
       - [None]: no read is waiting for the peer (the application runs, a
@@ -1382,6 +1381,148 @@ module Ache_private : sig
         -> (int -> unit)
         -> unit
     end
+  end
+
+  (** When the reads and writes of a connection end: its deadlines, its linger
+      and its drain. It reads no clock and does no I/O: the runtime passes
+      [now], keeps a timer for {!next}, and does what an {!action} says. *)
+  module Lifecycle : sig
+    type timeouts =
+      { idle : float option
+      ; head : float option
+      ; body : float option
+      ; write : float option
+      ; close : float option
+      }
+
+    val check : caller:string -> timeouts -> unit
+
+    type limits
+
+    val limits : timeouts -> limits
+
+    type t
+    type clocks
+
+    val clocks : unit -> clocks
+
+    val request_starts : clocks -> unit
+    (** The request handler of the connection calls it first. *)
+
+    val server : limits -> clocks -> Server_connection.t -> t
+    (** [clocks] are those of this connection only. *)
+
+    type reuse =
+      { until : float -> float
+      ; close : unit -> unit
+      }
+    (** [until now] is the deadline of a client's idle connection,
+        [Float.infinity] for none, and [close] closes it. *)
+
+    val client : ?reuse:reuse -> unit -> t
+
+    (** What the read side does. [Waiting_*] is a read that waits, named after
+        the clock that bounds it. [Lingering]: reads only drop their input. *)
+    type input =
+      | Between_reads
+      | Waiting_untimed
+      | Waiting_idle
+      | Waiting_head
+      | Waiting_body
+      | Waiting_close
+      | Lingering
+      | Receive_shut
+
+    val input : t -> input
+
+    val span : limits -> input -> float
+    (** The most that the read deadline of that state is ahead of [now] when it
+        is set. *)
+
+    val read_deadline : t -> float
+    (** [Float.infinity] for none. *)
+
+    val write_deadline : t -> float
+
+    val next : t -> float
+    (** The earlier of both. *)
+
+    type action =
+      | Keep_waiting  (** the read goes on; {!next} may have changed *)
+      | Drop_input
+      (** the read that waits goes on, and it and the next ones drop their
+          input until the end of input or [Shut_receive] *)
+      | Shut_receive  (** reading ends now *)
+      | Abort  (** the write in progress is lost, and both sides end now *)
+
+    val expired : t -> now:float -> action
+    (** The timer of {!next} passed. It may call the application and raise
+        what that raises; the runtime then shuts the receive side. *)
+
+    val drain : t -> now:float -> action
+    (** {!Server_connection.drain}, and what the read that waits does then. *)
+
+    val phase_changed : t -> bool
+    (** The runtime asks after each [next_write_operation], and calls
+        {!changed} when [true]: the server's close frame was queued, or the
+        output that held up the reads was written. *)
+
+    val changed : t -> now:float -> action
+
+    val timed : t -> bool
+    (** When [false], [now] is not used by {!read_starts} and {!received}. *)
+
+    val read_starts : t -> now:float -> bool
+    (** The runtime is about to read. [false]: the deadline has passed and its
+        action ran, so there is nothing to read. *)
+
+    val received : t -> now:float -> int -> bool
+    (** A read returned that many bytes. [false]: drop them. *)
+
+    val received_in_time : t -> int -> bool
+    (** {!received} without the time, for a runtime that runs the timers that
+        are due before the reads. Not for [Waiting_body]. *)
+
+    val clock_runs : t -> bool
+    (** A head, or the answer to a close, has a deadline. *)
+
+    val received_at_once : t -> body:bool -> int -> unit
+    (** {!read_starts} and {!received} for a read that did not wait, while no
+        {!clock_runs}. [body]: the core was in the [`Body] phase. *)
+
+    val read_failed : t -> bool
+    (** A read saw the end of input or failed. [false]: the connection was
+        lingering, so its core is not told, and {!shut_receive} is next. *)
+
+    val read_closes : t -> now:(unit -> float) -> bool
+    (** The core reads no more. [true]: read once and drop the input, then ask
+        again. [false]: {!shut_receive}, also when the time of the linger is
+        over. Only a linger calls [now]. *)
+
+    val shut_receive : t -> bool
+    (** [true] the first time: the runtime shuts down that side. No linger
+        starts after it. *)
+
+    val shut_send : t -> now:(unit -> float) -> bool
+    (** As {!shut_receive}. The time limit of a linger counts from here, and
+        only a linger calls [now]. *)
+
+    val write_clock_stopped : t -> bool
+    (** A write that may wait needs {!start_write_clock} first. *)
+
+    val start_write_clock : t -> now:float -> unit
+    val write_clock_runs : t -> bool
+
+    val written : t -> now:float -> int -> unit
+    (** A write that {!write_clock_runs} for wrote that many bytes. The clock
+        stops, and the next write that may wait goes on from its time, or from
+        zero after enough bytes. *)
+
+    val written_at_once : t -> int -> unit
+    (** A write that did not wait wrote that many bytes: they count too. *)
+
+    val stop_write_clock : t -> unit
+    (** No output waits, or a write failed: the clock starts from zero. *)
   end
 
   module Server_connection : sig

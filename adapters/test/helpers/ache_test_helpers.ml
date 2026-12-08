@@ -414,3 +414,8 @@ let continue_handler _ reqd =
   Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
 
 let auto_continue = { Config.default with auto_continue = true }
+
+let rec take_iovecs n = function
+  | ({ Ache.Iovec.len; _ } as iovec) :: rest when n > 0 ->
+    { iovec with len = Int.min n len } :: take_iovecs (n - len) rest
+  | _ -> []

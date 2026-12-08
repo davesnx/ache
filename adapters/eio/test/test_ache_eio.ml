@@ -923,90 +923,6 @@ let test_body_read_stops_bounded () =
 let test_respond_while_body_read_pending_mock_clock () =
   respond_while_body_read_pending ~clock:(Eio_mock.Clock.make ()) ()
 
-module Gated_flow = struct
-  type t = { inner : Eio.Flow.two_way_ty Eio.Resource.t }
-
-  let bytes_read = ref 0
-  let gate : (int * unit Eio.Promise.t * string) option ref = ref None
-  let read_methods = []
-
-  let single_read t buf =
-    match !gate with
-    | Some (after, released, data) when !bytes_read >= after ->
-      gate := None;
-      Eio.Promise.await released;
-      Cstruct.blit_from_string data 0 buf 0 (String.length data);
-      String.length data
-    | _ ->
-      let n = Eio.Flow.single_read t.inner buf in
-      bytes_read := !bytes_read + n;
-      n
-
-  let single_write t bufs = Eio.Flow.single_write t.inner bufs
-  let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
-  let shutdown t cmd = Eio.Flow.shutdown t.inner cmd
-
-  let wrap socket =
-    Eio.Resource.T
-      ( { inner = (socket :> Eio.Flow.two_way_ty Eio.Resource.t) }
-      , Eio.Flow.Pi.two_way
-          (module struct
-            type nonrec t = t
-
-            let read_methods = read_methods
-            let single_read = single_read
-            let single_write = single_write
-            let copy = copy
-            let shutdown = shutdown
-          end) )
-end
-
-let test_body_bytes_at_the_deadline () =
-  let clock = Eio_mock.Clock.make () in
-  let request = unread_body_request "/respond-later" in
-  let released, release = Eio.Promise.create () in
-  pending_response := None;
-  pending_body_failed := false;
-  Stdlib.Buffer.clear pending_body_bytes;
-  Gated_flow.bytes_read := 0;
-  Gated_flow.gate := Some (String.length request, released, "def");
-  with_server
-    ~flow:Gated_flow.wrap
-    ~clock
-    ~body_timeout:0.1
-    (fun ~sw ~net addr ->
-       let socket = Eio.Net.connect ~sw net addr in
-       let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-       Eio.Flow.copy_string request socket;
-       let rec respond () =
-         match !pending_response with
-         | Some reqd ->
-           !real_sleep 0.05;
-           Request_descriptor.respond_with_string
-             reqd
-             (Response.create `OK)
-             "late"
-         | None ->
-           !real_sleep 0.001;
-           respond ()
-       in
-       respond ();
-       let response = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nlate" in
-       Alcotest.(check string)
-         "response"
-         response
-         (Eio.Buf_read.take (String.length response) reader);
-       Eio_mock.Clock.set_time clock 0.1;
-       Eio.Promise.resolve release ();
-       Alcotest.(check bool) "closed" true (Eio.Buf_read.at_end_of_input reader);
-       Eio.Flow.close socket;
-       Eio.Stream.take connections_done);
-  Alcotest.(check string)
-    "body bytes before the deadline"
-    "abc"
-    (Stdlib.Buffer.contents pending_body_bytes);
-  Alcotest.(check bool) "request body failed" true !pending_body_failed
-
 let test_default_timeouts () =
   let run ?idle_timeout input check =
     server_errors := [];
@@ -2564,27 +2480,6 @@ let test_stop_grace_cancels () =
     within clock 0.5 handled;
     Eio.Flow.close socket)
 
-let test_stop_before_handler () =
-  server_errors := [];
-  requests_seen := 0;
-  Eio_main.run (fun _env ->
-    Eio.Switch.run (fun sw ->
-      let server, client = Eio_unix.Net.socketpair_stream ~sw () in
-      Eio.Flow.copy_string get_hello client;
-      Eio.Fiber.both
-        (fun () ->
-           Ache_eio.Server.create_connection_handler
-             ~date:false
-             ~stop:(Eio.Promise.create_resolved ())
-             ~request_handler
-             ~error_handler
-             server
-             (`Unix "socketpair"))
-        (fun () ->
-           Alcotest.(check string) "no response" "" (read_all client);
-           Eio.Flow.close client);
-      Alcotest.(check int) "requests" 0 !requests_seen))
-
 let test_server_run_stop () =
   later_reqd := None;
   Eio_main.run (fun env ->
@@ -2765,100 +2660,7 @@ let test_stop_ends_fast_stream () =
     true
     (ended <> "time limit" && ended <> "finished")
 
-let post_head target length =
-  Printf.sprintf
-    "POST %s HTTP/1.1\r\nhost: localhost\r\ncontent-length: %d\r\n\r\n"
-    target
-    length
-
 (* Writes [chunk] every [every] seconds until the server stops reading. *)
-let send_every ~clock socket ~every ~times chunk =
-  let rec loop n =
-    if n > 0
-    then (
-      Eio.Time.sleep clock every;
-      match Eio.Flow.copy_string chunk socket with
-      | () -> loop (n - 1)
-      | exception Eio.Io _ -> ())
-  in
-  loop times
-
-let elapsed_since clock start = Eio.Time.now clock -. start
-
-let test_body_trickle_times_out () =
-  pending_response := None;
-  pending_body_failed := false;
-  with_server ~body_timeout:0.3 (fun ~sw ~net addr ->
-    let clock = !real_clock in
-    let socket = Eio.Net.connect ~sw net addr in
-    let start = Eio.Time.now clock in
-    Eio.Flow.copy_string (post_head "/respond-later" 100) socket;
-    let output =
-      Eio.Fiber.first
-        (fun () ->
-           send_every ~clock socket ~every:0.2 ~times:100 "x";
-           Eio.Fiber.await_cancel ())
-        (fun () -> read_all socket)
-    in
-    let elapsed = elapsed_since clock start in
-    Alcotest.(check string)
-      "408"
-      "HTTP/1.1 408 Request Timeout"
-      (status_line output);
-    Alcotest.(check bool) "on_error" true !pending_body_failed;
-    if elapsed > 1.0 then Alcotest.failf "timed out after %.3f s" elapsed;
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
-
-let test_body_progress_not_timed_out () =
-  let chunks = 6 in
-  with_server ~body_timeout:0.3 (fun ~sw ~net addr ->
-    let clock = !real_clock in
-    let socket = Eio.Net.connect ~sw net addr in
-    let reader = Eio.Buf_read.of_flow socket ~max_size:(1024 * 1024) in
-    let length = chunks * 2048 in
-    Eio.Flow.copy_string (post_head "/echo" length) socket;
-    Eio.Fiber.both
-      (fun () ->
-         send_every
-           ~clock
-           socket
-           ~every:0.2
-           ~times:chunks
-           (String.make 2048 'x'))
-      (fun () ->
-         let head =
-           Printf.sprintf "HTTP/1.1 200 OK\r\ncontent-length: %d\r\n\r\n" length
-         in
-         Alcotest.(check string)
-           "head"
-           head
-           (Eio.Buf_read.take (String.length head) reader);
-         Alcotest.(check int)
-           "whole body echoed"
-           length
-           (String.length (Eio.Buf_read.take length reader)));
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done);
-  Alcotest.(check int) "no error" 0 (List.length !server_errors)
-
-let test_write_timeout () =
-  let closed, resolve_closed = Eio.Promise.create () in
-  stream_flush_closed := Some resolve_closed;
-  with_server ~write_timeout:0.3 (fun ~sw ~net addr ->
-    let clock = !real_clock in
-    let socket = Eio.Net.connect ~sw net addr in
-    let start = Eio.Time.now clock in
-    Eio.Flow.copy_string
-      "GET /stream HTTP/1.1\r\nhost: localhost\r\n\r\n"
-      socket;
-    Eio.Promise.await closed;
-    Eio.Stream.take connections_done;
-    let elapsed = elapsed_since clock start in
-    if elapsed > 1.5 then Alcotest.failf "closed after %.3f s" elapsed;
-    Eio.Flow.close socket);
-  stream_flush_closed := None
-
 (* A client that stops reading a response of 1 MiB writes: one write fills the
    socket buffers and waits. A buffer with a set size does not grow: Linux
    autotuning can grow it to tcp_wmem or tcp_rmem max, which can take the whole
@@ -2930,6 +2732,114 @@ let test_large_write_timeout ?idle_timeout ?(start = 0.) () =
        if Eio.Time.now clock > start +. 1.5
        then Alcotest.failf "closed at %.3f s" (Eio.Time.now clock);
        Eio.Flow.close socket)
+
+(* A flow with a socket: a write to a full socket waits 0.35 s, then the peer
+   has read all, and the write takes 1000 bytes. The next one needs no wait. *)
+module Slow_peer = struct
+  type t =
+    { inner : Eio_unix.Net.stream_socket_ty Eio.Resource.t
+    ; peer : Unix.file_descr
+    ; clock : Eio_mock.Clock.t
+    ; mutable waits : int
+    ; mutable waiting : bool
+    ; mutable received : int
+    }
+
+  let read_methods = []
+  let single_read t buf = Eio.Flow.single_read t.inner buf
+
+  let receive t =
+    let buf = Bytes.create 65536 in
+    let rec go () =
+      match Unix.read t.peer buf 0 (Bytes.length buf) with
+      | 0 -> ()
+      | n ->
+        t.received <- t.received + n;
+        go ()
+      | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK), _, _) -> ()
+    in
+    go ()
+
+  let single_write t bufs =
+    t.waits <- t.waits + 1;
+    t.waiting <- true;
+    Fun.protect
+      ~finally:(fun () -> t.waiting <- false)
+      (fun () -> Eio.Time.sleep t.clock 0.35);
+    receive t;
+    let buf = List.hd bufs in
+    let buf = Cstruct.sub buf 0 (Int.min 1000 (Cstruct.length buf)) in
+    Eio.Flow.write t.inner [ buf ];
+    Cstruct.length buf
+
+  let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
+  let shutdown t command = Eio.Flow.shutdown t.inner command
+  let fd t = Option.get (Eio_unix.Resource.fd_opt t.inner)
+end
+
+let test_bytes_written_at_once () =
+  let clock = Eio_mock.Clock.make () in
+  Eio_main.run (fun env ->
+    Eio.Switch.run (fun sw ->
+      let server, peer = Unix.socketpair ~cloexec:true PF_UNIX SOCK_STREAM 0 in
+      Unix.set_nonblock peer;
+      let t =
+        { Slow_peer.inner =
+            (Eio_unix.Net.import_socket_stream ~sw ~close_unix:true server
+              :> Eio_unix.Net.stream_socket_ty Eio.Resource.t)
+        ; peer
+        ; clock
+        ; waits = 0
+        ; waiting = false
+        ; received = 0
+        }
+      in
+      let flow =
+        Eio.Resource.T
+          ( t
+          , Eio.Resource.handler
+              (Eio.Resource.H (Eio_unix.Resource.T, Slow_peer.fd)
+              :: Eio.Resource.bindings (Eio.Flow.Pi.two_way (module Slow_peer))
+              ) )
+      in
+      let request = "GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n" in
+      ignore (Unix.write_substring peer request 0 (String.length request) : int);
+      let size = 2_000_000
+      and flushed = ref None in
+      let request_handler _ reqd =
+        let body =
+          Ache.Request_descriptor.respond_with_streaming
+            reqd
+            (Ache.Response.create
+               ~headers:
+                 (Ache.Headers.of_list [ "content-length", string_of_int size ])
+               `OK)
+        in
+        Ache.Body.Writer.write_string body (String.make size 'x');
+        Ache.Body.Writer.flush body (fun result -> flushed := Some result);
+        Ache.Body.Writer.close body
+      in
+      Eio.Fiber.first
+        (fun () ->
+           Ache_eio.Server.create_connection_handler
+             ~clock
+             ~write_timeout:(Some 0.5)
+             ~request_handler
+             ~error_handler:(fun _ ?request:_ _ _ -> ())
+             flow
+             (`Unix "socketpair"))
+        (fun () ->
+           Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 10. (fun () ->
+             while Option.is_none !flushed do
+               if t.waiting
+               then ignore (Eio_mock.Clock.try_advance clock : bool);
+               Eio.Time.sleep (Eio.Stdenv.clock env) 0.001
+             done));
+      Slow_peer.receive t;
+      Unix.close peer;
+      if t.waits < 2 then Alcotest.failf "%d waits" t.waits;
+      Alcotest.(check bool) "written" true (!flushed = Some `Written);
+      Alcotest.(check bool) "received" true (t.received > size)))
 
 let test_idle_deadline_after_write_timeout () =
   let clock = Eio_mock.Clock.make () in
@@ -3132,41 +3042,6 @@ let test_write_timeout_not_during_yield () =
            done)));
   Alcotest.(check bool) "other fibers ran during the write" true (!turns > 0);
   Alcotest.(check bool) "the whole response is written" true (!written > size)
-
-let test_websocket_idle_after_backlog () =
-  with_server ~idle_timeout:0.5 (fun ~sw ~net addr ->
-    let socket, reader = ws_connect ~sw ~net addr "/ws-backlog" in
-    Eio.Flow.copy_string (ws_frame 0x1 "block") socket;
-    !real_sleep 1.0;
-    Alcotest.(check bool)
-      "the output is still unwritten past the idle deadline"
-      false
-      !ws_backlog_written;
-    let head = Bytes.make 10 '\x00' in
-    Bytes.set head 0 '\x81';
-    Bytes.set head 1 '\x7f';
-    Bytes.set_int64_be head 2 (Int64.of_int ws_backlog_size);
-    Alcotest.(check string)
-      "text frame header"
-      (Bytes.to_string head)
-      (Eio.Buf_read.take 10 reader);
-    Eio.Buf_read.skip ws_backlog_size reader;
-    let from = Unix.gettimeofday () in
-    Alcotest.check
-      frame
-      "close 1001"
-      (0x88, "\x03\xe9")
-      (Eio.Time.with_timeout_exn !real_clock 2.0 (fun () ->
-         read_ws_frame reader));
-    let elapsed = Unix.gettimeofday () -. from in
-    if elapsed < 0.35 || elapsed > 2.0
-    then Alcotest.failf "idle close after the output: %.3f s" elapsed;
-    Alcotest.(check string)
-      "then end of input"
-      ""
-      (Eio.Buf_read.take_all reader);
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
 
 (* Serves [n] GET requests one after the other on a socket pair, and returns the
    head of each response. *)
@@ -3425,15 +3300,9 @@ let () =
           , test_failing_shutdown_all )
         ] )
     ; ( "progress"
-      , [ ( "a body that trickles in times out"
+      , [ ( "bytes that a socket takes at once count for write_timeout"
           , `Quick
-          , test_body_trickle_times_out )
-        ; ( "a body with 2048 bytes per wait is not timed out"
-          , `Quick
-          , test_body_progress_not_timed_out )
-        ; ( "a client that stops reading is closed after write_timeout"
-          , `Quick
-          , test_write_timeout )
+          , test_bytes_written_at_once )
         ; ( "a client that stops reading 1 MiB writes is closed after \
              write_timeout"
           , `Quick
@@ -3461,9 +3330,6 @@ let () =
         ; ( "a write that never waits yields, and the yield is not timed"
           , `Quick
           , test_write_timeout_not_during_yield )
-        ; ( "a WebSocket read blocked by output gets idle_timeout again"
-          , `Quick
-          , test_websocket_idle_after_backlog )
         ] )
     ; ( "keep-alive"
       , [ "the server sends the hint", `Quick, test_keep_alive_hint
@@ -3478,18 +3344,12 @@ let () =
           , test_client_no_hint )
         ] )
     ; ( "stop"
-      , [ ( "an idle connection closes at once"
-          , `Quick
-          , test_stop_closes_idle ?server_clock:None )
-        ; ( "an idle connection closes at once, no clock"
+      , [ ( "an idle connection closes at once, no clock"
           , `Quick
           , test_stop_closes_idle ~server_clock:false )
         ; ( "a request still running after grace is cancelled"
           , `Quick
           , test_stop_grace_cancels )
-        ; ( "a handler applied after stop reads no request"
-          , `Quick
-          , test_stop_before_handler )
         ; ( "Server.run stops accepting, drains and returns"
           , `Quick
           , test_server_run_stop )
@@ -3589,9 +3449,6 @@ let () =
         ; ( "body read stops end with their read"
           , `Quick
           , test_body_read_stops_bounded )
-        ; ( "body bytes that arrive at the body timeout are not delivered"
-          , `Quick
-          , test_body_bytes_at_the_deadline )
         ; "timeouts are on by default", `Quick, test_default_timeouts
         ; ( "when the timeout arguments are checked"
           , `Quick
