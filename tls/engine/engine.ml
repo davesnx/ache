@@ -28,6 +28,7 @@ let alert_of_fatal = function
   | `Unsupported_extension -> Packet.UNSUPPORTED_EXTENSION
   | `Bad_certificate _ -> Packet.BAD_CERTIFICATE
   | `Missing_extension _ -> Packet.MISSING_EXTENSION
+  | `Illegal_parameter _ -> Packet.ILLEGAL_PARAMETER
   | `Inappropriate_fallback -> Packet.INAPPROPRIATE_FALLBACK
   | `No_application_protocol -> Packet.NO_APPLICATION_PROTOCOL
 
@@ -87,107 +88,38 @@ let pp_frame ppf (ty, data) =
 let encrypt (version : tls_version) (st : crypto_state) ty buf off len =
   match st with
   | None -> st, ty, String.sub buf off len
-  | Some ctx ->
-    (match version with
-    | `TLS_1_3 ->
-      (match ctx.cipher_st with
-      | AEAD c ->
-        let buf =
-          let b = Bytes.create (len + 1) in
-          Bytes.set_uint8 b len (Packet.content_type_to_int ty);
-          Bytes.blit_string buf off b 0 len;
-          Bytes.unsafe_to_string b
-        in
-        let nonce = Crypto.aead_nonce c.nonce ctx.sequence in
-        let adata =
-          Crypto.adata_1_3 (String.length buf + Crypto.tag_len c.cipher)
-        in
-        let buf =
-          Crypto.encrypt_aead
-            ~cipher:c.cipher
-            ~adata
-            ~key:c.cipher_secret
-            ~nonce
-            buf
-        in
-        ( Some { ctx with sequence = Int64.succ ctx.sequence }
-        , Packet.APPLICATION_DATA
-        , buf )
-      | _ -> assert false)
-    | _ ->
-      let pseudo_hdr =
-        let seq = ctx.sequence
-        and ver = pair_of_tls_version version in
-        Crypto.pseudo_header seq ty ver len
-      in
-      let c_st, enc =
-        match ctx.cipher_st with
-        | CBC c ->
-          let enc iv =
-            (* TODO only until digestif goes beyond 1.2.0 (feedable hmac) *)
-            let data = String.sub buf off len in
-            let signature = Crypto.mac c.hmac c.hmac_secret pseudo_hdr data in
-            let to_encrypt = data ^ signature in
-            Crypto.encrypt_cbc
-              ~cipher:c.cipher
-              ~key:c.cipher_secret
-              ~iv
-              to_encrypt
-          in
-          (match c.iv_mode with
-          | Random_iv ->
-            let iv = Mirage_crypto_rng.generate (Crypto.cbc_block c.cipher) in
-            let m, _ = enc iv in
-            CBC c, iv ^ m
-          | Iv iv ->
-            let m, iv' = enc iv in
-            CBC { c with iv_mode = Iv iv' }, m)
-        | AEAD c ->
-          let buf = String.sub buf off len in
-          if c.explicit_nonce
-          then
-            let explicit_nonce = Crypto.sequence_buf ctx.sequence in
-            let nonce = c.nonce ^ explicit_nonce in
-            let msg =
-              Crypto.encrypt_aead
-                ~cipher:c.cipher
-                ~key:c.cipher_secret
-                ~nonce
-                ~adata:pseudo_hdr
-                buf
-            in
-            AEAD c, explicit_nonce ^ msg
-          else
-            (* RFC 7905: no explicit nonce, instead TLS 1.3 construction is
-               adapted *)
-            let nonce = Crypto.aead_nonce c.nonce ctx.sequence in
-            let msg =
-              Crypto.encrypt_aead
-                ~cipher:c.cipher
-                ~key:c.cipher_secret
-                ~nonce
-                ~adata:pseudo_hdr
-                buf
-            in
-            AEAD c, msg
-      in
-      Some { sequence = Int64.succ ctx.sequence; cipher_st = c_st }, ty, enc)
-
-(* well-behaved pure decryptor *)
-let verify_mac sequence mac mac_k ty ver decrypted =
-  let macstart =
-    let module H = (val Digestif.module_of_hash' mac) in
-    String.length decrypted - H.digest_size
-  in
-  let* () = guard (macstart >= 0) (`Fatal (`Decode "MAC underflow")) in
-  let body, mmac = split_str decrypted macstart in
-  let cmac =
-    let ver = pair_of_tls_version ver in
-    let hdr = Crypto.pseudo_header sequence ty ver (String.length body) in
-    Crypto.mac mac mac_k hdr body
-  in
-  let* () = guard (String.equal cmac mmac) (`Fatal `Bad_mac) in
-  Ok body
+  | Some ({ cipher_st = AEAD c; sequence } as ctx) ->
+    let seal ~nonce ~adata data =
+      Crypto.encrypt_aead
+        ~cipher:c.cipher
+        ~key:c.cipher_secret
+        ~nonce
+        ~adata
+        data
+    in
+    let ty, enc =
+      match version with
+      | `TLS_1_3 ->
+        let b = Bytes.create (len + 1) in
+        Bytes.set_uint8 b len (Packet.content_type_to_int ty);
+        Bytes.blit_string buf off b 0 len;
+        let nonce = Crypto.aead_nonce c.nonce sequence
+        and adata = Crypto.adata_1_3 (len + 1 + Crypto.tag_len c.cipher) in
+        Packet.APPLICATION_DATA, seal ~nonce ~adata (Bytes.unsafe_to_string b)
+      | `TLS_1_2 ->
+        let data = String.sub buf off len
+        and adata = Crypto.pseudo_header sequence ty len in
+        if c.explicit_nonce
+        then
+          let explicit_nonce = Crypto.sequence_buf sequence in
+          let nonce = c.nonce ^ explicit_nonce in
+          ty, explicit_nonce ^ seal ~nonce ~adata data
+        else
+          (* RFC 7905: no explicit nonce, instead TLS 1.3 construction is
+             adapted *)
+          ty, seal ~nonce:(Crypto.aead_nonce c.nonce sequence) ~adata data
+    in
+    Some { ctx with sequence = Int64.succ sequence }, ty, enc
 
 (* [take] empties the slot, so a concurrent user (another systhread or fiber)
    allocates its own buffer instead of sharing one. *)
@@ -238,93 +170,36 @@ let rec unpad_13 into x = function
       | Some ct -> Ok (Bytes.sub_string x 0 idx, ct)
       | None -> Error (`Fatal (`Unexpected (`Content_type n)))))
 
-let decrypt_12 into (version : tls_version) ctx ty src off len =
-  let seq = ctx.sequence in
-  match ctx.cipher_st with
-  | CBC c ->
-    let record = String.sub src off len in
-    let compute_mac buf = verify_mac seq c.hmac c.hmac_secret ty version buf in
-    (* hmac is computed in this failure branch from the encrypted data, in the
-       successful branch it is decrypted - padding (which is smaller equal than
-       encrypted data) *)
-    (* This comment is borrowed from miTLS, but applies here as well: *)
-    (* We implement standard mitigation for padding oracles. Still, we note a
-       small timing leak here: The time to verify the mac is linear in the
-       plaintext length. *)
-    (* defense against http://lasecwww.epfl.ch/memo/memo_ssl.shtml 1) in
-       https://www.openssl.org/~bodo/tls-cbc.txt *)
-    let mask_decrypt_failure () =
-      let* _ = compute_mac record in
-      Error (`Fatal `Bad_mac)
-    in
-    let dec iv buf =
-      match
-        Crypto.decrypt_cbc ~cipher:c.cipher ~key:c.cipher_secret ~iv buf
-      with
-      | None -> mask_decrypt_failure ()
-      | Some (dec, iv') ->
-        let* msg = compute_mac dec in
-        Ok (msg, iv')
-    in
-    (match c.iv_mode with
-    | Iv iv ->
-      let* msg, iv' = dec iv record in
-      Ok (CBC { c with iv_mode = Iv iv' }, msg)
-    | Random_iv ->
-      if String.length record < Crypto.cbc_block c.cipher
-      then Error (`Fatal (`Decode "MAC underflow"))
+let decrypt_12 into { cipher_st = AEAD c; sequence } ty src off len =
+  let explicit = if c.explicit_nonce then 8 else 0 in
+  if len < explicit
+  then Error (`Fatal (`Decode "MAC underflow"))
+  else
+    let nonce =
+      if c.explicit_nonce
+      then c.nonce ^ String.sub src off explicit
       else
-        let iv, buf = split_str record (Crypto.cbc_block c.cipher) in
-        let* msg, _ = dec iv buf in
-        Ok (CBC c, msg))
-  | AEAD c ->
-    if c.explicit_nonce
-    then
-      let explicit_nonce_len = 8 in
-      if len < explicit_nonce_len
-      then Error (`Fatal (`Decode "MAC underflow"))
-      else
-        let explicit_nonce = String.sub src off explicit_nonce_len in
-        let off = off + explicit_nonce_len
-        and len = len - explicit_nonce_len in
-        let adata =
-          let ver = pair_of_tls_version version in
-          Crypto.pseudo_header seq ty ver (len - Crypto.tag_len c.cipher)
-        and nonce = c.nonce ^ explicit_nonce in
-        match
-          decrypt_aead
-            into
-            ty
-            ~cipher:c.cipher
-            ~key:c.cipher_secret
-            ~nonce
-            ~adata
-            src
-            off
-            len
-        with
-        | None -> Error (`Fatal `Bad_mac)
-        | Some x -> Ok (AEAD c, x)
-    else
-      (* RFC 7905: no explicit nonce, instead TLS 1.3 construction is adapted *)
-      let adata =
-        let ver = pair_of_tls_version version in
-        Crypto.pseudo_header seq ty ver (len - Crypto.tag_len c.cipher)
-      and nonce = Crypto.aead_nonce c.nonce seq in
-      (match
-         decrypt_aead
-           into
-           ty
-           ~cipher:c.cipher
-           ~key:c.cipher_secret
-           ~nonce
-           ~adata
-           src
-           off
-           len
-       with
-      | None -> Error (`Fatal `Bad_mac)
-      | Some x -> Ok (AEAD c, x))
+        (* RFC 7905: no explicit nonce, instead TLS 1.3 construction is
+           adapted *)
+        Crypto.aead_nonce c.nonce sequence
+    in
+    let off = off + explicit
+    and len = len - explicit in
+    let adata =
+      Crypto.pseudo_header sequence ty (len - Crypto.tag_len c.cipher)
+    in
+    Option.to_result
+      ~none:(`Fatal `Bad_mac)
+      (decrypt_aead
+         into
+         ty
+         ~cipher:c.cipher
+         ~key:c.cipher_secret
+         ~nonce
+         ~adata
+         src
+         off
+         len)
 
 let decrypt_failed ~trial ctx =
   if trial
@@ -349,59 +224,49 @@ let decrypt
        decrypted or used, so we drop it. *)
     Ok (None, "", Packet.APPLICATION_DATA)
   | None, _ -> Ok (st, String.sub src off len, ty)
-  | Some ctx, `TLS_1_3 ->
+  | Some ({ cipher_st = AEAD c; _ } as ctx), `TLS_1_3 ->
     (match ty with
     | Packet.CHANGE_CIPHER_SPEC -> Ok (st, String.sub src off len, ty)
     | Packet.APPLICATION_DATA ->
-      (match ctx.cipher_st with
-      | AEAD c ->
-        let nonce = Crypto.aead_nonce c.nonce ctx.sequence in
-        let adata = Crypto.adata_1_3 len in
-        let plen = len - Crypto.tag_len c.cipher in
-        if plen < 0
-        then decrypt_failed ~trial ctx
-        else begin
-          let scratch =
-            if into != no_into then into.plain else Scratch.take plen
-          in
-          let r =
-            if
-              Crypto.decrypt_aead_into
-                ~adata
-                ~cipher:c.cipher
-                ~key:c.cipher_secret
-                ~nonce
-                src
-                off
-                len
-                scratch
-            then
-              match unpad_13 into scratch (plen - 1) with
-              | Ok (data, ty) ->
-                Ok
-                  ( Some { ctx with sequence = Int64.succ ctx.sequence }
-                  , data
-                  , ty )
-              | Error e -> Error e
-            else decrypt_failed ~trial ctx
-          in
-          if into == no_into then Scratch.give scratch;
-          r
-        end
-      | _ ->
-        Error
-          (`Fatal
-              (`Handshake (`Message "unexpected cipher state (must be AEAD)"))))
+      let nonce = Crypto.aead_nonce c.nonce ctx.sequence in
+      let adata = Crypto.adata_1_3 len in
+      let plen = len - Crypto.tag_len c.cipher in
+      if plen < 0
+      then decrypt_failed ~trial ctx
+      else begin
+        let scratch =
+          if into != no_into then into.plain else Scratch.take plen
+        in
+        let r =
+          if
+            Crypto.decrypt_aead_into
+              ~adata
+              ~cipher:c.cipher
+              ~key:c.cipher_secret
+              ~nonce
+              src
+              off
+              len
+              scratch
+          then
+            match unpad_13 into scratch (plen - 1) with
+            | Ok (data, ty) ->
+              Ok (Some { ctx with sequence = Int64.succ ctx.sequence }, data, ty)
+            | Error e -> Error e
+          else decrypt_failed ~trial ctx
+        in
+        if into == no_into then Scratch.give scratch;
+        r
+      end
     | ct ->
       let msg =
         "unexpected content type (TLS 1.3, encrypted) "
         ^ Packet.content_type_to_string ct
       in
       Error (`Fatal (`Handshake (`Message msg))))
-  | Some ctx, _ ->
-    let* st', msg = decrypt_12 into version ctx ty src off len in
-    let ctx' = { cipher_st = st'; sequence = Int64.succ ctx.sequence } in
-    Ok (Some ctx', msg, ty)
+  | Some ctx, `TLS_1_2 ->
+    let* msg = decrypt_12 into ctx ty src off len in
+    Ok (Some { ctx with sequence = Int64.succ ctx.sequence }, msg, ty)
 
 (* party time *)
 let separate_records :
@@ -432,8 +297,6 @@ let encrypt_records encryptor version records =
           (doit [@tailcall]) st ((ty, buf) :: acc) (off + len)
         else if bufl - off > 0 || off = 0
         then
-          (* '|| off = 0': we like to send empty frames (for TLS 1.0 CBC,
-             BEAST) *)
           let st, ty, buf = encrypt version st ty buf off (bufl - off) in
           st, (ty, buf) :: acc
         else st, acc
@@ -606,27 +469,13 @@ let handle_packet hs buf = function
     Ok (hs, items, None, false)
 
 let decrement_early_data hs ty len =
-  let bytes left cipher =
-    let count =
-      len
-      - (Ciphersuite.tag_length (Ciphersuite.privprot13 cipher)
-        + 1 (* content type *))
-    in
-    let left' = Int32.sub left (Int32.of_int count) in
-    if left' < 0l
-    then Error (`Fatal (`Unexpected (`Message "too many 0RTT bytes")))
-    else Ok left'
-  in
   if ty = Packet.APPLICATION_DATA && early_data hs
   then
-    let cipher =
-      match hs.session with
-      | Some (`TLS13 sd) -> sd.ciphersuite13
-      | _ -> `AES_128_GCM_SHA256
-      (* TODO assert and ensure that all early_data states have a cipher *)
-    in
-    let* early_data_left = bytes hs.early_data_left cipher in
-    Ok { hs with early_data_left }
+    let count = len - (Ciphersuite.tag_length + 1 (* content type *)) in
+    let early_data_left = Int32.sub hs.early_data_left (Int32.of_int count) in
+    if early_data_left < 0l
+    then Error (`Fatal (`Unexpected (`Message "too many 0RTT bytes")))
+    else Ok { hs with early_data_left }
   else Ok hs
 
 let rec apply_items version enc dec encs = function
@@ -656,17 +505,14 @@ let handle_raw_record
   let hs = state.handshake in
   let version = hs.protocol_version in
   let checked =
-    match hs.machina, version with
-    | Client (AwaitServerHello _), _ -> Ok ()
-    | Server AwaitClientHello, _ -> Ok ()
-    | Server13 AwaitClientHelloHRR13, _ -> Ok ()
-    | _, `TLS_1_3 ->
-      (match hdr.version with
-      | `TLS_1_2 -> Ok ()
-      | _ -> Error (`Fatal (`Protocol_version (`Bad_record hdr.version))))
-    | _, v ->
+    match hs.machina with
+    | Client (AwaitServerHello _)
+    | Server AwaitClientHello
+    | Server13 AwaitClientHelloHRR13 ->
+      Ok ()
+    | _ ->
       guard
-        (version_eq hdr.version v)
+        (hdr.version = `TLS_1_2)
         (`Fatal (`Protocol_version (`Bad_record hdr.version)))
   in
   match checked with
@@ -733,22 +579,17 @@ let rec records_length n = function
       (n + Packet.record_header_size + String.length p)
       rs
 
-let rec write_records out version off = function
+let rec write_records out off = function
   | [] -> ()
   | (ct, p) :: rs ->
     let len = String.length p in
-    Writer.assemble_hdr_into out off version ct len;
+    Writer.assemble_hdr_into out off `TLS_1_2 ct len;
     Bytes.blit_string p 0 out (off + Packet.record_header_size) len;
-    (write_records [@tailcall])
-      out
-      version
-      (off + Packet.record_header_size + len)
-      rs
+    (write_records [@tailcall]) out (off + Packet.record_header_size + len) rs
 
-let assemble_records (version : tls_version) rs =
-  let version = match version with `TLS_1_3 -> `TLS_1_2 | x -> x in
+let assemble_records rs =
   let out = Bytes.create (records_length 0 rs) in
-  write_records out version 0 rs;
+  write_records out 0 rs;
   Bytes.unsafe_to_string out
 
 let finish state = function
@@ -757,9 +598,7 @@ let finish state = function
       match out_records with
       | [] -> None
       | _ ->
-        let out =
-          assemble_records state.handshake.protocol_version out_records
-        in
+        let out = assemble_records out_records in
         Tracing.cs ~tag:"wire-out" out;
         Some out
     in
@@ -778,7 +617,7 @@ let finish state = function
     let level, alert = alert_of_failure x in
     let record = Alert.make ~level alert in
     let _, enc = encrypt_records state.encryptor version [ record ] in
-    let resp = assemble_records version enc in
+    let resp = assemble_records enc in
     Tracing.debug (fun m ->
       m "fail-alert-out %a" Packet.pp_alert (Packet.FATAL, alert));
     Tracing.debug (fun m -> m "failure %a" pp_failure x);
@@ -863,12 +702,11 @@ let handle_tls state buf =
     let handled = handle_records state [] [] in_records in
     Option.iter (Scratch.give ~slot:Scratch.cipher) held;
     let* state', out_records, data = handled in
-    let version = state'.handshake.protocol_version in
     let resp =
       match out_records with
       | [] -> None
       | _ ->
-        let out = assemble_records version out_records in
+        let out = assemble_records out_records in
         Tracing.cs ~tag:"wire-out" out;
         Some out
     in
@@ -890,7 +728,7 @@ let handle_tls state buf =
     let level, alert = alert_of_failure x in
     let record = Alert.make ~level alert in
     let _, enc = encrypt_records state.encryptor version [ record ] in
-    let resp = assemble_records version enc in
+    let resp = assemble_records enc in
     Tracing.debug (fun m ->
       m "fail-alert-out %a" Packet.pp_alert (Packet.FATAL, alert));
     Tracing.debug (fun m -> m "failure %a" pp_failure x);
@@ -1013,14 +851,14 @@ let send_records (st : state) records =
     match version, st.encryptor with
     | `TLS_1_3, Some ({ cipher_st = AEAD c; _ } as ctx) ->
       encrypt_records_13 ctx c records
-    | _ ->
+    | `TLS_1_2, _ | `TLS_1_3, None ->
       let encryptor, encs = encrypt_records st.encryptor version records in
       if Tracing.enabled ()
       then
         List.iter
           (fun f -> Tracing.debug (fun m -> m "record-out %a" pp_frame f))
           encs;
-      encryptor, assemble_records version encs
+      encryptor, assemble_records encs
   in
   Tracing.cs ~tag:"wire-out" data;
   { st with encryptor }, data
@@ -1038,25 +876,16 @@ let send_application_data st css =
   else begin
     if Tracing.enabled ()
     then List.iter (fun cs -> Tracing.cs ~tag:"application-data-out" cs) css;
-    let datas =
-      match st.encryptor with
-      (* Mitigate implicit IV in CBC mode: prepend empty fragment *)
-      | Some { cipher_st = CBC { iv_mode = Iv _; _ }; _ } -> "" :: css
-      | _ -> css
-    in
-    let ty = Packet.APPLICATION_DATA in
-    let data = List.map (fun cs -> ty, cs) datas in
+    let data = List.map (fun cs -> Packet.APPLICATION_DATA, cs) css in
     Some (send_records st data)
   end
 
-let rec encrypt_12_aead_into (c : _ aead_state) version seq buf off left out pos
-  =
+let rec encrypt_12_into (c : _ aead_state) seq buf off left out pos =
   let len = Int.min max_fragment left in
   let explicit = if c.explicit_nonce then 8 else 0 in
   let clen = explicit + len + Crypto.tag_len c.cipher in
-  Writer.assemble_hdr_into out pos version Packet.APPLICATION_DATA clen;
-  let ver = pair_of_tls_version version in
-  let adata = Crypto.pseudo_header seq Packet.APPLICATION_DATA ver len in
+  Writer.assemble_hdr_into out pos `TLS_1_2 Packet.APPLICATION_DATA clen;
+  let adata = Crypto.pseudo_header seq Packet.APPLICATION_DATA len in
   let nonce =
     if c.explicit_nonce
     then (
@@ -1081,9 +910,8 @@ let rec encrypt_12_aead_into (c : _ aead_state) version seq buf off left out pos
   let pos = pos + Packet.record_header_size + clen in
   if left > len
   then
-    (encrypt_12_aead_into [@tailcall])
+    (encrypt_12_into [@tailcall])
       c
-      version
       (Int64.succ seq)
       buf
       (off + len)
@@ -1100,30 +928,36 @@ let send_application_data_into st buf ~off ~len dst dst_off =
   then invalid_arg "Tls.Engine.send_application_data_into: bad offset";
   if Bytes.unsafe_of_string buf == dst
   then invalid_arg "Tls.Engine.send_application_data_into: [buf] is [out]";
-  let too_small () =
-    invalid_arg "Tls.Engine.send_application_data_into: the buffer is too small"
-  in
   if st.write_closed || not (hs_can_handle_appdata st.handshake)
   then None
   else begin
     if Tracing.enabled ()
     then Tracing.cs ~tag:"application-data-out" (String.sub buf off len);
-    let version = st.handshake.protocol_version in
-    let records = records_13 len in
-    let encryptor, n =
-      match version, st.encryptor with
-      | `TLS_1_3, Some ({ cipher_st = AEAD c; _ } as ctx) ->
-        let n =
-          len
-          + (records * (Packet.record_header_size + 1 + Crypto.tag_len c.cipher))
-        in
-        if n > room then too_small ();
+    match st.encryptor with
+    | None -> None
+    | Some ({ cipher_st = AEAD c; sequence } as ctx) ->
+      let records = records_13 len in
+      let overhead =
+        Packet.record_header_size
+        + Crypto.tag_len c.cipher
+        +
+        match st.handshake.protocol_version with
+        | `TLS_1_3 -> 1
+        | `TLS_1_2 -> if c.explicit_nonce then 8 else 0
+      in
+      let n = len + (records * overhead) in
+      if n > room
+      then
+        invalid_arg
+          "Tls.Engine.send_application_data_into: the buffer is too small";
+      (match st.handshake.protocol_version with
+      | `TLS_1_3 ->
         let scratch = Scratch.take (max_fragment + 1) in
         let (_ : int) =
           encrypt_13_into
             c
             scratch
-            ctx.sequence
+            sequence
             Packet.APPLICATION_DATA
             buf
             off
@@ -1131,58 +965,14 @@ let send_application_data_into st buf ~off ~len dst dst_off =
             dst
             dst_off
         in
-        Scratch.give scratch;
-        let sequence = Int64.add ctx.sequence (Int64.of_int records) in
-        Some { ctx with sequence }, n
-      | ( ((`TLS_1_0 | `TLS_1_1 | `TLS_1_2) as v)
-        , Some ({ cipher_st = AEAD c; _ } as ctx) ) ->
-        let per =
-          Packet.record_header_size
-          + (if c.explicit_nonce then 8 else 0)
-          + Crypto.tag_len c.cipher
-        in
-        if len + (records * per) > room then too_small ();
-        let pos =
-          encrypt_12_aead_into c v ctx.sequence buf off len dst dst_off
-        in
-        let sequence = Int64.add ctx.sequence (Int64.of_int records) in
-        Some { ctx with sequence }, pos - dst_off
-      | _, enc ->
-        let wire_version = match version with `TLS_1_3 -> `TLS_1_2 | v -> v in
-        let write pos ty p =
-          let plen = String.length p in
-          if pos + Packet.record_header_size + plen > dst_off + room
-          then too_small ();
-          Writer.assemble_hdr_into dst pos wire_version ty plen;
-          Bytes.blit_string p 0 dst (pos + Packet.record_header_size) plen;
-          pos + Packet.record_header_size + plen
-        in
-        let enc, pos =
-          match enc with
-          (* Mitigate implicit IV in CBC mode: prepend empty fragment *)
-          | Some { cipher_st = CBC { iv_mode = Iv _; _ }; _ } ->
-            let enc, ty, p =
-              encrypt version enc Packet.APPLICATION_DATA "" 0 0
-            in
-            enc, write dst_off ty p
-          | _ -> enc, dst_off
-        in
-        let rec chunk enc pos off left =
-          let n = Int.min max_fragment left in
-          let enc, ty, p =
-            encrypt version enc Packet.APPLICATION_DATA buf off n
-          in
-          let pos = write pos ty p in
-          if left > n
-          then (chunk [@tailcall]) enc pos (off + n) (left - n)
-          else enc, pos
-        in
-        let enc, pos = chunk enc pos off len in
-        enc, pos - dst_off
-    in
-    if Tracing.enabled ()
-    then Tracing.cs ~tag:"wire-out" (Bytes.sub_string dst dst_off n);
-    Some ({ st with encryptor }, n)
+        Scratch.give scratch
+      | `TLS_1_2 ->
+        let (_ : int) = encrypt_12_into c sequence buf off len dst dst_off in
+        ());
+      if Tracing.enabled ()
+      then Tracing.cs ~tag:"wire-out" (Bytes.sub_string dst dst_off n);
+      let sequence = Int64.add sequence (Int64.of_int records) in
+      Some ({ st with encryptor = Some { ctx with sequence } }, n)
   end
 
 let send_close_notify st =
@@ -1238,33 +1028,12 @@ let client config =
   let config = Config.of_client config in
   let state = new_state config `Client in
   let dch, _version, secrets = Handshake_client.default_client_hello config in
-  let ciphers, extensions =
-    match config.Config.protocol_versions with
-    (* from RFC 5746 section 3.3: Both the SSLv3 and TLS 1.0/TLS 1.1
-       specifications require implementations to ignore data following the
-       ClientHello (i.e., extensions) if they do not understand it. However,
-       some SSLv3 and TLS 1.0 implementations incorrectly fail the handshake in
-       such a case. This means that clients that offer the "renegotiation_info"
-       extension may encounter handshake failures. In order to enhance
-       compatibility with such servers, this document defines a second signaling
-       mechanism via a special Signaling Cipher Suite Value (SCSV)
-       "TLS_EMPTY_RENEGOTIATION_INFO_SCSV", with code point {0x00, 0xFF}. This
-       SCSV is not a true cipher suite (it does not correspond to any valid set
-       of algorithms) and cannot be negotiated. Instead, it has the same
-       semantics as an empty "renegotiation_info" extension, as described in the
-       following sections. Because SSLv3 and TLS implementations reliably ignore
-       unknown cipher suites, the SCSV may be safely sent to any server. *)
-    | _, `TLS_1_0 -> [ Packet.TLS_EMPTY_RENEGOTIATION_INFO_SCSV ], []
-    | `TLS_1_3, _ -> [], []
-    | _ -> [], [ `SecureRenegotiation "" ]
+  let extensions =
+    match min_protocol_version config.Config.protocol_versions with
+    | `TLS_1_3 -> []
+    | `TLS_1_2 -> [ `SecureRenegotiation "" ]
   in
-
-  let client_hello =
-    { dch with
-      ciphersuites = dch.ciphersuites @ ciphers
-    ; extensions = dch.extensions @ extensions
-    }
-  in
+  let client_hello = { dch with extensions = dch.extensions @ extensions } in
 
   let client_hello, ch, raw =
     match config.Config.cached_ticket, config.Config.ticket_cache with
@@ -1294,12 +1063,6 @@ let client config =
 
   let machina = AwaitServerHello (client_hello, secrets, [ raw ]) in
 
-  (* from RFC5246, appendix E.1 TLS clients that wish to negotiate with older
-     servers MAY send any value {03,XX} as the record layer version number.
-     Typical values would be {03,00}, the lowest version number supported by the
-     client, and the value of ClientHello.client_version. No single value will
-     guarantee interoperability with all old servers, but this is a complex
-     topic beyond the scope of this document. *)
   let version = min_protocol_version Config.(config.protocol_versions) in
   let handshake =
     { state.handshake with
@@ -1316,15 +1079,10 @@ let server config = new_state Config.(of_server config) `Server
 let epoch state = Option.to_result ~none:() (epoch_of_hs state.handshake)
 
 let export_key_material (e : epoch_data) ?context label length =
-  match e.protocol_version with
-  | `TLS_1_3 ->
-    let hash =
-      let cipher =
-        Option.get (Ciphersuite.ciphersuite_to_ciphersuite13 e.ciphersuite)
-      in
-      Ciphersuite.hash13 cipher
-    in
-    let module H = (val Digestif.module_of_hash' hash) in
+  match e.ciphersuite with
+  | #Ciphersuite.ciphersuite13 as cipher ->
+    let hash = (Ciphersuite.suite cipher).hash in
+    let module H = (val Ciphersuite.digest hash) in
     let ems = e.exporter_master_secret in
     let prk =
       let ctx = H.(to_raw_string (digest_string "")) in
@@ -1337,7 +1095,7 @@ let export_key_material (e : epoch_data) ?context label length =
       ~ctx:H.(to_raw_string (digest_string ctx))
       ~length
       "exporter"
-  | #tls_before_13 as v ->
+  | #Ciphersuite.ciphersuite12 as cipher ->
     let seed =
       let base =
         match e.side with
@@ -1352,8 +1110,7 @@ let export_key_material (e : epoch_data) ?context label length =
         String.concat "" [ base; Bytes.unsafe_to_string len; data ]
     in
     Handshake_crypto.pseudo_random_function
-      v
-      e.ciphersuite
+      cipher
       length
       e.master_secret
       label
@@ -1382,6 +1139,21 @@ let channel_binding e = function
     | `TLS_1_3, _ -> Error (`Msg "tls-unique not defined for TLS 1.3")
     | _, None -> Error (`Msg "couldn't find a tls-unique in the session data")
     | _, Some data -> Ok data)
+
+let rewrite_next st f record =
+  let version = st.handshake.protocol_version in
+  let opened =
+    let* records, _ = separate_records record in
+    match records with
+    | [ (hdr, src, off, len) ] ->
+      decrypt ~into:no_into version st.decryptor hdr.content_type src off len
+    | _ -> invalid_arg "Tls.Engine.rewrite_next: not one record"
+  in
+  match opened with
+  | Error f -> invalid_arg ("Tls.Engine.rewrite_next: " ^ string_of_failure f)
+  | Ok (_, content, ty) ->
+    assemble_records
+      (snd (encrypt_records st.decryptor version [ ty, f content ]))
 
 let seal_inner_13 st inner =
   match st.handshake.protocol_version, st.encryptor with

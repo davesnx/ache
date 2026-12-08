@@ -12,102 +12,49 @@ let split_str ?(start = 0) str off =
 
 let map_reader_error r = Result.map_error (fun e -> `Fatal e) r
 
-type tls13 = [ `TLS_1_3 ]
-
-let pp_tls13 ppf `TLS_1_3 = Fmt.string ppf "TLS 1.3"
-
-type tls_before_13 =
-  [ `TLS_1_0
-  | `TLS_1_1
-  | `TLS_1_2
-  ]
-
-let pp_tls_before_13 ppf = function
-  | `TLS_1_0 -> Fmt.string ppf "TLS 1.0"
-  | `TLS_1_1 -> Fmt.string ppf "TLS 1.1"
-  | `TLS_1_2 -> Fmt.string ppf "TLS 1.2"
-
 type tls_version =
-  [ tls13
-  | tls_before_13
+  [ `TLS_1_2
+  | `TLS_1_3
   ]
-
-let pp_tls_version ppf = function
-  | #tls13 as v -> pp_tls13 ppf v
-  | #tls_before_13 as v -> pp_tls_before_13 ppf v
-
-let pair_of_tls_version = function
-  | `TLS_1_0 -> 3, 1
-  | `TLS_1_1 -> 3, 2
-  | `TLS_1_2 -> 3, 3
-  | `TLS_1_3 -> 3, 4
-
-let compare_tls_version a b =
-  match a, b with
-  | `TLS_1_0, `TLS_1_0 -> 0
-  | `TLS_1_0, _ -> -1
-  | _, `TLS_1_0 -> 1
-  | `TLS_1_1, `TLS_1_1 -> 0
-  | `TLS_1_1, _ -> -1
-  | _, `TLS_1_1 -> 1
-  | `TLS_1_2, `TLS_1_2 -> 0
-  | `TLS_1_2, _ -> -1
-  | _, `TLS_1_2 -> 1
-  | `TLS_1_3, `TLS_1_3 -> 0
-
-let next = function
-  | `TLS_1_0 -> Some `TLS_1_1
-  | `TLS_1_1 -> Some `TLS_1_2
-  | `TLS_1_2 -> Some `TLS_1_3
-  | `TLS_1_3 -> None
-
-let all_versions (min, max) =
-  let rec gen curr =
-    if compare_tls_version max curr >= 0
-    then match next curr with None -> [ curr ] | Some c -> curr :: gen c
-    else []
-  in
-  List.rev (gen min)
-
-let tls_version_of_pair = function
-  | 3, 1 -> Some `TLS_1_0
-  | 3, 2 -> Some `TLS_1_1
-  | 3, 3 -> Some `TLS_1_2
-  | 3, 4 -> Some `TLS_1_3
-  | _ -> None
 
 type tls_any_version =
   [ tls_version
-  | `SSL_3
-  | `TLS_1_X of int
+  | `Unsupported of int
+    (** the minor byte of a version 3.x that this library does not support *)
   ]
 
+let minor_version : [< tls_any_version ] -> int = function
+  | `TLS_1_2 -> 3
+  | `TLS_1_3 -> 4
+  | `Unsupported minor -> minor
+
 let pp_tls_any_version ppf = function
-  | #tls_version as v -> pp_tls_version ppf v
-  | `SSL_3 -> Fmt.string ppf "SSL3"
-  | `TLS_1_X x -> Fmt.pf ppf "TLS1.%u" x
+  | `TLS_1_2 -> Fmt.string ppf "TLS 1.2"
+  | `TLS_1_3 -> Fmt.string ppf "TLS 1.3"
+  | `Unsupported 0 -> Fmt.string ppf "SSL 3.0"
+  | `Unsupported minor -> Fmt.pf ppf "TLS 1.%u" (minor - 1)
 
-let any_version_to_version = function #tls_version as v -> Some v | _ -> None
+let pp_tls_version ppf (v : tls_version) =
+  pp_tls_any_version ppf (v :> tls_any_version)
 
-let version_eq a b =
-  match a with #tls_version as x -> compare_tls_version x b = 0 | _ -> false
+let compare_tls_version (a : tls_version) (b : tls_version) =
+  Int.compare (minor_version a) (minor_version b)
 
-let version_ge a b =
-  match a with
-  | #tls_version as x -> compare_tls_version x b >= 0
-  | `SSL_3 -> false
-  | `TLS_1_X _ -> true
+let supported_protocol_version (min, max) v =
+  compare_tls_version min v <= 0 && compare_tls_version v max <= 0
 
-let tls_any_version_of_pair x =
-  match tls_version_of_pair x with
-  | Some v -> Some v
-  | None ->
-    (match x with 3, 0 -> Some `SSL_3 | 3, x -> Some (`TLS_1_X x) | _ -> None)
+let all_versions range =
+  List.filter (supported_protocol_version range) [ `TLS_1_3; `TLS_1_2 ]
 
-let pair_of_tls_any_version = function
-  | #tls_version as x -> pair_of_tls_version x
-  | `SSL_3 -> 3, 0
-  | `TLS_1_X m -> 3, m
+let any_version_to_version : tls_any_version -> tls_version option = function
+  | #tls_version as v -> Some v
+  | `Unsupported _ -> None
+
+let tls_any_version_of_pair : int * int -> tls_any_version option = function
+  | 3, 3 -> Some `TLS_1_2
+  | 3, 4 -> Some `TLS_1_3
+  | 3, minor -> Some (`Unsupported minor)
+  | _ -> None
 
 let max_protocol_version (_, hi) = hi
 let min_protocol_version (lo, _) = lo
@@ -152,174 +99,120 @@ let binders_len psks =
   2 (* binder len *) + List.fold_left ( + ) 0 (List.map binder_len psks)
 
 type group =
-  [ `FFDHE2048
-  | `FFDHE3072
-  | `FFDHE4096
-  | `FFDHE6144
-  | `FFDHE8192
-  | `X25519
+  [ `X25519
   | `P256
   | `P384
   | `P521
   ]
 
-let pp_group ppf = function
-  | `FFDHE2048 -> Fmt.string ppf "FFDHE2048"
-  | `FFDHE3072 -> Fmt.string ppf "FFDHE3072"
-  | `FFDHE4096 -> Fmt.string ppf "FFDHE4096"
-  | `FFDHE6144 -> Fmt.string ppf "FFDHE6144"
-  | `FFDHE8192 -> Fmt.string ppf "FFDHE8192"
-  | `X25519 -> Fmt.string ppf "X25519"
-  | `P256 -> Fmt.string ppf "P256"
-  | `P384 -> Fmt.string ppf "P384"
-  | `P521 -> Fmt.string ppf "P521"
+let group_to_id : group -> int = function
+  | `P256 -> 23
+  | `P384 -> 24
+  | `P521 -> 25
+  | `X25519 -> 29
 
-let named_group_to_group = function
-  | FFDHE2048 -> Some `FFDHE2048
-  | FFDHE3072 -> Some `FFDHE3072
-  | FFDHE4096 -> Some `FFDHE4096
-  | FFDHE6144 -> Some `FFDHE6144
-  | FFDHE8192 -> Some `FFDHE8192
-  | X25519 -> Some `X25519
-  | SECP256R1 -> Some `P256
-  | SECP384R1 -> Some `P384
-  | SECP521R1 -> Some `P521
-  | _ -> None
+let supported_groups : group list = [ `X25519; `P384; `P256; `P521 ]
 
-let group_to_named_group = function
-  | `FFDHE2048 -> FFDHE2048
-  | `FFDHE3072 -> FFDHE3072
-  | `FFDHE4096 -> FFDHE4096
-  | `FFDHE6144 -> FFDHE6144
-  | `FFDHE8192 -> FFDHE8192
-  | `X25519 -> X25519
-  | `P256 -> SECP256R1
-  | `P384 -> SECP384R1
-  | `P521 -> SECP521R1
+let group_of_id id =
+  List.find_opt (fun g -> group_to_id g = id) supported_groups
 
-let group_to_impl = function
-  | `FFDHE2048 -> `Finite_field Mirage_crypto_pk.Dh.Group.ffdhe2048
-  | `FFDHE3072 -> `Finite_field Mirage_crypto_pk.Dh.Group.ffdhe3072
-  | `FFDHE4096 -> `Finite_field Mirage_crypto_pk.Dh.Group.ffdhe4096
-  | `FFDHE6144 -> `Finite_field Mirage_crypto_pk.Dh.Group.ffdhe6144
-  | `FFDHE8192 -> `Finite_field Mirage_crypto_pk.Dh.Group.ffdhe8192
-  | `X25519 -> `X25519
-  | `P256 -> `P256
-  | `P384 -> `P384
-  | `P521 -> `P521
+let pp_group ppf (g : group) =
+  Fmt.string
+    ppf
+    (match g with
+    | `X25519 -> "X25519"
+    | `P256 -> "P256"
+    | `P384 -> "P384"
+    | `P521 -> "P521")
 
 type signature_algorithm =
-  [ `RSA_PKCS1_MD5
-  | `RSA_PKCS1_SHA1
-  | `RSA_PKCS1_SHA224
-  | `RSA_PKCS1_SHA256
-  | `RSA_PKCS1_SHA384
-  | `RSA_PKCS1_SHA512
-  | `ECDSA_SECP256R1_SHA1
-  | `ECDSA_SECP256R1_SHA256
+  [ `ECDSA_SECP256R1_SHA256
   | `ECDSA_SECP384R1_SHA384
   | `ECDSA_SECP521R1_SHA512
+  | `ED25519
   | `RSA_PSS_RSAENC_SHA256
   | `RSA_PSS_RSAENC_SHA384
   | `RSA_PSS_RSAENC_SHA512
-  | `ED25519
-      (* | `ED448 | `RSA_PSS_PSS_SHA256 | `RSA_PSS_PSS_SHA384 |
-         `RSA_PSS_PSS_SHA512 *)
+  | `RSA_PKCS1_SHA256
+  | `RSA_PKCS1_SHA384
+  | `RSA_PKCS1_SHA512
   ]
 
-let hash_of_signature_algorithm = function
-  | `RSA_PKCS1_MD5 -> `MD5
-  | `RSA_PKCS1_SHA1 -> `SHA1
-  | `RSA_PKCS1_SHA224 -> `SHA224
-  | `RSA_PKCS1_SHA256 -> `SHA256
-  | `RSA_PKCS1_SHA384 -> `SHA384
-  | `RSA_PKCS1_SHA512 -> `SHA512
-  | `RSA_PSS_RSAENC_SHA256 -> `SHA256
-  | `RSA_PSS_RSAENC_SHA384 -> `SHA384
-  | `RSA_PSS_RSAENC_SHA512 -> `SHA512
-  | `ECDSA_SECP256R1_SHA1 -> `SHA1
-  | `ECDSA_SECP256R1_SHA256 -> `SHA256
-  | `ECDSA_SECP384R1_SHA384 -> `SHA384
-  | `ECDSA_SECP521R1_SHA512 -> `SHA512
-  | `ED25519 -> `SHA512
+type signature_scheme =
+  { id : int
+  ; name : string
+  ; key : X509.Key_type.t
+  ; scheme : X509.Key_type.signature_scheme
+  ; hash : Digestif.hash'
+  ; tls13 : bool  (** TLS 1.3 allows it in CertificateVerify *)
+  }
 
-let signature_scheme_of_signature_algorithm = function
-  | `RSA_PKCS1_MD5 -> `RSA_PKCS1
-  | `RSA_PKCS1_SHA1 -> `RSA_PKCS1
-  | `RSA_PKCS1_SHA224 -> `RSA_PKCS1
-  | `RSA_PKCS1_SHA256 -> `RSA_PKCS1
-  | `RSA_PKCS1_SHA384 -> `RSA_PKCS1
-  | `RSA_PKCS1_SHA512 -> `RSA_PKCS1
-  | `RSA_PSS_RSAENC_SHA256 -> `RSA_PSS
-  | `RSA_PSS_RSAENC_SHA384 -> `RSA_PSS
-  | `RSA_PSS_RSAENC_SHA512 -> `RSA_PSS
-  | `ECDSA_SECP256R1_SHA1 -> `ECDSA
-  | `ECDSA_SECP256R1_SHA256 -> `ECDSA
-  | `ECDSA_SECP384R1_SHA384 -> `ECDSA
-  | `ECDSA_SECP521R1_SHA512 -> `ECDSA
-  | `ED25519 -> `ED25519
-
-let pp_signature_algorithm ppf sa =
-  let h = hash_of_signature_algorithm sa
-  and ss = signature_scheme_of_signature_algorithm sa in
-  let pp_signature_scheme ppf = function
-    | `RSA_PKCS1 -> Fmt.string ppf "RSA-PKCS1"
-    | `RSA_PSS -> Fmt.string ppf "RSA-PSS"
-    | `ECDSA -> Fmt.string ppf "ECDSA"
-    | `ED25519 -> Fmt.string ppf "ED25519"
+let signature_scheme : signature_algorithm -> signature_scheme =
+  let v id name key scheme hash ~tls13 =
+    { id; name; key; scheme; hash; tls13 }
   in
-  match ss with
-  | `ED25519 -> Fmt.pf ppf "%a" pp_signature_scheme ss
-  | `ECDSA ->
-    let group_to_string = function
-      | `ECDSA_SECP256R1_SHA1 -> "SECP256R1"
-      | `ECDSA_SECP256R1_SHA256 -> "SECP256R1"
-      | `ECDSA_SECP384R1_SHA384 -> "SECP384R1"
-      | `ECDSA_SECP521R1_SHA512 -> "SECP521R1"
-      | _ -> assert false
-    in
-    Fmt.pf ppf "%a %s %a" pp_signature_scheme ss (group_to_string sa) pp_hash h
-  | _ -> Fmt.pf ppf "%a %a" pp_signature_scheme ss pp_hash h
+  function
+  | `ECDSA_SECP256R1_SHA256 ->
+    v 0x0403 "ecdsa_secp256r1_sha256" `P256 `ECDSA `SHA256 ~tls13:true
+  | `ECDSA_SECP384R1_SHA384 ->
+    v 0x0503 "ecdsa_secp384r1_sha384" `P384 `ECDSA `SHA384 ~tls13:true
+  | `ECDSA_SECP521R1_SHA512 ->
+    v 0x0603 "ecdsa_secp521r1_sha512" `P521 `ECDSA `SHA512 ~tls13:true
+  | `ED25519 -> v 0x0807 "ed25519" `ED25519 `ED25519 `SHA512 ~tls13:true
+  | `RSA_PSS_RSAENC_SHA256 ->
+    v 0x0804 "rsa_pss_rsae_sha256" `RSA `RSA_PSS `SHA256 ~tls13:true
+  | `RSA_PSS_RSAENC_SHA384 ->
+    v 0x0805 "rsa_pss_rsae_sha384" `RSA `RSA_PSS `SHA384 ~tls13:true
+  | `RSA_PSS_RSAENC_SHA512 ->
+    v 0x0806 "rsa_pss_rsae_sha512" `RSA `RSA_PSS `SHA512 ~tls13:true
+  | `RSA_PKCS1_SHA256 ->
+    v 0x0401 "rsa_pkcs1_sha256" `RSA `RSA_PKCS1 `SHA256 ~tls13:false
+  | `RSA_PKCS1_SHA384 ->
+    v 0x0501 "rsa_pkcs1_sha384" `RSA `RSA_PKCS1 `SHA384 ~tls13:false
+  | `RSA_PKCS1_SHA512 ->
+    v 0x0601 "rsa_pkcs1_sha512" `RSA `RSA_PKCS1 `SHA512 ~tls13:false
 
-let rsa_sigalg = function
-  | `RSA_PSS_RSAENC_SHA256 | `RSA_PSS_RSAENC_SHA384 | `RSA_PSS_RSAENC_SHA512
-  | `RSA_PKCS1_SHA256 | `RSA_PKCS1_SHA384 | `RSA_PKCS1_SHA512
-  | `RSA_PKCS1_SHA224 | `RSA_PKCS1_SHA1 | `RSA_PKCS1_MD5 ->
-    true
-  | `ECDSA_SECP256R1_SHA1 | `ECDSA_SECP256R1_SHA256 | `ECDSA_SECP384R1_SHA384
-  | `ECDSA_SECP521R1_SHA512 | `ED25519 ->
-    false
+let signature_algorithms : signature_algorithm list =
+  [ `ECDSA_SECP256R1_SHA256
+  ; `ECDSA_SECP384R1_SHA384
+  ; `ECDSA_SECP521R1_SHA512
+  ; `ED25519
+  ; `RSA_PSS_RSAENC_SHA256
+  ; `RSA_PSS_RSAENC_SHA384
+  ; `RSA_PSS_RSAENC_SHA512
+  ; `RSA_PKCS1_SHA256
+  ; `RSA_PKCS1_SHA384
+  ; `RSA_PKCS1_SHA512
+  ]
 
-let tls13_sigalg = function
-  | `RSA_PSS_RSAENC_SHA256 | `RSA_PSS_RSAENC_SHA384 | `RSA_PSS_RSAENC_SHA512
-  | `ECDSA_SECP256R1_SHA256 | `ECDSA_SECP384R1_SHA384 | `ECDSA_SECP521R1_SHA512
-  | `ED25519 ->
-    true
-  | `RSA_PKCS1_SHA256 | `RSA_PKCS1_SHA384 | `RSA_PKCS1_SHA512
-  | `RSA_PKCS1_SHA224 | `RSA_PKCS1_SHA1 | `RSA_PKCS1_MD5 | `ECDSA_SECP256R1_SHA1
-    ->
-    false
+let signature_algorithm_of_id id =
+  List.find_opt (fun sa -> (signature_scheme sa).id = id) signature_algorithms
 
-let pk_matches_sa pk sa =
-  match pk, sa with
-  | `RSA _, _ -> rsa_sigalg sa
-  | `ED25519 _, `ED25519
-  | `P256 _, (`ECDSA_SECP256R1_SHA1 | `ECDSA_SECP256R1_SHA256)
-  | `P384 _, `ECDSA_SECP384R1_SHA384
-  | `P521 _, `ECDSA_SECP521R1_SHA512 ->
-    true
-  | _ -> false
+let pp_signature_algorithm ppf sa = Fmt.string ppf (signature_scheme sa).name
+let tls13_sigalg sa = (signature_scheme sa).tls13
+
+let key_type_of_x509 : X509.Key_type.t -> key_type = function
+  | `RSA -> `RSA
+  | `ED25519 | `P256 | `P384 | `P521 -> `EC
+
+let certificate_key_type cert =
+  key_type_of_x509 (X509.Public_key.key_type (X509.Certificate.public_key cert))
+
+let sigalg_key_type sa = key_type_of_x509 (signature_scheme sa).key
+
+let sigalg_matches_key (key : X509.Key_type.t) sa =
+  (signature_scheme sa).key = key
 
 type client_extension =
   [ `Hostname of [ `host ] Domain_name.t
   | `MaxFragmentLength of max_fragment_length
-  | `SupportedGroups of Packet.named_group list
+  | `SupportedGroups of group list
   | `SecureRenegotiation of string
   | `Padding of int
   | `SignatureAlgorithms of signature_algorithm list
   | `ExtendedMasterSecret
   | `ALPN of string list
-  | `KeyShare of (Packet.named_group * string) list
+  | `KeyShare of (group * string) list
   | `EarlyDataIndication
   | `PreSharedKeys of psk_identity list
   | `SupportedVersions of tls_any_version list
@@ -367,7 +260,7 @@ type client_hello =
   { client_version : tls_any_version
   ; client_random : string
   ; sessionid : SessionID.t option
-  ; ciphersuites : any_ciphersuite list
+  ; ciphersuites : offered list
   ; extensions : client_extension list
   }
 
@@ -377,12 +270,6 @@ type server_hello =
   ; sessionid : SessionID.t option
   ; ciphersuite : ciphersuite
   ; extensions : server_extension list
-  }
-
-type dh_parameters =
-  { dh_p : string
-  ; dh_g : string
-  ; dh_Ys : string
   }
 
 type hello_retry =

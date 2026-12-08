@@ -278,6 +278,8 @@ Key points when using TLS with ache:
   together with opam's `tls`, `tls-eio`, `tls-lwt`, or `tls-miou-unix` packages.
   Certificates still come from `x509` and random numbers from
   `mirage-crypto-rng`.
+- **Versions and ciphers.** TLS 1.3, and TLS 1.2 with ECDHE key exchange and
+  AES-GCM or ChaCha20-Poly1305. Older versions and other suites are refused.
 - **Peer verification.** Clients require `~peer` (`` `Host host `` or
   `` `Ip ip ``) so the server certificate is verified against the expected
   identity.

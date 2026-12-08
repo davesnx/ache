@@ -7,6 +7,8 @@ type error =
   | Unknown of string
 
 exception Reader_error of error
+exception Unsupported_version of tls_any_version
+exception Illegal_parameter of string
 
 let raise_unknown msg = raise (Reader_error (Unknown msg))
 and raise_wrong_length msg = raise (Reader_error (WrongLength msg))
@@ -27,12 +29,6 @@ let parse_version_int ?(off = 0) buf =
   let minor = String.get_uint8 buf (off + 1) in
   major, minor
 
-let parse_version_exn buf =
-  let version = parse_version_int buf in
-  match tls_version_of_pair version with
-  | Some x -> x
-  | None -> raise_unknown "version"
-
 let parse_any_version_opt buf =
   let version = parse_version_int buf in
   tls_any_version_of_pair version, shift buf 2
@@ -42,8 +38,21 @@ let parse_any_version_exn buf =
   | Some x, _ -> x
   | None, _ -> raise_unknown "version"
 
-let parse_version = catch parse_version_exn
 let parse_any_version = catch parse_any_version_exn
+
+(* RFC 9846 4.2.3: any value but 0x0303 gets protocol_version, also 0x0304. *)
+let parse_server_version buf =
+  match parse_any_version_exn buf with
+  | `TLS_1_2 -> `TLS_1_2
+  | (`TLS_1_3 | `Unsupported _) as v -> raise (Unsupported_version v)
+
+(* RFC 8446 4.2.1: the server can select only TLS 1.3 in this extension. *)
+let parse_selected_version buf =
+  match parse_any_version_exn buf with
+  | `TLS_1_3 -> `TLS_1_3
+  | (`TLS_1_2 | `Unsupported _) as v ->
+    let msg = Fmt.str "%a in supported_versions" pp_tls_any_version v in
+    raise (Illegal_parameter msg)
 
 let parse_record_off buf off =
   if String.length buf - off < record_header_size
@@ -86,9 +95,10 @@ let validate_alert (lvl, typ) =
      not meet the expectations *)
   | ( WARNING
     , (( UNEXPECTED_MESSAGE | BAD_RECORD_MAC | RECORD_OVERFLOW
-       | HANDSHAKE_FAILURE | BAD_CERTIFICATE | DECODE_ERROR | PROTOCOL_VERSION
-       | INAPPROPRIATE_FALLBACK | MISSING_EXTENSION | UNSUPPORTED_EXTENSION
-       | UNRECOGNIZED_NAME | NO_APPLICATION_PROTOCOL ) as x) ) ->
+       | HANDSHAKE_FAILURE | BAD_CERTIFICATE | ILLEGAL_PARAMETER | DECODE_ERROR
+       | PROTOCOL_VERSION | INAPPROPRIATE_FALLBACK | MISSING_EXTENSION
+       | UNSUPPORTED_EXTENSION | UNRECOGNIZED_NAME | NO_APPLICATION_PROTOCOL )
+       as x) ) ->
     raise_unknown (alert_type_to_string x ^ " must always be fatal")
   (* those are always warnings *)
   | FATAL, ((USER_CANCELED | NO_RENEGOTIATION) as x) ->
@@ -135,23 +145,22 @@ let parse_compression_methods buf =
   let count = String.get_uint8 buf 0 in
   parse_count_list parse_compression_method (shift buf 1) [] count
 
-let parse_any_ciphersuite buf =
-  let typ = String.get_uint16_be buf 0 in
-  int_to_any_ciphersuite typ, shift buf 2
-
-let parse_any_ciphersuites buf =
+let parse_offered_ciphersuites buf =
+  let parsef buf =
+    Ciphersuite.offered_of_id (String.get_uint16_be buf 0), shift buf 2
+  in
   let count = String.get_uint16_be buf 0 in
   if count mod 2 <> 0
   then raise_wrong_length "ciphersuite list"
-  else parse_count_list parse_any_ciphersuite (shift buf 2) [] (count / 2)
+  else parse_count_list parsef (shift buf 2) [] (count / 2)
 
+(* RFC 8446 4.1.3: a suite that the client did not offer is an
+   illegal_parameter. *)
 let parse_ciphersuite buf =
-  match parse_any_ciphersuite buf with
-  | None, buf' -> None, buf'
-  | Some cs, buf' ->
-    (match Ciphersuite.any_ciphersuite_to_ciphersuite cs with
-    | None -> None, buf'
-    | Some cs' -> Some cs', buf')
+  let id = String.get_uint16_be buf 0 in
+  match Ciphersuite.of_id id with
+  | Some c -> c, shift buf 2
+  | None -> raise (Illegal_parameter (Printf.sprintf "ciphersuite %04X" id))
 
 let parse_hostnames buf =
   match String.length buf with
@@ -185,29 +194,18 @@ let parse_supported_versions buf =
   then raise_wrong_length "supported versions"
   else parse_count_list parse_supported_version (shift buf 1) [] (len / 2)
 
-let parse_named_group buf =
-  let typ = String.get_uint16_be buf 0 in
-  int_to_named_group typ, shift buf 2
-
-let parse_group buf =
-  match parse_named_group buf with
-  | Some x, buf -> named_group_to_group x, buf
-  | None, buf -> None, buf
+let parse_group buf = group_of_id (String.get_uint16_be buf 0), shift buf 2
 
 let parse_supported_groups buf =
   let count = String.get_uint16_be buf 0 in
   if count mod 2 <> 0
   then raise_wrong_length "elliptic curve list"
   else
-    let cs, rt =
-      parse_count_list parse_named_group (shift buf 2) [] (count / 2)
-    in
+    let cs, rt = parse_count_list parse_group (shift buf 2) [] (count / 2) in
     if String.length rt <> 0 then raise_trailing_bytes "elliptic curves" else cs
 
 let parse_signature_algorithm buf =
-  match int_to_signature_alg (String.get_uint16_be buf 0) with
-  | Some sig_alg -> of_signature_alg sig_alg
-  | _ -> None
+  signature_algorithm_of_id (String.get_uint16_be buf 0)
 
 let parse_signature_algorithms buf =
   let parsef buf = parse_signature_algorithm buf, shift buf 2 in
@@ -264,7 +262,7 @@ let parse_keyshare_entry buf =
     let size = String.get_uint16_be data 0 in
     split_str ~start:2 data size
   in
-  let g, rest = parse_named_group buf in
+  let g, rest = parse_group buf in
   let share, left = parse_share rest in
   match g with None -> None, left | Some g -> Some (g, share), left
 
@@ -403,11 +401,8 @@ let parse_server_extension raw =
       (match parse_keyshare_entry buf with
       | _, xs when String.length xs <> 0 ->
         raise_trailing_bytes "server keyshare"
-      | None, _ -> raise_unknown "keyshare entry"
-      | Some (g, ks), _ ->
-        (match named_group_to_group g with
-        | Some g -> `KeyShare (g, ks)
-        | None -> raise_unknown "keyshare entry"))
+      | None, _ -> raise (Illegal_parameter "key share group")
+      | Some (g, ks), _ -> `KeyShare (g, ks))
     | Some PRE_SHARED_KEY ->
       if String.length buf <> 2
       then raise_trailing_bytes "server pre_shared_key"
@@ -419,7 +414,7 @@ let parse_server_extension raw =
       | [ protocol ] -> `ALPN protocol
       | _ -> raise_unknown "bad ALPN (none or multiple names)")
     | Some SUPPORTED_VERSIONS ->
-      let version = parse_version_exn buf in
+      let version = parse_selected_version buf in
       `SelectedVersion version
     | Some x -> parse_extension buf x
     | None -> `UnknownExtension (etype, buf)
@@ -434,10 +429,7 @@ let parse_encrypted_extension raw =
       (match parse_hostnames buf with
       | [] -> `Hostname
       | _ -> raise_unknown "bad server name indication (multiple names)")
-    | Some SUPPORTED_GROUPS ->
-      let gs = parse_supported_groups buf in
-      let supported = List.filter_map named_group_to_group gs in
-      `SupportedGroups supported
+    | Some SUPPORTED_GROUPS -> `SupportedGroups (parse_supported_groups buf)
     | Some APPLICATION_LAYER_PROTOCOL_NEGOTIATION ->
       (match parse_alpn_protocols buf with
       | [ protocol ] -> `ALPN protocol
@@ -463,11 +455,11 @@ let parse_retry_extension raw =
       then raise_trailing_bytes "key share"
       else
         match group with
-        | None -> raise_unknown "unknown group in key share"
+        | None -> raise (Illegal_parameter "key share group")
         | Some g -> `SelectedGroup g
       end
     | Some SUPPORTED_VERSIONS ->
-      let version = parse_version_exn buf in
+      let version = parse_selected_version buf in
       `SelectedVersion version
     | Some COOKIE ->
       let c, rt = parse_cookie buf in
@@ -487,7 +479,7 @@ let parse_client_hello buf =
   let client_random = String.sub buf 2 32 in
   let slen = String.get_uint8 buf 34 in
   let sessionid = if slen = 0 then None else Some (String.sub buf 35 slen) in
-  let ciphersuites, rt = parse_any_ciphersuites (shift buf (35 + slen)) in
+  let ciphersuites, rt = parse_offered_ciphersuites (shift buf (35 + slen)) in
   let _, rt' = parse_compression_methods rt in
   let extensions =
     if String.length rt' = 0
@@ -504,15 +496,11 @@ let parse_client_hello buf =
     { client_version; client_random; sessionid; ciphersuites; extensions }
 
 let parse_server_hello buf =
-  let server_version = parse_version_exn buf in
+  let server_version = parse_server_version buf in
   let server_random = String.sub buf 2 32 in
   let slen = String.get_uint8 buf 34 in
   let sessionid = if slen = 0 then None else Some (String.sub buf 35 slen) in
-  let ciphersuite, rt =
-    match parse_ciphersuite (shift buf (35 + slen)) with
-    | Some x, buf' -> x, buf'
-    | None, _ -> raise_unknown "ciphersuite"
-  in
+  let ciphersuite, rt = parse_ciphersuite (shift buf (35 + slen)) in
   let rt' =
     match parse_compression_method rt with
     | Some NULL, buf' -> buf'
@@ -629,15 +617,6 @@ let parse_cas buf =
   let cas, rt = split_str ~start:2 buf calength in
   parse_list parsef cas [], rt
 
-let parse_certificate_request_exn buf =
-  let certificate_types, buf' = parse_certificate_types buf in
-  let certificate_authorities, buf' = parse_cas buf' in
-  if String.length buf' <> 0
-  then raise_trailing_bytes "certificate request"
-  else certificate_types, certificate_authorities
-
-let parse_certificate_request = catch parse_certificate_request_exn
-
 let parse_certificate_request_1_2_exn buf =
   let certificate_types, buf' = parse_certificate_types buf in
   let sigs, buf' = parse_signature_algorithms buf' in
@@ -690,34 +669,16 @@ let parse_certificate_request_1_3_exn buf =
 
 let parse_certificate_request_1_3 = catch parse_certificate_request_1_3_exn
 
-let parse_dh_parameters =
-  catch @@ fun raw ->
-  let plength = String.get_uint16_be raw 0 in
-  let dh_p = String.sub raw 2 plength in
-  let buf = shift raw (2 + plength) in
-  let glength = String.get_uint16_be buf 0 in
-  let dh_g = String.sub buf 2 glength in
-  let buf = shift buf (2 + glength) in
-  let yslength = String.get_uint16_be buf 0 in
-  let dh_Ys = String.sub buf 2 yslength in
-  let buf = shift buf (2 + yslength) in
-  let rawparams = String.sub raw 0 (plength + glength + yslength + 6) in
-  { dh_p; dh_g; dh_Ys }, rawparams, buf
-
 let parse_ec_parameters =
   catch @@ fun raw ->
-  if String.get_uint8 raw 0 <> ec_curve_type_to_int NAMED_CURVE
+  if String.get_uint8 raw 0 <> named_curve
   then raise_unknown "EC curve type"
   else
-    match int_to_named_group (String.get_uint16_be raw 1) with
+    match group_of_id (String.get_uint16_be raw 1) with
     | Some g ->
-      begin match named_group_to_group g with
-      | Some ((`X25519 | `P256 | `P384 | `P521) as g) ->
-        let data_len = String.get_uint8 raw 3 in
-        let d, rest = split_str ~start:4 raw data_len in
-        g, d, String.sub raw 0 (data_len + 4), rest
-      | _ -> raise_unknown "EC group"
-      end
+      let data_len = String.get_uint8 raw 3 in
+      let d, rest = split_str ~start:4 raw data_len in
+      g, d, String.sub raw 0 (data_len + 4), rest
     | None -> raise_unknown "EC named group"
 
 let parse_digitally_signed_exn buf =
@@ -726,15 +687,15 @@ let parse_digitally_signed_exn buf =
   then raise_trailing_bytes "digitally signed"
   else String.sub buf 2 siglen
 
-let parse_digitally_signed = catch parse_digitally_signed_exn
-
-let parse_digitally_signed_1_2 =
-  catch @@ fun buf ->
-  match parse_signature_algorithm buf with
-  | Some sig_alg ->
-    let signature = parse_digitally_signed_exn (shift buf 2) in
-    sig_alg, signature
-  | None -> raise_unknown "hash or signature algorithm"
+(* RFC 9155 4 and 5: illegal_parameter for MD5 and SHA-1. *)
+let parse_digitally_signed_1_2 buf =
+  let parse buf =
+    parse_signature_algorithm buf, parse_digitally_signed_exn (shift buf 2)
+  in
+  match catch parse buf with
+  | Ok (Some sig_alg, signature) -> Ok (sig_alg, signature)
+  | Ok (None, _) -> Error (`Illegal_parameter "unknown signature algorithm")
+  | Error (`Decode _) as e -> e
 
 let parse_session_ticket_extension raw =
   let etype, len, buf = parse_ext raw in
@@ -759,14 +720,6 @@ let parse_session_ticket buf =
   let ticket, exts_buf = split_str ~start:(11 + nonce_len) buf ticket_len in
   let extensions = parse_extensions parse_session_ticket_extension exts_buf in
   { lifetime; age_add; nonce; ticket; extensions }
-
-let parse_client_dh_key_exchange_exn buf =
-  let len = String.get_uint16_be buf 0 in
-  if String.length buf <> len + 2
-  then raise_trailing_bytes "client key exchange"
-  else String.sub buf 2 len
-
-let parse_client_dh_key_exchange = catch parse_client_dh_key_exchange_exn
 
 let parse_client_ec_key_exchange_exn buf =
   let len = String.get_uint8 buf 0 in
@@ -796,8 +749,7 @@ let parse_handshake_frame buf off =
       Some hs, off + hslen
     else None, off
 
-let parse_handshake =
-  catch @@ fun buf ->
+let parse_handshake_exn buf =
   let typ = String.get_uint8 buf 0 in
   let handshake_type = int_to_handshake_type typ in
   let len = get_uint24_len ~off:1 buf in
@@ -833,3 +785,8 @@ let parse_handshake =
       SessionTicket ticket
     | Some END_OF_EARLY_DATA -> EndOfEarlyData
     | Some _ | None -> raise_unknown @@ "handshake type" ^ string_of_int typ
+
+let parse_handshake buf =
+  try catch parse_handshake_exn buf with
+  | Unsupported_version v -> Error (`Protocol_version (`None_supported [ v ]))
+  | Illegal_parameter msg -> Error (`Illegal_parameter msg)

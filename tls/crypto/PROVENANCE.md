@@ -95,3 +95,7 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   `poly1305-donna-32.h` and branches of the other files), and so is the code
   of `aes_generic.c` for builds without `FULL_UNROLL`, which was always
   defined. `mirage_crypto.h` stops with `#error` on these platforms.
+- CBC, CCM, 3DES and AES decryption are removed (`ccm.ml`, `des_generic.c`,
+  and parts of `cipher_block.ml`, `aes_generic.c` and `aes_aesni.c`) with
+  their tests: the engine uses only AES-GCM and ChaCha20-Poly1305, and GCM
+  needs only the encryption direction of AES.
