@@ -11,12 +11,13 @@
 (test
  (name test_ache_eio)
  (package ache-eio)
- (modules test_ache_eio)
+ (modules test_ache_eio scenario_driver)
  (deps accept_error_server.exe domain_start_error_server.exe)
  (libraries
   ache
   ache-eio
   ache_test_helpers
+  ache_test_scenarios
   alcotest
   eio
   eio.mock
