@@ -2871,21 +2871,25 @@ let test_large_write_timeout ?idle_timeout ?(start = 0.) () =
     Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_SNDBUF 65536;
     (socket :> Eio.Flow.two_way_ty Eio.Resource.t)
   in
+  let writable () =
+    match !server_socket with
+    | None -> true
+    | Some socket ->
+      (match Eio_unix.Resource.fd_opt socket with
+      | None -> Alcotest.fail "no fd"
+      | Some fd ->
+        Eio_unix.Fd.use
+          fd
+          ~if_closed:(fun () -> true)
+          (fun fd ->
+             match Unix.select [] [ fd ] [] 0. with
+             | _, [], _ -> false
+             | _ -> true))
+  in
   (* The kernel buffers are full once the server's socket stays unwritable: its
      write waits for the client from then on. *)
   let rec until_blocked ~polls =
-    let writable =
-      match !server_socket with
-      | None -> true
-      | Some socket ->
-        (match Eio_unix.Resource.fd_opt socket with
-        | None -> Alcotest.fail "no fd"
-        | Some fd ->
-          Eio_unix.Fd.use_exn "select" fd (fun fd ->
-            match Unix.select [] [ fd ] [] 0. with
-            | _, [], _ -> false
-            | _ -> true))
-    in
+    let writable = writable () in
     if polls < 5
     then (
       !real_sleep 0.01;
@@ -2914,12 +2918,14 @@ let test_large_write_timeout ?idle_timeout ?(start = 0.) () =
          (start +. 0.3)
          (Eio.Time.now clock);
        (* Late kernel work can still move bytes after the probe: each move
-          restarts the write clock. *)
+          restarts the write clock. A socket that is shut down is writable: the
+          connection must then end without more time. *)
        Eio.Fiber.first
          (fun () -> Eio.Stream.take connections_done)
          (fun () ->
             while true do
-              advance clock
+              if writable () || not (Eio_mock.Clock.try_advance clock)
+              then !real_sleep 0.001
             done);
        if Eio.Time.now clock > start +. 1.5
        then Alcotest.failf "closed at %.3f s" (Eio.Time.now clock);
