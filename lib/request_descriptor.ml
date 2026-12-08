@@ -112,7 +112,7 @@ let create
     ; upgrade
     ; max_discard_body
     ; discarded = 0
-    ; persistent = Request.persistent_connection request
+    ; persistent = Message.persistent request.version (Reader.connection reader)
     ; awaits_continue = expects_continue request
     ; response_state = Waiting
     ; error_code = `Ok
