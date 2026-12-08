@@ -48,7 +48,7 @@ let test_parse_get () =
   let len = String.length get in
   let input = Bigstring.of_string get ~off:0 ~len in
   let consumed = ref 0 in
-  check "words to parse a GET with three fields" 51 (fun () ->
+  check "words to parse a GET with three fields" 45 (fun () ->
     consumed :=
       Parse.Reader.read_with_more reader input ~off:0 ~len Parse.Incomplete);
   Alcotest.(check int) "whole request read" len !consumed;

@@ -324,8 +324,17 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   lookup tables and is not constant-time. The server's order decides the
   cipher, so an ache client without AES instructions still uses the portable
   AES-GCM with a server that prefers AES.
+- `Server_connection.report_exn` on a connection without a current request:
+  a request that arrives before the error response ends is not read. Before,
+  `request_handler` ran on it and its response went out next to the error
+  response.
+- A server `error_handler` that answers a rejected request after the
+  connection closed no longer gets `Failure "cannot write to closed writer"`:
+  its response is dropped, as for an error in a request that was handled.
 - `Ache.Ache_private` is documented as outside the public API: semantic
   versioning does not cover it.
+- `Ache.Ache_private.Parse.Reader.t` has one type parameter, the error, no
+  longer an unused one for the head.
 - Server and client timeouts use a monotonic clock (`CLOCK_MONOTONIC`), not
   the wall clock, on every runtime, so a step of the wall clock no longer
   ends connections early. On ache-miou outside Linux, and on ache-lwt without

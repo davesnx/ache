@@ -61,7 +61,7 @@ type t =
   ; writer : Writer.t
   ; response_body_buffer : Body.Writer.buffer
   ; error_handler : error_handler
-  ; upgrade : Runtime.impl -> unit
+  ; upgrade : t -> Runtime.impl -> unit
   ; max_discard_body : int
   ; mutable discarded : int
   ; mutable persistent : bool
@@ -384,7 +384,7 @@ let unsafe_respond_with_upgrade ?status t headers impl =
     commit_persistence t ~persists;
     t.response_state <- Upgrade response;
     Writer.flush t.writer (function
-      | `Written when not closed -> t.upgrade impl
+      | `Written when not closed -> t.upgrade t impl
       | `Written | `Closed ->
         let (Runtime.Impl ((module Engine), engine, _)) = impl in
         Engine.shutdown engine;

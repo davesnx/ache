@@ -788,33 +788,30 @@ module Reader = struct
 
   type framing =
     | Fixed of int64
-    | Chunk_line
+    | Chunk_size
+    | Chunk_size_done
     | Chunk_data of int64
-    | Chunk_crlf of int
+    | Chunk_cr
+    | Chunk_lf
     | Trailers
-    | Close_delimited
+    | Trailers_done
+    | Until_close
 
-  type ('head, 'error) state =
-    | Done
-    | Head
+  type 'error state =
+    | Between_messages
+    | Start_line
+    | Fields
     | Head_done
     | Body of Body.Reader.t * framing
-    | Fail of 'error
-    | Cancelled_parse
+    | Failed of 'error * Body.Reader.t option
+    | Cancelled
 
-  type stage =
-    | Leading
-    | Fields
-    | Trailer
-    | Chunk_size
-    | Ended
-
-  type ('head, 'error) t =
+  type 'error t =
     { limit : int
     ; max_fields : int
     ; request : bool
     ; out : out
-    ; on_head : ('head, 'error) t -> unit
+    ; on_head : 'error t -> unit
     ; fail :
         [ `Parse of string
         | `Header_too_large
@@ -822,9 +819,7 @@ module Reader = struct
         | `Target_too_long
         ]
         -> 'error
-    ; mutable state : ('head, 'error) state
-    ; mutable failed_in : Body.Reader.t option
-    ; mutable stage : stage
+    ; mutable state : 'error state
     ; mutable fed : int
     ; mutable fields : int
     ; mutable excess : int
@@ -837,8 +832,8 @@ module Reader = struct
     ; connection : string list ref
     }
 
-  type request = (Request.t, request_error) t
-  type response = (Response.t, response_error) t
+  type request = request_error t
+  type response = response_error t
 
   let create ~max_header_size ~max_fields ~request ~on_head ~fail =
     { limit = max_header_size
@@ -847,9 +842,7 @@ module Reader = struct
     ; out = out ()
     ; on_head
     ; fail
-    ; state = Done
-    ; failed_in = None
-    ; stage = Ended
+    ; state = Between_messages
     ; fed = 0
     ; fields = 0
     ; excess = 0
@@ -890,10 +883,6 @@ module Reader = struct
       ~release:(fun buffer -> t.spare_body_buffer <- buffer)
       ~when_ready_to_read:(Optional_thunk.some (fun () -> wakeup t))
 
-  let chunk_line t body =
-    t.stage <- Chunk_size;
-    Body (body, Chunk_line)
-
   (* RFC 9110 §7.8, §9.3.6: the connection may stop carrying HTTP/1.1 after the
      response to this request. *)
   let asks_to_upgrade (request : Request.t) options =
@@ -916,16 +905,17 @@ module Reader = struct
       in
       t.paused <- may_switch request !(t.connection);
       match length with
-      | Error error -> t.state <- Fail (`Invalid_request (request, error))
+      | Error error ->
+        t.state <- Failed (`Invalid_request (request, error), None)
       | Ok (`Fixed 0L) ->
         handler request (Body.Reader.create_empty ());
-        t.state <- Done
+        t.state <- Between_messages
       | Ok ((`Fixed _ | `Chunked) as encoding) ->
         let body = create_body t in
         t.state <-
           (match encoding with
           | `Fixed n -> Body (body, Fixed n)
-          | `Chunked -> chunk_line t body);
+          | `Chunked -> Body (body, Chunk_size));
         handler request body
     in
     create
@@ -949,8 +939,8 @@ module Reader = struct
              then raise (Local None))
           request_queue
       with
-      | () -> t.state <- Fail `Unsolicited_response
-      | exception Local None -> t.state <- Cancelled_parse
+      | () -> t.state <- Failed (`Unsolicited_response, None)
+      | exception Local None -> t.state <- Cancelled
       | exception Local (Some respd) ->
         let request = Response_descriptor.request respd in
         if response.Response.status = `Switching_protocols
@@ -966,33 +956,34 @@ module Reader = struct
               (Body.Reader.create_empty ())
           else
             t.state <-
-              Fail
-                (`Parse "101 to a request without Upgrade and upgrade option")
+              Failed
+                ( `Parse "101 to a request without Upgrade and upgrade option"
+                , None )
         else if request.meth = `CONNECT && Status.is_successful response.status
         then Response_descriptor.handle_response respd response (create_body t)
         else (
           match Response.body_length ~request_method:request.meth response with
           | `No_body when Status.is_informational response.status ->
-            t.state <- Done
+            t.state <- Between_messages
           | `Error `Bad_gateway -> assert false
           | `Error `Internal_server_error ->
-            t.state <- Fail (`Invalid_response_body_length response)
+            t.state <- Failed (`Invalid_response_body_length response, None)
           | `Close_delimited when Response.has_empty_transfer_encoding response
             ->
-            t.state <- Fail (`Parse "empty transfer-encoding")
+            t.state <- Failed (`Parse "empty transfer-encoding", None)
           | `No_body | `Fixed 0L ->
             Response_descriptor.handle_response
               respd
               response
               (Body.Reader.create_empty ());
-            t.state <- Done
+            t.state <- Between_messages
           | (`Fixed _ | `Chunked | `Close_delimited) as encoding ->
             let body = create_body t in
             t.state <-
               (match encoding with
               | `Fixed n -> Body (body, Fixed n)
-              | `Chunked -> chunk_line t body
-              | `Close_delimited -> Body (body, Close_delimited));
+              | `Chunked -> Body (body, Chunk_size)
+              | `Close_delimited -> Body (body, Until_close));
             Response_descriptor.handle_response respd response body)
     in
     create
@@ -1013,13 +1004,13 @@ module Reader = struct
     let o = t.out in
     o.run <- 0;
     o.resume <- p;
-    match t.stage with
+    match t.state with
     (* RFC 9112 §2.2: empty lines before the start line are skipped, any number
        of them, counted against the head limit (decision 0017). *)
-    | Leading when get bs stop p = '\r' ->
+    | Start_line when get bs stop p = '\r' ->
       let where = if t.request then "request-line" else "status-line" in
       end_line ~eof:false o bs stop p where
-    | Leading ->
+    | Start_line ->
       let q =
         if t.request
         then request_line ~eof:false o bs p stop
@@ -1027,15 +1018,12 @@ module Reader = struct
       in
       if q >= 0
       then (
-        t.stage <- Fields;
+        t.state <- Fields;
         t.fields <- 0);
       q
-    | (Fields | Trailer) when get bs stop p = '\r' ->
-      let where =
-        if t.stage = Fields then "header section" else "trailer section"
-      in
-      let q = end_line ~eof:false o bs stop p where in
-      if q >= 0 then t.stage <- Ended;
+    | Fields when get bs stop p = '\r' ->
+      let q = end_line ~eof:false o bs stop p "header section" in
+      if q >= 0 then t.state <- Head_done;
       q
     | Fields ->
       let q = field_line ~eof:false ~obs_fold:(not t.request) o bs p stop in
@@ -1044,23 +1032,43 @@ module Reader = struct
         t.fields <- t.fields + 1;
         if t.fields > t.max_fields then too_many_fields else q)
       else q
-    | Trailer -> field_line ~eof:false ~obs_fold:false o bs p stop
-    | Chunk_size ->
-      let q = chunk_size_line ~eof:false o bs p stop in
-      if q >= 0 then t.stage <- Ended;
+    | Body (body, Trailers) when get bs stop p = '\r' ->
+      let q = end_line ~eof:false o bs stop p "trailer section" in
+      if q >= 0 then t.state <- Body (body, Trailers_done);
       q
-    | Ended -> p
+    | Body (_, Trailers) -> field_line ~eof:false ~obs_fold:false o bs p stop
+    | Body (body, Chunk_size) ->
+      let q = chunk_size_line ~eof:false o bs p stop in
+      if q >= 0 then t.state <- Body (body, Chunk_size_done);
+      q
+    | Between_messages | Head_done
+    | Body
+        ( _
+        , ( Fixed _ | Chunk_size_done | Chunk_data _ | Chunk_cr | Chunk_lf
+          | Trailers_done | Until_close ) )
+    | Failed _ | Cancelled ->
+      p
 
+  (* A line has at least one byte, so [line] returns [p] only when the section
+     has ended. *)
   let rec lines t bs p stop =
-    match t.stage with
-    | Ended -> p
-    | _ ->
-      let q = line t bs p stop in
-      if q = partial
-      then p
-      else if q < 0
-      then q
-      else (lines [@tailcall]) t bs q stop
+    let q = line t bs p stop in
+    if q = partial || q = p
+    then p
+    else if q < 0
+    then q
+    else (lines [@tailcall]) t bs q stop
+
+  let in_section t =
+    match t.state with
+    | Start_line | Fields | Body (_, (Chunk_size | Trailers)) -> true
+    | Between_messages | Head_done
+    | Body
+        ( _
+        , ( Fixed _ | Chunk_size_done | Chunk_data _ | Chunk_cr | Chunk_lf
+          | Trailers_done | Until_close ) )
+    | Failed _ | Cancelled ->
+      false
 
   let save t bs off len =
     let size = t.buffered + len in
@@ -1081,12 +1089,17 @@ module Reader = struct
 
   let finish t body =
     Body.Reader.close body;
-    t.state <- Done
+    t.state <- Between_messages
+
+  let body t =
+    match t.state with
+    | Body (body, _) -> Some body
+    | Failed (_, body) -> body
+    | Between_messages | Start_line | Fields | Head_done | Cancelled -> None
 
   let failed t error =
     t.buffer <- Bigstring.empty;
-    (match t.state with Body (body, _) -> t.failed_in <- Some body | _ -> ());
-    t.state <- Fail (t.fail error)
+    t.state <- Failed (t.fail error, body t)
 
   (* Go's budget (net/http/internal/chunked.go): each chunk line adds its bytes,
      and takes back 16 plus twice the chunk's data. *)
@@ -1095,19 +1108,15 @@ module Reader = struct
   let ended t ~line =
     drop t;
     match t.state with
-    | Head ->
-      t.state <- Head_done;
-      t.on_head t
-    | Body (body, Chunk_line) ->
+    | Head_done -> t.on_head t
+    | Body (body, Chunk_size_done) ->
       t.excess <- Int.max 0 (t.excess + line - 16 - (2 * t.out.size));
       if t.excess > max_chunk_overhead
       then failed t (`Parse "chunked encoding contains too much non-data")
       else if t.out.size = 0
-      then (
-        t.stage <- Trailer;
-        t.state <- Body (body, Trailers))
+      then t.state <- Body (body, Trailers)
       else t.state <- Body (body, Chunk_data (Int64.of_int t.out.size))
-    | Body (body, Trailers) ->
+    | Body (body, Trailers_done) ->
       (match t.out.fields with
       | [] -> ()
       | fields ->
@@ -1119,11 +1128,12 @@ module Reader = struct
                 (fun (name, _) -> not (Message.is_forbidden_trailer name))
                 fields)));
       finish t body
-    | Done | Head_done | Body _ | Fail _ | Cancelled_parse -> ()
+    | Between_messages | Start_line | Fields | Body _ | Failed _ | Cancelled ->
+      ()
 
   let too_large t =
-    match t.stage with
-    | Leading when t.request ->
+    if t.request && t.state == Start_line
+    then
       let meth_end = skip tchar t.buffer t.buffered 0 in
       if meth_end = 0 && t.fed > 0
       then (* Empty lines filled the head (decision 0017). *)
@@ -1131,7 +1141,7 @@ module Reader = struct
       else if get t.buffer t.buffered meth_end = ' '
       then `Target_too_long
       else `Method_too_long
-    | _ -> `Header_too_large
+    else `Header_too_large
 
   let pending t ~take more =
     t.fed <- t.fed + take;
@@ -1157,33 +1167,34 @@ module Reader = struct
      resume, so that a line split over many reads is parsed in linear time. *)
   let reparse t =
     let o = t.out in
-    match t.stage with
-    | Chunk_size when o.resume > 0 ->
+    if o.resume > 0
+    then (
       let where = "chunk-size line" in
       o.run <- 0;
       let p = chunk_ext ~eof:false o t.buffer t.buffered o.resume where in
-      if p < 0 then p else end_line ~eof:false o t.buffer t.buffered p where
-    | _ -> line t t.buffer 0 t.buffered
+      if p < 0 then p else end_line ~eof:false o t.buffer t.buffered p where)
+    else line t t.buffer 0 t.buffered
 
   let parse_lines t bs ~off ~take more p =
     let q = lines t bs p (off + take) in
     if q < 0
     then (
       let n =
-        match t.stage with
-        | Chunk_size when t.fed = 0 ->
+        match t.state with
+        | Body (_, Chunk_size) when t.fed = 0 ->
           let nl = Bigstring.memchr bs ~off ~len:take '\n' in
           if nl < 0 then take else nl + 1 - off
-        | _ -> take
+        | Between_messages | Start_line | Fields | Head_done | Body _ | Failed _
+        | Cancelled ->
+          take
       in
       failed t (error t q);
       n)
-    else
-      match t.stage with
-      | Ended ->
-        ended t ~line:(t.fed + q - off);
-        q - off
-      | _ -> unfinished t bs ~off ~take more q
+    else if in_section t
+    then unfinished t bs ~off ~take more q
+    else (
+      ended t ~line:(t.fed + q - off);
+      q - off)
 
   let section t bs ~off ~len more =
     if off < 0 || len < 0 || off > Bigstring.length bs - len
@@ -1234,56 +1245,58 @@ module Reader = struct
     Body.Reader.write body bs ~off ~len:n;
     n
 
+  let chunk_end t bs ~off expected next =
+    if Bigstring.get bs off <> expected
+    then (
+      failed t (`Parse "expected CRLF after chunk data");
+      0)
+    else (
+      t.state <- next;
+      1)
+
+  let in_message t =
+    match t.state with
+    | Start_line | Fields | Body _ -> true
+    | Between_messages | Head_done | Failed _ | Cancelled -> false
+
   let step t bs ~off ~len more =
     match t.state with
-    | Fail _ | Head_done -> 0
-    | Cancelled_parse -> len
-    | Done when len = 0 || t.paused -> 0
-    | Done ->
-      t.state <- Head;
-      t.stage <- Leading;
+    | Failed _ | Head_done | Body (_, (Chunk_size_done | Trailers_done)) -> 0
+    | Cancelled -> len
+    | Between_messages when len = 0 || t.paused -> 0
+    | Between_messages ->
+      t.state <- Start_line;
       t.excess <- 0;
       section t bs ~off ~len more
-    | Head
-    | Body (_, (Chunk_line | Chunk_data _ | Chunk_crlf _ | Trailers | Fixed _))
-      when len = 0 && more = Incomplete ->
-      0
-    | Head | Body (_, (Chunk_line | Trailers)) -> section t bs ~off ~len more
-    | Body (_, ((Fixed _ | Chunk_data _ | Chunk_crlf _) as framing))
-      when len = 0 ->
-      failed
-        t
-        (`Parse
-            (match framing with
-            | Fixed _ -> "expected more from fixed body"
-            | _ -> "expected more from body chunk"));
-      0
-    | Body (body, ((Fixed remaining | Chunk_data remaining) as framing)) ->
-      let n = deliver body bs ~off ~len remaining in
-      let remaining = Int64.sub remaining (Int64.of_int n) in
-      (match framing with
-      | Fixed _ when remaining = 0L -> finish t body
-      | Fixed _ -> t.state <- Body (body, Fixed remaining)
-      | _ when remaining = 0L -> t.state <- Body (body, Chunk_crlf 0)
-      | _ -> t.state <- Body (body, Chunk_data remaining));
-      n
-    | Body (body, Chunk_crlf seen) ->
-      if Bigstring.get bs off <> if seen = 0 then '\r' else '\n'
-      then (
-        failed t (`Parse "expected CRLF after chunk data");
-        0)
-      else (
-        t.state <-
-          (if seen = 0 then Body (body, Chunk_crlf 1) else chunk_line t body);
-        1)
-    | Body (body, Close_delimited) ->
+    | Body (body, Until_close) ->
       if len > 0 then ignore (deliver body bs ~off ~len Int64.max_int : int);
       (match more with Complete -> finish t body | Incomplete -> ());
       len
-
-  let in_message = function
-    | Head | Body _ -> true
-    | Done | Head_done | Fail _ | Cancelled_parse -> false
+    | (Start_line | Fields | Body _) when len = 0 && more = Incomplete -> 0
+    | Start_line | Fields | Body (_, (Chunk_size | Trailers)) ->
+      section t bs ~off ~len more
+    | Body (_, Fixed _) when len = 0 ->
+      failed t (`Parse "expected more from fixed body");
+      0
+    | Body (_, (Chunk_data _ | Chunk_cr | Chunk_lf)) when len = 0 ->
+      failed t (`Parse "expected more from body chunk");
+      0
+    | Body (body, Fixed remaining) ->
+      let n = deliver body bs ~off ~len remaining in
+      let remaining = Int64.sub remaining (Int64.of_int n) in
+      if remaining = 0L
+      then finish t body
+      else t.state <- Body (body, Fixed remaining);
+      n
+    | Body (body, Chunk_data remaining) ->
+      let n = deliver body bs ~off ~len remaining in
+      let remaining = Int64.sub remaining (Int64.of_int n) in
+      t.state <-
+        Body (body, if remaining = 0L then Chunk_cr else Chunk_data remaining);
+      n
+    | Body (body, Chunk_cr) -> chunk_end t bs ~off '\r' (Body (body, Chunk_lf))
+    | Body (body, Chunk_lf) ->
+      chunk_end t bs ~off '\n' (Body (body, Chunk_size))
 
   let rec read_loop t bs ~off ~len more consumed =
     let previous = t.state in
@@ -1292,7 +1305,7 @@ module Reader = struct
     let len = len - n in
     if
       (n > 0 || t.state != previous)
-      && (len > 0 || (more = Complete && in_message t.state))
+      && (len > 0 || (more = Complete && in_message t))
     then (read_loop [@tailcall]) t bs ~off:(off + n) ~len more consumed
     else consumed
 
@@ -1303,38 +1316,34 @@ module Reader = struct
 
   let force_close t =
     t.closed <- true;
+    if in_section t && t.fed > 0
+    then (
+      t.state <- Cancelled;
+      t.buffer <- Bigstring.empty)
+
+  let in_body t body' =
+    match body t with Some body -> body == body' | None -> false
+
+  let has_failed t =
     match t.state with
-    | (Head | Body (_, (Chunk_line | Trailers))) when t.fed > 0 ->
-      t.state <- Cancelled_parse;
-      t.buffer <- Bigstring.empty
-    | Done | Head | Head_done | Body _ | Fail _ | Cancelled_parse -> ()
+    | Failed _ -> true
+    | Between_messages | Start_line | Fields | Head_done | Body _ | Cancelled ->
+      false
 
   let body_remaining t body =
     match t.state with
     | Body (b, Fixed n) when b == body -> Some n
     | Body (b, _) when b == body -> None
-    | Done | Head | Head_done | Body _ | Fail _ | Cancelled_parse -> Some 0L
+    | Between_messages | Start_line | Fields | Head_done | Body _ | Failed _
+    | Cancelled ->
+      Some 0L
 
-  let in_body t body =
-    match t.state with
-    | Body (b, _) -> b == body
-    | Fail _ -> (match t.failed_in with Some b -> b == body | None -> false)
-    | Done | Head | Head_done | Cancelled_parse -> false
-
-  let between_messages t =
-    match t.state with
-    | Done -> true
-    | Head | Head_done | Body _ | Fail _ | Cancelled_parse -> false
-
-  let has_failed t =
-    match t.state with
-    | Fail _ -> true
-    | Done | Head | Head_done | Body _ | Cancelled_parse -> false
+  let between_messages t = t.state == Between_messages
 
   let next t =
     match t.state with
-    | Fail failure -> `Error failure
+    | Failed (error, _) -> `Error error
     | _ when t.closed -> `Close
-    | Done -> `Start
-    | Head | Head_done | Body _ | Cancelled_parse -> `Read
+    | Between_messages -> `Start
+    | Start_line | Fields | Head_done | Body _ | Cancelled -> `Read
 end
