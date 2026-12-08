@@ -56,10 +56,11 @@ let response st input =
   | st, Some response, _ -> st, response
   | _, None, _ -> Alcotest.fail "no response"
 
-let server ?groups version =
+let server ?ciphers ?groups version =
   E.server
     (ok
        (Tls.Config.server
+          ?ciphers
           ?groups
           ~version
           ~certificates:(`Single (Lazy.force certificate))
@@ -941,7 +942,7 @@ let changed =
       decode_error
   ]
 
-let retry ?(server_groups = [ `P256 ]) ?ch ?hrr expected () =
+let retry ?(server_groups = [ `P256 ]) ?ch ?hrr expected suites () =
   let version = `TLS_1_3, `TLS_1_3 in
   let client =
     E.client
@@ -955,6 +956,15 @@ let retry ?(server_groups = [ `P256 ]) ?ch ?hrr expected () =
   in
   let first = ref ""
   and retries = ref 0 in
+  let rewrite r rebuild change =
+    Alcotest.(check string)
+      "rebuilt"
+      (Ohex.encode r)
+      (Ohex.encode (rebuild Fun.id));
+    let changed = rebuild change in
+    Alcotest.(check bool) "changed" false (String.equal r changed);
+    changed
+  in
   let deliver role st r =
     let parsed =
       if String.get_uint8 r 0 = 22
@@ -970,13 +980,31 @@ let retry ?(server_groups = [ `P256 ]) ?ch ?hrr expected () =
         let extensions =
           List.filter (function `Padding _ -> false | _ -> true) c.extensions
         in
-        message (Core.ClientHello (change { c with extensions }))
+        rewrite
+          r
+          (fun f -> message (Core.ClientHello (f { c with extensions })))
+          change
       | Some (Core.HelloRetryRequest h), _, change ->
         incr retries;
+        Alcotest.(check bool)
+          "the first suite of the server"
+          true
+          (h.ciphersuite = List.hd suites);
+        let extensions =
+          List.filter
+            (function
+              | `SelectedGroup _ | `SelectedVersion _ -> false
+              | `Cookie _ | `UnknownExtension _ -> true)
+            h.extensions
+        in
         Option.fold
           ~none:r
           ~some:(fun change ->
-            message (Core.HelloRetryRequest (change !first h)))
+            rewrite
+              r
+              (fun f ->
+                 message (Core.HelloRetryRequest (f { h with extensions })))
+              (change !first))
           change
       | _ -> r
     in
@@ -992,7 +1020,11 @@ let retry ?(server_groups = [ `P256 ]) ?ch ?hrr expected () =
            , Packet.alert_type_to_int (snd (E.alert_of_failure f)) ));
       raise Refused
   in
-  match exchange (server ~groups:server_groups version, client) deliver with
+  let ciphers =
+    (suites : Ciphersuite.ciphersuite13 list :> Ciphersuite.ciphersuite list)
+  in
+  let server = server ~ciphers ~groups:server_groups version in
+  match exchange (server, client) deliver with
   | server, client ->
     Alcotest.(check bool) "accepted" true (expected = None);
     Alcotest.(check int) "one HelloRetryRequest" 1 !retries;
@@ -1015,34 +1047,46 @@ let changed_on_the_way =
     in
     { ch with extensions }
   in
-  [ case "nothing" (retry None)
-  ; case
-      "a forged cookie hides a changed ClientHello"
-      (retry
-         ~server_groups:[ `X25519; `P256; `P384 ]
-         ~ch:no_shares
-         ~hrr:(fun first hrr ->
-           let cookie = Digestif.SHA256.(to_raw_string (digest_string first)) in
-           { hrr with selected_group = `P384; extensions = [ `Cookie cookie ] })
-         (Some (`Server, illegal_parameter)))
-  ; case
-      "the key shares of the first ClientHello"
-      (retry ~ch:no_shares (Some (`Client, bad_record_mac)))
-  ; case
-      "the signature algorithms of the first ClientHello"
-      (retry ~ch:one_signature (Some (`Server, illegal_parameter)))
-  ; case
-      "the group of the HelloRetryRequest"
-      (retry
-         ~hrr:(fun _ hrr -> { hrr with selected_group = `P384 })
-         (Some (`Server, illegal_parameter)))
-  ; case
-      "the suite of the HelloRetryRequest"
-      (retry
-         ~hrr:(fun _ hrr ->
-           { hrr with ciphersuite = `CHACHA20_POLY1305_SHA256 })
-         (Some (`Client, illegal_parameter)))
-  ]
+  let rows order suites =
+    let case name f = case (name ^ ", " ^ order) (f suites) in
+    [ case "nothing" (retry None)
+    ; case
+        "a forged cookie hides a changed ClientHello"
+        (retry
+           ~server_groups:[ `X25519; `P256; `P384 ]
+           ~ch:no_shares
+           ~hrr:(fun first hrr ->
+             let cookie =
+               Digestif.SHA256.(to_raw_string (digest_string first))
+             in
+             { hrr with
+               selected_group = `P384
+             ; extensions = [ `Cookie cookie ]
+             })
+           (Some (`Server, illegal_parameter)))
+    ; case
+        "the key shares of the first ClientHello"
+        (retry ~ch:no_shares (Some (`Client, bad_record_mac)))
+    ; case
+        "the signature algorithms of the first ClientHello"
+        (retry ~ch:one_signature (Some (`Server, illegal_parameter)))
+    ; case
+        "the group of the HelloRetryRequest"
+        (retry
+           ~hrr:(fun _ hrr -> { hrr with selected_group = `P384 })
+           (Some (`Server, illegal_parameter)))
+    ; case
+        "the suite of the HelloRetryRequest"
+        (retry
+           ~hrr:(fun _ hrr ->
+             { hrr with
+               ciphersuite = List.find (( <> ) hrr.ciphersuite) suites
+             })
+           (Some (`Client, illegal_parameter)))
+    ]
+  in
+  rows "AES first" [ `AES_128_GCM_SHA256; `CHACHA20_POLY1305_SHA256 ]
+  @ rows "ChaCha20 first" [ `CHACHA20_POLY1305_SHA256; `AES_128_GCM_SHA256 ]
 
 let second_client_hello =
   let p256_generator =
