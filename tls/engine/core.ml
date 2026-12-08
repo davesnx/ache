@@ -245,7 +245,6 @@ type encrypted_extension =
   | `MaxFragmentLength of max_fragment_length
   | `SupportedGroups of group list
   | `ALPN of string
-  | `EarlyDataIndication
   | `UnknownExtension of int * string
   ]
 
@@ -280,17 +279,11 @@ type hello_retry =
   ; extensions : hello_retry_extension list
   }
 
-type session_ticket_extension =
-  [ `EarlyDataIndication of int32
-  | `UnknownExtension of int * string
-  ]
-
 type session_ticket =
   { lifetime : int32
   ; age_add : int32
   ; nonce : string
   ; ticket : string
-  ; extensions : session_ticket_extension list
   }
 
 type certificate_request_extension =
@@ -362,20 +355,13 @@ type psk13 =
   ; obfuscation : int32
   ; secret : string
   ; lifetime : int32
-  ; early_data : int32
   ; issued_at : Ptime.t
     (* origin : [ `Resumption | `External ] (* using different labels for
        binder_key *) *)
   }
 
-type epoch_state =
-  [ `ZeroRTT
-  | `Established
-  ]
-
 type epoch_data =
   { side : [ `Client | `Server ]
-  ; state : epoch_state
   ; protocol_version : tls_version
   ; ciphersuite : Ciphersuite.ciphersuite
   ; peer_random : string

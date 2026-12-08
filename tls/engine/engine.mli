@@ -18,12 +18,13 @@
     This library implements several extensions of TLS,
     {{:https://tools.ietf.org/html/rfc4366}TLS extensions} (such as
     server name indication, SNI),
-    {{:https://tools.ietf.org/html/rfc5746}Renegotiation extension},
+    {{:https://tools.ietf.org/html/rfc5746}Renegotiation Indication extension},
     {{:https://tools.ietf.org/html/rfc7627}Session Hash and Extended
     Master Secret Extension}.
 
     This library does not expose the server time in the server random, and
-    requires secure renegotiation.
+    requires RFC 5746 in the first handshake. It refuses renegotiation, and it
+    does not send or accept TLS 1.3 early data.
 
     This library consists of a core, implemented in a purely
     functional matter ({!Engine}, this module), and effectful parts: the
@@ -79,6 +80,7 @@ type fatal =
   | `Bad_certificate of string
   | `Missing_extension of string
   | `Illegal_parameter of string
+  | `Decrypt_error of string
   | `Bad_mac
   | `Record_overflow of int
   | `Unsupported_extension
@@ -184,17 +186,6 @@ val send_close_notify : state -> state * string
 (** [send_close_notify tls] is [tls' * out] where [tls'] is the new
     tls state, and out the (possible encrypted) close notify alert. *)
 
-val reneg :
-   ?authenticator:X509.Authenticator.t
-  -> ?acceptable_cas:X509.Distinguished_name.t list
-  -> ?cert:Config.own_cert
-  -> state
-  -> (state * string) option
-(** [reneg ~authenticator ~acceptable_cas ~cert tls] initiates a renegotation on
-    [tls], using the provided [authenticator]. It is [tls' * out] where [tls']
-    is the new tls state, and [out] either a client hello or hello request
-    (depending on which communication endpoint [tls] is). *)
-
 val key_update : ?request:bool -> state -> (state * string, failure) result
 (** [key_update ~request state] initiates a KeyUpdate (TLS 1.3 only). If
     [request] is provided and [true] (the default), the KeyUpdate message
@@ -227,9 +218,13 @@ val channel_binding :
 
 (**/**)
 
-val rewrite_next : state -> (string -> string) -> string -> string
+val rewrite_next :
+   state
+  -> (Packet.content_type * string -> Packet.content_type * string)
+  -> string
+  -> string
 (** For tests: [rewrite_next state f record] is [record], the next one that
-    [state] reads, with [f] applied to its content and sealed again under
+    [state] reads, with [f] applied to its type and content, and sealed again under
     [state]'s read keys. [state] does not change.
 
     @raise Invalid_argument when [state] can't open [record]. *)

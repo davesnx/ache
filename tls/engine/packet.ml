@@ -66,6 +66,7 @@ type alert_type =
   | CERTIFICATE_UNKNOWN [@id 46] (*RFC5246*)
   | ILLEGAL_PARAMETER [@id 47] (*RFC5246*)
   | DECODE_ERROR [@id 50] (*RFC5246*)
+  | DECRYPT_ERROR [@id 51] (*RFC5246*)
   | PROTOCOL_VERSION [@id 70] (*RFC5246*)
   | INAPPROPRIATE_FALLBACK [@id 86] (*draft-ietf-tls-downgrade-scsv*)
   | USER_CANCELED [@id 90] (*RFC5246*)
@@ -87,6 +88,7 @@ let alert_type_to_string = function
   | CERTIFICATE_UNKNOWN -> "certificate unknown"
   | ILLEGAL_PARAMETER -> "illegal parameter"
   | DECODE_ERROR -> "decode error"
+  | DECRYPT_ERROR -> "decrypt error"
   | PROTOCOL_VERSION -> "protocol version"
   | INAPPROPRIATE_FALLBACK -> "inappropriate fallback"
   | USER_CANCELED -> "user canceled"
@@ -108,6 +110,7 @@ let alert_type_to_int = function
   | CERTIFICATE_UNKNOWN -> 46 (*RFC5246*)
   | ILLEGAL_PARAMETER -> 47 (*RFC5246*)
   | DECODE_ERROR -> 50 (*RFC5246*)
+  | DECRYPT_ERROR -> 51 (*RFC5246*)
   | PROTOCOL_VERSION -> 70 (*RFC5246*)
   | INAPPROPRIATE_FALLBACK -> 86 (*draft-ietf-tls-downgrade-scsv*)
   | USER_CANCELED -> 90 (*RFC5246*)
@@ -129,6 +132,7 @@ and int_to_alert_type = function
   | 46 -> CERTIFICATE_UNKNOWN
   | 47 -> ILLEGAL_PARAMETER
   | 50 -> DECODE_ERROR
+  | 51 -> DECRYPT_ERROR
   | 70 -> PROTOCOL_VERSION
   | 86 -> INAPPROPRIATE_FALLBACK
   | 90 -> USER_CANCELED

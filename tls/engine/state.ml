@@ -34,9 +34,6 @@ type dh_secret =
   | `X25519 of Tls_ec.X25519.secret
   ]
 
-(* a collection of client and server verify bytes for renegotiation *)
-type reneg_params = string * string
-
 type common_session_data =
   { server_random : string (* 32 bytes random from the server hello *)
   ; client_random : string (* 32 bytes random from the client hello *)
@@ -55,7 +52,6 @@ type common_session_data =
 type session_data =
   { common_session_data : common_session_data
   ; ciphersuite : Ciphersuite.ciphersuite12
-  ; renegotiation : reneg_params (* renegotiation data *)
   ; session_id : string
   ; extended_ms : bool
   ; tls_unique : string
@@ -64,7 +60,6 @@ type session_data =
 (* state machine of the server *)
 type server_handshake_state =
   | AwaitClientHello (* initial state *)
-  | AwaitClientHelloRenegotiate
   | AwaitClientCertificate of session_data * dh_secret * hs_log
   | AwaitClientKeyExchange of session_data * dh_secret * hs_log
     (* server hello done is sent, waiting for client key exchange *)
@@ -76,15 +71,15 @@ type server_handshake_state =
   | AwaitClientChangeCipherSpecResume of
       session_data
       * crypto_context
-      * string
       * hs_log (* resumption: next should be change cipher spec *)
   | AwaitClientFinished of session_data * hs_log
     (* change cipher spec received, next should be the finished including a hmac
        over all handshake packets *)
-  | AwaitClientFinishedResume of session_data * string * hs_log
+  | AwaitClientFinishedResume of session_data * hs_log
     (* change cipher spec received, next should be the finished including a hmac
        over all handshake packets *)
   | Established (* handshake successfully completed *)
+  | Renegotiation_refused (* established, and later requests get no answer *)
 
 (* state machine of the client *)
 type client_handshake_state =
@@ -92,10 +87,6 @@ type client_handshake_state =
   | AwaitServerHello of
       client_hello
       * (group * dh_secret) list
-      * hs_log (* client hello is sent, handshake_params are half-filled *)
-  | AwaitServerHelloRenegotiate of
-      session_data
-      * client_hello
       * hs_log (* client hello is sent, handshake_params are half-filled *)
   | AwaitCertificate of session_data * hs_log
   | AwaitServerKeyExchange of session_data * hs_log
@@ -108,10 +99,7 @@ type client_handshake_state =
     (* server hello done expected, client key exchange and premastersecret are
        ready *)
   | AwaitServerChangeCipherSpec of
-      session_data
-      * crypto_context
-      * string
-      * hs_log (* change cipher spec expected *)
+      session_data * crypto_context * hs_log (* change cipher spec expected *)
   | AwaitServerChangeCipherSpecResume of
       session_data
       * crypto_context
@@ -119,12 +107,12 @@ type client_handshake_state =
       * hs_log (* change cipher spec expected *)
   | AwaitServerFinished of
       session_data
-      * string
       * hs_log (* finished expected with a hmac over all handshake packets *)
   | AwaitServerFinishedResume of
       session_data
       * hs_log (* finished expected with a hmac over all handshake packets *)
   | Established (* handshake successfully completed *)
+  | Renegotiation_refused (* established, and later requests get no answer *)
 
 type transcript =
   | Transcript_sha256 of Tls_crypto.SHA256.ctx
@@ -144,7 +132,6 @@ type session_data13 =
   ; master_secret : kdf
   ; exporter_master_secret : string
   ; resumption_secret : string
-  ; state : epoch_state
   ; resumed : bool
   ; client_app_secret : string
   ; server_app_secret : string
@@ -154,7 +141,8 @@ type client13_handshake_state =
   | AwaitServerHello13 of
       client_hello
       * (group * dh_secret) list
-      * string (* this is for CH1 ~> HRR ~> CH2 <~ WAIT SH *)
+      * string
+      * Ciphersuite.ciphersuite13 (* this is for CH1 ~> HRR ~> CH2 <~ WAIT SH *)
   | AwaitServerEncryptedExtensions13 of
       session_data13 * string * string * transcript
   | AwaitServerCertificateRequestOrCertificate13 of
@@ -180,8 +168,8 @@ type client13_handshake_state =
   | Established13
 
 type server13_handshake_state =
-  | AwaitClientHelloHRR13
-    (* if we sent out HRR (also to-be-used for tls13-only) *)
+  | AwaitClientHelloHRR13 of client_hello * hello_retry * transcript
+    (* the first ClientHello, our HelloRetryRequest, and their transcript *)
   | AwaitClientCertificate13 of
       session_data13
       * string
@@ -196,12 +184,6 @@ type server13_handshake_state =
       * transcript
   | AwaitClientFinished13 of
       string * crypto_context * session_ticket option * transcript
-  | AwaitEndOfEarlyData13 of
-      string
-      * crypto_context
-      * crypto_context
-      * session_ticket option
-      * transcript
   | Established13
 
 type handshake_machina_state =
@@ -214,7 +196,10 @@ type handshake_machina_state =
 type handshake_state =
   { session : [ `TLS of session_data | `TLS13 of session_data13 ] option
   ; protocol_version : tls_version
-  ; early_data_left : int32
+  ; early_data_left : int option
+    (* TLS 1.3 server: the bytes of early data that it still skips *)
+  ; dummy_ccs_left : int
+    (* the TLS 1.3 change_cipher_spec messages that the peer can still send *)
   ; machina : handshake_machina_state (* state machine state *)
   ; config : Config.config (* given config *)
   ; hs_fragment : string
@@ -314,6 +299,7 @@ type fatal =
   | `Bad_certificate of string
   | `Missing_extension of string
   | `Illegal_parameter of string
+  | `Decrypt_error of string
   | `Bad_mac
   | `Record_overflow of int
   | `Unsupported_extension
@@ -351,6 +337,7 @@ let pp_fatal ppf = function
   | `Bad_certificate msg -> Fmt.pf ppf "bad certificate: %s" msg
   | `Missing_extension msg -> Fmt.pf ppf "missing extension: %s" msg
   | `Illegal_parameter msg -> Fmt.pf ppf "illegal parameter: %s" msg
+  | `Decrypt_error msg -> Fmt.pf ppf "decrypt error: %s" msg
   | `Bad_mac -> Fmt.string ppf "MAC mismatch"
   | `Record_overflow n -> Fmt.pf ppf "record overflow %u" n
   | `Unsupported_extension -> Fmt.string ppf "unsupported extension"
@@ -377,7 +364,6 @@ let common_data_to_epoch common is_server peer_name protocol_version ciphersuite
   in
   let epoch : epoch_data =
     { side = (if is_server then `Server else `Client)
-    ; state = `Established
     ; protocol_version
     ; ciphersuite
     ; peer_random
@@ -427,8 +413,7 @@ let epoch_of_session server peer_name protocol_version = function
     { epoch with
       extended_ms = true
     ; (* RFC 8446, Appendix D, last paragraph *)
-      state = session.state
-    ; exporter_master_secret = session.exporter_master_secret
+      exporter_master_secret = session.exporter_master_secret
     }
 
 let epoch_of_hs hs =

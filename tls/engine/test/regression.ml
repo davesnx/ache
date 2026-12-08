@@ -161,7 +161,7 @@ let bad_binder_aborts () =
       (Tls.Engine.server server_config)
       (flip_last_byte hello)
   with
-  | Error (`Fatal _, _) -> ()
+  | Error (`Fatal (`Decrypt_error _), _) -> ()
   | Error (f, _) ->
     Alcotest.fail ("unexpected failure: " ^ Tls.Engine.string_of_failure f)
   | Ok _ -> Alcotest.fail "server continued after a bad PSK binder"
@@ -231,12 +231,10 @@ let tls12_ticket =
     ; obfuscation = 0l
     ; secret = String.make 32 '\x00'
     ; lifetime = 300l
-    ; early_data = 0l
     ; issued_at = Ptime.epoch
     }
   and epoch =
     { Tls.Core.side = `Client
-    ; state = `Established
     ; protocol_version = `TLS_1_2
     ; ciphersuite = `ECDHE_RSA_WITH_AES_128_GCM_SHA256
     ; peer_random = String.make 32 '\x00'

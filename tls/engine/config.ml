@@ -56,7 +56,6 @@ type config =
   { ciphers : Ciphersuite.ciphersuite list
   ; protocol_versions : tls_version * tls_version
   ; signature_algorithms : signature_algorithm list
-  ; use_reneg : bool
   ; authenticator : X509.Authenticator.t option
   ; peer_name : [ `host ] Domain_name.t option
   ; own_certificates : own_cert
@@ -67,7 +66,6 @@ type config =
   ; cached_ticket : (psk13 * epoch_data) option
   ; alpn_protocols : string list
   ; groups : group list
-  ; zero_rtt : int32
   ; ip : Ipaddr.t option
   }
 
@@ -75,9 +73,8 @@ let pp_config ppf cfg =
   Fmt.pf
     ppf
     "ciphers: %a@. minimal protocol version: %a@. maximum protocol version: \
-     %a@. signature algorithms: %a@. renegotiation enabled %B@. peer name: \
-     %a@. own certificate: %a@. acceptable CAs: %a@. alpn protocols: %a@. \
-     groups: %a@. IP: %a@."
+     %a@. signature algorithms: %a@. peer name: %a@. own certificate: %a@. \
+     acceptable CAs: %a@. alpn protocols: %a@. groups: %a@. IP: %a@."
     Fmt.(list ~sep:(any ", ") Ciphersuite.pp_ciphersuite)
     cfg.ciphers
     pp_tls_version
@@ -86,7 +83,6 @@ let pp_config ppf cfg =
     (snd cfg.protocol_versions)
     Fmt.(list ~sep:(any ", ") pp_signature_algorithm)
     cfg.signature_algorithms
-    cfg.use_reneg
     Fmt.(option ~none:(any "none provided") Domain_name.pp)
     cfg.peer_name
     pp_own_cert
@@ -125,7 +121,6 @@ let default_config =
   { ciphers = default_ciphers
   ; protocol_versions = `TLS_1_2, `TLS_1_3
   ; signature_algorithms = Core.signature_algorithms
-  ; use_reneg = false
   ; authenticator = None
   ; peer_name = None
   ; own_certificates = `None
@@ -136,7 +131,6 @@ let default_config =
   ; alpn_protocols = []
   ; groups = supported_groups
   ; ticket_cache = None
-  ; zero_rtt = 0l
   ; ip = None
   }
 
@@ -448,9 +442,6 @@ and of_client conf = conf
 
 let peer conf name = { conf with peer_name = Some name }
 let ip conf ip = { conf with ip = Some ip }
-let with_authenticator conf auth = { conf with authenticator = Some auth }
-let with_own_certificates conf own_certificates = { conf with own_certificates }
-let with_acceptable_cas conf acceptable_cas = { conf with acceptable_cas }
 let ( <?> ) ma b = match ma with None -> b | Some a -> a
 
 let client
@@ -459,7 +450,6 @@ let client
       ?ciphers
       ?version
       ?signature_algorithms
-      ?reneg
       ?certificates
       ?cached_session
       ?cached_ticket
@@ -479,7 +469,6 @@ let client
     ; ciphers
     ; protocol_versions = version <?> default_config.protocol_versions
     ; signature_algorithms
-    ; use_reneg = reneg <?> default_config.use_reneg
     ; own_certificates = certificates <?> default_config.own_certificates
     ; peer_name
     ; cached_session
@@ -499,7 +488,6 @@ let server
       ?ciphers
       ?version
       ?signature_algorithms
-      ?reneg
       ?certificates
       ?acceptable_cas
       ?authenticator
@@ -507,7 +495,6 @@ let server
       ?ticket_cache
       ?alpn_protocols
       ?groups
-      ?zero_rtt
       ?ip
       ()
   =
@@ -520,7 +507,6 @@ let server
       ciphers
     ; protocol_versions = version <?> default_config.protocol_versions
     ; signature_algorithms
-    ; use_reneg = reneg <?> default_config.use_reneg
     ; own_certificates = certificates <?> default_config.own_certificates
     ; acceptable_cas = acceptable_cas <?> default_config.acceptable_cas
     ; authenticator
@@ -528,7 +514,6 @@ let server
     ; alpn_protocols = alpn_protocols <?> default_config.alpn_protocols
     ; ticket_cache
     ; groups = groups <?> default_config.groups
-    ; zero_rtt = zero_rtt <?> default_config.zero_rtt
     ; ip
     }
   in

@@ -220,7 +220,8 @@ let answer_hello_retry_request state (ch : client_hello) hrr secrets raw log =
     AwaitServerHello13
       ( new_ch
       , [ secret ]
-      , String.concat "" [ ch0_hdr; ch0_data; raw; new_ch_raw ] )
+      , String.concat "" [ ch0_hdr; ch0_data; raw; new_ch_raw ]
+      , hrr.ciphersuite )
   in
 
   Tracing.hs ~tag:"handshake-out" (ClientHello new_ch);
@@ -237,7 +238,7 @@ let answer_encrypted_extensions
       raw
       transcript
   =
-  (* TODO we now know: - hostname - early_data (preserve this in session!!) *)
+  (* TODO we now know: - hostname (preserve this in session!!) *)
   (* next message is either CertificateRequest or Certificate (or finished if PSK) *)
   let* alpn_protocol =
     match
@@ -398,7 +399,7 @@ let answer_finished
   let* () =
     guard
       (String.equal fin f_data)
-      (`Fatal (`Handshake (`Message "couldn't verify finished")))
+      (`Fatal (`Decrypt_error "couldn't verify finished"))
   in
   let* () =
     guard (String.length state.hs_fragment = 0) (`Fatal (`Handshake `Fragments))
@@ -498,21 +499,11 @@ let answer_session_ticket state st =
           st.nonce
       in
       let issued_at = cache.timestamp () in
-      let early_data =
-        match
-          Utils.map_find
-            ~f:(function `EarlyDataIndication x -> Some x | _ -> None)
-            st.extensions
-        with
-        | None -> 0l
-        | Some x -> x
-      in
       let psk =
         { identifier = st.ticket
         ; obfuscation = st.age_add
         ; secret
         ; lifetime = st.lifetime
-        ; early_data
         ; issued_at
         }
       in
@@ -560,7 +551,12 @@ let handle_handshake cs hs buf =
   let* handshake = map_reader_error (parse_handshake buf) in
   Tracing.hs ~tag:"handshake-in" handshake;
   match cs, handshake with
-  | AwaitServerHello13 (ch, secrets, log), ServerHello sh ->
+  | AwaitServerHello13 (ch, secrets, log, suite), ServerHello sh ->
+    let* () =
+      guard
+        (sh.ciphersuite = (suite :> Ciphersuite.ciphersuite))
+        (`Fatal (`Illegal_parameter "not the suite of the HelloRetryRequest"))
+    in
     answer_server_hello hs ch sh secrets buf log
   | AwaitServerEncryptedExtensions13 (sd, es, ss, tr), EncryptedExtensions ee ->
     answer_encrypted_extensions hs sd es ss ee buf tr

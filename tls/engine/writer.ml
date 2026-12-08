@@ -256,7 +256,6 @@ let assemble_encrypted_extension e =
     assemble_alpn_protocols [ protocol ], APPLICATION_LAYER_PROTOCOL_NEGOTIATION
   | `SupportedGroups groups ->
     assemble_supported_groups groups, SUPPORTED_GROUPS
-  | `EarlyDataIndication -> "", EARLY_DATA
   | _ -> invalid_arg "unknown extension"
 
 let assemble_retry_extension e =
@@ -395,16 +394,6 @@ let assemble_digitally_signed signature =
 let assemble_digitally_signed_1_2 sigalg signature =
   assemble_hash_signature sigalg ^ assemble_digitally_signed signature
 
-let assemble_session_ticket_extension e =
-  assemble_ext
-  @@
-  match e with
-  | `EarlyDataIndication max ->
-    let buf = Bytes.create 4 in
-    Bytes.set_int32_be buf 0 max;
-    Bytes.unsafe_to_string buf, EARLY_DATA
-  | _ -> invalid_arg "unknown extension"
-
 let assemble_session_ticket (se : session_ticket) =
   let buf = Bytes.create 9 in
   Bytes.set_int32_be buf 0 se.lifetime;
@@ -412,16 +401,14 @@ let assemble_session_ticket (se : session_ticket) =
   Bytes.set_uint8 buf 8 (String.length se.nonce);
   let ticketlen = Bytes.create 2 in
   Bytes.set_uint16_be ticketlen 0 (String.length se.ticket);
-  let exts =
-    assemble_extensions assemble_session_ticket_extension se.extensions
-  in
+  let no_extensions = "\000\000" in
   String.concat
     ""
     [ Bytes.unsafe_to_string buf
     ; se.nonce
     ; Bytes.unsafe_to_string ticketlen
     ; se.ticket
-    ; exts
+    ; no_extensions
     ]
 
 let assemble_client_ec_key_exchange kex =

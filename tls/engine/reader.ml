@@ -96,9 +96,9 @@ let validate_alert (lvl, typ) =
   | ( WARNING
     , (( UNEXPECTED_MESSAGE | BAD_RECORD_MAC | RECORD_OVERFLOW
        | HANDSHAKE_FAILURE | BAD_CERTIFICATE | ILLEGAL_PARAMETER | DECODE_ERROR
-       | PROTOCOL_VERSION | INAPPROPRIATE_FALLBACK | MISSING_EXTENSION
-       | UNSUPPORTED_EXTENSION | UNRECOGNIZED_NAME | NO_APPLICATION_PROTOCOL )
-       as x) ) ->
+       | DECRYPT_ERROR | PROTOCOL_VERSION | INAPPROPRIATE_FALLBACK
+       | MISSING_EXTENSION | UNSUPPORTED_EXTENSION | UNRECOGNIZED_NAME
+       | NO_APPLICATION_PROTOCOL ) as x) ) ->
     raise_unknown (alert_type_to_string x ^ " must always be fatal")
   (* those are always warnings *)
   | FATAL, ((USER_CANCELED | NO_RENEGOTIATION) as x) ->
@@ -434,10 +434,6 @@ let parse_encrypted_extension raw =
       (match parse_alpn_protocols buf with
       | [ protocol ] -> `ALPN protocol
       | _ -> raise_unknown "bad ALPN (none or multiple names)")
-    | Some EARLY_DATA ->
-      if String.length buf <> 0
-      then raise_trailing_bytes "server early_data"
-      else `EarlyDataIndication
     | Some x ->
       raise_unknown ("bad encrypted extension " ^ extension_type_to_string x)
       (* TODO maybe unknown instead? *)
@@ -698,18 +694,8 @@ let parse_digitally_signed_1_2 buf =
   | Error (`Decode _) as e -> e
 
 let parse_session_ticket_extension raw =
-  let etype, len, buf = parse_ext raw in
-  let data =
-    match int_to_extension_type etype with
-    | Some EARLY_DATA ->
-      if String.length buf <> 4
-      then raise_unknown "bad early_data extension in session ticket"
-      else
-        let size = String.get_int32_be buf 0 in
-        `EarlyDataIndication size
-    | _ -> `UnknownExtension (etype, buf)
-  in
-  Some data, shift raw (4 + len)
+  let _, len, _ = parse_ext raw in
+  Some (), shift raw (4 + len)
 
 let parse_session_ticket buf =
   let lifetime = String.get_int32_be buf 0
@@ -718,8 +704,10 @@ let parse_session_ticket buf =
   let nonce = String.sub buf 9 nonce_len in
   let ticket_len = String.get_uint16_be buf (9 + nonce_len) in
   let ticket, exts_buf = split_str ~start:(11 + nonce_len) buf ticket_len in
-  let extensions = parse_extensions parse_session_ticket_extension exts_buf in
-  { lifetime; age_add; nonce; ticket; extensions }
+  let (_ : unit list) =
+    parse_extensions parse_session_ticket_extension exts_buf
+  in
+  { lifetime; age_add; nonce; ticket }
 
 let parse_client_ec_key_exchange_exn buf =
   let len = String.get_uint8 buf 0 in

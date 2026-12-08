@@ -329,8 +329,8 @@ how to generate local test certificates.
 
 On the server, `Ache_lwt_tls.Server.create_connection_handler_with_fd` performs
 the TLS handshake within the smaller of `idle_timeout` and `head_timeout` (30 s
-by default), closes the socket on failure, reports handshake errors to
-`?on_handshake_error`, and rejects configs with non-zero `zero_rtt`.
+by default), closes the socket on failure, and reports handshake errors to
+`?on_handshake_error`.
 
 <!-- example: examples/lwt/lwt_tls_hello_server.ml -->
 ```ocaml

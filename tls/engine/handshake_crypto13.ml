@@ -37,8 +37,6 @@ let dh_gen_key group =
     let secret, shared = Tls_ec.X25519.gen_key () in
     `X25519 secret, shared
 
-let trace tag cs = Tracing.cs ~tag:("crypto " ^ tag) cs
-
 let hkdf_extract ~hash ~salt ikm =
   match hash with
   | `SHA256 -> Tls_crypto.SHA256.hkdf_extract ~salt ikm
@@ -60,11 +58,7 @@ let hkdflabel label context length =
   Bytes.set_uint16_be len_llen 0 length;
   Bytes.set_uint8 len_llen 2 (String.length lbl);
   let clen = String.make 1 (Char.unsafe_chr (String.length context)) in
-  let lbl =
-    String.concat "" [ Bytes.unsafe_to_string len_llen; lbl; clen; context ]
-  in
-  trace "hkdflabel" lbl;
-  lbl
+  String.concat "" [ Bytes.unsafe_to_string len_llen; lbl; clen; context ]
 
 let derive_secret_no_hash hash prk ?length ?(ctx = "") label =
   let length =
@@ -75,10 +69,7 @@ let derive_secret_no_hash hash prk ?length ?(ctx = "") label =
     | Some x -> x
   in
   let info = hkdflabel label ctx length in
-  trace "prk" prk;
-  let key = hkdf_expand ~hash ~prk ~info length in
-  trace ("derive_secret: " ^ label) key;
-  key
+  hkdf_expand ~hash ~prk ~info length
 
 module Transcript = struct
   type t = State.transcript
@@ -102,7 +93,6 @@ module Transcript = struct
 end
 
 let derive_secret_ctx t label ctx =
-  trace "derive secret ctx" ctx;
   derive_secret_no_hash t.State.hash t.State.secret ~ctx label
 
 let derive_secret t label transcript =
@@ -117,10 +107,7 @@ let derive t secret_ikm =
     then ""
     else derive_secret t "derived" (Transcript.init t.State.hash)
   in
-  trace "derive: secret_ikm" secret_ikm;
-  trace "derive: salt" salt;
   let secret = hkdf_extract ~hash:t.State.hash ~salt secret_ikm in
-  trace "derive (extracted secret)" secret;
   { t with State.secret }
 
 let traffic_key cipher prk =
@@ -133,10 +120,8 @@ let traffic_key cipher prk =
   let iv = hkdf_expand ~hash ~prk ~info:iv_info iv_len in
   key, iv
 
-let ctx t label secret =
+let ctx t secret =
   let secret, nonce = traffic_key t.State.cipher secret in
-  trace (label ^ " secret") secret;
-  trace (label ^ " nonce") nonce;
   { State.sequence = 0L
   ; cipher_st =
       Crypto.Ciphers.get_aead_cipher
@@ -145,19 +130,14 @@ let ctx t label secret =
         (Ciphersuite.suite t.State.cipher).aead
   }
 
-let early_traffic t transcript =
-  let secret = derive_secret t "c e traffic" transcript in
-  secret, ctx t "client early traffic" secret
-
 let hs_ctx t transcript =
-  Tracing.cs ~tag:"hs ctx with sec" t.State.secret;
   let h = Transcript.hash transcript in
   let server_handshake_traffic_secret = derive_secret_ctx t "s hs traffic" h
   and client_handshake_traffic_secret = derive_secret_ctx t "c hs traffic" h in
   ( server_handshake_traffic_secret
-  , ctx t "server handshake traffic" server_handshake_traffic_secret
+  , ctx t server_handshake_traffic_secret
   , client_handshake_traffic_secret
-  , ctx t "client handshake traffic" client_handshake_traffic_secret )
+  , ctx t client_handshake_traffic_secret )
 
 let app_ctx t transcript =
   let h = Transcript.hash transcript in
@@ -166,13 +146,13 @@ let app_ctx t transcript =
     derive_secret_ctx t "c ap traffic" h
   in
   ( server_application_traffic_secret
-  , ctx t "server application traffic" server_application_traffic_secret
+  , ctx t server_application_traffic_secret
   , client_application_traffic_secret
-  , ctx t "client application traffic" client_application_traffic_secret )
+  , ctx t client_application_traffic_secret )
 
 let app_secret_n_1 t app_secret =
   let secret = derive_secret_no_hash t.State.hash app_secret "traffic upd" in
-  secret, ctx t "traffic update" secret
+  secret, ctx t secret
 
 let exporter t transcript = derive_secret t "exp master" transcript
 let resumption t transcript = derive_secret t "res master" transcript

@@ -41,9 +41,8 @@ are left out):
   (`Handshake_crypto13.Transcript`); the TLS 1.3 server and client states
   carry it in place of the log string (the client keeps the string until
   ServerHello, which fixes the hash). `derive_secret`, `finished`, `hs_ctx`,
-  `app_ctx`, `exporter`, `resumption` and `early_traffic` take a transcript;
-  `hs_ctx` and `app_ctx` finalize it once for both secrets. The server
-  derives the client early-traffic context only when it accepts 0-RTT data.
+  `app_ctx`, `exporter` and `resumption` take a transcript; `hs_ctx` and
+  `app_ctx` finalize it once for both secrets.
   For SHA-256 suites, HKDF and HMAC use `Tls_crypto.SHA256` in place of
   `kdf.hkdf` and Digestif. Test: `test/handshake13.ml`, whose expected
   output comes from the engine before this change (since task 170: from
@@ -99,7 +98,6 @@ are left out):
   default cipher lists put ChaCha20-Poly1305 first (`config.ml`): the
   portable AES uses lookup tables. Test: `test/default_ciphers.ml`, run as
   is and with `ACHE_TLS_CRYPTO_GCM=generic`.
-- 61c9612, 3d68554: `config.mli` documents the replay risk of `zero_rtt`.
 - 52a6bfc, 81b4aa8: the loops over records, handshake messages and peer lists
   are tail-recursive (`engine.ml`, `reader.ml`, `handshake_common.ml`,
   `handshake_crypto.ml`), and `assemble_records` has one path for any number of
@@ -119,3 +117,18 @@ are left out):
   TLS_FALLBACK_SCSV, RFC 5746, refused renegotiation, skipped early data, bad
   key shares, and changed signatures, Finished messages and suites.
   `Engine.rewrite_next` is for these tests.
+- Task 172: no early data and no renegotiation. `zero_rtt`, `reneg`,
+  `use_reneg`, `Engine.reneg`, `psk13.early_data` and `epoch_data.state` are
+  removed. The server skips at most 2^14 bytes of early data, until the first
+  record that it can read, also after HelloRetryRequest. It refuses application
+  data before the client's Finished. The first later ClientHello or HelloRequest
+  gets a `no_renegotiation` warning, and the next ones get no answer. The engine
+  sends nothing after its own `close_notify`. In TLS 1.3 it drops at
+  most 16 `change_cipher_spec` messages: RFC 9846 5 sets no limit. A bad
+  signature, Finished or PSK binder gets `decrypt_error`, and a downgrade mark gets `illegal_parameter`. No
+  secret and no application data goes to the debug log. After HelloRetryRequest
+  the server uses the transcript, group and suite in its state, not a cookie,
+  and checks the second ClientHello (RFC 9846 4.2.2). The client checks that
+  ServerHello has the suite of the HelloRetryRequest (4.2.4). TLS 1.2
+  resumption follows RFC 7627 5.3 on both sides. Tests: `test/refused.ml`,
+  `test/regression.ml`.

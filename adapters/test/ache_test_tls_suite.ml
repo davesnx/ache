@@ -4,25 +4,6 @@ open Ache_test_helpers
 let certs = Ache_test_certs.generate ()
 let server_config = Ache_test_certs.server_config certs
 let client_config = Ache_test_certs.client_config certs
-
-let zero_rtt_server_config =
-  match
-    Tls.Config.server
-      ~certificates:(`Single ([ certs.Ache_test_certs.certificate ], certs.key))
-      ~zero_rtt:0x4000l
-      ()
-  with
-  | Ok config -> config
-  | Error (`Msg m) -> failwith m
-
-let check_zero_rtt_rejected name f =
-  match f () with
-  | () ->
-    Alcotest.failf
-      "%s: a server config with a non-zero zero_rtt is accepted"
-      name
-  | exception Invalid_argument _ -> ()
-
 let localhost = Domain_name.(host_exn (of_string_exn "localhost"))
 let server_errors : Server_connection.error list ref = ref []
 let handshake_errors : exn list ref = ref []
