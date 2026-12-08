@@ -1941,7 +1941,7 @@ let test_server_run_survives_accept_errors () =
             Lwt_unix.close fresh >>= fun () -> Lwt_unix.close first))
        (fun () ->
           Unix.kill child Sys.sigkill;
-          let (_ : int * Unix.process_status) = Unix.waitpid [] child in
+          Lwt_unix.waitpid [] child >>= fun (_ : int * Unix.process_status) ->
           Lwt_io.close output))
 
 let test_server_run_stop () =
