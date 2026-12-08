@@ -8,11 +8,7 @@
 #include <caml/mlvalues.h>
 
 #ifdef ACCELERATE
-# ifdef _MSC_VER
-#  include <intrin.h>
-# else
-#  include <x86intrin.h>
-# endif
+# include <x86intrin.h>
 #define __mc_ACCELERATE__
 #define __mc_detect_features__
 #endif
@@ -52,23 +48,18 @@ extern struct _mc_cpu_features ache_mc_detected_cpu_features;
 
 #endif /* __mc_ACCELERATE__ */
 
-#if defined (__x86_64__) || defined (__aarch64__) || defined (__powerpc64__) || defined (__ppc64__) || (64 == __riscv_xlen) || defined (__s390x__) || (defined (__mips__) && _MIPS_SIM==_ABI64) || defined (__loongarch_lp64) || (1 == _WIN64)
+#if defined (__x86_64__) || defined (__aarch64__) || defined (__powerpc64__) || defined (__ppc64__) || (64 == __riscv_xlen) || defined (__s390x__) || (defined (__mips__) && _MIPS_SIM==_ABI64) || defined (__loongarch_lp64)
 #define ARCH_64BIT
-#elif defined (__i386__) || defined (__arm__) || (32 == __riscv_xlen) || (defined (__mips__) && _MIPS_SIM==_ABIO32) || defined (__ppc__) || (1 == _WIN32)
-#define ARCH_32BIT
 #else
-#error "unsupported platform"
+#error "ache-tls needs a 64-bit platform"
+#endif
+
+#ifdef _MSC_VER
+#error "ache-tls does not support MSVC"
 #endif
 
 #ifndef __unused
-# if defined(_MSC_VER) && _MSC_VER >= 1500
-#  define __unused(x) __pragma( warning (push) ) \
-    __pragma( warning (disable:4189 ) ) \
-    x \
-    __pragma( warning (pop))
-# else
-#  define __unused(x) x __attribute__((unused))
-# endif
+# define __unused(x) x __attribute__((unused))
 #endif
 #define __unit() value __unused(_)
 
@@ -108,9 +99,6 @@ CAMLprim value ache_mc_ghash_init_key_generic (value key, value m);
 
 CAMLprim value
 ache_mc_ghash_generic (value m, value hash, value src, value off, value len);
-
-CAMLprim value
-ache_mc_xor_into_generic (value b1, value off1, value b2, value off2, value n);
 
 CAMLprim value
 ache_mc_xor_into_bytes_generic (value b1, value off1, value b2, value off2, value n);

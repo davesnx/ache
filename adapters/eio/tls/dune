@@ -15,5 +15,4 @@
   eio.unix
   ipaddr
   ache-tls
-  ache-eio-tls.tls-eio
   ache-tls.session))

@@ -6,7 +6,6 @@ let () =
         c
         ~includes:[]
         [ "__x86_64__", Switch
-        ; "__i386__", Switch
         ; "__powerpc64__", Switch
         ; "__s390x__", Switch
         ; "__aarch64__", Switch
@@ -14,10 +13,9 @@ let () =
     in
     match defines with
     | (_, Switch true) :: _ -> `x86_64
-    | _ :: (_, Switch true) :: _ -> `x86
-    | _ :: _ :: (_, Switch true) :: _ -> `ppc64
-    | _ :: _ :: _ :: (_, Switch true) :: _ -> `s390x
-    | _ :: _ :: _ :: _ :: (_, Switch true) :: _ -> `arm64
+    | _ :: (_, Switch true) :: _ -> `ppc64
+    | _ :: _ :: (_, Switch true) :: _ -> `s390x
+    | _ :: _ :: _ :: (_, Switch true) :: _ -> `arm64
     | _ -> `unknown
   in
   let os =
@@ -33,7 +31,7 @@ let () =
   in
   let ent_flags =
     match arch with
-    | `x86_64 | `x86 -> [ "-DENTROPY"; "-mrdrnd"; "-mrdseed" ]
+    | `x86_64 -> [ "-DENTROPY"; "-mrdrnd"; "-mrdseed" ]
     | _ -> []
   in
   let std_flags = [ "--std=c11"; "-Wall"; "-Wextra"; "-Wpedantic"; "-O3" ] in

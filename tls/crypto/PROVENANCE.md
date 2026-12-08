@@ -46,24 +46,20 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
 - `test/test_gcm_diff.ml` compares AES-GCM with opam's mirage-crypto on
   random input, once for each path; `bench/bench_gcm.ml` runs AES-GCM in a
   loop for `perf stat`.
-- ChaCha20-Poly1305 with a 12-byte nonce has a faster path, written for
-  ache (not from mirage-crypto): `src/native/chacha20_poly1305.c` seals or
-  opens one record in one C call, with AVX2 or AVX-512 on x86_64
+- ChaCha20-Poly1305 is written for ache (not from mirage-crypto):
+  `src/native/chacha20_poly1305.c` seals or opens one record in one C call,
+  on the block function of `chacha_generic.c` and the Poly1305 code of
+  `poly1305-donna-64.h`, with AVX2 or AVX-512 on x86_64
   (`__builtin_cpu_supports`) and generic C elsewhere. The environment
   variable `ACHE_TLS_CRYPTO_CHACHA` (`generic` or `avx2`), read at start-up,
   lowers the path. `test/test_chacha_diff.ml` compares it with opam's
   mirage-crypto, once for each path.
-- `Chacha20.crypt` raises `Invalid_argument` when the block counter would
-  wrap (`ctr` plus the block count is more than 2^32 in IETF mode or 2^64
-  with an 8-byte nonce), where mirage-crypto wraps to 0 and repeats the key
-  stream. The upstream test "Chacha20 counter rollover", which expected the
-  wrap, now expects the exception.
-- The ChaCha20 block function (`chacha.c`, `chacha_generic.c`) and
-  `xor_into` (`misc.c`, `misc_sse.c`) write to `dst` through `memcpy`, not
+- The ChaCha20 block function (`chacha_generic.c`) and `xor_into`
+  (`misc.c`, `misc_sse.c`) write to `dst` through `memcpy`, not
   through a `uint32_t *` or `uint64_t *` cast: TLS records are encrypted at
   an odd offset, and an unaligned store is undefined behavior in C.
-- The AES-CTR and GCM counter functions (`misc.c`, `misc_sse.c`) write each
-  counter block through `memcpy`.
+- The GCM counter functions (`misc.c`, `misc_sse.c`) write each counter
+  block through `memcpy`.
 - The generic GHASH on 64-bit CPUs (`ghash_generic.c`, used without
   PCLMULQDQ, such as on aarch64) is `br_ghash_ctmul64` of BearSSL
   (https://www.bearssl.org/git/BearSSL, `src/hash/ghash_ctmul64.c` at commit
@@ -88,5 +84,14 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   Digestif on random input of 0 to 10000 bytes, once for each path.
 - `Uncommon.invalid_arg` formats with `Format.kasprintf`, not the shared
   `Format.str_formatter`, so a message raised on any domain but the first
-  keeps its text. The ChaCha20 AEAD key and nonce error message states the
-  supported lengths and the given ones in the right order.
+  keeps its text.
+- Code that the TLS engine does not use is removed: ECB, the public CTR mode
+  (GCM keeps its own counter mode), ARC4, the `Poly1305` module,
+  `Chacha20.crypt`, ChaCha20 with an 8-byte nonce or a 16-byte key, and the
+  `authenticate_encrypt_tag` and `authenticate_decrypt_tag` functions, with
+  `chacha.c`, `poly1305-donna.c` and their tests. `Chacha20` takes only
+  32-byte keys and 12-byte nonces, and raises `Invalid_argument` for others.
+- The C code for 32-bit platforms and MSVC is removed (`ghash_ctmul.c`,
+  `poly1305-donna-32.h` and branches of the other files), and so is the code
+  of `aes_generic.c` for builds without `FULL_UNROLL`, which was always
+  defined. `mirage_crypto.h` stops with `#error` on these platforms.

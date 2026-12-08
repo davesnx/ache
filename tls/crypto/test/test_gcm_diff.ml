@@ -67,14 +67,6 @@ let check_case st len =
   let c_ref_noad = Ref.authenticate_encrypt ~key:theirs ~nonce msg in
   if c_ref_noad <> Ours.authenticate_encrypt ~key:ours ~nonce msg
   then fail "encrypt without adata differs: %s" ctx;
-  let ct_ref, tag_ref =
-    Ref.authenticate_encrypt_tag ~key:theirs ~nonce ~adata msg
-  in
-  let ct_ours, tag_ours =
-    Ours.authenticate_encrypt_tag ~key:ours ~nonce ~adata msg
-  in
-  if ct_ref <> ct_ours || tag_ref <> tag_ours
-  then fail "encrypt_tag differs: %s" ctx;
   let src_off = Random.State.int st 40 in
   let src = random_string st src_off ^ msg ^ random_string st 7 in
   let dst_off = Random.State.int st 40 in
@@ -125,11 +117,6 @@ let check_case st len =
   | Some m when m = msg -> ()
   | Some _ -> fail "decrypt wrong plaintext: %s" ctx
   | None -> fail "decrypt rejected: %s" ctx);
-  (match
-     Ours.authenticate_decrypt_tag ~key:ours ~nonce ~adata ~tag:tag_ref ct_ref
-   with
-  | Some m when m = msg -> ()
-  | _ -> fail "decrypt_tag failed: %s" ctx);
   let enc = Bytes.unsafe_to_string d_ref in
   let out_off = Random.State.int st 40 in
   let out_fill = random_string st (out_off + len + Random.State.int st 9) in

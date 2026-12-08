@@ -29,10 +29,6 @@
 #include "mirage_crypto.h"
 #include <string.h>
 
-/* 64-bit Windows sets ARCH_64BIT, but ghash_ctmul.c implements GHASH for
- * MSVC. */
-#if defined(ARCH_64BIT) && !defined(_MSC_VER)
-
 static inline uint64_t br_dec64be (const void *src) {
   uint64_t x;
   memcpy (&x, src, 8);
@@ -182,5 +178,3 @@ ache_mc_ghash_generic (value m, value hash, value src, value off, value len) {
                     _st_uint8_off (src, off), Int_val (len));
   return Val_unit;
 }
-
-#endif /* ARCH_64BIT */

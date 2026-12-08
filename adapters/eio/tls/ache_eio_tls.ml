@@ -1,4 +1,5 @@
 exception Truncated
+exception Tls_failure = Tls_session.Tls_failure
 
 type flow = [ Eio.Flow.two_way_ty | Eio.Resource.close_ty ] Eio.Resource.t
 
@@ -52,10 +53,7 @@ module Client_flow = struct
     | Ok response -> Option.iter (send_ignoring_errors t) response
     | Error (failure, response) ->
       send_ignoring_errors t response;
-      raise
-        (match failure with
-        | `Alert alert -> Tls_eio.Tls_alert alert
-        | failure -> Tls_eio.Tls_failure failure)
+      raise (Tls_failure failure)
 
   let pull t =
     match Eio.Flow.single_read t.tcp t.read with
@@ -153,9 +151,7 @@ module Client_flow = struct
   let close t = Eio.Resource.close t.tcp
 end
 
-(* The server side: a TLS session driven by [Tls.Engine] on the TCP flow.
-   tls-eio 2.1.5 reads TCP 4 KiB at a time and writes through
-   [Eio.Flow.copy_string], which eio 1.7 splits into 4 KiB writes. *)
+(* The server side: a TLS session driven by [Tls.Engine] on the TCP flow. *)
 module Server_flow = struct
   (* The largest TLS 1.2 record: a 5-byte header and up to 2^14 + 2048 bytes
      (RFC 5246 §6.2.3). *)
@@ -279,10 +275,7 @@ module Server_flow = struct
       Queue.push (concat (alert :: responses)) t.records;
       t.broken <- true;
       ignoring_errors (fun () -> bounded t (fun () -> flush t)));
-    raise
-      (match failure with
-      | `Alert alert -> Tls_eio.Tls_alert alert
-      | failure -> Tls_eio.Tls_failure failure)
+    raise (Tls_failure failure)
 
   let feed t responses raw =
     match Tls_session.feed t.session raw with

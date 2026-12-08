@@ -11,17 +11,26 @@ let error_handler error =
   prerr_endline ("request failed: " ^ message);
   exit 1
 
+let get_ok = function
+  | Ok value -> value
+  | Error (`Msg message) -> failwith message
+
 let () =
   let port = int_of_string Sys.argv.(1) in
   let ca = Sys.argv.(2) in
+  let authenticator =
+    let cas =
+      get_ok
+        (X509.Certificate.decode_pem_multiple
+           (In_channel.with_open_bin ca In_channel.input_all))
+    in
+    X509.Authenticator.chain_of_trust
+      ~time:(fun () -> Some (Ptime_clock.now ()))
+      cas
+  in
+  let tls = get_ok (Tls.Config.client ~authenticator ()) in
   Lwt_main.run
     (let open Lwt.Syntax in
-     let* authenticator = X509_lwt.authenticator (`Ca_file ca) in
-     let tls =
-       match Tls.Config.client ~authenticator () with
-       | Ok tls -> tls
-       | Error (`Msg message) -> failwith message
-     in
      let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
      let* () =
        Lwt_unix.connect socket Unix.(ADDR_INET (inet_addr_loopback, port))

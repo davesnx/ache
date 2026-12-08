@@ -71,45 +71,9 @@ let rec all_in table s i len =
 
 let tchars = table is_tchar
 
-external string_get64 : string -> int -> int64 = "%caml_string_get64u"
-
-let[@inline] bytes_in w lo hi =
-  Int64.logand
-    (Int64.logand (Int64.add w lo) (Int64.lognot (Int64.add w hi)))
-    0x8080808080808080L
-
-(* Whether each byte of [w] is an ASCII letter, a digit or '-': a byte below
-   0x80 gets its high bit from [x + (0x80 - lo)] when [x >= lo], without a carry
-   into the next byte. *)
-let[@inline] alnum_dash_word w =
-  Int64.equal (Int64.logand w 0x8080808080808080L) 0L
-  &&
-  let letter =
-    bytes_in
-      (Int64.logor w 0x2020202020202020L)
-      0x1f1f1f1f1f1f1f1fL
-      0x0505050505050505L
-  and digit = bytes_in w 0x5050505050505050L 0x4646464646464646L
-  and dash =
-    Int64.logand
-      (Int64.lognot
-         (Int64.add (Int64.logxor w 0x2d2d2d2d2d2d2d2dL) 0x7f7f7f7f7f7f7f7fL))
-      0x8080808080808080L
-  in
-  Int64.equal (Int64.logor letter (Int64.logor digit dash)) 0x8080808080808080L
-
-(* Called with [len = String.length s >= 8]: each load reads the 8 bytes at an
-   offset from 0 to [len - 8]. *)
-let rec alnum_dash_words s i len =
-  if i + 8 <= len
-  then
-    alnum_dash_word (string_get64 s i)
-    && (alnum_dash_words [@tailcall]) s (i + 8) len
-  else alnum_dash_word (string_get64 s (len - 8))
-
 let is_token s =
   let len = String.length s in
-  len > 0 && ((len >= 8 && alnum_dash_words s 0 len) || all_in tchars s 0 len)
+  len > 0 && all_in tchars s 0 len
 
 let field_chars = table Char_class.is_field_char
 let has_non_field_char s i = not (all_in field_chars s i (String.length s))
@@ -334,21 +298,6 @@ let rec hex_top_shift len shift =
 
 let write_chunk_length t len =
   write_hex_digits t len (hex_top_shift len 0);
-  write_crlf t
-
-let write_string_chunk t chunk =
-  write_chunk_length t (String.length chunk);
-  write_string t chunk;
-  write_crlf t
-
-let write_bigstring_chunk t chunk =
-  write_chunk_length t (Bigstring.length chunk);
-  write_bigstring t chunk;
-  write_crlf t
-
-let schedule_bigstring_chunk t chunk =
-  write_chunk_length t (Bigstring.length chunk);
-  schedule_bigstring t chunk;
   write_crlf t
 
 module Writer = struct

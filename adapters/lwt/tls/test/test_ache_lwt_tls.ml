@@ -101,55 +101,35 @@ let with_server
       (wrap (fun fd addr -> handler fd addr))
       f)
 
-type raw =
-  { tls : Tls_lwt.Unix.t
-  ; output : Lwt_io.output_channel
-  ; tcp_eof : bool ref
-  ; fd : Lwt_unix.file_descr
-  }
-
-let raw_channels fd =
-  let tcp_eof = ref false in
-  let input =
-    Lwt_io.make ~mode:Lwt_io.Input (fun buf off len ->
-      Lwt_bytes.read fd buf off len >|= fun n ->
-      if n = 0 then tcp_eof := true;
-      n)
-  in
-  let output = Lwt_io.make ~mode:Lwt_io.Output (Lwt_bytes.write fd) in
-  (input, output), tcp_eof
-
-let raw_client fd =
-  let ((_, output) as channels), tcp_eof = raw_channels fd in
-  Tls_lwt.Unix.client_of_channels client_config ~host:localhost channels
-  >|= fun tls -> { tls; output; tcp_eof; fd }
-
-let raw_write raw s =
-  Tls_lwt.Unix.write raw.tls s >>= fun () -> Lwt_io.flush raw.output
-
-let raw_read_until_eof raw =
-  let buf = Stdlib.Buffer.create 1024 in
-  let chunk = Bytes.create 4096 in
-  let rec go () =
-    Tls_lwt.Unix.read raw.tls chunk >>= function
-    | 0 ->
-      Lwt.return
-        ( Stdlib.Buffer.contents buf
-        , if !(raw.tcp_eof) then `Tcp_eof else `Close_notify )
-    | n ->
-      Stdlib.Buffer.add_subbytes buf chunk 0 n;
-      go ()
-  in
-  go ()
-
-let raw_close raw =
-  Tls_lwt.Unix.close raw.tls >>= fun () -> Lwt_unix.close raw.fd
-
-module R = struct
+module Socket = struct
   type 'a io = 'a Lwt.t
 
   let return = Lwt.return
   let bind = Lwt.bind
+
+  type socket = Lwt_unix.file_descr
+
+  let read fd buf = Lwt_unix.read fd buf 0 (Bytes.length buf)
+
+  let rec write fd s =
+    if s = ""
+    then Lwt.return_unit
+    else
+      Lwt_unix.write_string fd s 0 (String.length s) >>= fun n ->
+      write fd (String.sub s n (String.length s - n))
+end
+
+include Raw (Socket)
+
+let raw_close raw =
+  Lwt.catch
+    (fun () -> raw_close_notify raw)
+    (function Unix.Unix_error _ -> Lwt.return_unit | exn -> Lwt.reraise exn)
+  >>= fun () -> Lwt_unix.close raw.socket
+
+module R = struct
+  include Socket
+
   let try_bind = Lwt.try_bind
   let both f g = Lwt.both (f ()) (g ())
   let first f g = Lwt.pick [ f (); g () ]
@@ -162,8 +142,6 @@ module R = struct
     p, Lwt.wakeup_later u
 
   let await p = p
-
-  type socket = Lwt_unix.file_descr
 
   let with_server ?idle_timeout ?head_timeout ?body_timeout ?write_timeout f =
     with_server ?idle_timeout ?head_timeout ?body_timeout ?write_timeout f
@@ -189,15 +167,6 @@ module R = struct
       Option.iter (Lwt_unix.setsockopt_int fd Unix.SO_RCVBUF) rcvbuf;
       Lwt_unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_loopback, port))
       >>= fun () -> f fd)
-
-  let rec write fd s =
-    if s = ""
-    then Lwt.return_unit
-    else
-      Lwt_unix.write_string fd s 0 (String.length s) >>= fun n ->
-      write fd (String.sub s n (String.length s - n))
-
-  let read fd buf = Lwt_unix.read fd buf 0 (Bytes.length buf)
 
   let drain fd =
     let chunk = Bytes.create 4096 in
@@ -226,44 +195,13 @@ module R = struct
   type nonrec raw = raw
 
   let raw_client = raw_client
-
-  let raw_server fd =
-    let ((_, output) as channels), tcp_eof = raw_channels fd in
-    Tls_lwt.Unix.server_of_channels server_config channels >|= fun tls ->
-    { tls; output; tcp_eof; fd }
-
+  let raw_server = raw_server
   let raw_write raw s = if s = "" then Lwt.return_unit else raw_write raw s
-
-  let raw_take raw n =
-    let buf = Bytes.create n in
-    let rec go off =
-      if off = n
-      then Lwt.return (Bytes.to_string buf)
-      else
-        Tls_lwt.Unix.read raw.tls ~off buf >>= function
-        | 0 -> Lwt.return (Bytes.sub_string buf 0 off)
-        | k -> go (off + k)
-    in
-    go 0
-
-  let raw_read_head raw =
-    let buf = Stdlib.Buffer.create 256 in
-    let chunk = Bytes.create 1 in
-    let rec go () =
-      if String.ends_with ~suffix:"\r\n\r\n" (Stdlib.Buffer.contents buf)
-      then Lwt.return_unit
-      else
-        Tls_lwt.Unix.read raw.tls chunk >>= function
-        | 0 -> Lwt.return_unit
-        | _ ->
-          Stdlib.Buffer.add_char buf (Bytes.get chunk 0);
-          go ()
-    in
-    go ()
-
+  let raw_take = raw_take
+  let raw_read_head = raw_read_head
   let raw_read_until_eof = raw_read_until_eof
   let raw_close = raw_close
-  let raw_drop raw = close_if_open raw.fd
+  let raw_drop raw = close_if_open raw.socket
   let raw_end = raw_close
 
   type client = Ache_lwt_tls.Client.t
@@ -277,7 +215,7 @@ module R = struct
   let truncated = Ache_lwt_tls.Truncated
 
   let is_auth_failure = function
-    | Tls_lwt.Tls_failure (`Error (`AuthenticationFailure _)) -> true
+    | Ache_lwt_tls.Tls_failure (`Error (`AuthenticationFailure _)) -> true
     | _ -> false
 
   let is_reset = function

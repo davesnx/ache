@@ -10,8 +10,6 @@ WBW_MONT ?= ../../../fiat-crypto/src/ExtractionOCaml/word_by_word_montgomery --s
 UNSAT_SOLINAS ?= ../../../fiat-crypto/src/ExtractionOCaml/unsaturated_solinas --static --use-value-barrier --inline-internal
 N_FUNCS=mul add opp from_montgomery to_montgomery one msat divstep_precomp divstep to_bytes from_bytes selectznz
 
-GEN_TABLE=../../_build/default/ec/gen_tables/gen_tables.exe
-
 # The NIST curve P-256 (AKA SECP256R1)
 P256="2^256 - 2^224 + 2^192 + 2^96 - 1"
 
@@ -26,14 +24,8 @@ P256N="0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
 np256_64.h:
 	$(WBW_MONT) np256 64 $(P256N) $(N_FUNCS) > $@
 
-.PHONY: p256_tables_64.h
-p256_tables_64.h:
-	$(GEN_TABLE) p256 64 > $@
-
 .PHONY: p256
 p256: p256_64.h np256_64.h
-
-p256_tables: p256_tables_64.h
 
 # The NIST curve P-384 (AKA SECP384R1)
 P384="2^384 - 2^128 - 2^96 + 2^32 - 1"
@@ -49,14 +41,8 @@ P384N="0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db
 np384_64.h:
 	$(WBW_MONT) np384 64 $(P384N) $(N_FUNCS) > $@
 
-.PHONY: p384_tables_64.h
-p384_tables_64.h:
-	$(GEN_TABLE) p384 64 > $@
-
 .PHONY: p384
 p384: p384_64.h np384_64.h
-
-p384_tables: p384_tables_64.h
 
 # The NIST curve P-521 (AKA SECP521R1)
 P521="2^521 - 1"
@@ -72,14 +58,8 @@ P521N="0x01FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA518
 np521_64.h:
 	$(WBW_MONT) np521 64 $(P521N) $(N_FUNCS) > $@
 
-.PHONY: p521_tables_64.h
-p521_tables_64.h:
-	$(GEN_TABLE) p521 64 > $@
-
 .PHONY: p521
 p521: p521_64.h np521_64.h
-
-p521_tables: p521_tables_64.h
 
 # 25519
 25519="2^255 - 19"
@@ -92,21 +72,12 @@ curve25519_64.h:
 .PHONY: curve25519
 curve25519: curve25519_64.h
 
-.PHONY: tables
-tables: p256_tables p384_tables p521_tables
-
 .PHONY: clean
 clean:
 	$(RM) p256_64.h np256_64.h
 	$(RM) p384_64.h np384_64.h
 	$(RM) p521_64.h np521_64.h
 	$(RM) curve25519_64.h
-
-.PHONY: clean_tables
-clean_tables:
-	$(RM) p256_tables_64.h
-	$(RM) p384_tables_64.h
-	$(RM) p521_tables_64.h
 
 .PHONY: all
 all: p256 p384 p521 curve25519

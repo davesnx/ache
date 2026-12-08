@@ -2,16 +2,14 @@
 opam-version: "2.0"
 synopsis: "TLS for the Lwt runtime of ache"
 description:
-  "Runs ache HTTP/1.1 servers and clients over TLS on Lwt_unix sockets, with the ocaml-tls of ache-tls (module Tls_lwt, installed as ache-lwt-tls.tls-lwt). A client reports a response that ends at the close of the connection without a TLS close_notify as an error."
+  "Runs ache HTTP/1.1 servers and clients over TLS on Lwt_unix sockets, with the ocaml-tls of ache-tls. A client reports a response that ends at the close of the connection without a TLS close_notify as an error."
 maintainer: ["David Sancho <dsnxmoreno@gmail.com>"]
 authors: [
   "David Sancho <dsnxmoreno@gmail.com>"
   "Spiros Eliopoulos"
   "Antonio Nuno Monteiro"
-  "Hannes Mehnert"
-  "David Kaloper Meršinjak"
 ]
-license: "BSD-3-Clause AND BSD-2-Clause"
+license: "BSD-3-Clause"
 tags: ["http" "http-server" "http-client" "web" "lwt" "tls"]
 homepage: "https://github.com/davesnx/ache"
 doc: "https://ocaml.org/p/ache-lwt-tls/latest/doc/index.html"
@@ -25,8 +23,8 @@ depends: [
   "domain-name"
   "ipaddr"
   "lwt" {>= "5.7.0"}
-  "x509" {>= "1.2.0"}
-  "ptime" {>= "1.2.0"}
+  "x509" {with-test}
+  "ptime" {with-test}
   "mirage-crypto-rng" {>= "2.4.1"}
   "alcotest" {>= "1.7.0" & with-test}
   "odoc" {with-doc}

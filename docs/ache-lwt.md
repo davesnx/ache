@@ -27,8 +27,8 @@ In your `dune` file:
 (libraries ache ache-lwt lwt lwt.unix)
 
 ; With TLS
-(libraries ache ache-lwt-tls ache-tls ache-lwt-tls.tls-lwt
-           domain-name lwt lwt.unix)
+(libraries ache ache-lwt-tls ache-tls domain-name lwt lwt.unix
+           ptime.clock.os x509)
 ```
 
 ## Features
@@ -323,7 +323,7 @@ let request_handler _client_address reqd =
 
 ## TLS
 
-Use `ache-lwt-tls` for HTTPS servers and clients. `tls-lwt` seeds the RNG when
+Use `ache-lwt-tls` for HTTPS servers and clients. It seeds the RNG when
 linked. See [TLS in ache.md](ache.md#tls) for package compatibility notes and
 how to generate local test certificates.
 
@@ -354,20 +354,27 @@ let error_handler _client_address ?request:_ error start_response =
     (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
+let get_ok = function
+  | Ok value -> value
+  | Error (`Msg message) -> failwith message
+
+let read_file path = In_channel.with_open_bin path In_channel.input_all
+
 let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   let port = int_of_string Sys.argv.(1) in
   let cert = Sys.argv.(2)
   and key = Sys.argv.(3) in
   let listen_address = Unix.(ADDR_INET (inet_addr_loopback, port)) in
+  let certificates =
+    get_ok (X509.Certificate.decode_pem_multiple (read_file cert))
+  and private_key = get_ok (X509.Private_key.decode_pem (read_file key)) in
+  let tls =
+    get_ok
+      (Tls.Config.server ~certificates:(`Single (certificates, private_key)) ())
+  in
   Lwt_main.run
     (let open Lwt.Syntax in
-     let* certificate = X509_lwt.private_of_pems ~cert ~priv_key:key in
-     let tls =
-       match Tls.Config.server ~certificates:(`Single certificate) () with
-       | Ok tls -> tls
-       | Error (`Msg message) -> failwith message
-     in
      let* _server =
        Lwt_io.establish_server_with_client_socket listen_address (fun addr fd ->
          Ache_lwt_tls.Server.create_connection_handler_with_fd
@@ -400,17 +407,26 @@ let error_handler error =
   prerr_endline ("request failed: " ^ message);
   exit 1
 
+let get_ok = function
+  | Ok value -> value
+  | Error (`Msg message) -> failwith message
+
 let () =
   let port = int_of_string Sys.argv.(1) in
   let ca = Sys.argv.(2) in
+  let authenticator =
+    let cas =
+      get_ok
+        (X509.Certificate.decode_pem_multiple
+           (In_channel.with_open_bin ca In_channel.input_all))
+    in
+    X509.Authenticator.chain_of_trust
+      ~time:(fun () -> Some (Ptime_clock.now ()))
+      cas
+  in
+  let tls = get_ok (Tls.Config.client ~authenticator ()) in
   Lwt_main.run
     (let open Lwt.Syntax in
-     let* authenticator = X509_lwt.authenticator (`Ca_file ca) in
-     let tls =
-       match Tls.Config.client ~authenticator () with
-       | Ok tls -> tls
-       | Error (`Msg message) -> failwith message
-     in
      let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
      let* () =
        Lwt_unix.connect socket Unix.(ADDR_INET (inet_addr_loopback, port))

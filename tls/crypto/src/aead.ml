@@ -19,21 +19,6 @@ module type AEAD = sig
     -> string
     -> string option
 
-  val authenticate_encrypt_tag :
-     key:key
-    -> nonce:string
-    -> ?adata:string
-    -> string
-    -> string * string
-
-  val authenticate_decrypt_tag :
-     key:key
-    -> nonce:string
-    -> ?adata:string
-    -> tag:string
-    -> string
-    -> string option
-
   val authenticate_encrypt_into :
      key:key
     -> nonce:string
