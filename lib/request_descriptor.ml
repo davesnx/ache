@@ -61,7 +61,7 @@ type t =
   ; writer : Writer.t
   ; response_body_buffer : Body.Writer.buffer
   ; error_handler : error_handler
-  ; upgrade : Runtime.impl -> unit
+  ; upgrade : t -> Runtime.impl -> unit
   ; max_discard_body : int
   ; mutable discarded : int
   ; mutable persistent : bool
@@ -310,16 +310,10 @@ let respond_with_informational t (response : Response.t) =
       "ache.Request_descriptor.respond_with_informational: response already \
        complete"
 
-let unsafe_respond_with_streaming ~flush_headers_immediately t response =
+let unsafe_respond_with_streaming ~fn ~flush_headers_immediately t response =
   match t.response_state with
   | Waiting ->
-    let response, encoding =
-      frame
-        ~fn:"ache.Request_descriptor.respond_with_streaming"
-        ~length:None
-        t
-        response
-    in
+    let response, encoding = frame ~fn ~length:None t response in
     let send_trailers =
       match encoding with
       | `Chunked -> Message.accepts_trailers t.request.headers
@@ -338,13 +332,8 @@ let unsafe_respond_with_streaming ~flush_headers_immediately t response =
     t.response_state <- Streaming (response, response_body);
     if flush_headers_immediately then Writer.wakeup t.writer;
     response_body
-  | Streaming _ | Upgrade _ ->
-    failwith
-      "ache.Request_descriptor.respond_with_streaming: response already started"
-  | Fixed _ ->
-    failwith
-      "ache.Request_descriptor.respond_with_streaming: response already \
-       complete"
+  | Streaming _ | Upgrade _ -> failwith (fn ^ ": response already started")
+  | Fixed _ -> failwith (fn ^ ": response already complete")
 
 let respond_with_streaming ?(flush_headers_immediately = false) t response =
   if t.error_code <> `Ok
@@ -352,7 +341,11 @@ let respond_with_streaming ?(flush_headers_immediately = false) t response =
     failwith
       "ache.Request_descriptor.respond_with_streaming: invalid state, \
        currently handling error";
-  unsafe_respond_with_streaming ~flush_headers_immediately t response
+  unsafe_respond_with_streaming
+    ~fn:"ache.Request_descriptor.respond_with_streaming"
+    ~flush_headers_immediately
+    t
+    response
 
 let unsafe_respond_with_upgrade ?status t headers impl =
   let fn = "ache.Request_descriptor.respond_with_upgrade" in
@@ -384,7 +377,7 @@ let unsafe_respond_with_upgrade ?status t headers impl =
     commit_persistence t ~persists;
     t.response_state <- Upgrade response;
     Writer.flush t.writer (function
-      | `Written when not closed -> t.upgrade impl
+      | `Written when not closed -> t.upgrade t impl
       | `Written | `Closed ->
         let (Runtime.Impl ((module Engine), engine, _)) = impl in
         Engine.shutdown engine;
@@ -417,6 +410,7 @@ let report_error t error =
        t.error_handler ~request:t.request error (fun headers ->
          let response_body =
            unsafe_respond_with_streaming
+             ~fn:"ache.Server_connection.error_handler"
              t
              ~flush_headers_immediately:true
              (Response.create ~headers status)

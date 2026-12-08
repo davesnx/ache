@@ -30,18 +30,27 @@
   ----------------------------------------------------------------------------*)
 
 module Reader = struct
+  type input =
+    | Open
+    | Discarding
+    | Ended
+    | Failed
+    | Delivered (* [on_eof] or [on_error] has been called. *)
+
+  type read =
+    | No_read
+    | Scheduled of
+        { on_eof : unit -> unit
+        ; on_error : unit -> unit
+        ; on_read : Bigstring.t -> off:int -> len:int -> unit
+        }
+
   type t =
     { mutable buffer : Bigstring.t
     ; mutable off : int
     ; mutable len : int
-    ; mutable closed : bool
-    ; mutable read_scheduled : bool
-    ; mutable on_eof : unit -> unit
-    ; mutable on_error : unit -> unit
-    ; mutable failed : bool
-    ; mutable discarding : bool
-    ; mutable eof_has_been_called : bool
-    ; mutable on_read : Bigstring.t -> off:int -> len:int -> unit
+    ; mutable input : input
+    ; mutable read : read
     ; when_ready_to_read : Optional_thunk.t
     ; release : Bigstring.t -> unit
     ; mutable on_first_read : Optional_thunk.t
@@ -49,22 +58,12 @@ module Reader = struct
     ; mutable in_on_read : bool
     }
 
-  let default_on_eof = Sys.opaque_identity (fun () -> ())
-  let default_on_error = Sys.opaque_identity (fun () -> ())
-  let default_on_read = Sys.opaque_identity (fun _ ~off:_ ~len:_ -> ())
-
-  let create ~buffer ~release ~when_ready_to_read =
+  let make input ~buffer ~release ~when_ready_to_read =
     { buffer
     ; off = 0
     ; len = 0
-    ; closed = false
-    ; read_scheduled = false
-    ; eof_has_been_called = false
-    ; on_eof = default_on_eof
-    ; on_error = default_on_error
-    ; failed = false
-    ; discarding = false
-    ; on_read = default_on_read
+    ; input
+    ; read = No_read
     ; when_ready_to_read
     ; release
     ; on_first_read = Optional_thunk.none
@@ -72,18 +71,22 @@ module Reader = struct
     ; in_on_read = false
     }
 
-  let create_empty () =
-    let t =
-      create
-        ~buffer:Bigstring.empty
-        ~release:ignore
-        ~when_ready_to_read:Optional_thunk.none
-    in
-    t.closed <- true;
-    t
+  let create ~buffer ~release ~when_ready_to_read =
+    make Open ~buffer ~release ~when_ready_to_read
 
-  let is_closed t = t.closed
-  let trailers t = if t.eof_has_been_called then t.trailers else Headers.empty
+  let create_empty () =
+    make
+      Ended
+      ~buffer:Bigstring.empty
+      ~release:ignore
+      ~when_ready_to_read:Optional_thunk.none
+
+  let is_closed t =
+    match t.input with
+    | Open | Discarding -> false
+    | Ended | Failed | Delivered -> true
+
+  let trailers t = if t.input = Delivered then t.trailers else Headers.empty
   let set_trailers t trailers = t.trailers <- trailers
   let set_on_first_read t f = t.on_first_read <- f
   let ready_to_read t = Optional_thunk.call_if_some t.when_ready_to_read
@@ -92,7 +95,7 @@ module Reader = struct
      drained buffer is written from its start again, except while an [on_read]
      runs (a write from inside it must not overwrite its bytes). *)
   let write t bs ~off ~len =
-    if (not t.closed) && (not t.discarding) && len > 0
+    if t.input = Open && len > 0
     then (
       if t.len = 0 && not t.in_on_read then t.off <- 0;
       if Bigstring.length t.buffer - (t.off + t.len) < len
@@ -108,7 +111,7 @@ module Reader = struct
      [on_read] bytes are not valid after [on_read] returns (decision 0025). Up
      to 64 KiB, as for the encoder (decision 0022). *)
   let release_buffer t =
-    if t.eof_has_been_called && not t.in_on_read
+    if t.input = Delivered && not t.in_on_read
     then (
       let buffer = t.buffer in
       t.buffer <- Bigstring.empty;
@@ -116,16 +119,17 @@ module Reader = struct
       let length = Bigstring.length buffer in
       if length > 0 && length <= 0x10000 then t.release buffer)
 
-  let reset_callbacks t =
-    t.read_scheduled <- false;
-    if t.on_eof != default_on_eof then t.on_eof <- default_on_eof;
-    if t.on_error != default_on_error then t.on_error <- default_on_error;
-    if t.on_read != default_on_read then t.on_read <- default_on_read
+  let deliver_end t callback =
+    t.read <- No_read;
+    t.input <- Delivered;
+    release_buffer t;
+    callback ()
 
-  let rec do_execute_read t ~on_error on_eof on_read =
-    if t.len > 0
-    then (
-      reset_callbacks t;
+  let rec run_read t read =
+    match read with
+    | No_read -> ()
+    | Scheduled { on_read; _ } when t.len > 0 ->
+      t.read <- No_read;
       let off = t.off
       and len = t.len in
       t.off <- off + len;
@@ -135,57 +139,46 @@ module Reader = struct
       on_read t.buffer ~off ~len;
       t.in_on_read <- in_on_read;
       release_buffer t;
-      (execute_read [@tailcall]) t)
-    else if t.closed
-    then (
-      reset_callbacks t;
-      if not t.eof_has_been_called
-      then (
-        t.eof_has_been_called <- true;
-        release_buffer t;
-        if t.failed then on_error () else on_eof ()))
+      (run_read [@tailcall]) t t.read
+    | Scheduled { on_eof; on_error; _ } ->
+      (match t.input with
+      | Open | Discarding -> ()
+      | Ended -> deliver_end t on_eof
+      | Failed -> deliver_end t on_error
+      | Delivered -> t.read <- No_read)
 
-  and execute_read t =
-    if t.read_scheduled
-    then (do_execute_read [@tailcall]) t ~on_error:t.on_error t.on_eof t.on_read
+  let execute_read t = run_read t t.read
 
   let schedule_read t ~on_eof ~on_error ~on_read =
-    if t.read_scheduled
+    if t.read != No_read
     then failwith "Body.schedule_read: reader already scheduled";
-    if not (is_closed t)
-    then (
-      t.read_scheduled <- true;
-      t.on_eof <- on_eof;
-      t.on_error <- on_error;
-      t.on_read <- on_read);
+    let read = Scheduled { on_eof; on_error; on_read } in
+    if not (is_closed t) then t.read <- read;
     if Optional_thunk.is_some t.on_first_read
     then (
       let f = t.on_first_read in
       t.on_first_read <- Optional_thunk.none;
       Optional_thunk.call_if_some f);
-    do_execute_read t ~on_error on_eof on_read;
+    run_read t read;
     ready_to_read t
 
-  let close t =
-    t.closed <- true;
+  let close_as t input =
+    if not (is_closed t) then t.input <- input;
     execute_read t;
     ready_to_read t
 
+  let close t = close_as t Ended
+
   let discard t =
-    t.discarding <- true;
+    if t.input = Open then t.input <- Discarding;
     t.buffer <- Bigstring.empty;
     t.off <- 0;
     t.len <- 0
 
-  let fail t =
-    if not t.closed
-    then (
-      t.failed <- true;
-      close t)
-
+  let fail t = if not (is_closed t) then close_as t Failed
   let has_pending_output t = t.len > 0
-  let is_read_scheduled t = t.read_scheduled
-  let is_discarding t = t.discarding
+  let is_read_scheduled t = t.read != No_read
+  let is_discarding t = t.input = Discarding
 end
 
 module Writer = struct

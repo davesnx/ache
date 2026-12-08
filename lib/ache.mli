@@ -1495,9 +1495,9 @@ module Ache_private : sig
         | `Unsolicited_response
         ]
 
-      type ('head, 'error) t
-      type request = (Request.t, request_error) t
-      type response = (Response.t, response_error) t
+      type 'error t
+      type request = request_error t
+      type response = response_error t
 
       val request :
          max_header_size:int
@@ -1511,19 +1511,16 @@ module Ache_private : sig
         -> response
 
       val read_with_more :
-         (_, _) t
+         _ t
         -> Bigstring.t
         -> off:int
         -> len:int
         -> more
         -> int
 
-      val force_close : (_, _) t -> unit
-      val resume : (_, _) t -> unit
-
-      val next :
-         (_, 'error) t
-        -> [> `Read | `Start | `Close | `Error of 'error ]
+      val force_close : _ t -> unit
+      val resume : _ t -> unit
+      val next : 'error t -> [> `Read | `Start | `Close | `Error of 'error ]
     end
   end
 

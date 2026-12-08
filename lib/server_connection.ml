@@ -48,12 +48,13 @@ type error =
 type error_handler =
   ?request:Request.t -> error -> (Headers.t -> Body.Writer.t) -> unit
 
-type error_code =
-  | No_error
-  | Error of
-      { request : Request.t option
-      ; mutable response_state : Response_state.t
-      }
+type state =
+  | Idle
+  | Serving of Request_descriptor.t
+    (* [request_handler] has been called on this request. *)
+  | Rejecting of Request_descriptor.t
+    (* The error response to input that is not a request: the last one. *)
+  | Upgraded of Request_descriptor.t * Runtime.impl
 
 type read_timeout = ([ `Idle | `Head | `Body | `Close ] * (unit -> unit)) option
 
@@ -64,16 +65,9 @@ type t =
   ; response_body_buffer : Body.Writer.buffer
   ; request_handler : request_handler
   ; error_handler : error_handler
-  ; mutable current : Request_descriptor.t option
-    (* The head of the request queue, which has already had [request_handler]
-       called on it. *)
+  ; mutable state : state
   ; pipelined : Request_descriptor.t Queue.t
-    (* The requests after [current]; empty when [current] is [None]. *)
-  ; mutable error_code : error_code
-    (* Represents an unrecoverable error that will cause the connection to *
-       shutdown. Holds on to the response body created by the error handler *
-       that might be streaming to the client. *)
-  ; mutable upgraded : Runtime.impl option
+    (* The requests after the one in [state]. *)
   ; mutable reader_waits_for_output : bool
   ; date : (unit -> string) option
   ; mutable requests : int
@@ -88,23 +82,21 @@ type t =
   }
 
 let is_closed t = Reader.is_closed t.reader && Writer.is_closed t.writer
-let is_active t = Option.is_some t.current
 
-let current_reqd_exn t =
-  match t.current with Some reqd -> reqd | None -> raise Queue.Empty
+let current t f =
+  match t.state with
+  | Serving reqd | Rejecting reqd | Upgraded (reqd, _) -> f reqd
+  | Idle -> ()
 
 let yield_reader t k =
   if Reader.is_closed t.reader then k () else Reader.on_wakeup t.reader k
 
 let wakeup_reader t =
-  (if is_active t
-   then
-     let reqd = current_reqd_exn t in
-     (* Before going through another read loop, give the body a chance to flush
-        its buffered bytes to the application. This fixes a pathological case
-        where the body could buffer too much without a chance of executing
-        scheduled reads. *)
-     Request_descriptor.flush_request_body reqd);
+  (* Before going through another read loop, give the body a chance to flush its
+     buffered bytes to the application. This fixes a pathological case where the
+     body could buffer too much without a chance of executing scheduled
+     reads. *)
+  current t Request_descriptor.flush_request_body;
   Reader.wakeup t.reader
 
 let yield_writer t k =
@@ -123,17 +115,12 @@ let shutdown_reader t =
     ~finally:(fun () ->
       Reader.force_close t.reader;
       wakeup_reader t)
-    (fun () ->
-       if is_active t
-       then Request_descriptor.fail_request_body (current_reqd_exn t))
+    (fun () -> current t Request_descriptor.fail_request_body)
+
+let flush_response_body t = current t Request_descriptor.flush_response_body
 
 let shutdown_writer t =
-  if is_active t
-  then Request_descriptor.flush_response_body (current_reqd_exn t);
-  (match t.error_code with
-  | Error { response_state; _ } ->
-    Response_state.flush_response_body response_state
-  | No_error -> ());
+  flush_response_body t;
   Writer.close t.writer;
   Reader.pause t.reader;
   wakeup_writer t
@@ -143,11 +130,14 @@ let shutdown t =
     ~finally:(fun () -> shutdown_writer t)
     (fun () -> shutdown_reader t)
 
-let upgrade t (Runtime.Impl ((module Engine), engine, _) as impl) =
+let drain_upgraded (Runtime.Impl (_, engine, protocol)) =
+  match protocol with Websocket { drain; _ } -> drain engine | Other -> ()
+
+let upgrade t reqd (Runtime.Impl ((module Engine), engine, _) as impl) =
   let eof = Reader.is_closed t.reader in
-  t.upgraded <- Some impl;
+  t.state <- Upgraded (reqd, impl);
   shutdown t;
-  if t.draining then Runtime.drain impl;
+  if t.draining then drain_upgraded impl;
   if eof
   then ignore (Engine.read_eof engine Bigstring.empty ~off:0 ~len:0 : int)
 
@@ -217,11 +207,12 @@ let create
         | Some n -> t.requests >= n
         | None -> false
       then Request_descriptor.close_after reqd;
-      (match t.current with
-      | None ->
-        t.current <- Some reqd;
+      (match t.state with
+      | Idle ->
+        t.state <- Serving reqd;
         request_handler reqd
-      | Some _ -> Queue.push reqd t.pipelined)
+      | Serving _ -> Queue.push reqd t.pipelined
+      | Rejecting _ | Upgraded _ -> assert false)
   in
   let t =
     { reader =
@@ -233,11 +224,9 @@ let create
     ; response_body_buffer
     ; request_handler
     ; error_handler
-    ; current = None
+    ; state = Idle
     ; pipelined = Queue.create ()
-    ; error_code = No_error
     ; config
-    ; upgraded = None
     ; reader_waits_for_output = false
     ; date
     ; requests = 0
@@ -253,97 +242,49 @@ let create
   self := Some (t, upgrade t);
   t
 
+let reject ?request t error =
+  let error_handler ?request:_ error start_response =
+    t.error_handler ?request error start_response
+  in
+  let reqd =
+    Request_descriptor.create
+      ~error_handler
+      ~upgrade:(fun _ _ -> ())
+      ~reader:t.reader
+      ~writer:t.writer
+      ~response_body_buffer:t.response_body_buffer
+      ~max_discard_body:0
+      ~date:t.date
+      ~keep_alive:""
+      ~auto_continue:false
+      (Option.value request ~default:(Request.create `GET "/"))
+      (Body.Reader.create_empty ())
+  in
+  Reader.pause t.reader;
+  t.state <- Rejecting reqd;
+  shutdown_reader t;
+  Request_descriptor.report_error reqd error
+
 let set_error_and_handle ?request t error =
-  if is_active t
-  then (
+  match t.state with
+  | Serving reqd | Upgraded (reqd, _) ->
     assert (request = None);
-    let reqd = current_reqd_exn t in
     Request_descriptor.report_error reqd error;
-    wakeup_writer t)
-  else
-    let status = error_status error in
-    shutdown_reader t;
-    let writer = t.writer in
-    match t.error_code with
-    | No_error ->
-      t.error_code <- Error { request; response_state = Waiting };
-      (match
-         t.error_handler ?request error (fun headers ->
-           (match t.error_code with
-           | Error { response_state = Waiting; _ } -> ()
-           | Error _ | No_error ->
-             failwith
-               "ache.Server_connection.error_handler: response already started");
-           let response, encoding =
-             (* If we haven't parsed the request method, just use GET as a
-                standard placeholder. The method is only used for edge cases,
-                like HEAD or CONNECT. *)
-             let request_method, request_version =
-               match request with
-               | None -> `GET, Version.v1_1
-               | Some (request : Request.t) -> request.meth, request.version
-             in
-             Response.frame
-               ~fn:"ache.Server_connection.error_handler"
-               ~request_method
-               ~request_version
-               ~persistent:false
-               ~length:None
-               (Response.create ~headers status)
-           in
-           let response_body =
-             (* The (shared) response body buffer can be used in this case *
-                because in this conditional branch we're not sending a response
-                * (is_active t == false), and are therefore not making use of
-                that * buffer. *)
-             Body.Writer.of_buffer
-               ~send_trailers:
-                 (match encoding, request with
-                 | `Chunked, Some (request : Request.t) ->
-                   Message.accepts_trailers request.headers
-                 | _ -> false)
-               t.response_body_buffer
-               ~encoding
-               ~writer:t.writer
-           in
-           (match t.date with
-           | Some date when Request_descriptor.needs_date response ->
-             Writer.write_response_with
-               writer
-               response
-               ~date:(Serialize.date_line (date ()))
-               ~keep_alive:""
-           | _ -> Writer.write_response writer response);
-           t.error_code <-
-             Error
-               { request; response_state = Streaming (response, response_body) };
-           wakeup_writer t;
-           response_body)
-       with
-      | () -> ()
-      | exception _ ->
-        Writer.close_and_drain t.writer;
-        shutdown t)
-    | Error _ ->
-      (* When reading, this should be impossible: even if we try to read more, *
-         the parser does not ingest it, and even if someone attempts to feed *
-         more bytes to the parser when we already told them to [`Close], that's
-         * really their own fault. * * We do, however, need to handle this case
-         if any other exception is * reported (we're already handling an error
-         and e.g. the writing channel * is closed). Just shut down the
-         connection in that case. *)
-      Writer.close_and_drain t.writer;
-      shutdown t
+    wakeup_writer t
+  | Idle -> reject ?request t error
+  | Rejecting _ ->
+    Writer.close_and_drain t.writer;
+    shutdown t
 
 let report_exn t exn = set_error_and_handle t (`Exn exn)
 
 let advance_request_queue t =
   match Queue.take_opt t.pipelined with
   | None ->
-    t.current <- None;
+    t.state <- Idle;
     if not (Writer.is_closed t.writer) then Reader.resume t.reader
   | Some reqd ->
-    t.current <- Some reqd;
+    t.state <- Serving reqd;
     (match t.request_handler reqd with
     | () -> ()
     | exception exn -> Request_descriptor.report_exn reqd exn)
@@ -360,28 +301,25 @@ let wait_for_output t =
   `Yield
 
 let rec _next_read_operation t =
-  if not (is_active t)
-  then (
-    match t.error_code with
-    | Error _ -> `Close
-    | No_error when Writer.is_closed t.writer ->
-      shutdown t;
-      `Close
-    | No_error when t.draining && at_request_start t ->
-      shutdown t;
-      `Close
-    | No_error when output_full t && not (Reader.is_closed t.reader) ->
-      wait_for_output t
-    | No_error ->
-      let next = Reader.next t.reader in
-      (match next with
-      | `Error _ -> shutdown_reader t
-      | `Close -> shutdown t
-      | _ -> ());
-      next)
-  else
-    let reqd = current_reqd_exn t in
-    match Request_descriptor.input_state reqd with
+  match t.state with
+  | Rejecting _ -> `Close
+  | Idle when Writer.is_closed t.writer ->
+    shutdown t;
+    `Close
+  | Idle when t.draining && at_request_start t ->
+    shutdown t;
+    `Close
+  | Idle when output_full t && not (Reader.is_closed t.reader) ->
+    wait_for_output t
+  | Idle ->
+    let next = Reader.next t.reader in
+    (match next with
+    | `Error _ -> shutdown_reader t
+    | `Close -> shutdown t
+    | _ -> ());
+    next
+  | Serving reqd | Upgraded (reqd, _) ->
+    (match Request_descriptor.input_state reqd with
     | Wait ->
       (match Request_descriptor.output_state reqd with
       | Complete ->
@@ -406,7 +344,7 @@ let rec _next_read_operation t =
           operation
         | _ -> `Yield))
     | Ready -> Reader.next t.reader
-    | Complete -> (_final_read_operation_for [@tailcall]) t reqd
+    | Complete -> (_final_read_operation_for [@tailcall]) t reqd)
 
 and _final_read_operation_for t reqd =
   if not (Request_descriptor.persistent_connection reqd)
@@ -455,13 +393,12 @@ let read_with_more t bs ~off ~len more =
   Writer.hold t.writer;
   match
     let discarding =
-      if is_active t
-      then
-        let reqd = current_reqd_exn t in
+      match t.state with
+      | Serving reqd | Upgraded (reqd, _) ->
         Option.map
           (fun budget -> reqd, budget)
           (Request_descriptor.discard_budget reqd)
-      else None
+      | Idle | Rejecting _ -> None
     in
     let offered = len in
     let len, more =
@@ -477,10 +414,7 @@ let read_with_more t bs ~off ~len more =
     (match discarding with
     | Some (reqd, _) -> Request_descriptor.add_discarded reqd consumed
     | None -> ());
-    (if is_active t
-     then
-       let reqd = current_reqd_exn t in
-       Request_descriptor.flush_request_body reqd);
+    current t Request_descriptor.flush_request_body;
     consumed
   with
   | consumed ->
@@ -495,32 +429,21 @@ let read t bs ~off ~len = read_with_more t bs ~off ~len Incomplete
 let read_eof t bs ~off ~len = read_with_more t bs ~off ~len Complete
 
 let rec _next_write_operation t =
-  if not (is_active t)
-  then
-    match t.error_code with
-    | No_error when Reader.is_closed t.reader ->
-      ignore (next_read_operation t : [ `Read | `Yield | `Close ]);
-      (match t.error_code with
-      | No_error -> Writer.next t.writer
-      | Error _ -> _next_write_operation t)
-    | No_error -> Writer.next t.writer
-    | Error { response_state; _ } ->
-      (match Response_state.output_state response_state ~writer:t.writer with
-      | Wait -> `Yield
-      | Ready ->
-        Response_state.flush_response_body response_state;
-        Writer.next t.writer
-      | Complete ->
-        shutdown_writer t;
-        Writer.next t.writer)
-  else
-    let reqd = current_reqd_exn t in
-    match Request_descriptor.output_state reqd with
+  match t.state with
+  | Idle when Reader.is_closed t.reader ->
+    ignore (next_read_operation t : [ `Read | `Yield | `Close ]);
+    (match t.state with
+    | Rejecting _ -> _next_write_operation t
+    | Idle | Serving _ | Upgraded _ -> Writer.next t.writer)
+  | Idle -> Writer.next t.writer
+  | Rejecting reqd when Request_descriptor.output_state reqd = Wait -> `Yield
+  | Serving reqd | Rejecting reqd | Upgraded (reqd, _) ->
+    (match Request_descriptor.output_state reqd with
     | Wait -> Writer.next t.writer
     | Ready ->
       Request_descriptor.flush_response_body reqd;
       Writer.next t.writer
-    | Complete -> (_final_write_operation_for [@tailcall]) t reqd
+    | Complete -> (_final_write_operation_for [@tailcall]) t reqd)
 
 and _final_write_operation_for t reqd =
   if not (Request_descriptor.persistent_connection reqd)
@@ -556,12 +479,7 @@ let report_write_result t result =
   | `Ok _ -> ()
   | `Closed ->
     Reader.pause t.reader;
-    if is_active t
-    then Request_descriptor.flush_response_body (current_reqd_exn t);
-    (match t.error_code with
-    | Error { response_state; _ } ->
-      Response_state.flush_response_body response_state
-    | No_error -> ()));
+    flush_response_body t);
   if t.reader_waits_for_output && not (output_full t)
   then (
     t.reader_waits_for_output <- false;
@@ -572,83 +490,84 @@ let report_write_result t result =
    response), a callback of the request body, the request handler of a pipelined
    request, the error handler, or a protocol that took over. *)
 let write_calls_back t =
-  Option.is_some t.upgraded
-  || (match t.error_code with Error _ -> true | No_error -> false)
-  || (not (Queue.is_empty t.pipelined))
+  (not (Queue.is_empty t.pipelined))
   || Encoder.has_pending_flushes (Writer.encoder t.writer)
   ||
-  match t.current with
-  | Some reqd -> Request_descriptor.write_calls_back reqd
-  | None -> Reader.has_failed t.reader
+  match t.state with
+  | Serving reqd -> Request_descriptor.write_calls_back reqd
+  | Idle -> Reader.has_failed t.reader
+  | Rejecting _ | Upgraded _ -> true
 
 let next_read_operation t =
-  match t.upgraded with
-  | None -> next_read_operation t
-  | Some (Runtime.Impl ((module Engine), engine, _)) ->
+  match t.state with
+  | Idle | Serving _ | Rejecting _ -> next_read_operation t
+  | Upgraded (_, Runtime.Impl ((module Engine), engine, _)) ->
     Engine.next_read_operation engine
 
 let read t bs ~off ~len =
-  match t.upgraded with
-  | None -> read t bs ~off ~len
-  | Some (Runtime.Impl ((module Engine), engine, _)) ->
+  match t.state with
+  | Idle | Serving _ | Rejecting _ -> read t bs ~off ~len
+  | Upgraded (_, Runtime.Impl ((module Engine), engine, _)) ->
     Engine.read engine bs ~off ~len
 
 let read_eof t bs ~off ~len =
   t.input_ended <- true;
-  match t.upgraded with
-  | None -> read_eof t bs ~off ~len
-  | Some (Runtime.Impl ((module Engine), engine, _)) ->
+  match t.state with
+  | Idle | Serving _ | Rejecting _ -> read_eof t bs ~off ~len
+  | Upgraded (_, Runtime.Impl ((module Engine), engine, _)) ->
     Engine.read_eof engine bs ~off ~len
 
 let yield_reader t k =
-  match t.upgraded with
-  | None -> yield_reader t k
-  | Some (Runtime.Impl ((module Engine), engine, _)) ->
+  match t.state with
+  | Idle | Serving _ | Rejecting _ -> yield_reader t k
+  | Upgraded (_, Runtime.Impl ((module Engine), engine, _)) ->
     Engine.yield_reader engine k
 
 let next_write_operation t =
-  match t.upgraded with
-  | None -> next_write_operation t
-  | Some (Runtime.Impl ((module Engine), engine, _)) ->
+  match t.state with
+  | Idle | Serving _ | Rejecting _ -> next_write_operation t
+  | Upgraded (_, Runtime.Impl ((module Engine), engine, _)) ->
     Engine.next_write_operation engine
 
 let report_write_result t result =
-  match t.upgraded with
-  | None -> report_write_result t result
-  | Some (Runtime.Impl ((module Engine), engine, _)) ->
+  match t.state with
+  | Idle | Serving _ | Rejecting _ -> report_write_result t result
+  | Upgraded (_, Runtime.Impl ((module Engine), engine, _)) ->
     Engine.report_write_result engine result
 
 let yield_writer t k =
-  match t.upgraded with
-  | None -> yield_writer t k
-  | Some (Runtime.Impl ((module Engine), engine, _)) ->
+  match t.state with
+  | Idle | Serving _ | Rejecting _ -> yield_writer t k
+  | Upgraded (_, Runtime.Impl ((module Engine), engine, _)) ->
     Engine.yield_writer engine k
 
 let report_exn t exn =
-  match t.upgraded with
-  | None -> report_exn t exn
-  | Some (Runtime.Impl ((module Engine), engine, _)) ->
+  match t.state with
+  | Idle | Serving _ | Rejecting _ -> report_exn t exn
+  | Upgraded (_, Runtime.Impl ((module Engine), engine, _)) ->
     Engine.report_exn engine exn
 
 let is_closed t =
-  match t.upgraded with
-  | None -> is_closed t
-  | Some (Runtime.Impl ((module Engine), engine, _)) -> Engine.is_closed engine
+  match t.state with
+  | Idle | Serving _ | Rejecting _ -> is_closed t
+  | Upgraded (_, Runtime.Impl ((module Engine), engine, _)) ->
+    Engine.is_closed engine
 
 let shutdown t =
-  match t.upgraded with
-  | None -> shutdown t
-  | Some (Runtime.Impl ((module Engine), engine, _)) -> Engine.shutdown engine
+  match t.state with
+  | Idle | Serving _ | Rejecting _ -> shutdown t
+  | Upgraded (_, Runtime.Impl ((module Engine), engine, _)) ->
+    Engine.shutdown engine
 
 let body_timed_out t =
-  if is_active t
-  then
-    let reqd = current_reqd_exn t in
-    match
-      Request_descriptor.response reqd, Request_descriptor.error_code reqd
-    with
+  match t.state with
+  | Serving reqd | Upgraded (reqd, _) ->
+    (match
+       Request_descriptor.response reqd, Request_descriptor.error_code reqd
+     with
     | None, None -> Request_descriptor.report_error reqd `Request_timeout
-    | _ -> shutdown t
+    | _ -> shutdown t)
+  | Idle | Rejecting _ -> ()
 
 let idle_timeout t =
   match t.idle_timeout with
@@ -677,14 +596,13 @@ let body_timeout t =
     timeout
 
 let read_timeout t : read_timeout =
-  match t.upgraded, t.error_code with
-  | None, No_error when not (is_active t) ->
+  match t.state with
+  | Idle ->
     (match Reader.next t.reader with
     | `Start -> idle_timeout t
     | `Read -> head_timeout t
     | `Close | `Error _ -> None)
-  | None, No_error ->
-    let reqd = current_reqd_exn t in
+  | Serving reqd ->
     (match
        Request_descriptor.output_state reqd, Request_descriptor.input_state reqd
      with
@@ -692,8 +610,9 @@ let read_timeout t : read_timeout =
       when not (Reader.is_closed t.reader) ->
       body_timeout t
     | _ -> None)
-  | Some impl, _ -> (Runtime.read_timeout impl :> read_timeout)
-  | None, Error _ -> None
+  | Upgraded (_, Impl (_, engine, Websocket { read_timeout; _ })) ->
+    (read_timeout engine :> read_timeout)
+  | Upgraded (_, Impl (_, _, Other)) | Rejecting _ -> None
 
 (* Decision 0023: the client may still be sending when a message is partly read
    (an unread or dropped body, a parse error, an error response before the
@@ -701,43 +620,39 @@ let read_timeout t : read_timeout =
    requests past the one that closes the connection, or when the server closes a
    connection that the client kept open: a request the client pipelined may
    still be unread. *)
-let closes_kept_connection t =
-  match t.current with
-  | Some reqd -> Request.persistent_connection (Request_descriptor.request reqd)
-  | None -> false
-
 let lingers t =
   (not t.input_ended)
   &&
-  match t.upgraded with
-  | Some impl -> Runtime.lingers impl
-  | None ->
+  match t.state with
+  | Upgraded (_, Impl (_, engine, Websocket { lingers; _ })) -> lingers engine
+  | Upgraded (_, Impl (_, _, Other)) -> true
+  | Idle | Rejecting _ ->
+    t.unread_input || not (Reader.between_messages t.reader)
+  | Serving reqd ->
     t.unread_input
     || (not (Queue.is_empty t.pipelined))
     || (not (Reader.between_messages t.reader))
-    || closes_kept_connection t
+    || Request.persistent_connection (Request_descriptor.request reqd)
 
 let upgrade_state t =
-  match t.upgraded with
-  | None -> `None
-  | Some impl -> (Runtime.protocol impl :> [ `None | `Websocket | `Other ])
+  match t.state with
+  | Idle | Serving _ | Rejecting _ -> `None
+  | Upgraded (_, Impl (_, _, Websocket _)) -> `Websocket
+  | Upgraded (_, Impl (_, _, Other)) -> `Other
 
 let drain t =
   if not t.draining
   then (
     t.draining <- true;
-    match t.upgraded with
-    | Some impl -> Runtime.drain impl
-    | None ->
-      (match t.error_code with
-      | Error _ -> ()
-      | No_error ->
-        if is_active t
-        then (
-          Request_descriptor.close_after (current_reqd_exn t);
-          wakeup_writer t)
-        else if at_request_start t
-        then shutdown t);
+    match t.state with
+    | Upgraded (_, impl) -> drain_upgraded impl
+    | Rejecting _ -> wakeup_reader t
+    | Serving reqd ->
+      Request_descriptor.close_after reqd;
+      wakeup_writer t;
+      wakeup_reader t
+    | Idle ->
+      if at_request_start t then shutdown t;
       wakeup_reader t)
 
 (* Every write into the encoder of a closed writer raises

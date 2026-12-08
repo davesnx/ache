@@ -35,9 +35,9 @@ module Reader : sig
     | `Unsolicited_response
     ]
 
-  type ('head, 'error) t
-  type request = (Request.t, request_error) t
-  type response = (Response.t, response_error) t
+  type 'error t
+  type request = request_error t
+  type response = response_error t
 
   val may_switch_protocols : Request.t -> bool
   (** [CONNECT], or an [Upgrade] field with the [upgrade] connection option. *)
@@ -63,52 +63,46 @@ module Reader : sig
     -> Response_descriptor.t Queue.t
     -> response
 
-  val body_remaining : (_, _) t -> Body.Reader.t -> int64 option
+  val body_remaining : _ t -> Body.Reader.t -> int64 option
   (** The bytes of [body] the reader has yet to read: [Some n] for a body
       framed by Content-Length, [None] while a chunked body is unfinished,
       [Some 0L] once the reader is past [body]. *)
 
-  val read_with_more :
-     (_, _) t
-    -> Bigstring.t
-    -> off:int
-    -> len:int
-    -> more
-    -> int
+  val read_with_more : _ t -> Bigstring.t -> off:int -> len:int -> more -> int
   (** Returns the number of bytes consumed. A head, chunk-size line or trailer
       section that is still incomplete consumes all the bytes it was given.
       Nothing is consumed after a message that may switch protocols until the
       response decides. A bad byte is rejected in the read that brings it, also
       in a line split across reads. *)
 
-  val in_body : (_, _) t -> Body.Reader.t -> bool
+  val in_body : _ t -> Body.Reader.t -> bool
   (** [in_body t body] is [true] while [t] reads [body], and after [t] failed
       inside [body]. *)
 
-  val between_messages : (_, _) t -> bool
+  val between_messages : _ t -> bool
   (** [between_messages t] is [true] when [t] read every message it started
       to the end. It is [false] while a head or body is partly read, after a
       failure, and after a {!force_close} inside a message. *)
 
-  val force_close : (_, _) t -> unit
+  val force_close : _ t -> unit
   (** Closes the reader. After a partial head, chunk-size line or trailer
       section, the reader drops the buffered bytes and the bytes of later
       reads. *)
 
-  val is_closed : (_, _) t -> bool
+  val is_closed : _ t -> bool
 
-  val pause : (_, _) t -> unit
+  val pause : _ t -> unit
   (** Stops parsing at the end of the current message until {!resume}. *)
 
-  val resume : (_, _) t -> unit
+  val resume : _ t -> unit
   (** Continues parsing after a request that may switch protocols, once its
       response does not switch. *)
 
-  val next : (_, 'error) t -> [> `Read | `Start | `Close | `Error of 'error ]
+  val next : 'error t -> [> `Read | `Start | `Close | `Error of 'error ]
 
-  val has_failed : (_, _) t -> bool
+  val has_failed : _ t -> bool
   (** [has_failed t] is [true] when {!next} is [`Error _]. *)
 
-  val on_wakeup : (_, _) t -> (unit -> unit) -> unit
-  val wakeup : (_, _) t -> unit
+  val on_wakeup : _ t -> (unit -> unit) -> unit
+  val wakeup : _ t -> unit
 end
