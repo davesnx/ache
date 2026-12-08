@@ -39,43 +39,22 @@ let lengths =
   |> List.filter (fun n -> n >= 0 && n <= 70000)
   |> List.sort_uniq compare
 
-let key_and_nonce_length st =
-  match Random.State.int st 8 with
-  | 0 -> List.nth [ 16; 32 ] (Random.State.int st 2), 8
-  | _ -> 32, 12
-
 let check_case st len =
   incr cases;
-  let ksize, nsize = key_and_nonce_length st in
-  let secret = random_string st ksize in
-  let nonce = random_string st nsize in
+  let secret = random_string st 32 in
+  let nonce = random_string st 12 in
   let alen = if Random.State.bool st then Random.State.int st 65 else 13 in
   let adata = random_string st alen in
   let msg = random_string st len in
   let ours = Ours.of_secret secret
   and theirs = Ref.of_secret secret in
-  let ctx =
-    Printf.sprintf
-      "key %d nonce %d aad %d len %d"
-      ksize
-      (String.length nonce)
-      alen
-      len
-  in
+  let ctx = Printf.sprintf "aad %d len %d" alen len in
   let c_ref = Ref.authenticate_encrypt ~key:theirs ~nonce ~adata msg in
   let c_ours = Ours.authenticate_encrypt ~key:ours ~nonce ~adata msg in
   if c_ref <> c_ours then fail "encrypt differs: %s" ctx;
   let c_ref_noad = Ref.authenticate_encrypt ~key:theirs ~nonce msg in
   if c_ref_noad <> Ours.authenticate_encrypt ~key:ours ~nonce msg
   then fail "encrypt without adata differs: %s" ctx;
-  let ct_ref, tag_ref =
-    Ref.authenticate_encrypt_tag ~key:theirs ~nonce ~adata msg
-  in
-  let ct_ours, tag_ours =
-    Ours.authenticate_encrypt_tag ~key:ours ~nonce ~adata msg
-  in
-  if ct_ref <> ct_ours || tag_ref <> tag_ours
-  then fail "encrypt_tag differs: %s" ctx;
   let src_off = Random.State.int st 40 in
   let src = random_string st src_off ^ msg ^ random_string st 7 in
   let dst_off = Random.State.int st 40 in
@@ -126,11 +105,6 @@ let check_case st len =
   | Some m when m = msg -> ()
   | Some _ -> fail "decrypt wrong plaintext: %s" ctx
   | None -> fail "decrypt rejected: %s" ctx);
-  (match
-     Ours.authenticate_decrypt_tag ~key:ours ~nonce ~adata ~tag:tag_ref ct_ref
-   with
-  | Some m when m = msg -> ()
-  | _ -> fail "decrypt_tag failed: %s" ctx);
   let enc = Bytes.unsafe_to_string d_ref in
   let out_off = Random.State.int st 40 in
   let out_fill = random_string st (out_off + len + Random.State.int st 9) in
@@ -456,15 +430,6 @@ let () =
   done;
   check_rfc8439_2_8_2 ();
   check_chosen st;
-  (match
-     Ours.crypt
-       ~key:(Ours.of_secret (String.make 32 'k'))
-       ~nonce:(String.make 12 'n')
-       ~ctr:0xffffffffL
-       (String.make 65 'x')
-   with
-  | exception Invalid_argument _ -> ()
-  | _ -> fail "crypt accepted a counter that wraps");
   Printf.printf
     "chacha20-poly1305 differential (%s): %d cases, %d failures\n"
     path

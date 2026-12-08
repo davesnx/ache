@@ -63,9 +63,6 @@ module DES = struct
 end
 
 module Chacha = struct
-  external round : int -> bytes -> bytes -> int -> unit = "ache_mc_chacha_round"
-  [@@noalloc]
-
   external aead_enc :
      string
     -> string
@@ -93,30 +90,6 @@ module Chacha = struct
     -> bool
     = "ache_mc_chacha20_poly1305_dec_bc" "ache_mc_chacha20_poly1305_dec"
   [@@noalloc]
-end
-
-module Poly1305 = struct
-  external init : bytes -> string -> unit = "ache_mc_poly1305_init" [@@noalloc]
-
-  external update :
-     bytes
-    -> string
-    -> int
-    -> int
-    -> unit
-    = "ache_mc_poly1305_update"
-  [@@noalloc]
-
-  external finalize :
-     bytes
-    -> bytes
-    -> int
-    -> unit
-    = "ache_mc_poly1305_finalize"
-  [@@noalloc]
-
-  external ctx_size : unit -> int = "ache_mc_poly1305_ctx_size" [@@noalloc]
-  external mac_size : unit -> int = "ache_mc_poly1305_mac_size" [@@noalloc]
 end
 
 module GHASH = struct
@@ -186,24 +159,6 @@ external xor_into_bytes :
   -> int
   -> unit
   = "ache_mc_xor_into_bytes"
-[@@noalloc]
-
-external count8be :
-   ctr:bytes
-  -> bytes
-  -> off:int
-  -> blocks:int
-  -> unit
-  = "ache_mc_count_8_be"
-[@@noalloc]
-
-external count16be :
-   ctr:bytes
-  -> bytes
-  -> off:int
-  -> blocks:int
-  -> unit
-  = "ache_mc_count_16_be"
 [@@noalloc]
 
 external count16be4 :

@@ -17,8 +17,9 @@
   domain-name
   eio_main
   mirage-crypto-rng.unix
+  ptime.clock.os
   ache-tls
-  ache-eio-tls.tls-eio)
+  x509)
  (names eio_tls_hello_server eio_tls_hello_client))
 
 (alias

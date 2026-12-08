@@ -11,19 +11,26 @@ let error_handler error =
   prerr_endline ("request failed: " ^ message);
   exit 1
 
+let get_ok = function
+  | Ok value -> value
+  | Error (`Msg message) -> failwith message
+
 let () =
   let port = int_of_string Sys.argv.(1) in
   let ca = Sys.argv.(2) in
   Mirage_crypto_rng_unix.use_default ();
   Eio_main.run @@ fun env ->
   let authenticator =
-    X509_eio.authenticator (`Ca_file Eio.Path.(Eio.Stdenv.fs env / ca))
+    let cas =
+      get_ok
+        (X509.Certificate.decode_pem_multiple
+           Eio.Path.(load (Eio.Stdenv.fs env / ca)))
+    in
+    X509.Authenticator.chain_of_trust
+      ~time:(fun () -> Some (Ptime_clock.now ()))
+      cas
   in
-  let tls =
-    match Tls.Config.client ~authenticator () with
-    | Ok tls -> tls
-    | Error (`Msg message) -> failwith message
-  in
+  let tls = get_ok (Tls.Config.client ~authenticator ()) in
   Eio.Switch.run @@ fun sw ->
   let socket =
     Eio.Net.connect

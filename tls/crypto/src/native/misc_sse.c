@@ -4,7 +4,6 @@
 
 static inline void xor_into (const uint8_t *src, uint8_t *dst, size_t n) {
 /* see issue #70 #81 for alignment considerations (memcpy used below) */
-#ifdef ARCH_64BIT
   __m128i r;
   for (; n >= 16; n -= 16, src += 16, dst += 16)
     _mm_storeu_si128 (
@@ -20,7 +19,6 @@ static inline void xor_into (const uint8_t *src, uint8_t *dst, size_t n) {
     d ^= s;
     memcpy(dst, &d, 8);
   }
-#endif
 
   uint32_t t, u;
   for (; n >= 4; n -= 4, src += 4, dst += 4) {

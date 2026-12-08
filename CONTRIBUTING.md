@@ -53,9 +53,19 @@ H1SPEC=/path/to/http_test.ts RUNTIME=eio sh conformance/run.sh REPORT_FILE
 `DENO`. CI uses `uNetworking/h1spec` at commit
 `f0a5650a20c575fbea0f7179a3a9cfa50f20ba6e`.
 
-Autobahn (WebSocket, needs Docker): see [docs/ache.md](docs/ache.md#testing).
+Autobahn (WebSocket, Linux with Docker and Node):
 
-WPT: see [docs/ache.md](docs/ache.md#testing).
+```sh
+RUNTIME=lwt sh conformance/autobahn.sh   # RUNTIME=eio (default), lwt or miou
+```
+
+WPT (needs a checkout of [web-platform-tests](https://github.com/web-platform-tests/wpt)
+and matching ChromeDriver):
+
+```sh
+WPT_ROOT=/tmp/wpt RUNTIME=eio sh conformance/wpt.sh \
+  --webdriver-binary /path/to/chromedriver --headless
+```
 
 ## Benchmarks
 
@@ -73,8 +83,3 @@ measured reason.
 A code block in `docs/ache*.md` that follows an `<!-- example: path -->`
 marker comes from that file under `examples/`. `make test` fails when they
 differ. `make test-promote` updates them.
-
-## Decisions
-
-The maintainers keep a log of design decisions outside the repository. Code
-cites its entries by number.

@@ -13,5 +13,4 @@
   miou
   miou.unix
   ache-tls
-  ache-miou-tls.tls-miou-unix
   unix))

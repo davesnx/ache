@@ -10,7 +10,6 @@ let ( // ) x y =
   else 0
 [@@inline]
 
-let imin (a : int) b = if a < b then a else b
 let imax (a : int) b = if a < b then b else a
 
 type 'a iter = ('a -> unit) -> unit

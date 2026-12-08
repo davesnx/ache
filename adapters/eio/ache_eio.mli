@@ -129,8 +129,8 @@ module Server : sig
       closes its sending side (a half-close) ends the wait; it is not an
       error, and the response is sent in full. It then ends a read that
       still waits with [Eio.Flow.shutdown flow `Receive]. A flow whose
-      [`Receive] shutdown does not end a pending read, such as a plain
-      [Tls_eio] flow, keeps that read until input arrives;
+      [`Receive] shutdown does not end a pending read, such as a flow
+      of opam's [tls-eio], keeps that read until input arrives;
       [Ache_eio_tls.Server] passes this shutdown to the TCP flow. When every
       request was read whole and the client asked to close, or after a
       completed WebSocket close handshake, it closes at once.

@@ -86,88 +86,72 @@ let request_handler addr reqd =
       Body.Writer.flush response_body ignore)
   | _ -> request_handler addr reqd
 
-module Eof_flow = struct
-  type t =
-    { flow : Eio.Flow.two_way_ty Eio.Resource.t
-    ; eof : bool ref
-    }
+type flow = [ `Generic | `Unix ] Eio.Net.stream_socket_ty Eio.Resource.t
+
+module Socket = struct
+  include Direct
+
+  type socket = flow
+
+  let read flow buf =
+    let cs = Cstruct.create (Bytes.length buf) in
+    match Eio.Flow.single_read flow cs with
+    | n ->
+      Cstruct.blit_to_bytes cs 0 buf 0 n;
+      n
+    | exception End_of_file -> 0
+
+  let write flow s = Eio.Flow.copy_string s flow
+end
+
+module Peer = Raw (Socket)
+
+module Peer_flow = struct
+  type t = Peer.raw
 
   let read_methods = []
 
-  let single_read t buf =
-    match Eio.Flow.single_read t.flow buf with
-    | n -> n
-    | exception End_of_file ->
-      t.eof := true;
-      raise End_of_file
+  let single_read (t : t) buf =
+    Peer.raw_pull_until t (fun () -> t.received <> "");
+    if t.received = "" then raise End_of_file;
+    let data =
+      Peer.raw_take t (min (Cstruct.length buf) (String.length t.received))
+    in
+    Cstruct.blit_from_string data 0 buf 0 (String.length data);
+    String.length data
 
-  let single_write t bufs = Eio.Flow.single_write t.flow bufs
+  let single_write t bufs =
+    Peer.raw_write t (Cstruct.copyv bufs);
+    Cstruct.lenv bufs
+
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
-  let shutdown t command = Eio.Flow.shutdown t.flow command
-  let close (_ : t) = ()
 
-  let handler =
-    Eio.Resource.handler
-      [ H
-          ( Eio.Flow.Pi.Source
-          , (module struct
-              type nonrec t = t
-
-              let read_methods = read_methods
-              let single_read = single_read
-            end) )
-      ; H
-          ( Eio.Flow.Pi.Sink
-          , (module struct
-              type nonrec t = t
-
-              let single_write = single_write
-              let copy = copy
-            end) )
-      ; H
-          ( Eio.Flow.Pi.Shutdown
-          , (module struct
-              type nonrec t = t
-
-              let shutdown = shutdown
-            end) )
-      ; H (Eio.Resource.Close, close)
-      ]
-
-  let wrap flow =
-    let eof = ref false in
-    ( (Eio.Resource.T
-         ({ flow :> Eio.Flow.two_way_ty Eio.Resource.t; eof }, handler)
-       : [ Eio.Flow.two_way_ty | Eio.Resource.close_ty ] Eio.Resource.t)
-    , eof )
+  let shutdown t = function
+    | `Receive -> ()
+    | `Send | `All -> Peer.raw_close_notify t
 end
 
-type flow = [ `Generic | `Unix ] Eio.Net.stream_socket_ty Eio.Resource.t
+let peer_handler =
+  Eio.Resource.handler
+    (H (Eio.Resource.Close, fun (peer : Peer.raw) -> Eio.Flow.close peer.socket)
+    :: Eio.Resource.bindings (Eio.Flow.Pi.two_way (module Peer_flow)))
 
 type raw =
-  { tls : Tls_eio.t
-  ; tcp_eof : bool ref
+  { tls : [ Eio.Flow.two_way_ty | Eio.Resource.close_ty ] Eio.Resource.t
+  ; peer : Peer.raw
   ; reader : Eio.Buf_read.t
-  ; socket : flow
   }
 
-let raw_of socket tls_of_flow =
-  let flow, tcp_eof = Eof_flow.wrap socket in
-  let tls = tls_of_flow flow in
-  { tls
-  ; tcp_eof
-  ; reader = Eio.Buf_read.of_flow tls ~max_size:1_000_000
-  ; socket
-  }
+let raw_of peer =
+  let tls = Eio.Resource.T (peer, peer_handler) in
+  { tls; peer; reader = Eio.Buf_read.of_flow tls ~max_size:1_000_000 }
 
-let raw_client socket =
-  raw_of socket (Tls_eio.client_of_flow client_config ~host:localhost)
-
-let raw_server socket = raw_of socket (Tls_eio.server_of_flow server_config)
+let raw_client socket = raw_of (Peer.raw_client socket)
+let raw_server socket = raw_of (Peer.raw_server socket)
 
 let raw_read_until_eof raw =
   let output = Eio.Buf_read.take_all raw.reader in
-  output, if !(raw.tcp_eof) then `Tcp_eof else `Close_notify
+  output, Option.get raw.peer.ending
 
 let run ?(posix = false) f =
   (if posix then Eio_posix.run else fun f -> Eio_main.run f) (fun env ->
@@ -351,16 +335,8 @@ module R = struct
                 (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
           }))
 
-  let write socket s = Eio.Flow.copy_string s socket.flow
-
-  let read socket buf =
-    let cs = Cstruct.create (Bytes.length buf) in
-    match Eio.Flow.single_read socket.flow cs with
-    | n ->
-      Cstruct.blit_to_bytes cs 0 buf 0 n;
-      n
-    | exception End_of_file -> 0
-
+  let write socket s = Socket.write socket.flow s
+  let read socket buf = Socket.read socket.flow buf
   let hang_up socket = Eio.Flow.shutdown socket.flow `Send
   let close (_ : socket) = ()
 
@@ -386,7 +362,7 @@ module R = struct
 
   let raw_read_until_eof = raw_read_until_eof
   let raw_close raw = Eio.Flow.shutdown raw.tls `Send
-  let raw_drop raw = Eio.Flow.shutdown raw.socket `All
+  let raw_drop raw = Eio.Flow.shutdown raw.peer.socket `All
   let raw_end = raw_close
 
   type client = Ache_eio_tls.Client.t
@@ -400,7 +376,7 @@ module R = struct
   let truncated = Ache_eio_tls.Truncated
 
   let is_auth_failure = function
-    | Tls_eio.Tls_failure (`Error (`AuthenticationFailure _)) -> true
+    | Ache_eio_tls.Tls_failure (`Error (`AuthenticationFailure _)) -> true
     | _ -> false
 
   let is_reset = function
@@ -410,10 +386,9 @@ end
 
 include Make (R)
 
-(* tls-eio 2.1.5 raises End_of_file at the end of TCP with or without
-   close_notify, so a client on a plain Tls_eio flow cannot see the
-   truncation. *)
-let test_plain_tls_eio_flow_misses_truncation () =
+(* [raw.tls] raises End_of_file at the end of TCP with or without close_notify,
+   so a client on that flow cannot see the truncation. *)
+let test_plain_tls_flow_misses_truncation () =
   let errors = ref [] in
   let result = ref (Error "no response") in
   with_raw_server ~response:close_delimited R.raw_drop (fun connect ->
@@ -421,7 +396,7 @@ let test_plain_tls_eio_flow_misses_truncation () =
     let client =
       Ache_eio.Client.create_connection
         ~sw:socket.sw
-        (Tls_eio.client_of_flow client_config ~host:localhost socket.flow)
+        (raw_client socket.flow).tls
     in
     let response, resolve = Eio.Promise.create () in
     let request_body =
@@ -557,7 +532,10 @@ let test_head_timeout_then_data () =
       Eio.Flow.copy_string "host: localhost\r\n\r\n" raw.tls;
       Eio.Flow.shutdown raw.tls `Send;
       let (_ : string) = Eio.Buf_read.take_all reader in
-      Alcotest.(check bool) "close_notify" false !(raw.tcp_eof)));
+      Alcotest.(check bool)
+        "close_notify"
+        true
+        (raw.peer.ending = Some `Close_notify)));
   Alcotest.(check int) "one error" 1 (List.length !server_errors);
   check_no_handler_error ()
 
@@ -670,7 +648,10 @@ let test_body_between_timed_reads () =
            true
            (String.starts_with ~prefix:"HTTP/1.1 200 OK\r\n" rest
            && String.ends_with ~suffix:"/a" rest);
-         Alcotest.(check bool) "close_notify" false !(raw.tcp_eof);
+         Alcotest.(check bool)
+           "close_notify"
+           true
+           (raw.peer.ending = Some `Close_notify);
          Eio.Flow.shutdown raw.tls `Send));
   Alcotest.(check int) "no error" 0 (List.length !server_errors);
   check_no_handler_error ()
@@ -874,7 +855,7 @@ let test_key_update_during_response () =
       Eio.Fiber.both
         (fun () ->
            for i = 1 to chunks do
-             if i = chunks / 2 then Tls_eio.key_update ~request:true raw.tls;
+             if i = chunks / 2 then Peer.raw_key_update raw.peer;
              Eio.Flow.copy_string chunk raw.tls
            done)
         (fun () ->
@@ -1604,9 +1585,9 @@ let () =
             `Quick
             (test_no_response_without_close_notify response_then_close)
         ; Alcotest.test_case
-            "a plain Tls_eio flow misses the truncation"
+            "a plain TLS flow misses the truncation"
             `Quick
-            test_plain_tls_eio_flow_misses_truncation
+            test_plain_tls_flow_misses_truncation
         ; Alcotest.test_case
             "when the timeout arguments are checked"
             `Quick
