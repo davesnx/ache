@@ -48,18 +48,18 @@ AES-128-GCM-SHA256 resumed
   server export 8161 Failure len must be at most 255 * digest_size
   wire 41f93244d9960b53085e67d86a7b5daa10c152cfbb682abf47127ba091287cbd
 AES-128-GCM-SHA256 hrr
-  bytes 1779
+  bytes 1703
   client master a2fd9187631834297da7bc2e5deac3919aa882bb874571c9f67a1860fe60f2bc
-  client exporter 7622d16e4cec676cdcb089af03e98c431064461924e3347b58ee8cc45281f1f5
-  client export fec773820d4f263beceaa72bd7581f804a76b342cb70aafdd1d540465416862e
+  client exporter d2c2cae809b793a19699ec591c782f6ca048cc5b71c1816381d5433283ac63c9
+  client export 3b37fbcc606536236f6d37341da834806b906ebd384f93bef192659711cd8377
   client export 8161 Failure len must be at most 255 * digest_size
   server master a2fd9187631834297da7bc2e5deac3919aa882bb874571c9f67a1860fe60f2bc
-  server exporter 7622d16e4cec676cdcb089af03e98c431064461924e3347b58ee8cc45281f1f5
-  server export fec773820d4f263beceaa72bd7581f804a76b342cb70aafdd1d540465416862e
+  server exporter d2c2cae809b793a19699ec591c782f6ca048cc5b71c1816381d5433283ac63c9
+  server export 3b37fbcc606536236f6d37341da834806b906ebd384f93bef192659711cd8377
   server export 8161 Failure len must be at most 255 * digest_size
   client ticket none
   server ticket none
-  wire be8cdf058b9f93550de479cb518794e828e35d11da6577ed0da19f59a6a6563f
+  wire bac2b914b0abbc742afea47722189f3cb38fc3598b1b1b56a9388e4bd73da695
 AES-128-GCM-SHA256 client auth
   bytes 2369
   client master e99d6e313515bcd75b3c8426bcfb9d9dc2e0ee5c6ec50d01acc0f7ca58c64128
@@ -159,18 +159,18 @@ AES-256-GCM-SHA384 resumed
   server export 8161 returned 8161
   wire d257ee507520894d62ea6df5b27890eb3c48fbc5c03a2ffc6ef9d4491cb60553
 AES-256-GCM-SHA384 hrr
-  bytes 1843
+  bytes 1735
   client master ba08e0b1a2671874702fca7e5510f3709e1073fa6cd07e9597d197fe153c90839673e7850ed60acca3e4ccd5866b36e3
-  client exporter ea6632244e110c99e018eb8058ab3c2e3cdf428b87aa8ed3b7e0767cd94cc83a45d635353af0e8060950a6322ba8c0d2
-  client export 8245bf9c98b20772f2bfc50f79c903a538028575b095590fa6b90f5c92007001
+  client exporter 8491e71f425e814e2703cd23c86bcb5bc2af816cdfadc3d17956b3e3626f88dc5380f6de1f70ae4a6d8b00b179caa675
+  client export 663e141e87aaddbf5919733d0483a343978bf0b7da825bfb61c28592726e9a67
   client export 8161 returned 8161
   server master ba08e0b1a2671874702fca7e5510f3709e1073fa6cd07e9597d197fe153c90839673e7850ed60acca3e4ccd5866b36e3
-  server exporter ea6632244e110c99e018eb8058ab3c2e3cdf428b87aa8ed3b7e0767cd94cc83a45d635353af0e8060950a6322ba8c0d2
-  server export 8245bf9c98b20772f2bfc50f79c903a538028575b095590fa6b90f5c92007001
+  server exporter 8491e71f425e814e2703cd23c86bcb5bc2af816cdfadc3d17956b3e3626f88dc5380f6de1f70ae4a6d8b00b179caa675
+  server export 663e141e87aaddbf5919733d0483a343978bf0b7da825bfb61c28592726e9a67
   server export 8161 returned 8161
   client ticket none
   server ticket none
-  wire 11b0fb36462751d4fcbd3f2611113ef5378d5706dd92c43476b7faa56ddd3593
+  wire 965c6f5e25ec7caf633101556b37f8b37b3f82bac5ebc4b9eafc0752d0b84fa1
 AES-256-GCM-SHA384 client auth
   bytes 2401
   client master 38da9f49db63a8f0f7c4bdc2e17d8d6d7f4ea8a265d5848b8ebc12987ad383e352402eabd938c769534f03dc5708f798
@@ -270,18 +270,18 @@ CHACHA20-POLY1305-SHA256 resumed
   server export 8161 Failure len must be at most 255 * digest_size
   wire 3853c8154d117f5221fb072bb054bfcff2905ba9a8e14ccaa85c5967d160a318
 CHACHA20-POLY1305-SHA256 hrr
-  bytes 1779
+  bytes 1703
   client master a2fd9187631834297da7bc2e5deac3919aa882bb874571c9f67a1860fe60f2bc
-  client exporter e0e5e82e017ee49710775016015e61b84fab0e66e9f739ac8285aa59ad91c2b2
-  client export b6a1e486fda94c427148d7ed8b09c46d9ab8078ef505a153485fef8b147b6dcc
+  client exporter 9f6fc163a0d03cf9fef9da284e582cc1b53a9c8e9affed62ec400fb9735371ef
+  client export 04097d6d79f4aca9985a53ecac58d318da1a75fc9fbf9a6e3b8806179458b3a3
   client export 8161 Failure len must be at most 255 * digest_size
   server master a2fd9187631834297da7bc2e5deac3919aa882bb874571c9f67a1860fe60f2bc
-  server exporter e0e5e82e017ee49710775016015e61b84fab0e66e9f739ac8285aa59ad91c2b2
-  server export b6a1e486fda94c427148d7ed8b09c46d9ab8078ef505a153485fef8b147b6dcc
+  server exporter 9f6fc163a0d03cf9fef9da284e582cc1b53a9c8e9affed62ec400fb9735371ef
+  server export 04097d6d79f4aca9985a53ecac58d318da1a75fc9fbf9a6e3b8806179458b3a3
   server export 8161 Failure len must be at most 255 * digest_size
   client ticket none
   server ticket none
-  wire d9ec1cb293e7a24f231cd11c079ac815ab9ac54a5c388ddd30c9f03cd0618acd
+  wire 09e9ffabca64c3e3c47c81e61c461be7fa8483860d7e81d248be0e86520fcb99
 CHACHA20-POLY1305-SHA256 client auth
   bytes 2369
   client master e99d6e313515bcd75b3c8426bcfb9d9dc2e0ee5c6ec50d01acc0f7ca58c64128

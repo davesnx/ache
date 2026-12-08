@@ -34,7 +34,6 @@ type config = private
     (** supported protocol versions (min, max) *)
   ; signature_algorithms : signature_algorithm list
     (** ordered list of supported signature algorithms (regarding preference) *)
-  ; use_reneg : bool  (** endpoint should accept renegotiation requests *)
   ; authenticator : X509.Authenticator.t option
     (** optional X509 authenticator *)
   ; peer_name : [ `host ] Domain_name.t option
@@ -51,19 +50,6 @@ type config = private
     (** optional ordered list of accepted alpn_protocols *)
   ; groups : group list
     (** ordered list of the ECDHE groups (regarding preference) *)
-  ; zero_rtt : int32
-    (** the maximum number of bytes of TLS 1.3 early data (0-RTT) that a server
-        accepts on a resumed session; [0l], the default, accepts none. Early
-        data is not protected against replay: an attacker can send it again,
-        and the server sees it again. The engine gives it to the application
-        as ordinary application data, before the handshake ends. Accept it
-        only for requests that are safe to run twice. A non-zero value makes
-        [Ache_eio_tls.Server.create_connection_handler],
-        [Ache_lwt_tls.server_of_fd],
-        [Ache_lwt_tls.Server.create_connection_handler_with_fd],
-        [Ache_miou_tls.server_of_fd] and
-        [Ache_miou_tls.Server.create_connection_handler_with_fd] raise
-        [Invalid_argument]. *)
   ; ip : Ipaddr.t option
   }
 (** configuration parameters *)
@@ -85,7 +71,6 @@ val client :
   -> ?ciphers:Ciphersuite.ciphersuite list
   -> ?version:tls_version * tls_version
   -> ?signature_algorithms:signature_algorithm list
-  -> ?reneg:bool
   -> ?certificates:own_cert
   -> ?cached_session:epoch_data
   -> ?cached_ticket:psk13 * epoch_data
@@ -95,14 +80,13 @@ val client :
   -> ?ip:Ipaddr.t
   -> unit
   -> (client, [> `Msg of string ]) result
-(** [client authenticator ?peer_name ?ciphers ?version ?hashes ?reneg ?certificates ?alpn_protocols] is
+(** [client authenticator ?peer_name ?ciphers ?version ?hashes ?certificates ?alpn_protocols] is
     [client] configuration with the given parameters. Returns an error if the configuration is invalid. *)
 
 val server :
    ?ciphers:Ciphersuite.ciphersuite list
   -> ?version:tls_version * tls_version
   -> ?signature_algorithms:signature_algorithm list
-  -> ?reneg:bool
   -> ?certificates:own_cert
   -> ?acceptable_cas:X509.Distinguished_name.t list
   -> ?authenticator:X509.Authenticator.t
@@ -110,14 +94,11 @@ val server :
   -> ?ticket_cache:ticket_cache
   -> ?alpn_protocols:string list
   -> ?groups:group list
-  -> ?zero_rtt:int32
   -> ?ip:Ipaddr.t
   -> unit
   -> (server, [> `Msg of string ]) result
-(** [server ?ciphers ?version ?hashes ?reneg ?certificates ?acceptable_cas ?authenticator ?alpn_protocols]
-    is [server] configuration with the given parameters. Returns an error if the configuration is invalid.
-    [zero_rtt] is the {!config.zero_rtt} field: read its replay risk before
-    you set it. *)
+(** [server ?ciphers ?version ?hashes ?certificates ?acceptable_cas ?authenticator ?alpn_protocols]
+    is [server] configuration with the given parameters. Returns an error if the configuration is invalid. *)
 
 val peer : client -> [ `host ] Domain_name.t -> client
 (** [peer client name] is [client] with [name] as [peer_name] *)
@@ -155,12 +136,3 @@ val of_client : client -> config
 
 val of_server : server -> config
 (** [of_server server] is a server configuration for [server] *)
-
-val with_authenticator : config -> X509.Authenticator.t -> config
-(** [with_authenticator config auth] is [config] with [auth] as [authenticator] *)
-
-val with_own_certificates : config -> own_cert -> config
-(** [with_own_certificates config cert] is [config] with [cert] as [own_cert] *)
-
-val with_acceptable_cas : config -> X509.Distinguished_name.t list -> config
-(** [with_acceptable_cas config cas] is [config] with [cas] as [accepted_cas] *)

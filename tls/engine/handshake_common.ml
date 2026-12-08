@@ -127,7 +127,6 @@ let empty_common_session_data =
 let empty_session ciphersuite =
   { common_session_data = empty_common_session_data
   ; ciphersuite
-  ; renegotiation = "", ""
   ; session_id = ""
   ; extended_ms = false
   ; tls_unique = ""
@@ -139,7 +138,6 @@ let empty_session13 cipher =
   ; master_secret = Handshake_crypto13.empty cipher
   ; exporter_master_secret = ""
   ; resumption_secret = ""
-  ; state = `Established
   ; resumed = false
   ; client_app_secret = ""
   ; server_app_secret = ""
@@ -177,7 +175,6 @@ let session13_of_epoch cipher (epoch : epoch_data) : session_data13 =
   { empty with
     common_session_data13
   ; ciphersuite13 = cipher
-  ; state = epoch.state
   ; exporter_master_secret = epoch.exporter_master_secret
   }
 
@@ -210,7 +207,6 @@ let to_server_ext_type = function
   | `ExtendedMasterSecret -> `ExtendedMasterSecret
   | `ALPN _ -> `ALPN
   | `KeyShare _ -> `KeyShare
-  | `EarlyDataIndication -> `EarlyDataIndication
   | `PreSharedKey _ -> `PreSharedKey
   | `Draft _ -> `Draft
   | `SelectedVersion _ -> `SupportedVersion
@@ -476,7 +472,7 @@ let verify_digitally_signed
   Result.map_error
     (function
       | `Msg m ->
-        `Fatal (`Handshake (`Message ("signature verification failed: " ^ m))))
+        `Fatal (`Decrypt_error ("signature verification failed: " ^ m)))
     (X509.Public_key.verify
        hash
        ~scheme
@@ -497,23 +493,18 @@ let validate_chain authenticator certificates ip hostname =
     in
     guard (List.for_all check cs) (`Fatal (`Bad_certificate "key too small"))
   and parse_certificates certs =
-    let certificates =
-      let f cs =
-        match X509.Certificate.decode_der cs with
-        | Ok c -> Some c
-        | Error (`Msg msg) ->
+    let rec parse acc = function
+      | [] -> Ok (List.rev acc)
+      | cs :: rest ->
+        (match X509.Certificate.decode_der cs with
+        | Ok c -> (parse [@tailcall]) (c :: acc) rest
+        | Error (`Msg _) ->
+          (* The message of x509 has a dump of the certificate. *)
           Log.warn (fun m ->
-            m "cannot decode certificate %s:@.%a" msg (Ohex.pp_hexdump ()) cs);
-          None
-      in
-      List.filter_map f certs
+            m "cannot decode certificate (%u bytes)" (String.length cs));
+          Error (`Fatal (`Bad_certificate "couldn't decode some certificates")))
     in
-    let* () =
-      guard
-        (List.length certs = List.length certificates)
-        (`Fatal (`Bad_certificate "couldn't decode some certificates"))
-    in
-    Ok certificates
+    parse [] certs
   in
 
   (* RFC5246: must be x509v3, take signaturealgorithms into account! *)
@@ -562,6 +553,16 @@ let validate_client_keyusage certificate =
     (supports_extended_key_usage `Client_auth cert
     || supports_extended_key_usage ~not_present:true `Any cert)
     (`Fatal (`Bad_certificate "extended key usage"))
+
+(* RFC 9846 5 sets no limit. This one stops an endless stream. *)
+let max_dummy_ccs = 16
+
+let refuse_renegotiation state =
+  Tracing.debug (fun m -> m "alert-out (warning, no_renegotiation)");
+  let alert =
+    Writer.assemble_alert ~level:Packet.WARNING Packet.NO_RENEGOTIATION
+  in
+  Ok (state, [ `Record (Packet.ALERT, alert) ])
 
 let output_key_update ~request state =
   let hs = state.handshake in

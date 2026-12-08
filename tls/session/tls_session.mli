@@ -104,8 +104,3 @@ type peer =
 
 val client_config : Tls.Config.client -> peer -> Tls.Config.client
 (** [client_config config peer] is [config] that checks [peer]. *)
-
-val check_server_config : caller:string -> Tls.Config.server -> unit
-(** @raise Invalid_argument
-      if the configuration has a non-zero [zero_rtt]: ache does not accept
-      TLS 1.3 early data, which can be replayed. *)

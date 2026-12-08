@@ -3,15 +3,6 @@ open State
 open Handshake_common
 open Config
 
-let hello_request state =
-  if state.config.use_reneg
-  then (
-    let hr = HelloRequest in
-    Tracing.hs ~tag:"handshake-out" hr;
-    let state = { state with machina = Server AwaitClientHelloRenegotiate } in
-    Ok (state, [ `Record (Packet.HANDSHAKE, Writer.assemble_handshake hr) ]))
-  else Error (`Fatal (`Handshake (`Message "renegotation is not supported")))
-
 let answer_client_finished state (session : session_data) client_fin raw log =
   let client, server =
     let checksum =
@@ -24,7 +15,7 @@ let answer_client_finished state (session : session_data) client_fin raw log =
   let* () =
     guard
       (String.equal client client_fin)
-      (`Fatal (`Handshake (`Message "couldn't verify finished")))
+      (`Fatal (`Decrypt_error "couldn't verify finished"))
   in
   let session = { session with tls_unique = client } in
   let fin = Finished server in
@@ -33,21 +24,12 @@ let answer_client_finished state (session : session_data) client_fin raw log =
   let* () =
     guard (String.length state.hs_fragment = 0) (`Fatal (`Handshake `Fragments))
   in
-  let session = { session with renegotiation = client, server }
-  and machina = Server Established in
   Tracing.hs ~tag:"handshake-out" fin;
   Ok
-    ( { state with machina; session = Some (`TLS session) }
+    ( { state with machina = Server Established; session = Some (`TLS session) }
     , [ `Record (Packet.HANDSHAKE, fin_raw) ] )
 
-let answer_client_finished_resume
-      state
-      (session : session_data)
-      server_verify
-      client_fin
-      _raw
-      log
-  =
+let answer_client_finished_resume state (session : session_data) client_fin log =
   let client_verify =
     Handshake_crypto.finished
       session.ciphersuite
@@ -58,15 +40,15 @@ let answer_client_finished_resume
   let* () =
     guard
       (String.equal client_verify client_fin)
-      (`Fatal (`Handshake (`Message "couldn't verify finished")))
+      (`Fatal (`Decrypt_error "couldn't verify finished"))
   in
   (* we really do not want to have any leftover handshake fragments *)
   let* () =
     guard (String.length state.hs_fragment = 0) (`Fatal (`Handshake `Fragments))
   in
-  let session = { session with renegotiation = client_verify, server_verify }
-  and machina = Server Established in
-  Ok ({ state with machina; session = Some (`TLS session) }, [])
+  Ok
+    ( { state with machina = Server Established; session = Some (`TLS session) }
+    , [] )
 
 let establish_master_secret
       state
@@ -92,7 +74,6 @@ let establish_master_secret
     | Some _ ->
       AwaitClientCertificateVerify (session, server_ctx, client_ctx, log)
   in
-  Tracing.cs ~tag:"master-secret" master_secret;
   { state with machina = Server machina }, []
 
 let private_key (session : session_data) =
@@ -166,12 +147,7 @@ let sig_algs (client_hello : client_hello) =
     ~f:(function `SignatureAlgorithms xs -> Some xs | _ -> None)
     client_hello.extensions
 
-let server_hello
-      config
-      (client_hello : client_hello)
-      (session : session_data)
-      reneg
-  =
+let server_hello config (client_hello : client_hello) (session : session_data) =
   (* RFC 4366: server shall reply with an empty hostname extension *)
   let host =
     Option.fold
@@ -186,15 +162,12 @@ let server_hello
     in
     let rst = Mirage_crypto_rng.generate (32 - String.length suffix) in
     rst ^ suffix
-  and secren =
-    match reneg with
-    | None -> `SecureRenegotiation ""
-    | Some (cvd, svd) -> `SecureRenegotiation (cvd ^ svd)
   and ems = if session.extended_ms then [ `ExtendedMasterSecret ] else []
   and session_id =
-    match String.length session.session_id with
-    | 0 -> Mirage_crypto_rng.generate 32
-    | _ -> session.session_id
+    match session.extended_ms, session.session_id with
+    | false, _ -> ""
+    | true, "" -> Mirage_crypto_rng.generate 32
+    | true, id -> id
   and alpn =
     match session.common_session_data.alpn_protocol with
     | None -> []
@@ -208,9 +181,10 @@ let server_hello
     ServerHello
       { server_version = `TLS_1_2
       ; server_random
-      ; sessionid = Some session_id
+      ; sessionid = (if session_id = "" then None else Some session_id)
       ; ciphersuite = (session.ciphersuite :> Ciphersuite.ciphersuite)
-      ; extensions = (secren :: host) @ ems @ alpn @ ecpointformat
+      ; extensions =
+          (`SecureRenegotiation "" :: host) @ ems @ alpn @ ecpointformat
       }
   in
   trace_cipher session.ciphersuite;
@@ -221,7 +195,7 @@ let server_hello
   in
   Writer.assemble_handshake sh, { session with common_session_data; session_id }
 
-let answer_client_hello_common state reneg ch raw =
+let answer_client_hello_common state ch raw =
   let process_client_hello ch config =
     let host = hostname ch
     and groups = groups ch
@@ -343,7 +317,7 @@ let answer_client_hello_common state reneg ch raw =
   in
 
   let* session, group = process_client_hello ch state.config in
-  let sh, session = server_hello state.config ch session reneg in
+  let sh, session = server_hello state.config ch session in
   let certificates = server_cert session
   and hello_done = Writer.assemble_handshake ServerHelloDone in
   let cert_req, session = cert_request state.config session in
@@ -396,11 +370,10 @@ let answer_client_hello state (ch : client_hello) raw =
     | true, _ -> Ok ()
     | _ -> Error err
   and resume (ch : client_hello) state =
-    let epoch_matches (epoch : Core.epoch_data) version ciphers extensions =
+    let epoch_matches (epoch : Core.epoch_data) version ciphers =
       List.mem (epoch.ciphersuite :> Ciphersuite.offered) ciphers
       && version = epoch.protocol_version
-      && ((not state.config.use_reneg)
-         || (List.mem `ExtendedMasterSecret extensions && epoch.extended_ms))
+      && epoch.extended_ms
       &&
       match hostname ch, epoch.own_name with
       | None, None -> true
@@ -409,26 +382,30 @@ let answer_client_hello state (ch : client_hello) raw =
     in
 
     match Option.bind ch.sessionid state.config.session_cache with
-    | Some epoch
-      when epoch_matches
-             epoch
-             state.protocol_version
-             ch.ciphersuites
-             ch.extensions ->
-      Option.map
-        (fun cipher ->
-           let session = session_of_epoch cipher epoch in
-           let common_session_data =
-             { session.common_session_data with
-               client_random = ch.client_random
-             ; client_auth = epoch.peer_certificate <> None
-             }
-           in
-           { session with common_session_data })
-        (Ciphersuite.ciphersuite_to_ciphersuite12 epoch.ciphersuite)
-    | _ -> None
+    | Some epoch when epoch_matches epoch state.protocol_version ch.ciphersuites
+      ->
+      (* RFC 7627 5.3 *)
+      let* () =
+        guard
+          (List.mem `ExtendedMasterSecret ch.extensions)
+          (`Fatal
+              (`Handshake (`Message "resumption without extended master secret")))
+      in
+      Ok
+        (Option.map
+           (fun cipher ->
+              let session = session_of_epoch cipher epoch in
+              let common_session_data =
+                { session.common_session_data with
+                  client_random = ch.client_random
+                ; client_auth = epoch.peer_certificate <> None
+                }
+              in
+              { session with common_session_data })
+           (Ciphersuite.ciphersuite_to_ciphersuite12 epoch.ciphersuite))
+    | _ -> Ok None
   and answer_resumption session state =
-    let sh, session = server_hello state.config ch session None in
+    let sh, session = server_hello state.config ch session in
     (* we really do not want to have any leftover handshake fragments *)
     let* () =
       guard
@@ -453,8 +430,7 @@ let answer_client_hello state (ch : client_hello) raw =
     Tracing.cs ~tag:"change-cipher-spec-out" (snd ccs);
     Tracing.hs ~tag:"handshake-out" fin;
     let machina =
-      AwaitClientChangeCipherSpecResume
-        (session, client_ctx, server, log @ [ fin_raw ])
+      AwaitClientChangeCipherSpecResume (session, client_ctx, log @ [ fin_raw ])
     in
     Ok
       ( { state with machina = Server machina }
@@ -481,54 +457,20 @@ let answer_client_hello state (ch : client_hello) raw =
   let process protocol_version =
     let* () = process_client_hello state.config ch protocol_version in
     let state = { state with protocol_version } in
-    match resume ch state with
-    | None -> answer_client_hello_common state None ch raw
+    let* resumed = resume ch state in
+    match resumed with
+    | None -> answer_client_hello_common state ch raw
     | Some session -> answer_resumption session state
   in
 
   let* v = agreed_version state.config.protocol_versions ch in
   match v with
-  | `TLS_1_3 -> Handshake_server13.answer_client_hello ~hrr:false state ch raw
+  | `TLS_1_3 ->
+    Handshake_server13.answer_client_hello
+      { state with dummy_ccs_left = max_dummy_ccs }
+      ch
+      raw
   | `TLS_1_2 -> process `TLS_1_2
-
-let answer_client_hello_reneg state (ch : client_hello) raw =
-  (* ensure reneg allowed and supplied *)
-  let ensure_reneg our_data their_data =
-    let err = `Fatal (`Handshake (`Message "invalid renegotiation")) in
-    match our_data, their_data with
-    | (cvd, _), Some x -> guard (String.equal cvd x) err
-    | _ -> Error err
-  in
-
-  let process_client_hello config oldversion ours ch =
-    let* () = client_hello_valid oldversion ch in
-    let* version = agreed_version config.protocol_versions ch in
-    let* () =
-      guard
-        (version = oldversion)
-        (`Fatal (`Handshake (`Message "invalid renegotiation version")))
-    in
-    let theirs = get_secure_renegotiation ch.extensions in
-    let* () = ensure_reneg ours theirs in
-    Ok version
-  in
-
-  let config = state.config in
-  match config.use_reneg, state.session with
-  | true, Some (`TLS session) ->
-    let reneg = session.renegotiation in
-    let* _version =
-      process_client_hello config state.protocol_version reneg ch
-    in
-    answer_client_hello_common state (Some reneg) ch raw
-  | false, _ ->
-    let no_reneg =
-      Writer.assemble_alert ~level:Packet.WARNING Packet.NO_RENEGOTIATION
-    in
-    Tracing.debug (fun m -> m "alert-out (warning, no_renegotiation)");
-    Ok (state, [ `Record (Packet.ALERT, no_reneg) ])
-  | true, _ ->
-    Error (`Fatal (`Handshake (`Message "couldn't find an earlier session")))
 
 let handle_change_cipher_spec ss state packet =
   let* () = map_reader_error (Reader.parse_change_cipher_spec packet) in
@@ -547,14 +489,13 @@ let handle_change_cipher_spec ss state packet =
     Ok
       ( { state with machina = Server machina }
       , [ `Record ccs; `Change_enc server_ctx; `Change_dec client_ctx ] )
-  | AwaitClientChangeCipherSpecResume (session, client_ctx, server_verify, log)
-    ->
+  | AwaitClientChangeCipherSpecResume (session, client_ctx, log) ->
     let* () =
       guard
         (String.length state.hs_fragment = 0)
         (`Fatal (`Handshake `Fragments))
     in
-    let machina = AwaitClientFinishedResume (session, server_verify, log) in
+    let machina = AwaitClientFinishedResume (session, log) in
     Tracing.cs ~tag:"change-cipher-spec-in" packet;
 
     Ok ({ state with machina = Server machina }, [ `Change_dec client_ctx ])
@@ -575,12 +516,9 @@ let handle_handshake ss hs buf =
     answer_client_certificate_verify hs session sctx cctx ver buf log
   | AwaitClientFinished (session, log), Finished fin ->
     answer_client_finished hs session fin buf log
-  | AwaitClientFinishedResume (session, server_verify, log), Finished fin ->
-    answer_client_finished_resume hs session server_verify fin buf log
-  | Established, ClientHello ch ->
-    (* client-initiated renegotiation *)
-    answer_client_hello_reneg hs ch buf
-  | AwaitClientHelloRenegotiate, ClientHello ch ->
-    (* hello-request send, renegotiation *)
-    answer_client_hello_reneg hs ch buf
+  | AwaitClientFinishedResume (session, log), Finished fin ->
+    answer_client_finished_resume hs session fin log
+  | Established, ClientHello _ ->
+    refuse_renegotiation { hs with machina = Server Renegotiation_refused }
+  | Renegotiation_refused, ClientHello _ -> Ok (hs, [])
   | _, hs -> Error (`Fatal (`Unexpected (`Handshake hs)))
