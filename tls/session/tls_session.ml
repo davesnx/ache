@@ -1,3 +1,11 @@
+exception Tls_failure of Tls.Engine.failure
+
+let () =
+  Printexc.register_printer (function
+    | Tls_failure failure ->
+      Some ("TLS failure: " ^ Tls.Engine.string_of_failure failure)
+    | _ -> None)
+
 type t =
   { mutable state : Tls.Engine.state
   ; plain : string Queue.t

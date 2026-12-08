@@ -1,6 +1,9 @@
 open Lwt.Infix
 
 exception Truncated
+exception Tls_failure = Tls_session.Tls_failure
+
+let () = Mirage_crypto_rng_unix.use_default ()
 
 (* A TLS session driven by [Tls.Engine] on the file descriptor, so that an idle
    client can read the records that wait without blocking (see
@@ -149,10 +152,7 @@ let feed t = function
   | Ok response -> Option.iter (send_ignoring_errors t) response
   | Error (failure, response) ->
     send_ignoring_errors t response;
-    raise
-      (match failure with
-      | `Alert alert -> Tls_lwt.Tls_alert alert
-      | failure -> Tls_lwt.Tls_failure failure)
+    raise (Tls_failure failure)
 
 let pull t =
   t.answering >>= fun () ->
@@ -217,9 +217,7 @@ let input_waiting t =
   with
   | () | (exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) ->
     Tls_session.waiting t.session
-  | exception (Unix.Unix_error _ | Tls_lwt.Tls_alert _ | Tls_lwt.Tls_failure _)
-    ->
-    true
+  | exception (Unix.Unix_error _ | Tls_failure _) -> true
 
 let epoch t = Tls.Engine.epoch (Tls_session.state t.session)
 

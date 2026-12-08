@@ -1,5 +1,4 @@
-(** TLS for [ache-eio], with {{:https://github.com/mirleft/ocaml-tls}ocaml-tls}
-    ([tls-eio]).
+(** TLS for [ache-eio], with {{:https://github.com/mirleft/ocaml-tls}ocaml-tls}.
 
     A server:
     {[
@@ -21,14 +20,9 @@
         flow
     ]}
 
-    [tls-eio] needs a random number generator, for example
+    ocaml-tls needs a random number generator, for example
     [Mirage_crypto_rng_unix.use_default ()] at the start of the program.
-
-    {!Ache_eio} also accepts a [Tls_eio.t] flow directly. A client on such a
-    flow does not detect a truncated response (see {!Truncated}): [tls-eio]
-    reports the end of TCP without a [close_notify] alert as the end of the
-    input, so a response body that ends at the close of the connection looks
-    complete. OpenSSL is not supported. *)
+    OpenSSL is not supported. *)
 
 exception Truncated
 (** A read fails with [Truncated] when the response in progress has no
@@ -43,6 +37,12 @@ exception Truncated
     framing is not an error, an incomplete one is reported as cut, and a
     request that got no byte of its response gets [`Connection_closed]. A
     server never raises [Truncated]: a request body has an explicit length. *)
+
+exception Tls_failure of Tls.Engine.failure
+(** The TLS engine ended the session: [`Alert] is an alert that the peer sent,
+    and [`Error (`AuthenticationFailure _)] a certificate that was rejected. It
+    is the same exception in [ache-eio-tls], [ache-lwt-tls] and
+    [ache-miou-tls]. *)
 
 type peer =
   [ `Host of [ `host ] Domain_name.t
@@ -70,9 +70,8 @@ val server_of_flow :
 (** [server_of_flow config flow] does the server side of the TLS handshake on
     [flow] and returns the TLS flow, for {!Ache_eio.module-Server.create_connection_handler}.
     A request handler can then read {!epoch}. When the handshake fails, it
-    raises the exception of [tls-eio] ([End_of_file], [Tls_eio.Tls_alert],
-    [Tls_eio.Tls_failure], or an [Eio.Io] error). The handshake has no time
-    limit and TLS records have no write timeout: use
+    raises [End_of_file], {!Tls_failure} or an [Eio.Io] error. The handshake
+    has no time limit and TLS records have no write timeout: use
     {!module-Server.create_connection_handler} for those, or
     [Eio.Time.with_timeout_exn]. *)
 
@@ -93,11 +92,9 @@ module Client : sig
   (** [create_connection ~sw ~tls ~peer flow] does the client side of the TLS
       handshake on [flow] and runs {!Ache_eio.module-Client} on the TLS flow, which
       it drives with [Tls.Engine]. When the handshake fails, for example
-      because the certificate is not valid for [peer], it raises the
-      exceptions of [tls-eio] ([Tls_eio.Tls_failure
-      (`Error (`AuthenticationFailure _))] for a rejected certificate,
-      [Tls_eio.Tls_alert], or [End_of_file] when the server closes). The
-      caller closes [flow].
+      because the certificate is not valid for [peer], it raises
+      {!Tls_failure}, or [End_of_file] when the server closes. The caller
+      closes [flow].
 
       On an idle connection, {!request} first reads the TLS records that wait
       on a non-blocking [flow] ([eio_posix]) and decrypts them; see
@@ -162,9 +159,9 @@ module Server : sig
       written in full within [write_timeout].
 
       When the handshake fails or takes too long,
-      [on_handshake_error addr exn] is called with the exception of
-      [tls-eio] ([End_of_file], [Tls_eio.Tls_alert], [Tls_eio.Tls_failure],
-      an [Eio.Io] error) or [Eio.Time.Timeout], and the handler returns. A
+      [on_handshake_error addr exn] is called with [End_of_file],
+      {!Tls_failure}, an [Eio.Io] error or [Eio.Time.Timeout], and the
+      handler returns. A
       handshake stopped by [stop] is not reported. The default
       [on_handshake_error] does nothing. An exception from it goes out of
       the handler. The caller closes the flow.

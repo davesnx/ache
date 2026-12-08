@@ -4,6 +4,10 @@
     the adapter reads them, and joins the buffers of a write into TLS records.
     It does no I/O. *)
 
+exception Tls_failure of Tls.Engine.failure
+(** The TLS engine ended the session. [`Alert] is an alert that the peer sent.
+    Each adapter exports this exception. *)
+
 type t
 
 val create : Tls.Engine.state -> t

@@ -63,8 +63,7 @@ type config = private
         [Ache_lwt_tls.Server.create_connection_handler_with_fd],
         [Ache_miou_tls.server_of_fd] and
         [Ache_miou_tls.Server.create_connection_handler_with_fd] raise
-        [Invalid_argument]. The compatibility libraries [Tls_eio], [Tls_lwt]
-        and [Tls_miou_unix] accept it, as upstream does. *)
+        [Invalid_argument]. *)
   ; ip : Ipaddr.t option
   }
 (** configuration parameters *)

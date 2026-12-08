@@ -27,8 +27,8 @@ In your `dune` file:
 (libraries ache ache-eio eio_main)
 
 ; With TLS
-(libraries ache ache-eio ache-eio-tls ache-tls ache-eio-tls.tls-eio
-           domain-name eio_main mirage-crypto-rng.unix)
+(libraries ache ache-eio ache-eio-tls ache-tls domain-name eio_main
+           mirage-crypto-rng.unix ptime.clock.os x509)
 ```
 
 ## Features
@@ -363,6 +363,10 @@ let error_handler _client_address ?request:_ error start_response =
     (Status.to_string (Server_connection.error_status error));
   Body.Writer.close body
 
+let get_ok = function
+  | Ok value -> value
+  | Error (`Msg message) -> failwith message
+
 let () =
   let port = int_of_string Sys.argv.(1) in
   let cert = Sys.argv.(2)
@@ -370,15 +374,14 @@ let () =
   Mirage_crypto_rng_unix.use_default ();
   Eio_main.run @@ fun env ->
   let fs = Eio.Stdenv.fs env in
-  let certificate =
-    X509_eio.private_of_pems
-      ~cert:Eio.Path.(fs / cert)
-      ~priv_key:Eio.Path.(fs / key)
+  let certificates =
+    get_ok (X509.Certificate.decode_pem_multiple Eio.Path.(load (fs / cert)))
+  and private_key =
+    get_ok (X509.Private_key.decode_pem Eio.Path.(load (fs / key)))
   in
   let tls =
-    match Tls.Config.server ~certificates:(`Single certificate) () with
-    | Ok tls -> tls
-    | Error (`Msg message) -> failwith message
+    get_ok
+      (Tls.Config.server ~certificates:(`Single (certificates, private_key)) ())
   in
   Eio.Switch.run @@ fun sw ->
   let socket =
@@ -419,19 +422,26 @@ let error_handler error =
   prerr_endline ("request failed: " ^ message);
   exit 1
 
+let get_ok = function
+  | Ok value -> value
+  | Error (`Msg message) -> failwith message
+
 let () =
   let port = int_of_string Sys.argv.(1) in
   let ca = Sys.argv.(2) in
   Mirage_crypto_rng_unix.use_default ();
   Eio_main.run @@ fun env ->
   let authenticator =
-    X509_eio.authenticator (`Ca_file Eio.Path.(Eio.Stdenv.fs env / ca))
+    let cas =
+      get_ok
+        (X509.Certificate.decode_pem_multiple
+           Eio.Path.(load (Eio.Stdenv.fs env / ca)))
+    in
+    X509.Authenticator.chain_of_trust
+      ~time:(fun () -> Some (Ptime_clock.now ()))
+      cas
   in
-  let tls =
-    match Tls.Config.client ~authenticator () with
-    | Ok tls -> tls
-    | Error (`Msg message) -> failwith message
-  in
+  let tls = get_ok (Tls.Config.client ~authenticator ()) in
   Eio.Switch.run @@ fun sw ->
   let socket =
     Eio.Net.connect

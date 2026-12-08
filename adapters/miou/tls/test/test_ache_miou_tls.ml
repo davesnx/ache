@@ -189,90 +189,16 @@ let with_server
   in
   with_listener ?listening ?connecting (wrap (fun fd addr -> handler fd addr)) f
 
-type raw =
-  { fd : Miou_unix.file_descr
-  ; mutable state : Tls.Engine.state
-  ; mutable received : string
-  ; mutable ending : [ `Tcp_eof | `Close_notify ] option
-  }
+include Raw (struct
+    include Direct
 
-let raw_pull raw =
-  let buf = Bytes.create 0x4000 in
-  match Miou_unix.read raw.fd buf with
-  | 0 | (exception Unix.Unix_error (ECONNRESET, _, _)) ->
-    raw.ending <- Some `Tcp_eof
-  | n ->
-    (match Tls.Engine.handle_tls raw.state (Bytes.sub_string buf 0 n) with
-    | Ok (state, eof, `Response response, `Data data) ->
-      raw.state <- state;
-      Option.iter (fun data -> raw.received <- raw.received ^ data) data;
-      Option.iter (Miou_unix.write raw.fd) response;
-      if Option.is_some eof then raw.ending <- Some `Close_notify
-    | Error (failure, _) ->
-      Alcotest.failf "raw TLS peer: %s" (Tls.Engine.string_of_failure failure))
+    type socket = Miou_unix.file_descr
 
-let raw_handshake fd state =
-  let raw = { fd; state; received = ""; ending = None } in
-  while Tls.Engine.handshake_in_progress raw.state do
-    if Option.is_some raw.ending then Alcotest.fail "raw handshake cut";
-    raw_pull raw
-  done;
-  raw
+    let read fd buf =
+      try Miou_unix.read fd buf with Unix.Unix_error (ECONNRESET, _, _) -> 0
 
-let raw_client fd =
-  let state, init =
-    Tls.Engine.client (Tls.Config.peer client_config localhost)
-  in
-  Miou_unix.write fd init;
-  raw_handshake fd state
-
-let raw_write raw s =
-  match Tls.Engine.send_application_data raw.state [ s ] with
-  | Some (state, data) ->
-    raw.state <- state;
-    Miou_unix.write raw.fd data
-  | None -> Alcotest.fail "raw TLS peer not ready"
-
-let raw_close_notify raw =
-  let state, data = Tls.Engine.send_close_notify raw.state in
-  raw.state <- state;
-  Miou_unix.write raw.fd data
-
-let raw_take raw n =
-  while String.length raw.received < n && Option.is_none raw.ending do
-    raw_pull raw
-  done;
-  let n = min n (String.length raw.received) in
-  let taken = String.sub raw.received 0 n in
-  raw.received <- String.sub raw.received n (String.length raw.received - n);
-  taken
-
-let raw_read_until_eof raw =
-  while Option.is_none raw.ending do
-    raw_pull raw
-  done;
-  raw_take raw (String.length raw.received), Option.get raw.ending
-
-let head_end s =
-  let rec go i =
-    if i + 4 > String.length s
-    then None
-    else if String.sub s i 4 = "\r\n\r\n"
-    then Some (i + 4)
-    else go (i + 1)
-  in
-  go 0
-
-let raw_read_head raw =
-  let rec find () =
-    match head_end raw.received with
-    | Some n -> n
-    | None ->
-      if Option.is_some raw.ending then Alcotest.fail "no request head";
-      raw_pull raw;
-      find ()
-  in
-  ignore (raw_take raw (find ()) : string)
+    let write fd s = Miou_unix.write fd s
+  end)
 
 let drain fd =
   let chunk = Bytes.create 4096 in
@@ -363,10 +289,7 @@ module R = struct
   type nonrec raw = raw
 
   let raw_client (socket : socket) = raw_client socket.fd
-
-  let raw_server (socket : socket) =
-    raw_handshake socket.fd (Tls.Engine.server server_config)
-
+  let raw_server (socket : socket) = raw_server socket.fd
   let raw_write raw s = if s <> "" then raw_write raw s
   let raw_take = raw_take
   let raw_read_head = raw_read_head
@@ -386,7 +309,7 @@ module R = struct
   let truncated = Ache_miou_tls.Truncated
 
   let is_auth_failure = function
-    | Tls_miou_unix.Tls_failure (`Error (`AuthenticationFailure _)) -> true
+    | Ache_miou_tls.Tls_failure (`Error (`AuthenticationFailure _)) -> true
     | _ -> false
 
   let is_reset = function
