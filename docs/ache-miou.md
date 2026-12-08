@@ -349,8 +349,7 @@ generate local test certificates.
 
 On the server, `Ache_miou_tls.Server.create_connection_handler_with_fd` runs
 the TLS handshake within the smaller of `idle_timeout` and `head_timeout` (30 s
-by default), reports handshake failures to `?on_handshake_error`, and rejects
-configs with non-zero `zero_rtt`.
+by default), and reports handshake failures to `?on_handshake_error`.
 
 <!-- example: examples/miou/miou_tls_hello_server.ml -->
 ```ocaml

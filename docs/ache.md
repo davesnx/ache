@@ -286,8 +286,10 @@ Key points when using TLS with ache:
 - **Truncation protection.** If a close-delimited response ends without a TLS
   `close_notify` alert, TLS clients report an error (`Truncated`) instead of
   treating the cut response as complete.
-- **No TLS 1.3 early data.** Server handlers reject TLS configurations with
-  non-zero `zero_rtt`.
+- **No early data and no renegotiation.** A server skips up to 16384 bytes of
+  TLS 1.3 early data and does not give them to the handler: the client must
+  send its request after the handshake. Both sides refuse TLS 1.2
+  renegotiation.
 
 To generate a local test CA and certificate for `localhost` and `127.0.0.1` for
 the runtime TLS examples:

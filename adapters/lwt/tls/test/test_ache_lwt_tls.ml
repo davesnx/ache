@@ -344,25 +344,6 @@ let test_timeout_check_timing () =
   | exception Invalid_argument _ -> ());
   Lwt_main.run (Lwt_unix.close fd)
 
-let test_zero_rtt_rejected () =
-  let fd = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
-  let addr = Unix.ADDR_INET (Unix.inet_addr_loopback, 0) in
-  check_zero_rtt_rejected "create_connection_handler_with_fd" (fun () ->
-    ignore
-      (Ache_lwt_tls.Server.create_connection_handler_with_fd
-         ~date:false
-         ~tls:zero_rtt_server_config
-         ~request_handler
-         ~error_handler
-         fd
-         addr
-       : unit Lwt.t));
-  check_zero_rtt_rejected "server_of_fd" (fun () ->
-    ignore
-      (Lwt_main.run (Ache_lwt_tls.server_of_fd zero_rtt_server_config fd)
-       : Ache_lwt_tls.socket));
-  Lwt_main.run (Lwt_unix.close fd)
-
 let test_plain_text_handshake_error () =
   with_server (fun connect ->
     send_plain_request connect >>= fun fd ->
@@ -793,9 +774,6 @@ let () =
         ; case
             "when the timeout arguments are checked"
             test_timeout_check_timing
-        ; case
-            "a server config with a non-zero zero_rtt is rejected"
-            test_zero_rtt_rejected
         ; case "untrusted certificate" test_untrusted_certificate
         ; case "plain-text client that closes" test_plain_text_client_closes
         ; case "plain-text client that waits" test_plain_text_client_waits

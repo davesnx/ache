@@ -338,8 +338,8 @@ package compatibility notes and how to generate local test certificates.
 
 On the server, `Ache_eio_tls.Server.create_connection_handler` runs the TLS
 handshake inside each connection fiber within the smaller of `idle_timeout` and
-`head_timeout` (30 s by default), reports handshake failures to
-`?on_handshake_error`, and rejects configs with non-zero `zero_rtt`.
+`head_timeout` (30 s by default), and reports handshake failures to
+`?on_handshake_error`.
 
 <!-- example: examples/eio/eio_tls_hello_server.ml -->
 ```ocaml

@@ -23,6 +23,7 @@ let alert_of_fatal = function
   | `Unexpected _ -> Packet.UNEXPECTED_MESSAGE
   | `Decode _ -> Packet.DECODE_ERROR
   | `Handshake _ -> Packet.HANDSHAKE_FAILURE
+  | `Decrypt_error _ -> Packet.DECRYPT_ERROR
   | `Bad_mac -> Packet.BAD_RECORD_MAC
   | `Record_overflow _ -> Packet.RECORD_OVERFLOW
   | `Unsupported_extension -> Packet.UNSUPPORTED_EXTENSION
@@ -58,7 +59,8 @@ let new_state config role =
   let handshake =
     { session = None
     ; protocol_version = version
-    ; early_data_left = 0l
+    ; early_data_left = None
+    ; dummy_ccs_left = 0
     ; machina = handshake_state
     ; config
     ; hs_fragment = ""
@@ -81,8 +83,10 @@ type raw_record = tls_hdr * string * int * int
 let pp_raw_record ppf (hdr, _, _, len) =
   Fmt.pf ppf "%a (%u bytes data)" pp_tls_hdr hdr len
 
-let pp_frame ppf (ty, data) =
-  Fmt.pf ppf "%a (%u bytes data)" Packet.pp_content_type ty (String.length data)
+let pp_frame_length ppf (ty, len) =
+  Fmt.pf ppf "%a (%u bytes data)" Packet.pp_content_type ty len
+
+let pp_frame ppf (ty, data) = pp_frame_length ppf (ty, String.length data)
 
 (* well-behaved pure encryptor *)
 let encrypt (version : tls_version) (st : crypto_state) ty buf off len =
@@ -167,8 +171,10 @@ let rec unpad_13 into x = function
       | Some Packet.APPLICATION_DATA when into != no_into ->
         into.written <- idx;
         Ok ("", Packet.APPLICATION_DATA)
-      | Some ct -> Ok (Bytes.sub_string x 0 idx, ct)
-      | None -> Error (`Fatal (`Unexpected (`Content_type n)))))
+      | Some Packet.((ALERT | HANDSHAKE | APPLICATION_DATA) as ct) ->
+        Ok (Bytes.sub_string x 0 idx, ct)
+      | Some Packet.CHANGE_CIPHER_SPEC | None ->
+        Error (`Fatal (`Unexpected (`Content_type n)))))
 
 let decrypt_12 into { cipher_st = AEAD c; sequence } ty src off len =
   let explicit = if c.explicit_nonce then 8 else 0 in
@@ -201,28 +207,8 @@ let decrypt_12 into { cipher_st = AEAD c; sequence } ty src off len =
          off
          len)
 
-let decrypt_failed ~trial ctx =
-  if trial
-  then Ok (Some ctx, "", Packet.APPLICATION_DATA)
-  else Error (`Fatal `Bad_mac)
-
-let decrypt
-      ?(trial = false)
-      ~into
-      (version : tls_version)
-      (st : crypto_state)
-      ty
-      src
-      off
-      len
-  =
+let decrypt ~into (version : tls_version) (st : crypto_state) ty src off len =
   match st, version with
-  | None, _ when ty = Packet.APPLICATION_DATA ->
-    (* the server can end up in the situation: CH [+early_data +key_share] ;
-       APP_DATA ----> <--- HRR [+key_share] (does not install a decryptor, early
-       data now disallowed) CH [+key_share] -----> the APP_DATA above cannot be
-       decrypted or used, so we drop it. *)
-    Ok (None, "", Packet.APPLICATION_DATA)
   | None, _ -> Ok (st, String.sub src off len, ty)
   | Some ({ cipher_st = AEAD c; _ } as ctx), `TLS_1_3 ->
     (match ty with
@@ -232,7 +218,7 @@ let decrypt
       let adata = Crypto.adata_1_3 len in
       let plen = len - Crypto.tag_len c.cipher in
       if plen < 0
-      then decrypt_failed ~trial ctx
+      then Error (`Fatal `Bad_mac)
       else begin
         let scratch =
           if into != no_into then into.plain else Scratch.take plen
@@ -253,7 +239,7 @@ let decrypt
             | Ok (data, ty) ->
               Ok (Some { ctx with sequence = Int64.succ ctx.sequence }, data, ty)
             | Error e -> Error e
-          else decrypt_failed ~trial ctx
+          else Error (`Fatal `Bad_mac)
         in
         if into == no_into then Scratch.give scratch;
         r
@@ -325,38 +311,22 @@ module Alert = struct
     | _ -> Error (`Alert a_type)
 end
 
-let hs_can_handle_appdata s =
-  (* When is a TLS session up for some application data?
-     - initial handshake must be finished!
-     - renegotiation must not be in progress
-     --> thus only ok for Established
-     - but ok if server sent a HelloRequest and can get first some appdata then ClientHello
-     --> or converse: client sent ClientHello, waiting for ServerHello *)
-  (* turns out, rules in 1.3 are slightly different -- server may send appdata after its first flight!
-     this means in any observable state! (apart from when a HRR was sent) *)
-  match s.machina with
-  | Server13 AwaitClientHelloHRR13 -> false
-  | Server Established
-  | Server AwaitClientHelloRenegotiate
-  | Server13 _
-  | Client Established
-  | Client (AwaitServerHelloRenegotiate _)
+let established hs =
+  match hs.machina with
+  | Server (Established | Renegotiation_refused)
+  | Client (Established | Renegotiation_refused)
+  | Server13 Established13
   | Client13 Established13 ->
     true
-  | _ -> false
+  | Server _ | Client _ | Server13 _ | Client13 _ -> false
 
-let early_data s =
-  match s.machina with
-  | Server13 AwaitClientHelloHRR13
-  | Server13 (AwaitEndOfEarlyData13 _)
-  | Server13 (AwaitClientFinished13 _)
-  | Server13 (AwaitClientCertificate13 _)
-  | Server13 (AwaitClientCertificateVerify13 _) ->
-    true
-  | _ -> false
-
-let[@inline] appdata_allowed hs =
-  hs_can_handle_appdata hs || (early_data hs && String.length hs.hs_fragment = 0)
+(* RFC 9846 4.5.3: a TLS 1.3 server can send before the client's Finished, but
+   receives nothing before it. *)
+let can_send_appdata hs =
+  match hs.machina with
+  | Server13 (AwaitClientHelloHRR13 _) -> false
+  | Server13 _ -> true
+  | Server _ | Client _ | Client13 _ -> established hs
 
 let separate_handshakes buf =
   let rec go acc buf off =
@@ -372,22 +342,23 @@ let separate_handshakes buf =
   in
   go [] buf 0
 
-let handle_change_cipher_spec = function
-  | Client cs -> Handshake_client.handle_change_cipher_spec cs
-  | Server ss -> Handshake_server.handle_change_cipher_spec ss
-  (* D.4: the client may send a CCS before its second flight (before second
-     ClientHello or encrypted handshake flight) the server may send it
-     immediately after its first handshake message (ServerHello or
-     HelloRetryRequest) *)
-  | Client13 (AwaitServerEncryptedExtensions13 _)
-  | Client13 (AwaitServerHello13 _)
-  | Server13 AwaitClientHelloHRR13
-  | Server13 (AwaitClientCertificate13 _)
-  | Server13 (AwaitClientFinished13 _) ->
-    fun s _ -> Ok (s, [])
-  | _ -> fun _ _ -> Error (`Fatal (`Unexpected (`Message "change cipher spec")))
+let handle_change_cipher_spec hs buf =
+  match hs.machina with
+  | Client (AwaitServerHello _)
+  | Server AwaitClientHello
+  | Client13 _ | Server13 _ ->
+    let* () =
+      guard
+        (hs.dummy_ccs_left > 0
+        && (not (established hs))
+        && String.equal buf "\001")
+        (`Fatal (`Unexpected (`Message "change cipher spec")))
+    in
+    Ok ({ hs with dummy_ccs_left = hs.dummy_ccs_left - 1 }, [])
+  | Client cs -> Handshake_client.handle_change_cipher_spec cs hs buf
+  | Server ss -> Handshake_server.handle_change_cipher_spec ss hs buf
 
-and handle_handshake = function
+let handle_handshake = function
   | Client cs -> Handshake_client.handle_handshake cs
   | Server ss -> Handshake_server.handle_handshake ss
   | Client13 cs -> Handshake_client13.handle_handshake cs
@@ -418,13 +389,11 @@ let handle_packet hs buf = function
     let* eof = Alert.handle buf in
     Ok (hs, [], None, eof)
   | Packet.APPLICATION_DATA ->
-    if appdata_allowed hs
-    then (
-      Tracing.cs ~tag:"application-data-in" buf;
-      Ok (hs, [], non_empty buf, false))
+    if established hs
+    then Ok (hs, [], non_empty buf, false)
     else Error (`Fatal (`Unexpected (`Message "application data")))
   | Packet.CHANGE_CIPHER_SPEC ->
-    let* hs, items = handle_change_cipher_spec hs.machina hs buf in
+    let* hs, items = handle_change_cipher_spec hs buf in
     Ok (hs, items, None, false)
   | Packet.HANDSHAKE
     when String.length hs.hs_fragment >= 4
@@ -468,15 +437,13 @@ let handle_packet hs buf = function
     let* hs, items = handle_handshakes hs [] hss in
     Ok (hs, items, None, false)
 
-let decrement_early_data hs ty len =
-  if ty = Packet.APPLICATION_DATA && early_data hs
-  then
-    let count = len - (Ciphersuite.tag_length + 1 (* content type *)) in
-    let early_data_left = Int32.sub hs.early_data_left (Int32.of_int count) in
-    if early_data_left < 0l
-    then Error (`Fatal (`Unexpected (`Message "too many 0RTT bytes")))
-    else Ok { hs with early_data_left }
-  else Ok hs
+let skip_early_data state left len =
+  let left = left - Int.max 1 (len - (Ciphersuite.tag_length + 1)) in
+  if left < 0
+  then Error (`Fatal (`Unexpected (`Message "too much early data")))
+  else
+    let handshake = { state.handshake with early_data_left = Some left } in
+    Ok ({ state with handshake }, [], None)
 
 let rec apply_items version enc dec encs = function
   | [] -> enc, dec, List.rev encs
@@ -508,7 +475,7 @@ let handle_raw_record
     match hs.machina with
     | Client (AwaitServerHello _)
     | Server AwaitClientHello
-    | Server13 AwaitClientHelloHRR13 ->
+    | Server13 (AwaitClientHelloHRR13 _) ->
       Ok ()
     | _ ->
       guard
@@ -518,59 +485,52 @@ let handle_raw_record
   match checked with
   | Error e -> Error e
   | Ok () ->
-    let trial =
-      match hs.machina with
-      | Server13 (AwaitEndOfEarlyData13 _) | Server13 Established13 -> false
-      | Server13 _ ->
-        hs.early_data_left > 0l && String.length hs.hs_fragment = 0
-      | _ -> false
-    in
     let decrypted =
-      decrypt ~trial ~into version state.decryptor hdr.content_type src off len
+      match state.decryptor, hdr.content_type, hs.early_data_left with
+      | None, Packet.APPLICATION_DATA, Some _ -> Error (`Fatal `Bad_mac)
+      | _ -> decrypt ~into version state.decryptor hdr.content_type src off len
     in
-    (match decrypted with
-    | Error e -> Error e
-    | Ok (dec_st, dec, ty) ->
-      (match decrement_early_data hs ty len with
-      | Error e -> Error e
-      | Ok handshake ->
-        let packet =
-          if into.written >= 0
-          then (
-            if Tracing.enabled ()
-            then (
-              let dec = Bytes.sub_string into.plain 0 into.written in
-              Tracing.debug (fun m -> m "frame-in %a" pp_frame (ty, dec));
-              Tracing.cs ~tag:"application-data-in" dec);
-            if appdata_allowed handshake
-            then Ok (handshake, [], None, false)
-            else Error (`Fatal (`Unexpected (`Message "application data"))))
-          else (
-            if Tracing.enabled ()
-            then Tracing.debug (fun m -> m "frame-in %a" pp_frame (ty, dec));
-            handle_packet handshake dec ty)
-        in
-        (match packet with
-        | Error e -> Error e
-        | Ok (handshake, items, data, read_closed) ->
-          let encryptor, decryptor, encs =
-            apply_items
-              handshake.protocol_version
-              state.encryptor
-              dec_st
-              []
-              items
-          in
+    (match decrypted, hs.early_data_left with
+    | Error (`Fatal `Bad_mac), Some left -> skip_early_data state left len
+    | Error e, _ -> Error e
+    | Ok (dec_st, dec, ty), early_data_left ->
+      let handshake =
+        match early_data_left, hdr.content_type with
+        | None, _ | Some _, Packet.CHANGE_CIPHER_SPEC -> hs
+        | Some _, _ -> { hs with early_data_left = None }
+      in
+      let packet =
+        if into.written >= 0
+        then (
           if Tracing.enabled ()
           then
-            List.iter
-              (fun f -> Tracing.debug (fun m -> m "record-out %a" pp_frame f))
-              encs;
-          let read_closed = read_closed || state.read_closed in
-          let state' =
-            { state with handshake; encryptor; decryptor; read_closed }
-          in
-          Ok (state', encs, data))))
+            Tracing.debug (fun m ->
+              m "frame-in %a" pp_frame_length (ty, into.written));
+          if established handshake
+          then Ok (handshake, [], None, false)
+          else Error (`Fatal (`Unexpected (`Message "application data"))))
+        else (
+          if Tracing.enabled ()
+          then Tracing.debug (fun m -> m "frame-in %a" pp_frame (ty, dec));
+          handle_packet handshake dec ty)
+      in
+      (match packet with
+      | Error e -> Error e
+      | Ok (handshake, items, data, read_closed) ->
+        let encryptor, decryptor, encs =
+          apply_items handshake.protocol_version state.encryptor dec_st [] items
+        in
+        let encs = if state.write_closed then [] else encs in
+        if Tracing.enabled ()
+        then
+          List.iter
+            (fun f -> Tracing.debug (fun m -> m "record-out %a" pp_frame f))
+            encs;
+        let read_closed = read_closed || state.read_closed in
+        let state' =
+          { state with handshake; encryptor; decryptor; read_closed }
+        in
+        Ok (state', encs, data)))
 
 let rec records_length n = function
   | [] -> n
@@ -592,6 +552,23 @@ let assemble_records rs =
   write_records out 0 rs;
   Bytes.unsafe_to_string out
 
+let failed state x =
+  (match x with
+  | `Error (`AuthenticationFailure _) ->
+    Tracing.debug (fun m -> m "failure authentication failure")
+  | `Error _ | `Fatal _ | `Alert _ ->
+    Tracing.debug (fun m -> m "failure %a" pp_failure x));
+  if state.write_closed
+  then Error (x, `Response "")
+  else
+    let version = state.handshake.protocol_version in
+    let level, alert = alert_of_failure x in
+    let record = Alert.make ~level alert in
+    let _, enc = encrypt_records state.encryptor version [ record ] in
+    Tracing.debug (fun m ->
+      m "fail-alert-out %a" Packet.pp_alert (Packet.FATAL, alert));
+    Error (x, `Response (assemble_records enc))
+
 let finish state = function
   | Ok (state, out_records, data) ->
     let resp =
@@ -612,16 +589,7 @@ let finish state = function
     in
     (* Tracing.sexpf ~tag:"state-out" ~f:sexp_of_state state ; *)
     Ok (state, res, `Response resp, `Data data)
-  | Error x ->
-    let version = state.handshake.protocol_version in
-    let level, alert = alert_of_failure x in
-    let record = Alert.make ~level alert in
-    let _, enc = encrypt_records state.encryptor version [ record ] in
-    let resp = assemble_records enc in
-    Tracing.debug (fun m ->
-      m "fail-alert-out %a" Packet.pp_alert (Packet.FATAL, alert));
-    Tracing.debug (fun m -> m "failure %a" pp_failure x);
-    Error (x, `Response resp)
+  | Error x -> failed state x
 
 (* main entry point *)
 let handle_tls state buf =
@@ -723,16 +691,7 @@ let handle_tls state buf =
     in
     (* Tracing.sexpf ~tag:"state-out" ~f:sexp_of_state state ; *)
     Ok (state, res, `Response resp, `Data data)
-  | Error x ->
-    let version = state.handshake.protocol_version in
-    let level, alert = alert_of_failure x in
-    let record = Alert.make ~level alert in
-    let _, enc = encrypt_records state.encryptor version [ record ] in
-    let resp = assemble_records enc in
-    Tracing.debug (fun m ->
-      m "fail-alert-out %a" Packet.pp_alert (Packet.FATAL, alert));
-    Tracing.debug (fun m -> m "failure %a" pp_failure x);
-    Error (x, `Response resp)
+  | Error x -> failed state x
 
 let trace_wire_in buf off len =
   if Tracing.enabled () then Tracing.cs ~tag:"wire-in" (String.sub buf off len)
@@ -863,19 +822,13 @@ let send_records (st : state) records =
   Tracing.cs ~tag:"wire-out" data;
   { st with encryptor }, data
 
-let handshake_in_progress s =
-  match s.handshake.machina with
-  | Client Established | Server Established -> false
-  | Client13 Established13 | Server13 Established13 -> false
-  | _ -> true
+let handshake_in_progress s = not (established s.handshake)
 
 (* entry for user data *)
 let send_application_data st css =
-  if st.write_closed || not (hs_can_handle_appdata st.handshake)
+  if st.write_closed || not (can_send_appdata st.handshake)
   then None
   else begin
-    if Tracing.enabled ()
-    then List.iter (fun cs -> Tracing.cs ~tag:"application-data-out" cs) css;
     let data = List.map (fun cs -> Packet.APPLICATION_DATA, cs) css in
     Some (send_records st data)
   end
@@ -928,11 +881,13 @@ let send_application_data_into st buf ~off ~len dst dst_off =
   then invalid_arg "Tls.Engine.send_application_data_into: bad offset";
   if Bytes.unsafe_of_string buf == dst
   then invalid_arg "Tls.Engine.send_application_data_into: [buf] is [out]";
-  if st.write_closed || not (hs_can_handle_appdata st.handshake)
+  if st.write_closed || not (can_send_appdata st.handshake)
   then None
   else begin
     if Tracing.enabled ()
-    then Tracing.cs ~tag:"application-data-out" (String.sub buf off len);
+    then
+      Tracing.debug (fun m ->
+        m "frame-out %a" pp_frame_length (Packet.APPLICATION_DATA, len));
     match st.encryptor with
     | None -> None
     | Some ({ cipher_st = AEAD c; sequence } as ctx) ->
@@ -978,43 +933,6 @@ let send_application_data_into st buf ~off ~len dst dst_off =
 let send_close_notify st =
   let st = { st with write_closed = true } in
   send_records st [ Alert.close_notify ]
-
-let reneg ?authenticator ?acceptable_cas ?cert st =
-  if st.write_closed || st.read_closed
-  then
-    (* this is a full handshake (with messages from both sides), thus if either
-       direction has closed the flow, the reneg won't succeed *)
-    None
-  else
-    let config = st.handshake.config in
-    let config =
-      Option.fold
-        ~none:config
-        ~some:(Config.with_authenticator config)
-        authenticator
-    in
-    let config =
-      Option.fold
-        ~none:config
-        ~some:(Config.with_acceptable_cas config)
-        acceptable_cas
-    in
-    let config =
-      Option.fold ~none:config ~some:(Config.with_own_certificates config) cert
-    in
-    let hs = { st.handshake with config } in
-    match hs.machina with
-    | Server Established ->
-      (match Handshake_server.hello_request hs with
-      | Ok (handshake, [ `Record hr ]) ->
-        Some (send_records { st with handshake } [ hr ])
-      | _ -> None)
-    | Client Established ->
-      (match Handshake_client.answer_hello_request hs with
-      | Ok (handshake, [ `Record ch ]) ->
-        Some (send_records { st with handshake } [ ch ])
-      | _ -> None)
-    | _ -> None
 
 let key_update ?(request = true) state =
   if state.write_closed
@@ -1068,6 +986,10 @@ let client config =
     { state.handshake with
       machina = Client machina
     ; protocol_version = version
+    ; dummy_ccs_left =
+        (match max_protocol_version Config.(config.protocol_versions) with
+        | `TLS_1_3 -> Handshake_common.max_dummy_ccs
+        | `TLS_1_2 -> 0)
     }
   in
   let state = { state with handshake } in
@@ -1153,7 +1075,7 @@ let rewrite_next st f record =
   | Error f -> invalid_arg ("Tls.Engine.rewrite_next: " ^ string_of_failure f)
   | Ok (_, content, ty) ->
     assemble_records
-      (snd (encrypt_records st.decryptor version [ ty, f content ]))
+      (snd (encrypt_records st.decryptor version [ f (ty, content) ]))
 
 let seal_inner_13 st inner =
   match st.handshake.protocol_version, st.encryptor with

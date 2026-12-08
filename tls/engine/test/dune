@@ -151,6 +151,8 @@
   ache_tls_engine
   pair
   alcotest
+  digestif
+  logs
   ohex
   mirage-crypto-rng.unix))
 

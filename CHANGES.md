@@ -26,14 +26,31 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   and `Tls.Config.supported_signature_algorithms` are removed: use
   `Tls.Ciphersuite.all`, `Tls.Config.default_ciphers`,
   `Tls.Core.supported_groups` and `Tls.Core.signature_algorithms`.
-- `Ache_eio_tls.Server.create_connection_handler`,
-  `Ache_lwt_tls.server_of_fd`,
-  `Ache_lwt_tls.Server.create_connection_handler_with_fd`,
-  `Ache_miou_tls.server_of_fd` and
-  `Ache_miou_tls.Server.create_connection_handler_with_fd` raise
-  `Invalid_argument` for a server TLS configuration with a non-zero
-  `zero_rtt`. TLS 1.3 early data can be replayed, and ache does not check
-  it.
+- TLS: early data (0-RTT) and renegotiation are removed, with `?zero_rtt` and
+  `?reneg` of `Tls.Config`, `Tls.Engine.reneg`, and the fields
+  `psk13.early_data` and `epoch_data.state` of `Tls.Core`. A server skips up to
+  16384 bytes of early data, and the handshake goes on.
+- TLS: a bad signature, Finished or PSK binder gives a `decrypt_error` alert
+  (`` `Decrypt_error ``), and a downgrade mark gives `illegal_parameter`. Both
+  were `handshake_failure`.
+- TLS: master secrets, traffic secrets, keys and application data no longer go
+  to the `tls.tracing` debug log.
+- TLS 1.3: the server keeps the hash of the first ClientHello and its
+  HelloRetryRequest, and sends no cookie. Before, a change of these messages on
+  the network was not detected. The server refuses a second ClientHello with a
+  cookie, another key share, or a change that RFC 9846 4.2.2 does not permit.
+  The client refuses a ServerHello with another suite than the
+  HelloRetryRequest.
+- TLS 1.2: the server gives no session id to a client without the extended
+  master secret, a session without it is not resumed, and a resumption without
+  the extension is refused (RFC 7627 5.3).
+- TLS 1.3: each side drops at most 16 `change_cipher_spec` messages, not
+  encrypted and before the Finished of the peer. All others get
+  `unexpected_message`.
+- TLS: only the first renegotiation request gets a `no_renegotiation` warning,
+  and the engine sends nothing after its own `close_notify`.
+- TLS: a certificate that does not decode, or that the authenticator refuses, is
+  no longer written to the log.
 - `ache-lwt` and `ache-lwt-tls`: the connection handler takes the socket,
   then the client address, as on Eio and Miou. Pass it to
   `Lwt_io.establish_server_with_client_socket` as
