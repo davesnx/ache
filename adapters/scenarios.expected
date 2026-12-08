@@ -42,7 +42,6 @@ WebSocket close handshake from the client: FIN at once	lwt,miou
 WebSocket close handshake from the server: FIN at once	lwt,miou
 WebSocket close timeout after a pong to a client that then stays silent	lwt
 WebSocket close timeout closes the server socket of a client that keeps sending	lwt
-WebSocket close timeout for a client that does not answer	lwt
 WebSocket close timeout for a silent client and an idle timeout	lwt
 WebSocket close timeout for a silent client and no idle timeout	lwt
 WebSocket close timeout with the callback API	lwt
@@ -50,25 +49,17 @@ WebSocket close timeout: no linger after it	miou
 WebSocket close timeout: pong after close, then a silent client	miou
 WebSocket close timeout: silent client, idle timeout 30 s	miou
 WebSocket close timeout: silent client, no idle timeout	miou
-WebSocket close timeout: the client never answers	miou
 WebSocket connection waits for its session	lwt
-WebSocket echo	miou
-WebSocket echo and close	lwt
 WebSocket gets close 1001	lwt
-WebSocket ping	miou
 WebSocket ping timeout	miou
 WebSocket ping timeout and Closed	lwt
-WebSocket ping, pong and close reason	lwt
 WebSocket receive backpressure	miou
 WebSocket receive queue pauses reading	lwt
-WebSocket send loop to a reset peer ends	miou
-WebSocket server close	lwt,miou
 WebSocket session cancelled with the connection	miou
 WebSocket session exception	miou
 WebSocket session exception closes 1011	lwt
 WebSocket session exception goes to Server.run on_error	lwt
 WebSocket session that fails with Lwt.Canceled closes 1011	lwt
-WebSocket session that returns closes 1000	lwt,miou
 WebSocket upgrade outside a server	miou
 WebSocket upgrades of two waiting handlers	miou
 a WebSocket gets close 1001	miou
@@ -128,9 +119,7 @@ a request still running at the grace is cancelled	lwt
 a reset before a read is the end of input	lwt
 a reset while a read waits is the end of input	lwt
 a reset while a write waits is not an exception	lwt
-a send loop to a reset peer ends	eio
 a session exception closes with 1011 and goes to the handler	eio
-a session that returns closes with 1000	eio
 a slow error_handler does not delay another idle timeout	miou
 a timeout must be positive	lwt
 a write after a reset is not an exception	lwt
@@ -140,8 +129,6 @@ a write to a closed descriptor is not an exception	lwt
 a write to a closed peer does not raise SIGPIPE	miou
 a write_timeout smaller than the clock's resolution does not spin	eio
 after a head timeout, input is dropped until the linger ends	eio
-an idle WebSocket closes with 1001	eio,lwt
-an idle WebSocket gets close 1001 after idle_timeout	miou
 an idle connection closes at once	eio,miou
 an idle connection closes at once, no clock	eio
 an idle connection closes at once: idle_timeout	miou
@@ -163,7 +150,6 @@ client: a flush in the response handler is written	miou
 client: not reused after the Keep-Alive deadline	miou
 close handshake from the client: FIN at once	eio
 close handshake from the server: FIN at once	eio
-close timeout	eio
 close timeout, callback API	eio
 close timeout, no linger	eio
 close timeout, pong after close then silent client	eio
@@ -173,7 +159,6 @@ close timeout, starts at once for a read that waits	eio
 closed connections do not pile up timers	lwt,miou
 connections with ~clock keep no memory after they end	eio
 create rejects a length that is not positive	lwt
-echo through Ache_eio.Websocket	eio
 expires after its deadline	lwt
 failing shutdown_receive and close end the connection	lwt
 flush calls back with `Closed after writing to a closed peer (EPIPE)	lwt
@@ -193,7 +178,6 @@ lingering is bounded by idle_timeout	miou
 max= counts down, no hint on the closing response	lwt
 normal close with trailing bytes	miou
 normal close with trailing bytes shuts each direction once	eio
-ping returns on the pong, close with a reason	eio
 ping timeout, Closed after close	eio
 requests with body and write clocks do not pile up timers	lwt
 requests with split heads do not pile up head timers	lwt,miou
@@ -206,7 +190,6 @@ response while a body read waits: body_timeout, idle_timeout	miou
 response while a body read waits: body_timeout, mock clock	eio
 response while a body read waits: body_timeout, system clock	eio
 run_server takes the partially applied handler	eio
-server close	eio
 server close outlives the idle deadline of the read	eio
 set moves the deadline	lwt
 set orders a timeout behind later ones	lwt

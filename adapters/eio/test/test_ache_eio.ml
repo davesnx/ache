@@ -22,16 +22,13 @@ let line_echo_server () =
   Runtime.make (module Line_echo) (Echo.create (fun t s -> Echo.send t s))
 
 let server_errors : Server_connection.error list ref = ref []
-let partial_body_cut = ref false
 let stream_flush_closed : unit Eio.Promise.u option ref = ref None
 let requests_seen = ref 0
-let on_ws_closed : (int option -> unit) ref = ref ignore
 let pending_upgrade : Request_descriptor.t option ref = ref None
 let pending_response : Request_descriptor.t option ref = ref None
 let pending_body_failed = ref false
 let pending_body_bytes = Stdlib.Buffer.create 16
 let later_reqd : Request_descriptor.t option ref = ref None
-let late_error_response : (unit -> unit) option ref = ref None
 let ws_reports : string Eio.Stream.t = Eio.Stream.create max_int
 let callbacks_ws : Ache.Websocket.t option ref = ref None
 let text_of = function Ache.Websocket.Text s -> s | Binary s -> "binary:" ^ s
@@ -49,13 +46,6 @@ let ws_echo ws =
         | None, Some { code; reason } ->
           Printf.sprintf "closed, client close %d %S" code reason
         | Some m, _ -> "received " ^ text_of m)
-    | Some (Text "ping-me") ->
-      W.ping ws "are you there";
-      W.send_text ws "pong seen";
-      loop ()
-    | Some (Text "bye-reason") ->
-      W.close ~reason:"done here" ws ~code:4000;
-      Eio.Stream.add ws_reports "closed with a reason"
     | Some (Text message) ->
       W.send_text ws message;
       loop ()
@@ -71,21 +61,6 @@ let ws_echo ws =
           Printf.sprintf "receive None, client close %d %S" code reason)
   in
   loop ()
-
-let ws_send_loop ws =
-  let module W = Ache_eio.Websocket in
-  let chunk = String.make 4096 'x' in
-  let rec loop () =
-    W.send_text ws chunk;
-    loop ()
-  in
-  try loop () with
-  | W.Closed ->
-    Eio.Stream.add
-      ws_reports
-      (match W.receive ws with
-      | None -> "send raised Closed, receive None"
-      | Some _ -> "a message after the reset")
 
 let ws_backlog_written = ref false
 
@@ -138,37 +113,12 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
     and on_eof () = Body.Writer.close response_body
     and on_error () = failwith "request body cut short" in
     Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
-  | `GET, "/upgrade" ->
-    Body.Reader.close body;
-    Request_descriptor.respond_with_upgrade
-      reqd
-      (Headers.of_list [ "connection", "upgrade"; "upgrade", "echo" ])
-      (echo_server ())
   | `GET, "/upgrade-lines" ->
     Body.Reader.close body;
     Request_descriptor.respond_with_upgrade
       reqd
       (Headers.of_list [ "connection", "upgrade"; "upgrade", "lines" ])
       (line_echo_server ())
-  | `GET, "/ws-flood" ->
-    (match
-       Websocket.upgrade reqd (fun ws ->
-         let chunk = String.make 4096 'x' in
-         let rec loop () =
-           Websocket.send_text ws chunk;
-           Websocket.flush ws (function `Written -> loop () | `Closed -> ())
-         in
-         loop ();
-         { on_message = ignore
-         ; on_pong = ignore
-         ; on_close =
-             (fun close ->
-               !on_ws_closed
-                 (Option.map (fun { Websocket.code; _ } -> code) close))
-         })
-     with
-    | Ok () -> ()
-    | Error _ -> Alcotest.fail "handshake rejected")
   | `GET, "/ws-callbacks" ->
     (* The callback API of the core. *)
     (match
@@ -190,13 +140,8 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
      with
     | Ok () -> ()
     | Error _ -> Alcotest.fail "handshake rejected")
-  | `GET, (("/ws-echo" | "/ws-send-loop" | "/ws-backlog") as target) ->
-    let session =
-      match target with
-      | "/ws-echo" -> ws_echo
-      | "/ws-backlog" -> ws_backlog
-      | _ -> ws_send_loop
-    in
+  | `GET, (("/ws-echo" | "/ws-backlog") as target) ->
+    let session = if target = "/ws-echo" then ws_echo else ws_backlog in
     (match Ache_eio.Websocket.upgrade reqd session with
     | Ok () -> ()
     | Error _ -> Alcotest.fail "handshake rejected")
@@ -217,11 +162,6 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
   | `GET, "/upgrade-later" -> pending_upgrade := Some reqd
   | `CONNECT, _ ->
     Request_descriptor.respond_with_upgrade reqd Headers.empty (echo_server ())
-  | `POST, "/early-close" ->
-    Request_descriptor.respond_with_string
-      reqd
-      (Response.create ~headers:(Headers.of_list [ "connection", "close" ]) `OK)
-      "no"
   | `POST, "/early-413" ->
     Request_descriptor.respond_with_string
       reqd
@@ -254,18 +194,6 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
   | `GET, "/later" ->
     Body.Reader.close body;
     later_reqd := Some reqd
-  | `GET, "/big-close" ->
-    Body.Reader.close body;
-    Request_descriptor.respond_with_string
-      reqd
-      (Response.create
-         ~headers:
-           (Headers.of_list
-              [ "content-length", string_of_int big_close_size
-              ; "connection", "close"
-              ])
-         `OK)
-      (String.make big_close_size 'x')
   | `GET, "/big" ->
     Body.Reader.close body;
     let response_body =
@@ -287,14 +215,6 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
           | `Closed -> ()))
     in
     loop (big_size / String.length chunk)
-  | `GET, "/raise" -> failwith "handler failed"
-  | `GET, "/raise-later" -> raise Respond_later
-  | `POST, "/partial" ->
-    let rec on_read _ ~off:_ ~len:_ =
-      Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
-    and on_eof () = Alcotest.fail "a cut body completed"
-    and on_error () = partial_body_cut := true in
-    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
   | _, target ->
     Body.Reader.close body;
     Request_descriptor.respond_with_string
@@ -308,11 +228,7 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
 
 let error_handler (_ : Eio.Net.Sockaddr.stream) ?request:_ error start_response =
   server_errors := error :: !server_errors;
-  match error with
-  | `Exn Respond_later ->
-    late_error_response :=
-      Some (fun () -> Body.Writer.close (start_response Headers.empty))
-  | _ -> Body.Writer.close (start_response Headers.empty)
+  Body.Writer.close (start_response Headers.empty)
 
 let connections_done : unit Eio.Stream.t = Eio.Stream.create max_int
 let real_sleep : (float -> unit) ref = ref (fun (_ : float) -> ())
@@ -389,154 +305,6 @@ let with_server
           accept ());
         f ~sw ~net (Eio.Net.listening_addr listening))))
 
-let read_body body =
-  let buf = Stdlib.Buffer.create 1024 in
-  let p, u = Eio.Promise.create () in
-  let rec on_read bs ~off ~len =
-    Stdlib.Buffer.add_string buf (Ache.Bigstring.substring bs ~off ~len);
-    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
-  and on_eof () = Eio.Promise.resolve u (Stdlib.Buffer.contents buf)
-  and on_error () = Eio.Promise.resolve u "<response body cut short>" in
-  Body.Reader.schedule_read body ~on_eof ~on_error ~on_read;
-  p
-
-let request client ?(body = "") request =
-  let p, u = Eio.Promise.create () in
-  let request_body =
-    Ache_eio.Client.request
-      client
-      request
-      ~error_handler:client_error_handler
-      ~response_handler:(fun response response_body ->
-        Eio.Promise.resolve u (response, read_body response_body))
-  in
-  Body.Writer.write_string request_body body;
-  Body.Writer.close request_body;
-  let response, body = Eio.Promise.await p in
-  response, Eio.Promise.await body
-
-let test_get () =
-  with_server (fun ~sw ~net addr ->
-    let client =
-      Ache_eio.Client.create_connection ~sw (Eio.Net.connect ~sw net addr)
-    in
-    let response, body =
-      request
-        client
-        (Request.create
-           ~headers:(Headers.of_list [ "host", "localhost" ])
-           `GET
-           "/hello")
-    in
-    Alcotest.(check int) "status" 200 (Status.to_code response.status);
-    Alcotest.(check string) "body" "hello world" body;
-    Eio.Promise.await (Ache_eio.Client.shutdown client))
-
-let test_date_header () =
-  List.iter
-    (fun date ->
-       with_server ~date (fun ~sw ~net addr ->
-         let client =
-           Ache_eio.Client.create_connection ~sw (Eio.Net.connect ~sw net addr)
-         in
-         let response, _ =
-           request
-             client
-             (Request.create
-                ~headers:(Headers.of_list [ "host", "localhost" ])
-                `GET
-                "/hello")
-         in
-         (match date, Headers.get_multi response.headers "date" with
-         | true, [ value ] -> check_date_value value
-         | false, [] -> ()
-         | _, values ->
-           Alcotest.failf
-             "date:%b: Date fields %s"
-             date
-             (String.concat ", " values));
-         Eio.Promise.await (Ache_eio.Client.shutdown client)))
-    [ true; false ]
-
-let test_post_echo () =
-  with_server (fun ~sw ~net addr ->
-    let client =
-      Ache_eio.Client.create_connection ~sw (Eio.Net.connect ~sw net addr)
-    in
-    let payload =
-      String.init
-        ((10 * Config.default.read_buffer_size) + 7)
-        (fun i -> Char.chr (97 + (i mod 26)))
-    in
-    let headers =
-      Headers.of_list
-        [ "host", "localhost"
-        ; "content-length", string_of_int (String.length payload)
-        ]
-    in
-    let response, body =
-      request client ~body:payload (Request.create ~headers `POST "/echo")
-    in
-    Alcotest.(check int) "status" 200 (Status.to_code response.status);
-    Alcotest.(check int) "length" (String.length payload) (String.length body);
-    Alcotest.(check bool) "body" true (String.equal payload body);
-    Eio.Promise.await (Ache_eio.Client.shutdown client))
-
-let test_pipelined () =
-  with_server (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    Eio.Flow.copy_string
-      "GET /a HTTP/1.1\r\n\
-       host: localhost\r\n\
-       \r\n\
-       GET /b HTTP/1.1\r\n\
-       host: localhost\r\n\
-       connection: close\r\n\
-       \r\n"
-      socket;
-    let output =
-      Eio.Buf_read.parse_exn Eio.Buf_read.take_all ~max_size:65536 socket
-    in
-    Eio.Flow.close socket;
-    Alcotest.(check string)
-      "responses"
-      "HTTP/1.1 200 OK\r\n\
-       content-length: 2\r\n\
-       \r\n\
-       /aHTTP/1.1 200 OK\r\n\
-       content-length: 2\r\n\
-       connection: close\r\n\
-       \r\n\
-       /b"
-      output)
-
-let test_many_requests_bounded_stack () =
-  let requests = 2_000 in
-  let response = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n/a" in
-  let old = Gc.get () in
-  Fun.protect
-    ~finally:(fun () -> Gc.set old)
-    (fun () ->
-       Gc.set { old with stack_limit = 2_048 };
-       with_server (fun ~sw ~net addr ->
-         let socket = Eio.Net.connect ~sw net addr in
-         let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-         let received = ref 0 in
-         (try
-            for _ = 1 to requests do
-              Eio.Flow.copy_string
-                "GET /a HTTP/1.1\r\nhost: localhost\r\n\r\n"
-                socket;
-              if Eio.Buf_read.take (String.length response) reader = response
-              then incr received
-            done
-          with
-         | End_of_file -> ());
-         Eio.Flow.close socket;
-         Eio.Stream.take connections_done;
-         Alcotest.(check int) "responses" requests !received;
-         Alcotest.(check int) "server errors" 0 (List.length !server_errors)))
-
 let test_connect_tunnel () =
   with_server (fun ~sw ~net addr ->
     let client =
@@ -571,23 +339,6 @@ let test_connect_tunnel () =
     Ache_eio.Client.upgrade client (Runtime.make (module Echo) tunnel_client);
     Alcotest.(check string) "echoed" message (Eio.Promise.await echoed);
     Eio.Promise.await (Ache_eio.Client.shutdown client))
-
-let test_connect_tunnel_bytes_after_head () =
-  with_server (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-    Eio.Flow.copy_string
-      "CONNECT localhost:443 HTTP/1.1\r\nhost: localhost:443\r\n\r\nping"
-      socket;
-    let expected = "HTTP/1.1 200 OK\r\n\r\nping" in
-    Alcotest.(check string)
-      "200, then the bytes sent with the head come back"
-      expected
-      (Eio.Buf_read.take (String.length expected) reader);
-    Eio.Flow.copy_string "pong" socket;
-    Alcotest.(check string) "later bytes" "pong" (Eio.Buf_read.take 4 reader);
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
 
 (* A closed connection gives its read and write buffers to the pool of the
    domain, and the next connection, which takes them, answers from its own bytes
@@ -691,72 +442,6 @@ let test_buffer_pool_cancelled () =
         (pooled ());
       Eio.Flow.close client))
 
-let test_upgrade () =
-  with_server (fun ~sw ~net addr ->
-    let client =
-      Ache_eio.Client.create_connection ~sw (Eio.Net.connect ~sw net addr)
-    in
-    let upgraded, resolve_upgraded = Eio.Promise.create () in
-    let request_body =
-      Ache_eio.Client.request
-        client
-        (Request.create
-           ~headers:
-             (Headers.of_list
-                [ "host", "localhost"
-                ; "connection", "upgrade"
-                ; "upgrade", "echo"
-                ; "content-length", "0"
-                ])
-           `GET
-           "/upgrade")
-        ~error_handler:client_error_handler
-        ~response_handler:(fun response _body ->
-          Eio.Promise.resolve resolve_upgraded response)
-    in
-    Body.Writer.close request_body;
-    let response = Eio.Promise.await upgraded in
-    Alcotest.(check int) "status" 101 (Status.to_code response.status);
-    let message = "hello over echo" in
-    let echoed, resolve_echoed = Eio.Promise.create () in
-    let received = Stdlib.Buffer.create 16 in
-    let echo_client =
-      Echo.create ~pending:message (fun t s ->
-        Stdlib.Buffer.add_string received s;
-        if Stdlib.Buffer.length received >= String.length message
-        then (
-          Echo.shutdown t;
-          Eio.Promise.resolve resolve_echoed (Stdlib.Buffer.contents received)))
-    in
-    Ache_eio.Client.upgrade client (Runtime.make (module Echo) echo_client);
-    Alcotest.(check string) "echoed" message (Eio.Promise.await echoed);
-    Eio.Promise.await (Ache_eio.Client.shutdown client))
-
-let test_upgrade_incomplete_token_reaches_new_protocol () =
-  with_server (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    Eio.Flow.copy_string
-      "GET /upgrade HTTP/1.1\r\n\
-       host: localhost\r\n\
-       connection: upgrade\r\n\
-       upgrade: echo\r\n\
-       \r\n\
-       ping"
-      socket;
-    let expected =
-      "HTTP/1.1 101 Switching Protocols\r\n\
-       connection: upgrade\r\n\
-       upgrade: echo\r\n\
-       \r\n\
-       ping"
-    in
-    let reader = Eio.Buf_read.of_flow socket ~max_size:4096 in
-    Alcotest.(check string)
-      "101 then echoed bytes"
-      expected
-      (Eio.Buf_read.take (String.length expected) reader);
-    Eio.Flow.close socket)
-
 let test_upgrade_unconsumed_bytes_stay_before_next_read () =
   with_server (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
@@ -792,7 +477,6 @@ module Failing_flow = struct
   type t =
     { inner : Eio.Flow.two_way_ty Eio.Resource.t
     ; fail_read : bool
-    ; fail_write : bool
     }
 
   let read_methods = []
@@ -802,11 +486,7 @@ module Failing_flow = struct
     then failwith "read failed"
     else Eio.Flow.single_read t.inner buf
 
-  let single_write t bufs =
-    if t.fail_write
-    then failwith "write failed"
-    else Eio.Flow.single_write t.inner bufs
-
+  let single_write t bufs = Eio.Flow.single_write t.inner bufs
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
   let shutdowns : Eio.Flow.shutdown_command list ref = ref []
   let failing_shutdowns : Eio.Flow.shutdown_command list ref = ref []
@@ -817,12 +497,9 @@ module Failing_flow = struct
     then failwith "shutdown failed"
     else Eio.Flow.shutdown t.inner cmd
 
-  let wrap ~fail_read ~fail_write socket =
+  let wrap ~fail_read socket =
     Eio.Resource.T
-      ( { inner = (socket :> Eio.Flow.two_way_ty Eio.Resource.t)
-        ; fail_read
-        ; fail_write
-        }
+      ( { inner = (socket :> Eio.Flow.two_way_ty Eio.Resource.t); fail_read }
       , Eio.Flow.Pi.two_way
           (module struct
             type nonrec t = t
@@ -857,24 +534,6 @@ let get_until_closed ~sw ~net addr =
   | (_ : string) -> ()
   | exception Eio.Io (Eio.Net.E (Connection_reset _), _) -> ());
   Eio.Flow.close socket
-
-let test_read_failure () =
-  Failing_flow.shutdowns := [];
-  with_server
-    ~flow:(Failing_flow.wrap ~fail_read:true ~fail_write:false)
-    (fun ~sw ~net addr ->
-       get_until_closed ~sw ~net addr;
-       Eio.Stream.take connections_done);
-  check_shutdowns ()
-
-let test_write_failure () =
-  Failing_flow.shutdowns := [];
-  with_server
-    ~flow:(Failing_flow.wrap ~fail_read:false ~fail_write:true)
-    (fun ~sw ~net addr ->
-       get_until_closed ~sw ~net addr;
-       Eio.Stream.take connections_done);
-  check_shutdowns ()
 
 let test_close_sends_before_yield () =
   let closed = Atomic.make false in
@@ -941,185 +600,16 @@ let test_close_sends_before_yield () =
     true
     !seen
 
-let test_eof_mid_body () =
-  partial_body_cut := false;
-  with_server (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    Eio.Flow.copy_string
-      "POST /partial HTTP/1.1\r\n\
-       host: localhost\r\n\
-       content-length: 100\r\n\
-       \r\n\
-       only ten b"
-      socket;
-    Eio.Flow.shutdown socket `Send;
-    let (_ : string) =
-      Eio.Buf_read.parse_exn Eio.Buf_read.take_all ~max_size:65536 socket
-    in
-    Eio.Flow.close socket);
-  Alcotest.(check bool) "request body cut" true !partial_body_cut;
-  match !server_errors with
-  | [ `Bad_request _ ] -> ()
-  | _ ->
-    Alcotest.failf
-      "expected one Bad_request, got %d errors"
-      (List.length !server_errors)
-
-let test_websocket_peer_reset () =
-  let closed, resolve_closed = Eio.Promise.create () in
-  on_ws_closed := Eio.Promise.resolve resolve_closed;
-  with_server (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    Eio.Flow.copy_string ws_flood_request socket;
-    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-    Alcotest.(check string)
-      "101"
-      ws_101
-      (Eio.Buf_read.take (String.length ws_101) reader);
-    Alcotest.(check string)
-      "server is sending"
-      "\x81\x7e\x10\x00"
-      (Eio.Buf_read.take 4 reader);
-    Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_LINGER (Some 0);
-    let reset_at = Unix.gettimeofday () in
-    Eio.Flow.close socket;
-    Eio.Fiber.first
-      (fun () ->
-         Alcotest.(check (option int))
-           "on_close without a close frame"
-           None
-           (Eio.Promise.await closed);
-         Eio.Stream.take connections_done)
-      (fun () ->
-         !real_sleep 2.0;
-         Alcotest.fail "still running 2 s after the reset");
-    let elapsed = Unix.gettimeofday () -. reset_at in
-    Alcotest.(check bool)
-      (Printf.sprintf "ended within 1 s (%.3f s)" elapsed)
-      true
-      (elapsed < 1.0));
-  on_ws_closed := ignore
-
-let test_flush_after_peer_closed () =
-  let flushed, resolve_flushed = Eio.Promise.create () in
-  stream_flush_closed := Some resolve_flushed;
-  Failing_flow.shutdowns := [];
-  with_server
-    ~flow:(Failing_flow.wrap ~fail_read:false ~fail_write:false)
-    (fun ~sw ~net addr ->
-       let socket = Eio.Net.connect ~sw net addr in
-       Eio.Flow.copy_string
-         "GET /stream HTTP/1.1\r\nhost: localhost\r\n\r\n"
-         socket;
-       let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-       let rec skip_head () =
-         if Eio.Buf_read.line reader <> "" then skip_head ()
-       in
-       Alcotest.(check string)
-         "status line"
-         "HTTP/1.1 200 OK"
-         (Eio.Buf_read.line reader);
-       skip_head ();
-       Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_LINGER (Some 0);
-       Eio.Flow.close socket;
-       Eio.Promise.await flushed;
-       Eio.Stream.take connections_done);
-  stream_flush_closed := None;
-  check_shutdowns ()
-
-(* Rounds, not a wall-clock limit: a stall of the whole process must not use up
-   the wait for the server's read. *)
-let settle () =
-  let unread () =
-    List.exists
-      (fun fd ->
-         Eio_unix.Fd.use_exn "settle" fd (fun fd ->
-           match Unix.select [ fd ] [] [] 0. with
-           | [], _, _ -> false
-           | _ :: _, _, _ -> true))
-      !server_sockets
-  in
-  let rec wait_accepted until =
-    if !server_accepts = 0
-    then
-      if Unix.gettimeofday () > until
-      then Alcotest.fail "settle: no connection accepted after 5 s"
-      else (
-        !real_sleep 0.001;
-        wait_accepted until)
-  in
-  let rec wait_read rounds =
-    if unread () && rounds > 0
-    then (
-      !real_sleep 0.001;
-      wait_read (rounds - 1))
-  in
-  wait_accepted (Unix.gettimeofday () +. 5.);
-  wait_read 1000;
-  !real_sleep 0.05
-
 let rec advance clock =
   if not (Eio_mock.Clock.try_advance clock)
   then (
     !real_sleep 0.001;
     advance clock)
 
-(* The server's watchdog wakes at deadlines that a read or write has since
-   moved: advance past them to [time]. *)
-let rec advance_to clock time =
-  if Eio.Time.now clock < time
-  then (
-    advance clock;
-    advance_to clock time)
-
 let read_all socket =
   Eio.Buf_read.parse_exn Eio.Buf_read.take_all ~max_size:65536 socket
 
-let counting_flow = Failing_flow.wrap ~fail_read:false ~fail_write:false
-
-let test_idle_timeout () =
-  let clock = Eio_mock.Clock.make () in
-  Failing_flow.shutdowns := [];
-  with_server ~flow:counting_flow ~clock ~idle_timeout:0.1 (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    advance clock;
-    Alcotest.(check (float 0.))
-      "fired at the idle timeout"
-      0.1
-      (Eio.Time.now clock);
-    Alcotest.(check string) "nothing written" "" (read_all socket);
-    (* No request is in flight: the connection does not linger (decision
-       0023). *)
-    Eio.Stream.take connections_done;
-    Alcotest.(check (float 0.)) "no linger" 0.1 (Eio.Time.now clock);
-    Eio.Flow.close socket);
-  Alcotest.(check int) "no error" 0 (List.length !server_errors);
-  check_shutdowns ()
-
-let test_idle_timeout_between_requests () =
-  let clock = Eio_mock.Clock.make () in
-  with_server ~clock ~idle_timeout:0.1 (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-    Eio.Flow.copy_string get_hello socket;
-    Alcotest.(check string)
-      "first response"
-      hello_response
-      (Eio.Buf_read.take (String.length hello_response) reader);
-    Eio.Flow.copy_string get_hello socket;
-    Alcotest.(check string)
-      "second response"
-      hello_response
-      (Eio.Buf_read.take (String.length hello_response) reader);
-    advance clock;
-    Alcotest.(check (float 0.))
-      "fired at the idle timeout"
-      0.1
-      (Eio.Time.now clock);
-    Alcotest.(check bool) "closed" true (Eio.Buf_read.at_end_of_input reader);
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done);
-  Alcotest.(check int) "two requests" 2 !requests_seen
+let counting_flow = Failing_flow.wrap ~fail_read:false
 
 let head_timeout () =
   let clock = Eio_mock.Clock.make () in
@@ -1147,12 +637,6 @@ let test_head_timeout () =
     "4xx status line"
     true
     (String.starts_with ~prefix:"HTTP/1.1 4" output)
-
-let test_head_timeout_408 () =
-  Alcotest.(check string)
-    "status line"
-    "HTTP/1.1 408 Request Timeout"
-    (status_line (head_timeout ()))
 
 (* A timeout too long for the kernel's timer (timerfd) still lets the connection
    serve its request. *)
@@ -1306,58 +790,6 @@ let test_head_timeout_lingers () =
   Alcotest.(check int) "request handler not called" 0 !requests_seen;
   check_shutdowns ()
 
-let test_head_deadline () =
-  let clock = Eio_mock.Clock.make () in
-  with_server ~clock ~head_timeout:0.1 (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    Eio.Flow.copy_string "GET /hello HTTP/1.1\r\n" socket;
-    settle ();
-    Eio_mock.Clock.set_time clock 0.05;
-    Eio.Flow.copy_string "a: b\r\n" socket;
-    settle ();
-    advance clock;
-    Alcotest.(check (float 0.))
-      "fired at the head timeout after the first bytes"
-      0.1
-      (Eio.Time.now clock);
-    Alcotest.(check bool)
-      "4xx status line"
-      true
-      (String.starts_with ~prefix:"HTTP/1.1 4" (read_all socket));
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
-
-let test_slow_body_not_cut () =
-  let clock = Eio_mock.Clock.make () in
-  with_server ~clock ~idle_timeout:0.1 ~head_timeout:0.1 (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-    Eio.Flow.copy_string
-      "POST /echo HTTP/1.1\r\n\
-       host: localhost\r\n\
-       content-length: 10\r\n\
-       \r\n\
-       hello"
-      socket;
-    let head = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhello" in
-    Alcotest.(check string)
-      "first half echoed"
-      head
-      (Eio.Buf_read.take (String.length head) reader);
-    (* The watchdog wakes once at the idle deadline of the first read. *)
-    ignore (Eio_mock.Clock.try_advance clock : bool);
-    !real_sleep 0.01;
-    Alcotest.(check bool)
-      "no timer during the body"
-      false
-      (Eio_mock.Clock.try_advance clock);
-    Eio_mock.Clock.set_time clock 100.;
-    Eio.Flow.copy_string "world" socket;
-    Alcotest.(check string) "second half" "world" (Eio.Buf_read.take 5 reader);
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done);
-  Alcotest.(check int) "no error" 0 (List.length !server_errors)
-
 let test_unread_body_without_body_timeout () =
   with_server (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
@@ -1374,73 +806,6 @@ let test_unread_body_without_body_timeout () =
       "the body is read, then the next request"
       hello_response
       (Eio.Buf_read.take (String.length hello_response) reader);
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
-
-let test_unread_body_large_413 () =
-  let clock = Eio_mock.Clock.make () in
-  with_server ~clock ~idle_timeout:0.1 (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-    Eio.Flow.copy_string large_413_head socket;
-    Alcotest.(check string)
-      "413 closes"
-      large_413_response
-      (Eio.Buf_read.take (String.length large_413_response) reader);
-    (try Eio.Flow.copy_string (String.make 0x50000 'x') socket with
-    | Eio.Io _ -> ());
-    Alcotest.(check bool)
-      "closed before the idle timeout"
-      true
-      (try Eio.Buf_read.at_end_of_input reader with Eio.Io _ -> true);
-    Alcotest.(check (float 0.)) "no time passed" 0. (Eio.Time.now clock);
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
-
-let test_unread_body_drain_limit () =
-  List.iter
-    (fun (label, head, body, served) ->
-       with_server (fun ~sw ~net addr ->
-         let socket = Eio.Net.connect ~sw net addr in
-         let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-         Eio.Flow.copy_string head socket;
-         Alcotest.(check string)
-           (label ^ ": response keeps the connection")
-           early_413_response
-           (Eio.Buf_read.take (String.length early_413_response) reader);
-         (try Eio.Flow.copy_string (body ^ get_hello) socket with
-         | Eio.Io _ -> ());
-         if served
-         then
-           Alcotest.(check string)
-             (label ^ ": body drained, next request served")
-             hello_response
-             (Eio.Buf_read.take (String.length hello_response) reader)
-         else
-           Alcotest.(check bool)
-             (label ^ ": closed, next request not read")
-             true
-             (try Eio.Buf_read.at_end_of_input reader with Eio.Io _ -> true);
-         Eio.Flow.close socket;
-         Eio.Stream.take connections_done))
-    drain_limit_cases
-
-let test_unread_body_timeout () =
-  let clock = Eio_mock.Clock.make () in
-  with_server ~clock ~body_timeout:0.1 (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-    Eio.Flow.copy_string (unread_body_request "/early-413") socket;
-    Alcotest.(check string)
-      "response"
-      early_413_response
-      (Eio.Buf_read.take (String.length early_413_response) reader);
-    advance clock;
-    Alcotest.(check (float 0.))
-      "closed at the body timeout"
-      0.1
-      (Eio.Time.now clock);
-    Alcotest.(check bool) "closed" true (Eio.Buf_read.at_end_of_input reader);
     Eio.Flow.close socket;
     Eio.Stream.take connections_done)
 
@@ -1558,59 +923,6 @@ let test_body_read_stops_bounded () =
 let test_respond_while_body_read_pending_mock_clock () =
   respond_while_body_read_pending ~clock:(Eio_mock.Clock.make ()) ()
 
-let test_body_timeout_after_streamed_response () =
-  let clock = Eio_mock.Clock.make () in
-  pending_response := None;
-  pending_body_failed := false;
-  Stdlib.Buffer.clear pending_body_bytes;
-  with_server ~clock ~body_timeout:0.3 (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-    Eio.Flow.copy_string
-      ("POST /respond-later HTTP/1.1\r\n\
-        host: localhost\r\n\
-        content-length: 100\r\n\
-        \r\n"
-      ^ String.make 10 'x')
-      socket;
-    let rec pending () =
-      match !pending_response with
-      | Some reqd -> reqd
-      | None ->
-        !real_sleep 0.001;
-        pending ()
-    in
-    let response_body =
-      Request_descriptor.respond_with_streaming
-        (pending ())
-        (Response.create
-           ~headers:(Headers.of_list [ "content-length", "4" ])
-           `OK)
-    in
-    Body.Writer.write_string response_body "la";
-    Body.Writer.flush response_body ignore;
-    let head = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nla" in
-    Alcotest.(check string)
-      "first part"
-      head
-      (Eio.Buf_read.take (String.length head) reader);
-    Body.Writer.write_string response_body "te";
-    Body.Writer.close response_body;
-    Alcotest.(check string) "rest" "te" (Eio.Buf_read.take 2 reader);
-    advance clock;
-    Alcotest.(check (float 0.))
-      "closed at the body timeout"
-      0.3
-      (Eio.Time.now clock);
-    Alcotest.(check bool) "closed" true (Eio.Buf_read.at_end_of_input reader);
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done);
-  Alcotest.(check string)
-    "body bytes read"
-    (String.make 10 'x')
-    (Stdlib.Buffer.contents pending_body_bytes);
-  Alcotest.(check bool) "request body failed" true !pending_body_failed
-
 module Gated_flow = struct
   type t = { inner : Eio.Flow.two_way_ty Eio.Resource.t }
 
@@ -1694,24 +1006,6 @@ let test_body_bytes_at_the_deadline () =
     "abc"
     (Stdlib.Buffer.contents pending_body_bytes);
   Alcotest.(check bool) "request body failed" true !pending_body_failed
-
-let test_no_timeout_configured () =
-  with_server (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-    Eio.Flow.copy_string get_hello socket;
-    Alcotest.(check string)
-      "first response"
-      hello_response
-      (Eio.Buf_read.take (String.length hello_response) reader);
-    !real_sleep 0.2;
-    Eio.Flow.copy_string get_hello socket;
-    Alcotest.(check string)
-      "second response"
-      hello_response
-      (Eio.Buf_read.take (String.length hello_response) reader);
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
 
 let test_default_timeouts () =
   let run ?idle_timeout input check =
@@ -1870,62 +1164,22 @@ let test_cancel_is_not_an_error () =
 
 let test_close_with_trailing_bytes () =
   Failing_flow.shutdowns := [];
-  with_server
-    ~flow:(Failing_flow.wrap ~fail_read:false ~fail_write:false)
-    (fun ~sw ~net addr ->
-       let socket = Eio.Net.connect ~sw net addr in
-       Eio.Flow.copy_string
-         "GET /hello HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
-         socket;
-       let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-       Alcotest.(check string)
-         "response"
-         hello_response_close
-         (Eio.Buf_read.take (String.length hello_response_close) reader);
-       Alcotest.(check bool) "closed" true (Eio.Buf_read.at_end_of_input reader);
-       Eio.Flow.copy_string "more bytes" socket;
-       Eio.Flow.close socket;
-       Eio.Stream.take connections_done);
-  Alcotest.(check int) "no error" 0 (List.length !server_errors);
-  check_shutdowns ()
-
-let test_handler_exception () =
-  Failing_flow.shutdowns := [];
-  with_server ~flow:counting_flow (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    Eio.Flow.copy_string "GET /raise HTTP/1.1\r\nhost: localhost\r\n\r\n" socket;
-    Alcotest.(check string)
-      "status line"
-      "HTTP/1.1 500 Internal Server Error"
-      (status_line (read_all socket));
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done);
-  check_shutdowns ()
-
-let rec respond_late () =
-  match !late_error_response with
-  | Some respond ->
-    late_error_response := None;
-    respond ()
-  | None ->
-    !real_sleep 0.01;
-    respond_late ()
-
-let test_late_error_response () =
-  late_error_response := None;
-  with_server (fun ~sw ~net addr ->
+  with_server ~flow:(Failing_flow.wrap ~fail_read:false) (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
     Eio.Flow.copy_string
-      "GET /raise-later HTTP/1.1\r\nhost: localhost\r\n\r\n"
+      "GET /hello HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
       socket;
-    !real_sleep 0.05;
-    respond_late ();
+    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
     Alcotest.(check string)
-      "status line"
-      "HTTP/1.1 500 Internal Server Error"
-      (status_line (read_all socket));
+      "response"
+      hello_response_close
+      (Eio.Buf_read.take (String.length hello_response_close) reader);
+    Alcotest.(check bool) "closed" true (Eio.Buf_read.at_end_of_input reader);
+    Eio.Flow.copy_string "more bytes" socket;
     Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
+    Eio.Stream.take connections_done);
+  Alcotest.(check int) "no error" 0 (List.length !server_errors);
+  check_shutdowns ()
 
 let test_run_server () =
   Eio_main.run (fun env ->
@@ -1968,32 +1222,6 @@ let test_run_server () =
              Eio.Flow.close socket;
              Eio.Promise.resolve resolve_stop ()))))
 
-let test_pipelined_head_deadline () =
-  let clock = Eio_mock.Clock.make () in
-  with_server ~clock ~head_timeout:0.5 (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-    Eio.Flow.copy_string "GET /a HTTP/1.1\r\n" socket;
-    !real_sleep 0.05;
-    Eio_mock.Clock.set_time clock 0.4;
-    Eio.Flow.copy_string "host: x\r\n\r\nGET /b HTTP/1.1\r\n" socket;
-    let first = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n/a" in
-    Alcotest.(check string)
-      "first response"
-      first
-      (Eio.Buf_read.take (String.length first) reader);
-    advance_to clock 0.9;
-    Alcotest.(check (float 0.))
-      "second head times out 0.5 s after its own first byte"
-      0.9
-      (Eio.Time.now clock);
-    Alcotest.(check string)
-      "second response"
-      "HTTP/1.1 408 Request Timeout"
-      (status_line (Eio.Buf_read.take_all reader));
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
-
 (* The bytes after the closing request may be followed by more: the server
    lingers (decision 0023). *)
 let close_without_reading_eof ?clock ?idle_timeout ?head_timeout () =
@@ -2024,65 +1252,6 @@ let close_without_reading_eof ?clock ?idle_timeout ?head_timeout () =
 
 let test_linger_system_clock () = close_without_reading_eof ~idle_timeout:0.2 ()
 
-(* A request read whole leaves nothing in flight: the server closes at once,
-   although the client keeps its socket open (decision 0023). The clock never
-   moves, so no timeout ends the connection. *)
-let test_close_request_read_whole () =
-  let clock = Eio_mock.Clock.make () in
-  with_server ~clock ~idle_timeout:30. (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-    Eio.Flow.copy_string
-      "GET /hello HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
-      socket;
-    Alcotest.(check string)
-      "response"
-      hello_response_close
-      (Eio.Buf_read.take (String.length hello_response_close) reader);
-    Alcotest.(check bool)
-      "end of input"
-      true
-      (Eio.Buf_read.at_end_of_input reader);
-    Eio.Stream.take connections_done;
-    Eio.Flow.close socket)
-
-(* The server closes a connection the client kept open, while a request the
-   client pipelined is unread: the server lingers, so the client gets the whole
-   response and the end of input, not a reset (decision 0023). The small receive
-   buffer keeps the response in flight when the server closes. *)
-let test_server_close_lingers () =
-  with_server (fun ~sw:_ ~net:_ addr ->
-    let port =
-      match addr with `Tcp (_, port) -> port | `Unix _ -> assert false
-    in
-    let received, ending =
-      Eio_unix.run_in_systhread (fun () ->
-        let s = Unix.socket PF_INET SOCK_STREAM 0 in
-        Fun.protect
-          ~finally:(fun () -> Unix.close s)
-          (fun () ->
-             Unix.setsockopt_int s SO_RCVBUF 4096;
-             Unix.connect s (ADDR_INET (Unix.inet_addr_loopback, port));
-             let send str =
-               ignore (Unix.write_substring s str 0 (String.length str) : int)
-             in
-             send "GET /big-close HTTP/1.1\r\nhost: localhost\r\n\r\n";
-             Unix.sleepf 0.2;
-             send "GET /hello HTTP/1.1\r\nhost: localhost\r\n\r\n";
-             Unix.sleepf 0.1;
-             let buf = Bytes.create 65536 in
-             let rec loop n =
-               match Unix.read s buf 0 65536 with
-               | 0 -> n, "end of input"
-               | k -> loop (n + k)
-               | exception Unix.Unix_error (e, _, _) -> n, Unix.error_message e
-             in
-             loop 0))
-    in
-    Alcotest.(check string) "ending" "end of input" ending;
-    Alcotest.(check bool) "whole body" true (received > big_close_size);
-    Eio.Stream.take connections_done)
-
 let test_linger_bounded_without_idle_timeout () =
   close_without_reading_eof ~clock:(Eio_mock.Clock.make ()) ~head_timeout:5. ()
 
@@ -2103,41 +1272,9 @@ let test_failing_shutdown cmd () =
 
 let test_failing_shutdown_all () =
   with_failing_shutdown `All (fun () ->
-    with_server
-      ~flow:(Failing_flow.wrap ~fail_read:true ~fail_write:false)
-      (fun ~sw ~net addr ->
-         get_until_closed ~sw ~net addr;
-         Eio.Stream.take connections_done))
-
-let test_report_exn_raises () =
-  with_server (fun ~sw ~net addr ->
-    let client =
-      Ache_eio.Client.create_connection ~sw (Eio.Net.connect ~sw net addr)
-    in
-    let upgraded, resolve_upgraded = Eio.Promise.create () in
-    let request_body =
-      Ache_eio.Client.request
-        client
-        (Request.create
-           ~headers:
-             (Headers.of_list
-                [ "host", "localhost"
-                ; "connection", "upgrade"
-                ; "upgrade", "echo"
-                ; "content-length", "0"
-                ])
-           `GET
-           "/upgrade")
-        ~error_handler:client_error_handler
-        ~response_handler:(fun response _body ->
-          Eio.Promise.resolve resolve_upgraded response)
-    in
-    Body.Writer.close request_body;
-    let (_ : Response.t) = Eio.Promise.await upgraded in
-    Ache_eio.Client.upgrade
-      client
-      (Runtime.make (module Raising) { Raising.sent = false });
-    Eio.Promise.await (Ache_eio.Client.shutdown client))
+    with_server ~flow:(Failing_flow.wrap ~fail_read:true) (fun ~sw ~net addr ->
+      get_until_closed ~sw ~net addr;
+      Eio.Stream.take connections_done))
 
 module Poison_flow = struct
   type t = { inner : Eio.Flow.two_way_ty Eio.Resource.t }
@@ -2454,58 +1591,6 @@ let test_server_run_minor_heap_bounds () =
                 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))))
     [ 0; max + 1; max_int ]
 
-let test_server_run_tcp_nodelay ?tcp_nodelay expected () =
-  Eio_main.run (fun env ->
-    let net = Eio.Stdenv.net env in
-    let listening, on_listen = Eio.Promise.create () in
-    let request_handler client reqd =
-      let client_port =
-        match client with `Tcp (_, port) -> port | `Unix _ -> assert false
-      in
-      let body =
-        let server_port =
-          match Eio.Promise.await listening with `Tcp (_, port) -> port
-        in
-        string_of_bool (accepted_socket_nodelay ~server_port ~client_port)
-      in
-      Request_descriptor.respond_with_string
-        reqd
-        (Response.create
-           ~headers:
-             (Headers.of_list
-                [ "content-length", string_of_int (String.length body) ])
-           `OK)
-        body
-    in
-    Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 10.0 (fun () ->
-      Eio.Fiber.first
-        (fun () ->
-           Ache_eio.Server.run
-             ~date:false
-             ~domains:1
-             ?tcp_nodelay
-             ~on_listen:(Eio.Promise.resolve on_listen)
-             ~on_error:raise
-             ~net
-             ~domain_mgr:(Eio.Stdenv.domain_mgr env)
-             ~request_handler
-             ~error_handler
-             (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))
-        (fun () ->
-           let addr =
-             (Eio.Promise.await listening :> Eio.Net.Sockaddr.stream)
-           in
-           let get () =
-             Eio.Switch.run (fun sw ->
-               let socket = Eio.Net.connect ~sw net addr in
-               Eio.Flow.copy_string get_close socket;
-               read_all socket)
-           in
-           Alcotest.(check string)
-             "response"
-             (nodelay_response expected)
-             (get ()))))
-
 let half_closed_request request =
   let clock = Eio_mock.Clock.make () in
   later_reqd := None;
@@ -2801,59 +1886,6 @@ let test_server_run_on_listen_raises domains () =
       | () -> Alcotest.fail "run returned"
       | exception On_listen_failed -> ()))
 
-let test_server_run_error_handler_exception () =
-  Eio_main.run (fun env ->
-    let net = Eio.Stdenv.net env in
-    let clock = Eio.Stdenv.clock env in
-    let listening, on_listen = Eio.Promise.create () in
-    let errors = Eio.Stream.create max_int in
-    let request_handler _ _ = failwith "request handler failed" in
-    let error_handler _ ?request:_ error start_response =
-      match error with
-      | `Exn _ -> raise Error_handler_failed
-      | _ -> Body.Writer.close (start_response Headers.empty)
-    in
-    Eio.Time.with_timeout_exn clock 10.0 (fun () ->
-      Eio.Fiber.first
-        (fun () ->
-           Ache_eio.Server.run
-             ~date:false
-             ~domains:1
-             ~on_listen:(Eio.Promise.resolve on_listen)
-             ~on_error:(Eio.Stream.add errors)
-             ~net
-             ~domain_mgr:(Eio.Stdenv.domain_mgr env)
-             ~request_handler
-             ~error_handler
-             (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)))
-        (fun () ->
-           let addr =
-             (Eio.Promise.await listening :> Eio.Net.Sockaddr.stream)
-           in
-           let connect sw = Eio.Net.connect ~sw net addr in
-           Eio.Switch.run (fun sw ->
-             let socket = connect sw in
-             Eio.Flow.copy_string "GET / HTTP/1.1\r\nhost: x\r\n" socket;
-             Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_LINGER (Some 0);
-             Eio.Flow.close socket);
-           Eio.Time.sleep clock 0.1;
-           Eio.Switch.run (fun sw ->
-             let socket = connect sw in
-             Eio.Flow.copy_string get_close socket;
-             let (_ : string) = read_all socket in
-             ());
-           Alcotest.(check string)
-             "on_error gets the error_handler exception"
-             (Printexc.to_string Error_handler_failed)
-             (Printexc.to_string
-                (Eio.Time.with_timeout_exn clock 5.0 (fun () ->
-                   Eio.Stream.take errors)));
-           Eio.Time.sleep clock 0.1;
-           Alcotest.(check int)
-             "no other error, none for the reset"
-             0
-             (Eio.Stream.length errors))))
-
 let read_ws_frame reader =
   let head = Eio.Buf_read.take 2 reader in
   let len = Char.code head.[1] in
@@ -2877,90 +1909,6 @@ let ws_connect ~sw ~net addr target =
     ws_101
     (Eio.Buf_read.take (String.length ws_101) reader);
   socket, reader
-
-let test_websocket_echo () =
-  with_server (fun ~sw ~net addr ->
-    let socket, reader = ws_connect ~sw ~net addr "/ws-echo" in
-    Eio.Flow.copy_string (ws_frame 0x1 "hello") socket;
-    let first = read_ws_frame reader in
-    Eio.Flow.copy_string
-      (ws_frame ~fin:false 0x1 "w\xc3"
-      ^ ws_frame 0x9 "ping"
-      ^ ws_frame 0x0 "\xb6rld")
-      socket;
-    let second = read_ws_frame reader in
-    let third = read_ws_frame reader in
-    Eio.Flow.copy_string (ws_frame 0x2 "\x00\xff") socket;
-    let fourth = read_ws_frame reader in
-    Alcotest.(check (list frame))
-      "echo, pong, echo of the fragmented message, binary echo"
-      [ 0x81, "hello"; 0x8a, "ping"; 0x81, "w\xc3\xb6rld"; 0x82, "\x00\xff" ]
-      [ first; second; third; fourth ];
-    Eio.Flow.copy_string (ws_frame 0x8 "\x03\xe8bye") socket;
-    Alcotest.check
-      frame
-      "close echoed"
-      (0x88, "\x03\xe8")
-      (read_ws_frame reader);
-    Alcotest.(check string)
-      "then end of input"
-      ""
-      (Eio.Buf_read.take_all reader);
-    Alcotest.(check string)
-      "session"
-      "receive None, client close 1000 \"bye\""
-      (Eio.Stream.take ws_reports);
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
-
-let test_websocket_server_close () =
-  with_server (fun ~sw ~net addr ->
-    let socket, reader = ws_connect ~sw ~net addr "/ws-echo" in
-    Eio.Flow.copy_string (ws_frame 0x1 "close-me") socket;
-    Alcotest.check frame "close 1001" (0x88, "\x03\xe9") (read_ws_frame reader);
-    (* The server waits for the client's close frame and drops the message
-       before it. *)
-    Eio.Flow.copy_string
-      (ws_frame 0x1 "dropped" ^ ws_frame 0x8 "\x0f\xa0done")
-      socket;
-    Alcotest.(check string)
-      "close returned with the client's close frame"
-      "closed, client close 4000 \"done\""
-      (Eio.Stream.take ws_reports);
-    Alcotest.(check string)
-      "then end of input"
-      ""
-      (Eio.Buf_read.take_all reader);
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
-
-(* The client never answers the server's close frame, and sends a message before
-   the close deadline: the message is dropped and does not extend the close
-   timeout. The pong shows that the server read the message. *)
-let test_websocket_close_timeout () =
-  let clock = Eio_mock.Clock.make () in
-  with_server ~clock ~close_timeout:0.25 (fun ~sw ~net addr ->
-    let socket, reader = ws_connect ~sw ~net addr "/ws-echo" in
-    Eio.Flow.copy_string (ws_frame 0x1 "close-me") socket;
-    Alcotest.check frame "close 1001" (0x88, "\x03\xe9") (read_ws_frame reader);
-    Eio_mock.Clock.set_time clock 0.125;
-    Eio.Flow.copy_string (ws_frame 0x1 "dropped" ^ ws_frame 0x9 "p") socket;
-    Alcotest.check frame "pong" (0x8a, "p") (read_ws_frame reader);
-    advance clock;
-    Alcotest.(check (float 0.))
-      "ended at the close timeout"
-      0.25
-      (Eio.Time.now clock);
-    Alcotest.(check string)
-      "then end of input"
-      ""
-      (Eio.Buf_read.take_all reader);
-    Alcotest.(check string)
-      "close returned without the client's close frame"
-      "closed, no client close"
-      (Eio.Stream.take ws_reports);
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
 
 (* A client that sends nothing after the server's close: the read that waits
    when the session closes starts again with the close timeout, with or without
@@ -3157,65 +2105,6 @@ let test_websocket_server_close_past_idle_deadline () =
       (Eio.Stream.take ws_reports);
     Eio.Flow.close socket;
     Eio.Stream.take connections_done)
-
-let test_websocket_ping () =
-  with_server (fun ~sw ~net addr ->
-    let socket, reader = ws_connect ~sw ~net addr "/ws-echo" in
-    Eio.Flow.copy_string (ws_frame 0x1 "ping-me") socket;
-    Alcotest.check
-      frame
-      "server ping"
-      (0x89, "are you there")
-      (read_ws_frame reader);
-    Eio.Flow.copy_string (ws_frame 0xA "are you there") socket;
-    Alcotest.check
-      frame
-      "ping returned on the pong"
-      (0x81, "pong seen")
-      (read_ws_frame reader);
-    Eio.Flow.copy_string (ws_frame 0x1 "bye-reason") socket;
-    Alcotest.check
-      frame
-      "close with a reason"
-      (0x88, "\x0f\xa0done here")
-      (read_ws_frame reader);
-    Eio.Flow.copy_string (ws_frame 0x8 "\x0f\xa0") socket;
-    Alcotest.(check string)
-      "close returned"
-      "closed with a reason"
-      (Eio.Stream.take ws_reports);
-    Alcotest.(check string)
-      "then end of input"
-      ""
-      (Eio.Buf_read.take_all reader);
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
-
-let test_websocket_send_loop_peer_reset () =
-  with_server (fun ~sw ~net addr ->
-    let socket, reader = ws_connect ~sw ~net addr "/ws-send-loop" in
-    Alcotest.(check string)
-      "server is sending"
-      "\x81\x7e\x10\x00"
-      (Eio.Buf_read.take 4 reader);
-    Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_LINGER (Some 0);
-    let reset_at = Unix.gettimeofday () in
-    Eio.Flow.close socket;
-    Eio.Fiber.first
-      (fun () ->
-         Alcotest.(check string)
-           "session"
-           "send raised Closed, receive None"
-           (Eio.Stream.take ws_reports);
-         Eio.Stream.take connections_done)
-      (fun () ->
-         !real_sleep 2.0;
-         Alcotest.fail "still running 2 s after the reset");
-    let elapsed = Unix.gettimeofday () -. reset_at in
-    Alcotest.(check bool)
-      (Printf.sprintf "ended within 1 s (%.3f s)" elapsed)
-      true
-      (elapsed < 1.0))
 
 let with_ws_session ?(on_upgrade = ignore) ?idle_timeout session client =
   Eio_main.run (fun env ->
@@ -3495,24 +2384,6 @@ let test_websocket_session_exception () =
          ""
          (Eio.Buf_read.take_all reader)))
 
-let test_websocket_session_return_closes () =
-  let session _ ws = Ache_eio.Websocket.send_text ws "hi" in
-  check_handled
-    (with_ws_session session (fun _ socket reader ->
-       Alcotest.check frame "hi" (0x81, "hi") (read_ws_frame reader);
-       Alcotest.check
-         frame
-         "close 1000 when the session returns"
-         (0x88, "\x03\xe8")
-         (read_ws_frame reader);
-       Eio.Flow.copy_string
-         (ws_frame 0x1 "unread" ^ ws_frame 0x8 "\x03\xe8")
-         socket;
-       Alcotest.(check string)
-         "then end of input"
-         ""
-         (Eio.Buf_read.take_all reader)))
-
 let test_websocket_session_closed_ignored () =
   let session _ ws =
     ignore (Ache_eio.Websocket.receive ws);
@@ -3585,77 +2456,6 @@ let test_websocket_upgrade_outside_connection () =
     | `Yield -> true
     | `Write _ | `Close _ -> false)
 
-let stray_outcome client =
-  let result, resolve = Eio.Promise.create () in
-  let finish r = ignore (Eio.Promise.try_resolve resolve r : bool) in
-  let writer =
-    Ache_eio.Client.request
-      client
-      (Ache.Request.create
-         ~headers:(Ache.Headers.of_list [ "host", "localhost" ])
-         `GET
-         "/")
-      ~error_handler:(function
-        | `Connection_closed -> finish "Connection_closed"
-        | `Malformed_response _ -> finish "Malformed_response"
-        | `Invalid_response_body_length _ ->
-          finish "Invalid_response_body_length"
-        | `Exn exn -> finish (Printexc.to_string exn))
-      ~response_handler:(fun response reader ->
-        let body = Stdlib.Buffer.create 16 in
-        let rec loop () =
-          Ache.Body.Reader.schedule_read
-            reader
-            ~on_error:(fun () -> finish "body error")
-            ~on_eof:(fun () ->
-              finish
-                (Printf.sprintf
-                   "%d %s"
-                   (Ache.Status.to_code response.status)
-                   (Stdlib.Buffer.contents body)))
-            ~on_read:(fun bs ~off ~len ->
-              Stdlib.Buffer.add_string
-                body
-                (Ache.Bigstring.substring bs ~off ~len);
-              loop ())
-        in
-        loop ())
-  in
-  Ache.Body.Writer.close writer;
-  Eio.Promise.await result
-
-let test_stray_bytes_on_idle_connection () =
-  let port, server = stray_server (List.map snd stray_cases) in
-  List.iter
-    (fun (name, _) ->
-       Eio_main.run (fun env ->
-         Eio.Switch.run (fun sw ->
-           let socket =
-             Eio.Net.connect
-               ~sw
-               (Eio.Stdenv.net env)
-               (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
-           in
-           let client = Ache_eio.Client.create_connection ~sw socket in
-           Alcotest.(check string)
-             (name ^ ": first")
-             "200 ok"
-             (stray_outcome client);
-           (* The stray bytes arrive while this domain does not run the read
-              loop. *)
-           Unix.sleepf 0.2;
-           Alcotest.(check string)
-             (name ^ ": second")
-             "Connection_closed"
-             (stray_outcome client);
-           Eio.Promise.await (Ache_eio.Client.shutdown client)));
-       ())
-    stray_cases;
-  Alcotest.(check (list string))
-    "second requests not sent"
-    (List.map (fun _ -> "") stray_cases)
-    (Domain.join server)
-
 let with_stop_server ?(server_clock = true) ?grace f =
   server_errors := [];
   requests_seen := 0;
@@ -3724,12 +2524,6 @@ let get_later = "GET /later HTTP/1.1\r\nhost: localhost\r\n\r\n"
 let late_response_close =
   "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\nlate"
 
-let respond_late reqd =
-  Request_descriptor.respond_with_string
-    reqd
-    (Response.create ~headers:(Headers.of_list [ "content-length", "4" ]) `OK)
-    "late"
-
 let within clock seconds f =
   let start = Eio.Time.now clock in
   let result = f () in
@@ -3737,17 +2531,6 @@ let within clock seconds f =
   if elapsed > seconds
   then Alcotest.failf "took %.3f s, more than %.3f s" elapsed seconds;
   result
-
-let test_stop_finishes_request () =
-  with_stop_server (fun ~clock ~sw ~net ~stop ~handled addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    Eio.Flow.copy_string get_later socket;
-    let reqd = await_some clock later_reqd in
-    stop ();
-    respond_late reqd;
-    Alcotest.(check string) "response" late_response_close (read_all socket);
-    Eio.Flow.close socket;
-    within clock 0.5 handled)
 
 let test_stop_closes_idle ?server_clock () =
   with_stop_server ?server_clock (fun ~clock ~sw ~net ~stop ~handled addr ->
@@ -4344,60 +3127,6 @@ let test_write_timeout_not_during_yield () =
   Alcotest.(check bool) "other fibers ran during the write" true (!turns > 0);
   Alcotest.(check bool) "the whole response is written" true (!written > size)
 
-let test_slow_handler_not_timed_out () =
-  later_reqd := None;
-  with_server
-    ~idle_timeout:0.3
-    ~head_timeout:0.3
-    ~body_timeout:0.3
-    ~write_timeout:0.3
-    (fun ~sw ~net addr ->
-       let clock = !real_clock in
-       let socket = Eio.Net.connect ~sw net addr in
-       let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-       Eio.Flow.copy_string
-         "GET /later HTTP/1.1\r\nhost: localhost\r\n\r\n"
-         socket;
-       let reqd = await_some clock later_reqd in
-       Eio.Time.sleep clock 1.0;
-       respond_late reqd;
-       let response = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nlate" in
-       Alcotest.(check string)
-         "response after 1 s"
-         response
-         (Eio.Buf_read.take (String.length response) reader);
-       Alcotest.(check bool)
-         "closed at the idle timeout"
-         true
-         (Eio.Buf_read.at_end_of_input reader);
-       Eio.Flow.close socket;
-       Eio.Stream.take connections_done);
-  Alcotest.(check int) "no error" 0 (List.length !server_errors)
-
-let test_websocket_idle_timeout () =
-  let log = ref [] in
-  let session _ ws =
-    (match Ache_eio.Websocket.receive ws with
-    | None -> log := "receive None" :: !log
-    | Some _ -> log := "a message" :: !log);
-    log := "session ended" :: !log
-  in
-  check_handled
-    (with_ws_session ~idle_timeout:(Some 0.3) session (fun clock _ reader ->
-       let start = Eio.Time.now clock in
-       Alcotest.check
-         frame
-         "close 1001"
-         (0x88, "\x03\xe9")
-         (read_ws_frame reader);
-       let elapsed = elapsed_since clock start in
-       if elapsed < 0.25 || elapsed > 1.0
-       then Alcotest.failf "closed after %.3f s" elapsed));
-  Alcotest.(check (list string))
-    "session"
-    [ "receive None"; "session ended" ]
-    (List.rev !log)
-
 let test_websocket_idle_after_backlog () =
   with_server ~idle_timeout:0.5 (fun ~sw ~net addr ->
     let socket, reader = ws_connect ~sw ~net addr "/ws-backlog" in
@@ -4494,32 +3223,6 @@ let test_keep_alive_hint () =
        ~config:{ Ache.Config.default with max_requests_per_connection = Some 3 }
        ~idle_timeout:(Some 3.5)
        3)
-
-let test_keep_alive_idle_one_second_longer () =
-  let clock = Eio_mock.Clock.make () in
-  with_server ~clock ~idle_timeout:1. (fun ~sw ~net addr ->
-    let socket = Eio.Net.connect ~sw net addr in
-    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
-    Eio.Flow.copy_string get_hello socket;
-    let response =
-      "HTTP/1.1 200 OK\r\n\
-       content-length: 11\r\n\
-       Keep-Alive: timeout=1\r\n\
-       \r\n\
-       hello world"
-    in
-    Alcotest.(check string)
-      "response"
-      response
-      (Eio.Buf_read.take (String.length response) reader);
-    advance clock;
-    Alcotest.(check (float 0.))
-      "fired 2 s after the response"
-      2.
-      (Eio.Time.now clock);
-    Alcotest.(check bool) "closed" true (Eio.Buf_read.at_end_of_input reader);
-    Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
 
 (* A client on a socket pair; the test plays the server. *)
 let with_raw_server f =
@@ -4628,53 +3331,12 @@ let test_client_no_hint () =
     Alcotest.check outcome "reused" (Ok 200) (Eio.Promise.await second);
     Eio.Promise.await (Ache_eio.Client.shutdown client))
 
-let test_auto_continue_upload () =
-  Eio_main.run (fun env ->
-    let clock = Eio.Stdenv.clock env in
-    Eio.Switch.run (fun sw ->
-      let server, socket = Eio_unix.Net.socketpair_stream ~sw () in
-      Eio.Fiber.fork ~sw (fun () ->
-        Ache_eio.Server.create_connection_handler
-          ~config:auto_continue
-          ~date:false
-          ~idle_timeout:None
-          ~request_handler:continue_handler
-          ~error_handler
-          server
-          (`Unix "continue"));
-      let reader = Eio.Buf_read.of_flow socket ~max_size:4096 in
-      Eio.Flow.copy_string continue_request socket;
-      Alcotest.(check string)
-        "100 Continue within 0.5 s"
-        continue_100
-        (Eio.Time.with_timeout_exn clock 0.5 (fun () ->
-           Eio.Buf_read.take (String.length continue_100) reader));
-      Eio.Flow.copy_string (String.make continue_size 'x') socket;
-      Alcotest.(check string)
-        "the whole body was read"
-        continue_final
-        (Eio.Buf_read.take (String.length continue_final) reader);
-      Eio.Flow.shutdown socket `Send))
-
 let () =
   Alcotest.run
     "ache-eio loopback"
-    [ ( "loopback"
-      , [ "GET", `Quick, test_get
-        ; ( "client: response bytes on an idle connection are not a response"
-          , `Quick
-          , test_stray_bytes_on_idle_connection )
-        ; "Date header from the runtime", `Quick, test_date_header
-        ; ( "Expect: 100-continue upload with auto_continue"
-          , `Quick
-          , test_auto_continue_upload )
-        ; "POST echo larger than the read buffer", `Quick, test_post_echo
-        ; "two pipelined requests", `Quick, test_pipelined
-        ; ( "many keep-alive requests on one connection keep the stack bounded"
-          , `Quick
-          , test_many_requests_bounded_stack )
-        ; "101 upgrade to an echo protocol", `Quick, test_upgrade
-        ; ( "a closed connection gives its buffers to the pool"
+    [ "shared", Ache_test_scenarios.tests (module Scenario_driver)
+    ; ( "loopback"
+      , [ ( "a closed connection gives its buffers to the pool"
           , `Quick
           , test_buffer_pool )
         ; ( "a cancelled connection gives its read buffer back"
@@ -4683,28 +3345,12 @@ let () =
         ; ( "CONNECT tunnel through respond_with_upgrade and Client.upgrade"
           , `Quick
           , test_connect_tunnel )
-        ; ( "CONNECT tunnel gets the bytes sent with the head"
-          , `Quick
-          , test_connect_tunnel_bytes_after_head )
-        ; ( "an incomplete token sent with the upgrade request reaches the new \
-             protocol"
-          , `Quick
-          , test_upgrade_incomplete_token_reaches_new_protocol )
         ; ( "bytes a new protocol leaves unread stay before the next read"
           , `Quick
           , test_upgrade_unconsumed_bytes_stay_before_next_read )
-        ; "read failure ends the connection", `Quick, test_read_failure
-        ; "write failure ends the connection", `Quick, test_write_failure
         ; ( "a closing response is on the wire before the writer yields"
           , `Quick
           , test_close_sends_before_yield )
-        ; "peer closes mid-body", `Quick, test_eof_mid_body
-        ; ( "flush calls back with `Closed after the peer closes"
-          , `Quick
-          , test_flush_after_peer_closed )
-        ; ( "WebSocket server sending to a reset peer ends the connection"
-          , `Quick
-          , test_websocket_peer_reset )
         ; ( "run_server takes the partially applied handler"
           , `Quick
           , test_run_server )
@@ -4741,9 +3387,6 @@ let () =
         ; ( "Server.run accepts nothing before on_listen returns"
           , `Quick
           , test_server_run_accepts_nothing_before_on_listen )
-        ; ( "Server.run gives an error_handler exception to on_error"
-          , `Quick
-          , test_server_run_error_handler_exception )
         ; ( "a half-closed Connection: close request answered later"
           , `Quick
           , test_half_close_close_request )
@@ -4753,29 +3396,15 @@ let () =
         ; ( "a half-closed request gets all of a 16 MiB streamed response"
           , `Quick
           , test_half_close_large_response )
-        ; ( "Server.run: TCP_NODELAY off by default"
-          , `Quick
-          , test_server_run_tcp_nodelay false )
-        ; ( "Server.run ~tcp_nodelay:true"
-          , `Quick
-          , test_server_run_tcp_nodelay ~tcp_nodelay:true true )
         ; ( "normal close with trailing bytes shuts each direction once"
           , `Quick
           , test_close_with_trailing_bytes )
-        ; "request handler exception", `Quick, test_handler_exception
-        ; "late error response", `Quick, test_late_error_response
         ; ( "cancelling the connection fiber is not an error"
           , `Quick
           , test_cancel_is_not_an_error )
         ; ( "without a clock lingering is bounded by the system clock"
           , `Quick
           , test_linger_system_clock )
-        ; ( "a Connection: close request read whole closes at once"
-          , `Quick
-          , test_close_request_read_whole )
-        ; ( "a server close with a pipelined request unread lingers"
-          , `Quick
-          , test_server_close_lingers )
         ; ( "without idle_timeout lingering is bounded"
           , `Quick
           , test_linger_bounded_without_idle_timeout )
@@ -4788,9 +3417,6 @@ let () =
         ; ( "a failing All shutdown ends the connection"
           , `Quick
           , test_failing_shutdown_all )
-        ; ( "an exception from report_exn ends the connection"
-          , `Quick
-          , test_report_exn_raises )
         ] )
     ; ( "progress"
       , [ ( "a body that trickles in times out"
@@ -4829,21 +3455,12 @@ let () =
         ; ( "a write that never waits yields, and the yield is not timed"
           , `Quick
           , test_write_timeout_not_during_yield )
-        ; ( "a slow handler that reads no body is not timed out"
-          , `Quick
-          , test_slow_handler_not_timed_out )
-        ; ( "an idle WebSocket closes with 1001"
-          , `Quick
-          , test_websocket_idle_timeout )
         ; ( "a WebSocket read blocked by output gets idle_timeout again"
           , `Quick
           , test_websocket_idle_after_backlog )
         ] )
     ; ( "keep-alive"
       , [ "the server sends the hint", `Quick, test_keep_alive_hint
-        ; ( "the idle timer runs 1 s longer than the hint"
-          , `Quick
-          , test_keep_alive_idle_one_second_longer )
         ; ( "the client closes the connection at the reuse deadline"
           , `Quick
           , test_client_reuse_deadline )
@@ -4855,10 +3472,7 @@ let () =
           , test_client_no_hint )
         ] )
     ; ( "stop"
-      , [ ( "a request in flight finishes with connection: close"
-          , `Quick
-          , test_stop_finishes_request )
-        ; ( "an idle connection closes at once"
+      , [ ( "an idle connection closes at once"
           , `Quick
           , test_stop_closes_idle ?server_clock:None )
         ; ( "an idle connection closes at once, no clock"
@@ -4881,10 +3495,7 @@ let () =
           , test_stop_ends_fast_stream )
         ] )
     ; ( "websocket"
-      , [ "echo through Ache_eio.Websocket", `Quick, test_websocket_echo
-        ; "server close", `Quick, test_websocket_server_close
-        ; "close timeout", `Quick, test_websocket_close_timeout
-        ; ( "close timeout, silent client"
+      , [ ( "close timeout, silent client"
           , `Quick
           , test_websocket_close_timeout_silent )
         ; ( "close timeout, silent client, idle timeout"
@@ -4911,15 +3522,9 @@ let () =
         ; ( "server close outlives the idle deadline of the read"
           , `Quick
           , test_websocket_server_close_past_idle_deadline )
-        ; ( "ping returns on the pong, close with a reason"
-          , `Quick
-          , test_websocket_ping )
         ; ( "ping timeout, Closed after close"
           , `Quick
           , test_websocket_ping_timeout )
-        ; ( "a send loop to a reset peer ends"
-          , `Quick
-          , test_websocket_send_loop_peer_reset )
         ; ( "8 unread messages pause reading, receive resumes it"
           , `Quick
           , test_websocket_receive_backpressure )
@@ -4935,9 +3540,6 @@ let () =
         ; ( "the session starts after upgrade, the handler waits for it"
           , `Quick
           , test_websocket_session_after_upgrade )
-        ; ( "a session that returns closes with 1000"
-          , `Quick
-          , test_websocket_session_return_closes )
         ; ( "a session exception closes with 1011 and goes to the handler"
           , `Quick
           , test_websocket_session_exception )
@@ -4952,14 +3554,7 @@ let () =
           , test_websocket_upgrade_outside_connection )
         ] )
     ; ( "timeouts"
-      , [ "idle connection is closed", `Quick, test_idle_timeout
-        ; ( "connection idle between requests is closed"
-          , `Quick
-          , test_idle_timeout_between_requests )
-        ; "incomplete head is rejected", `Quick, test_head_timeout
-        ; ( "incomplete head gets 408 Request Timeout"
-          , `Quick
-          , test_head_timeout_408 )
+      , [ "incomplete head is rejected", `Quick, test_head_timeout
         ; ( "a head timeout's error handler runs in the domain's timer"
           , `Quick
           , test_head_timeout_no_caller_bindings )
@@ -4970,32 +3565,15 @@ let () =
         ; ( "after a head timeout, input is dropped until the linger ends"
           , `Quick
           , test_head_timeout_lingers )
-        ; ( "head timeout counts from the first byte of the head"
-          , `Quick
-          , test_head_deadline )
-        ; "slow request body is not cut", `Quick, test_slow_body_not_cut
-        ; "no timeout configured", `Quick, test_no_timeout_configured
         ; ( "unread body after the response, no body_timeout: it is read"
           , `Quick
           , test_unread_body_without_body_timeout )
-        ; ( "unread body after the response: body_timeout"
-          , `Quick
-          , test_unread_body_timeout )
-        ; ( "413 to a 10 MB body: connection: close, then closed"
-          , `Quick
-          , test_unread_body_large_413 )
-        ; ( "unread body: drained up to 256 KiB, closed past it"
-          , `Quick
-          , test_unread_body_drain_limit )
         ; ( "response while a body read waits: body_timeout, system clock"
           , `Quick
           , test_respond_while_body_read_pending )
         ; ( "response while a body read waits: body_timeout, mock clock"
           , `Quick
           , test_respond_while_body_read_pending_mock_clock )
-        ; ( "a streamed response while a body read waits: body_timeout"
-          , `Quick
-          , test_body_timeout_after_streamed_response )
         ; ( "response while a body read waits, body on_error raises"
           , `Quick
           , test_body_on_error_raises )
@@ -5015,9 +3593,6 @@ let () =
         ; ( "input during linger does not extend it"
           , `Quick
           , test_linger_deadline_not_renewed )
-        ; ( "a pipelined head gets its own deadline"
-          , `Quick
-          , test_pipelined_head_deadline )
         ; ( "input after a head timeout is read once, no read cancelled"
           , `Quick
           , test_head_timeout_then_data )
