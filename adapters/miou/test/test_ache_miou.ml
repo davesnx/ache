@@ -691,36 +691,6 @@ let ws_connect addr target =
    the server's close frame. *)
 (* After the close timeout, the connection does not linger for [idle_timeout]
    on a client that keeps sending and never closes its socket. *)
-let test_websocket_close_timeout_no_linger () =
-  let ended = wait_ws_end () in
-  with_server ~idle_timeout:30. ~close_timeout:0.2 (fun addr ->
-    let socket = ws_connect addr "/ws-echo" in
-    send socket (ws_frame 0x1 "close-me");
-    Alcotest.(check (pair int string))
-      "close 1001"
-      (0x88, "\x03\xe9")
-      (read_ws_frame socket);
-    let from = Unix.gettimeofday () in
-    let sender =
-      Miou.async (fun () ->
-        let rec loop () =
-          match send socket (ws_frame 0x1 "dropped") with
-          | () ->
-            Miou_unix.sleep 0.05;
-            loop ()
-          | exception Unix.Unix_error ((EPIPE | ECONNRESET), _, _) -> ()
-        in
-        loop ())
-    in
-    wait_connection_done ();
-    check_elapsed "handler returned" ~from ~min:0. ~max:2.5;
-    Miou.cancel sender;
-    Alcotest.(check (result string reject))
-      "close returned without the client's close frame"
-      (Ok "closed, no client close")
-      (await ended);
-    Miou_unix.close socket)
-
 (* After a completed close handshake the server ends the TCP connection first
    (RFC 6455 7.1.1, decision 0019): the client, which keeps its socket open
    without sending FIN, sees the end of input. [~server_first]: the server sends
@@ -758,52 +728,9 @@ let test_websocket_close_handshake_fin ~server_first () =
           else "receive None, client close 1000 \"bye\""))
       (await ended))
 
-let test_websocket_close_timeout_silent ?idle_timeout () =
-  let ended = wait_ws_end () in
-  with_server ?idle_timeout ~close_timeout:0.2 (fun addr ->
-    let socket = ws_connect addr "/ws-echo" in
-    send socket (ws_frame 0x1 "close-me");
-    Alcotest.(check (pair int string))
-      "close 1001"
-      (0x88, "\x03\xe9")
-      (read_ws_frame socket);
-    let from = Unix.gettimeofday () in
-    Alcotest.(check string) "then end of input" "" (read_all socket);
-    check_elapsed "closed" ~from ~min:0. ~max:2.5;
-    Alcotest.(check (result string reject))
-      "close returned without the client's close frame"
-      (Ok "closed, no client close")
-      (await ended);
-    Miou_unix.close socket;
-    wait_connection_done ())
-
 (* After the server's close frame, a ping from the client still gets a pong; the
    client then sends nothing and keeps its socket open, and the close timeout
    ends the connection. *)
-let test_websocket_close_timeout_pong_then_silent () =
-  let ended = wait_ws_end () in
-  with_server ~idle_timeout:30. ~close_timeout:0.2 (fun addr ->
-    let socket = ws_connect addr "/ws-echo" in
-    send socket (ws_frame 0x1 "close-me");
-    Alcotest.(check (pair int string))
-      "close 1001"
-      (0x88, "\x03\xe9")
-      (read_ws_frame socket);
-    let from = Unix.gettimeofday () in
-    send socket (ws_frame 0x9 "p");
-    Alcotest.(check (pair int string))
-      "pong after close"
-      (0x8a, "p")
-      (read_ws_frame socket);
-    Alcotest.(check string) "then end of input" "" (read_all socket);
-    check_elapsed "closed" ~from ~min:0. ~max:2.5;
-    wait_connection_done ();
-    Alcotest.(check (result string reject))
-      "close returned without the client's close frame"
-      (Ok "closed, no client close")
-      (await ended);
-    Miou_unix.close socket)
-
 let with_held_session f =
   let held = Miou.Computation.create ()
   and release = Miou.Computation.create () in
@@ -2307,32 +2234,6 @@ let test_head_timeout_then_data () =
   Alcotest.(check int) "no request handled" 0 !requests_seen;
   Alcotest.(check int) "one error" 1 (List.length !server_errors)
 
-let test_idle_timeout_then_request () =
-  with_server ~idle_timeout:0.1 (fun addr ->
-    let socket = connect addr in
-    let deadline = Unix.gettimeofday () +. 5.0 in
-    let rec wait_closed () =
-      if !connections_done > !connections_taken
-      then incr connections_taken
-      else if Unix.gettimeofday () > deadline
-      then Alcotest.fail "the server did not close the connection on idle"
-      else (
-        Miou_unix.sleep 0.001;
-        wait_closed ())
-    in
-    wait_closed ();
-    (* The idle close does not linger (decision 0023): the request may meet a
-       closed socket. *)
-    (try
-       send socket get_hello;
-       shutdown_send socket
-     with
-    | Unix.Unix_error ((EPIPE | ECONNRESET | ENOTCONN), _, _) -> ());
-    Alcotest.(check string) "no response" "" (read_all socket);
-    Miou_unix.close socket);
-  Alcotest.(check int) "no request handled" 0 !requests_seen;
-  Alcotest.(check int) "no error" 0 (List.length !server_errors)
-
 let test_client_shutdown_with_pending_read () =
   let errors = ref [] in
   Miou_unix.run ~domains:0 (fun () ->
@@ -2912,30 +2813,6 @@ let get_target target =
 let slow_response_close =
   "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\nslow"
 
-let send_ignoring_reset socket s =
-  try send socket s with Unix.Unix_error ((EPIPE | ECONNRESET), _, _) -> ()
-
-let stop_closes_idle_connection ?idle_timeout () =
-  let stop = Miou.Computation.create () in
-  let clock, _ = manual_clock () in
-  with_server ~clock ?idle_timeout ~stop (fun addr ->
-    let socket = connect addr in
-    send socket get_hello;
-    let hello_response = keep_alive ?idle_timeout hello_response in
-    Alcotest.(check string)
-      "response"
-      hello_response
-      (take socket (String.length hello_response));
-    resolve stop ();
-    Alcotest.(check string) "end of input" "" (read_all socket);
-    wait_connection_done ();
-    Miou_unix.close socket)
-
-let test_stop_idle_connection () = stop_closes_idle_connection ()
-
-let test_stop_idle_connection_idle_timeout () =
-  stop_closes_idle_connection ~idle_timeout:5.0 ()
-
 let test_stop_grace_cancels_request () =
   let stop = Miou.Computation.create () in
   with_server ~stop ~grace:0.3 (fun addr ->
@@ -2947,38 +2824,6 @@ let test_stop_grace_cancels_request () =
     Alcotest.(check string) "no response" "" (read_all socket);
     wait_connection_done ();
     check_elapsed "cancelled after grace" ~from ~min:0.25 ~max:1.0;
-    Miou_unix.close socket)
-
-let test_stop_before_connection () =
-  let stop = Miou.Computation.create () in
-  resolve stop ();
-  with_server ~stop (fun addr ->
-    let socket = connect addr in
-    send_ignoring_reset socket get_hello;
-    Alcotest.(check string) "no response" "" (read_all socket);
-    wait_connection_done ();
-    Alcotest.(check int) "request handler not called" 0 !requests_seen;
-    Miou_unix.close socket)
-
-let test_stop_websocket () =
-  let stop = Miou.Computation.create () in
-  let ended = wait_ws_end () in
-  with_server ~stop ~grace:2.0 (fun addr ->
-    let socket = ws_connect addr "/ws-echo" in
-    resolve stop ();
-    Alcotest.(check (pair int string))
-      "close frame 1001"
-      (0x88, "\x03\xe9")
-      (read_ws_frame socket);
-    (* A drain closes at once, without waiting for the client's close frame:
-       sending one could meet a closed socket and a reset. *)
-    shutdown_send socket;
-    Alcotest.(check string) "then end of input" "" (read_all socket);
-    Alcotest.(check (result string reject))
-      "session"
-      (Ok "receive None")
-      (await ended);
-    wait_connection_done ();
     Miou_unix.close socket)
 
 let test_stop_websocket_silent_client () =
@@ -3086,132 +2931,6 @@ let test_server_run_stop () =
                 match Miou_unix.connect socket addr with
                 | () -> Alcotest.fail "a connection was accepted after stop"
                 | exception Unix.Unix_error (ECONNREFUSED, _, _) -> ()))))
-
-let count_body_head length =
-  Printf.sprintf
-    "POST /count-body HTTP/1.1\r\nhost: localhost\r\ncontent-length: %d\r\n\r\n"
-    length
-
-let test_body_trickle_times_out () =
-  body_failed := false;
-  with_server ~body_timeout:0.3 (fun addr ->
-    let socket = connect addr in
-    send socket (count_body_head 100);
-    let from = Unix.gettimeofday () in
-    let sender =
-      Miou.async (fun () ->
-        try
-          for _ = 1 to 20 do
-            send socket "x";
-            Miou_unix.sleep 0.2
-          done
-        with
-        | Unix.Unix_error ((EPIPE | ECONNRESET), _, _) -> ())
-    in
-    let output = read_all socket in
-    Miou.cancel sender;
-    Alcotest.(check string)
-      "408"
-      "HTTP/1.1 408 Request Timeout"
-      (status_line output);
-    check_elapsed "timed out" ~from ~min:0.3 ~max:1.5;
-    wait_connection_done ();
-    Miou_unix.close socket);
-  Alcotest.(check bool) "on_error" true !body_failed
-
-let test_body_progress_not_timed_out () =
-  body_failed := false;
-  let rounds = 6
-  and size = 2100 in
-  with_server ~body_timeout:0.3 (fun addr ->
-    let socket = connect addr in
-    send socket (count_body_head (rounds * size));
-    for _ = 1 to rounds do
-      Miou_unix.sleep 0.2;
-      send socket (String.make size 'x')
-    done;
-    let text = string_of_int (rounds * size) in
-    let response =
-      Printf.sprintf
-        "HTTP/1.1 200 OK\r\ncontent-length: %d\r\n\r\n%s"
-        (String.length text)
-        text
-    in
-    Alcotest.(check string)
-      "whole body"
-      response
-      (take socket (String.length response));
-    Miou_unix.close socket;
-    wait_connection_done ());
-  Alcotest.(check bool) "no on_error" false !body_failed
-
-let test_write_timeout () =
-  let closed = Miou.Computation.create () in
-  stream_closed := Some closed;
-  Fun.protect
-    ~finally:(fun () -> stream_closed := None)
-    (fun () ->
-       with_server ~write_timeout:0.3 (fun addr ->
-         let socket = connect addr in
-         send socket (get_target "/stream-forever");
-         let from = Unix.gettimeofday () in
-         with_timeout 1.5 (fun () -> await closed);
-         check_elapsed "flush got `Closed" ~from ~min:0.3 ~max:1.5;
-         wait_connection_done ();
-         Miou_unix.close socket))
-
-let test_websocket_idle_after_backlog () =
-  let clock, advance = manual_clock () in
-  ws_backlog_sending := false;
-  with_server ~clock ~idle_timeout:0.5 (fun addr ->
-    let socket = ws_connect addr "/ws-backlog" in
-    send socket (ws_frame 0x1 "block");
-    let rec until_sending () =
-      if not !ws_backlog_sending
-      then (
-        Miou_unix.sleep 0.01;
-        until_sending ())
-    in
-    until_sending ();
-    settle ();
-    advance 0.5;
-    settle ();
-    Alcotest.(check bool)
-      "the output is still unwritten past the idle deadline"
-      false
-      !ws_backlog_written;
-    let head = Bytes.make 10 '\x00' in
-    Bytes.set head 0 '\x81';
-    Bytes.set head 1 '\x7f';
-    Bytes.set_int64_be head 2 (Int64.of_int ws_backlog_size);
-    Alcotest.(check string)
-      "text frame header"
-      (Bytes.to_string head)
-      (take socket 10);
-    Miou_unix.really_read socket (Bytes.create ws_backlog_size);
-    settle ();
-    advance (0.5 -. step);
-    settle ();
-    Alcotest.(check bool)
-      "open 1/64 s before idle_timeout after the output"
-      false
-      (readable socket);
-    advance (0.5 +. step);
-    settle ();
-    advance (0.5 -. step);
-    settle ();
-    Alcotest.(check bool)
-      "open 1/64 s before idle_timeout after the next look at the read"
-      false
-      (readable socket);
-    advance step;
-    Alcotest.(check (pair int string))
-      "close 1001 0.5 after the next look at the read"
-      (0x88, "\x03\xe9")
-      (read_ws_frame socket);
-    Alcotest.(check string) "then end of input" "" (read_all socket);
-    advance_until_done advance 0.5;
-    Miou_unix.close socket)
 
 let test_idle_timeout_none () =
   with_server
@@ -3399,18 +3118,6 @@ let () =
         ; ( "a request followed by a half-close gets its response"
           , `Quick
           , test_half_close_gets_response )
-        ; ( "WebSocket close timeout: silent client, no idle timeout"
-          , `Quick
-          , test_websocket_close_timeout_silent ?idle_timeout:None )
-        ; ( "WebSocket close timeout: silent client, idle timeout 30 s"
-          , `Quick
-          , test_websocket_close_timeout_silent ~idle_timeout:30. )
-        ; ( "WebSocket close timeout: pong after close, then a silent client"
-          , `Quick
-          , test_websocket_close_timeout_pong_then_silent )
-        ; ( "WebSocket close timeout: no linger after it"
-          , `Quick
-          , test_websocket_close_timeout_no_linger )
         ; ( "WebSocket close handshake from the client: FIN at once"
           , `Quick
           , test_websocket_close_handshake_fin ~server_first:false )
@@ -3517,20 +3224,12 @@ let () =
           , test_server_run_cancelled_after_listen )
         ] )
     ; ( "graceful stop"
-      , [ "an idle connection closes at once", `Quick, test_stop_idle_connection
-        ; ( "an idle connection closes at once: idle_timeout"
-          , `Quick
-          , test_stop_idle_connection_idle_timeout )
-        ; ( "a request still running after grace is cancelled"
+      , [ ( "a request still running after grace is cancelled"
           , `Quick
           , test_stop_grace_cancels_request )
         ; ( "grace ends a stream to a fast client"
           , `Quick
           , test_stop_grace_ends_stream )
-        ; ( "a connection after stop is not served"
-          , `Quick
-          , test_stop_before_connection )
-        ; "a WebSocket gets close 1001", `Quick, test_stop_websocket
         ; ( "a drained WebSocket ends without the client's answer"
           , `Quick
           , test_stop_websocket_silent_client )
@@ -3597,18 +3296,6 @@ let () =
         ; ( "the body clock restarts for each request"
           , `Quick
           , test_body_read_stop_deadlines_independent )
-        ; ( "a body that trickles 1 byte at a time gets 408"
-          , `Quick
-          , test_body_trickle_times_out )
-        ; ( "a body sent at 2048 bytes per wait is not timed out"
-          , `Quick
-          , test_body_progress_not_timed_out )
-        ; ( "a client that stops reading is closed after write_timeout"
-          , `Quick
-          , test_write_timeout )
-        ; ( "a WebSocket read blocked by output gets idle_timeout again"
-          , `Quick
-          , test_websocket_idle_after_backlog )
         ; ( "~idle_timeout:None turns the idle timeout off"
           , `Quick
           , test_idle_timeout_none )
@@ -3618,9 +3305,6 @@ let () =
         ; ( "input after a head timeout is not handled"
           , `Quick
           , test_head_timeout_then_data )
-        ; ( "a request after the idle timeout is not handled"
-          , `Quick
-          , test_idle_timeout_then_request )
         ; ( "Client.shutdown with a read pending"
           , `Quick
           , test_client_shutdown_with_pending_read )

@@ -292,14 +292,13 @@ end
     - [body_timeout] (default [Some 60.]): the connection waits for request
       body bytes (a read is scheduled on the body, or the response is
       complete and the rest of the body has not arrived) and the client
-      sends less than 2048 bytes in [body_timeout] of waiting. The body gets
-      [on_error]; then the client gets 408 if no response started, and
-      otherwise the connection closes after its pending output. The clock
-      counts only while the connection waits for body bytes, restarts at
-      each request and after each 2048 bytes, and counts in tenths of
-      [body_timeout], so it can run out up to a tenth late.
-    - [write_timeout] (default [Some 60.]): output waits to be written and
-      less than 2048 bytes of it are written in [write_timeout], for example
+      sends less than 2048 bytes in [body_timeout] of waiting. The client
+      gets 408 if no response started, and otherwise the connection closes
+      after its pending output; then the body gets [on_error]. The clock
+      counts only while the connection waits for body bytes, and restarts at
+      each request and after each 2048 bytes.
+    - [write_timeout] (default [Some 60.]): writes wait for the client for
+      [write_timeout] in all and write less than 2048 bytes, for example
       because the client stopped reading. The connection closes its socket
       and ends; pending [Body.Writer.flush] callbacks get [`Closed]. The
       clock restarts when all output is written and after each 2048 bytes.
@@ -323,7 +322,9 @@ end
     sent.
 
     While the request handler runs and the connection waits for nothing
-    from the client, no timeout applies.
+    from the client, no timeout applies. Input that comes after the deadline
+    of a read is dropped, also when the action of the timeout has not run
+    yet.
 
     [date] defaults to [true]: each response that is not 1xx and has no [Date]
     field gets [Date] with the current time (RFC 9110 §6.6.1), as
@@ -365,8 +366,8 @@ end
     client did not ask for, a WebSocket closed without the client's close
     frame), it reads and drops input
     until the end of input, or until [idle_timeout]
-    ({!module-Server.linger_without_idle_timeout} when [None]) after
-    [shutdown_send], so that the close does not reset the connection under
+    ({!module-Server.linger_without_idle_timeout} when [None]) after it
+    stopped reading or after [shutdown_send], whichever is later, so that the close does not reset the connection under
     unread input and the client can read the response. Then it calls
     [shutdown_receive] and closes the socket. After the end of input, and
     when a WebSocket closes at [close_timeout], it closes at once.
@@ -429,9 +430,9 @@ module Server : sig
       [backlog] defaults to 128, [reuse_port] and [tcp_nodelay] to [false].
 
       When the handler of a connection fails, [on_error] is called with the
-      exception and the socket is closed. When [accept] fails because the
-      process or the system has no free file descriptors or memory
-      ([EMFILE], [ENFILE], [ENOBUFS], [ENOMEM]), [on_error] is called with
+      exception and the socket is closed. When [accept] fails with
+      an error that can go away, for example [EMFILE], [ENFILE], [ENOBUFS] or
+      [ENOMEM], [on_error] is called with
       the [Unix.Unix_error] and the loop waits 0.1 s and accepts again. For
       accept errors about one connection ([ECONNABORTED], [EPERM], and
       network errors), [on_error] is called the same way and the loop
@@ -445,7 +446,9 @@ module Server : sig
       ended. Without [stop], it does not resolve.
 
       The promise fails, after the listening socket is closed, when
-      [setsockopt] or [bind] fails, when [accept] fails with another error,
+      [setsockopt] or [bind] fails, when [accept] fails because the
+      listening socket is not usable ([EBADF], [EINVAL], [ENOTSOCK]
+      or [EFAULT]) or with an exception that is no [Unix_error],
       or when [on_listen] or [on_error] raises; connections still open are
       then not waited for.
 
