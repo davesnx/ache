@@ -55,9 +55,6 @@ let assert_oct_equal ?(msg = "") a b = Alcotest.check octets msg a b
 let iter_list xs f = List.iter f xs
 let cases_of f = List.map f
 
-let poly () =
-  Alcotest.testable (fun ppf _ -> Format.pp_print_string ppf "<value>") ( = )
-
 let numbered tests =
   List.mapi (fun i f -> Alcotest.test_case (string_of_int i) `Quick f) tests
 

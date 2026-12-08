@@ -14,11 +14,7 @@ typedef struct poly1305_context {
   unsigned char opaque[136];
 } poly1305_context;
 
-#if defined(ARCH_64BIT) && !defined(_MSC_VER)
 #include "poly1305-donna-64.h"
-#else
-#include "poly1305-donna-32.h"
-#endif
 
 extern void ache_mc_chacha_core_generic(int count, const uint32_t *src, uint8_t *dst);
 
@@ -421,11 +417,7 @@ static void aead_tag (int level, chacha_state *s, const uint8_t *ad, size_t alen
  * slots the compiler picks, which a wipe of the C variables does not reach.
  * Callee frames under the entry points take about 1.6 KiB on x86_64 with
  * gcc 14; this clears 4 KiB below the caller's frame. */
-#if defined (__GNUC__)
 __attribute__ ((noinline))
-#elif defined (_MSC_VER)
-__declspec (noinline)
-#endif
 static void burn_stack (void) {
   uint8_t b[4096];
   wipe (b, sizeof b);

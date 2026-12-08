@@ -62,7 +62,7 @@ ladder, Daniel J. Bernstein and Tanja Lange}
 For the special case of base scalar multiplication (where the generator point of
 the curve specifically is multiplied by a scalar), instead an algorithm
 (implemented by hand in C) using pre-computed tables of point doubling is used
-(tables are in `native/p*_tables_64.h`).
+(the build writes the tables to `native/p*_tables_64.h`).
 
 The key for this algorithm being constant-time is the function selecting values
 from the tables, which conceals what value it selects by exploring the whole

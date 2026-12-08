@@ -10,7 +10,6 @@
 #define RKLENGTH(keybits)  ((keybits)/8+28)
 #define NROUNDS(keybits)   ((keybits)/32+6)
 
-#define FULL_UNROLL
 
 static const uint32_t Te0[256] =
 {
@@ -848,9 +847,6 @@ static int ache_mc_rijndaelSetupDecrypt(uint32_t *rk, const uint8_t *key, int ke
 
 static void ache_mc_rijndaelEncrypt(const uint32_t *rk, int nrounds, const uint8_t plaintext[16], uint8_t ciphertext[16]) {
   uint32_t s0, s1, s2, s3, t0, t1, t2, t3;
-  #ifndef FULL_UNROLL
-    int r;
-  #endif /* ?FULL_UNROLL */
   /*
    * map byte array block to cipher state
    * and add initial round key:
@@ -859,7 +855,6 @@ static void ache_mc_rijndaelEncrypt(const uint32_t *rk, int nrounds, const uint8
   s1 = GETU32(plaintext +  4) ^ rk[1];
   s2 = GETU32(plaintext +  8) ^ rk[2];
   s3 = GETU32(plaintext + 12) ^ rk[3];
-  #ifdef FULL_UNROLL
     /* round 1: */
     t0 = Te0[s0 >> 24] ^ Te1[(s1 >> 16) & 0xff] ^ Te2[(s2 >>  8) & 0xff] ^ Te3[s3 & 0xff] ^ rk[ 4];
     t1 = Te0[s1 >> 24] ^ Te1[(s2 >> 16) & 0xff] ^ Te2[(s3 >>  8) & 0xff] ^ Te3[s0 & 0xff] ^ rk[ 5];
@@ -932,66 +927,6 @@ static void ache_mc_rijndaelEncrypt(const uint32_t *rk, int nrounds, const uint8
       }
     }
     rk += nrounds << 2;
-  #else  /* !FULL_UNROLL */
-    /*
-    * nrounds - 1 full rounds:
-    */
-    r = nrounds >> 1;
-    for (;;)
-    {
-      t0 =
-        Te0[(s0 >> 24)       ] ^
-        Te1[(s1 >> 16) & 0xff] ^
-        Te2[(s2 >>  8) & 0xff] ^
-        Te3[(s3      ) & 0xff] ^
-        rk[4];
-      t1 =
-        Te0[(s1 >> 24)       ] ^
-        Te1[(s2 >> 16) & 0xff] ^
-        Te2[(s3 >>  8) & 0xff] ^
-        Te3[(s0      ) & 0xff] ^
-        rk[5];
-      t2 =
-        Te0[(s2 >> 24)       ] ^
-        Te1[(s3 >> 16) & 0xff] ^
-        Te2[(s0 >>  8) & 0xff] ^
-        Te3[(s1      ) & 0xff] ^
-        rk[6];
-      t3 =
-        Te0[(s3 >> 24)       ] ^
-        Te1[(s0 >> 16) & 0xff] ^
-        Te2[(s1 >>  8) & 0xff] ^
-        Te3[(s2      ) & 0xff] ^
-        rk[7];
-        rk += 8;
-        if (--r == 0)
-            break;
-      s0 =
-        Te0[(t0 >> 24)       ] ^
-        Te1[(t1 >> 16) & 0xff] ^
-        Te2[(t2 >>  8) & 0xff] ^
-        Te3[(t3      ) & 0xff] ^
-        rk[0];
-      s1 =
-        Te0[(t1 >> 24)       ] ^
-        Te1[(t2 >> 16) & 0xff] ^
-        Te2[(t3 >>  8) & 0xff] ^
-        Te3[(t0      ) & 0xff] ^
-        rk[1];
-      s2 =
-        Te0[(t2 >> 24)       ] ^
-        Te1[(t3 >> 16) & 0xff] ^
-        Te2[(t0 >>  8) & 0xff] ^
-        Te3[(t1      ) & 0xff] ^
-        rk[2];
-      s3 =
-        Te0[(t3 >> 24)       ] ^
-        Te1[(t0 >> 16) & 0xff] ^
-        Te2[(t1 >>  8) & 0xff] ^
-        Te3[(t2      ) & 0xff] ^
-        rk[3];
-     }
- #endif /* ?FULL_UNROLL */
   /*
   * apply last round and
   * map cipher state to byte array block:
@@ -1028,9 +963,6 @@ static void ache_mc_rijndaelEncrypt(const uint32_t *rk, int nrounds, const uint8
 
 static void ache_mc_rijndaelDecrypt(const uint32_t *rk, int nrounds, const uint8_t ciphertext[16], uint8_t plaintext[16]) {
   uint32_t s0, s1, s2, s3, t0, t1, t2, t3;
-  #ifndef FULL_UNROLL
-    int r;
-  #endif /* ?FULL_UNROLL */
 
   /*
   * map byte array block to cipher state
@@ -1040,7 +972,6 @@ static void ache_mc_rijndaelDecrypt(const uint32_t *rk, int nrounds, const uint8
     s1 = GETU32(ciphertext +  4) ^ rk[1];
     s2 = GETU32(ciphertext +  8) ^ rk[2];
     s3 = GETU32(ciphertext + 12) ^ rk[3];
-  #ifdef FULL_UNROLL
     /* round 1: */
     t0 = Td0[s0 >> 24] ^ Td1[(s3 >> 16) & 0xff] ^ Td2[(s2 >>  8) & 0xff] ^ Td3[s1 & 0xff] ^ rk[ 4];
     t1 = Td0[s1 >> 24] ^ Td1[(s0 >> 16) & 0xff] ^ Td2[(s3 >>  8) & 0xff] ^ Td3[s2 & 0xff] ^ rk[ 5];
@@ -1113,66 +1044,6 @@ static void ache_mc_rijndaelDecrypt(const uint32_t *rk, int nrounds, const uint8
       }
     }
     rk += nrounds << 2;
-  #else  /* !FULL_UNROLL */
-    /*
-    * nrounds - 1 full rounds:
-    */
-    r = nrounds >> 1;
-    for (;;)
-    {
-      t0 =
-        Td0[(s0 >> 24)       ] ^
-        Td1[(s3 >> 16) & 0xff] ^
-        Td2[(s2 >>  8) & 0xff] ^
-        Td3[(s1      ) & 0xff] ^
-        rk[4];
-      t1 =
-        Td0[(s1 >> 24)       ] ^
-        Td1[(s0 >> 16) & 0xff] ^
-        Td2[(s3 >>  8) & 0xff] ^
-        Td3[(s2      ) & 0xff] ^
-        rk[5];
-      t2 =
-        Td0[(s2 >> 24)       ] ^
-        Td1[(s1 >> 16) & 0xff] ^
-        Td2[(s0 >>  8) & 0xff] ^
-        Td3[(s3      ) & 0xff] ^
-        rk[6];
-      t3 =
-        Td0[(s3 >> 24)       ] ^
-        Td1[(s2 >> 16) & 0xff] ^
-        Td2[(s1 >>  8) & 0xff] ^
-        Td3[(s0      ) & 0xff] ^
-        rk[7];
-      rk += 8;
-      if (--r == 0)
-          break;
-      s0 =
-        Td0[(t0 >> 24)       ] ^
-        Td1[(t3 >> 16) & 0xff] ^
-        Td2[(t2 >>  8) & 0xff] ^
-        Td3[(t1      ) & 0xff] ^
-        rk[0];
-      s1 =
-        Td0[(t1 >> 24)       ] ^
-        Td1[(t0 >> 16) & 0xff] ^
-        Td2[(t3 >>  8) & 0xff] ^
-        Td3[(t2      ) & 0xff] ^
-        rk[1];
-      s2 =
-        Td0[(t2 >> 24)       ] ^
-        Td1[(t1 >> 16) & 0xff] ^
-        Td2[(t0 >>  8) & 0xff] ^
-        Td3[(t3      ) & 0xff] ^
-        rk[2];
-      s3 =
-        Td0[(t3 >> 24)       ] ^
-        Td1[(t2 >> 16) & 0xff] ^
-        Td2[(t1 >>  8) & 0xff] ^
-        Td3[(t0      ) & 0xff] ^
-        rk[3];
-    }
-  #endif /* ?FULL_UNROLL */
   /*
   * apply last round and
   * map cipher state to byte array block:

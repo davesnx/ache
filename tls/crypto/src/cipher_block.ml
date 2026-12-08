@@ -7,7 +7,6 @@ module Block = struct
 
     val of_secret : string -> ekey * dkey
     val e_of_secret : string -> ekey
-    val d_of_secret : string -> dkey
     val key : int array
     val block : int
 
@@ -27,52 +26,6 @@ module Block = struct
       -> string
       -> int
       -> bytes
-      -> int
-      -> unit
-  end
-
-  module type ECB = sig
-    type key
-
-    val of_secret : string -> key
-    val key_sizes : int array
-    val block_size : int
-    val encrypt : key:key -> string -> string
-    val decrypt : key:key -> string -> string
-
-    val encrypt_into :
-       key:key
-      -> string
-      -> src_off:int
-      -> bytes
-      -> dst_off:int
-      -> int
-      -> unit
-
-    val decrypt_into :
-       key:key
-      -> string
-      -> src_off:int
-      -> bytes
-      -> dst_off:int
-      -> int
-      -> unit
-
-    val unsafe_encrypt_into :
-       key:key
-      -> string
-      -> src_off:int
-      -> bytes
-      -> dst_off:int
-      -> int
-      -> unit
-
-    val unsafe_decrypt_into :
-       key:key
-      -> string
-      -> src_off:int
-      -> bytes
-      -> dst_off:int
       -> int
       -> unit
   end
@@ -136,72 +89,6 @@ module Block = struct
       -> unit
   end
 
-  module type CTR = sig
-    type key
-
-    val of_secret : string -> key
-    val key_sizes : int array
-    val block_size : int
-
-    type ctr
-
-    val add_ctr : ctr -> int64 -> ctr
-    val next_ctr : ?off:int -> string -> ctr:ctr -> ctr
-    val ctr_of_octets : string -> ctr
-    val stream : key:key -> ctr:ctr -> int -> string
-    val encrypt : key:key -> ctr:ctr -> string -> string
-    val decrypt : key:key -> ctr:ctr -> string -> string
-    val stream_into : key:key -> ctr:ctr -> bytes -> off:int -> int -> unit
-
-    val encrypt_into :
-       key:key
-      -> ctr:ctr
-      -> string
-      -> src_off:int
-      -> bytes
-      -> dst_off:int
-      -> int
-      -> unit
-
-    val decrypt_into :
-       key:key
-      -> ctr:ctr
-      -> string
-      -> src_off:int
-      -> bytes
-      -> dst_off:int
-      -> int
-      -> unit
-
-    val unsafe_stream_into :
-       key:key
-      -> ctr:ctr
-      -> bytes
-      -> off:int
-      -> int
-      -> unit
-
-    val unsafe_encrypt_into :
-       key:key
-      -> ctr:ctr
-      -> string
-      -> src_off:int
-      -> bytes
-      -> dst_off:int
-      -> int
-      -> unit
-
-    val unsafe_decrypt_into :
-       key:key
-      -> ctr:ctr
-      -> string
-      -> src_off:int
-      -> bytes
-      -> dst_off:int
-      -> int
-      -> unit
-  end
-
   module type GCM = sig
     include Aead.AEAD
 
@@ -250,75 +137,24 @@ module Block = struct
   end
 end
 
-module Counters = struct
-  let check_block_count max blocks =
-    if Int64.unsigned_compare (Int64.of_int blocks) max > 0
+module Counter = struct
+  let of_octets cs = String.get_int64_be cs 0, String.get_int64_be cs 8
+
+  let add (w1, w0) n =
+    let hi = 0xffffffff00000000L
+    and lo = 0x00000000ffffffffL in
+    w1, Int64.(logor (logand hi w0) (add n w0 |> logand lo))
+
+  let check_blocks blocks =
+    if Int64.unsigned_compare (Int64.of_int blocks) 0xfffffffeL > 0
     then invalid_arg "CTR: too many blocks"
   [@@inline always]
 
-  module type S = sig
-    type ctr
-
-    val size : int
-    val add : ctr -> int64 -> ctr
-    val check_blocks : int -> unit
-    val of_octets : string -> ctr
-    val unsafe_count_into : ctr -> bytes -> off:int -> blocks:int -> unit
-  end
-
-  module C64be = struct
-    type ctr = int64
-
-    let size = 8
-    let of_octets cs = String.get_int64_be cs 0
-    let add = Int64.add
-    let check_blocks = check_block_count Int64.minus_one
-
-    let unsafe_count_into t buf ~off ~blocks =
-      let ctr = Bytes.create 8 in
-      Bytes.set_int64_be ctr 0 t;
-      Native.count8be ~ctr buf ~off ~blocks
-  end
-
-  module C128be = struct
-    type ctr = int64 * int64
-
-    let size = 16
-
-    let of_octets cs =
-      let buf = Bytes.unsafe_of_string cs in
-      Bytes.(get_int64_be buf 0, get_int64_be buf 8)
-
-    let add (w1, w0) n =
-      let w0' = Int64.add w0 n in
-      let carry = Int64.unsigned_compare w0' w0 < 0 in
-      (if carry then Int64.succ w1 else w1), w0'
-
-    let check_blocks _ = ()
-
-    let unsafe_count_into (w1, w0) buf ~off ~blocks =
-      let ctr = Bytes.create 16 in
-      Bytes.set_int64_be ctr 0 w1;
-      Bytes.set_int64_be ctr 8 w0;
-      Native.count16be ~ctr buf ~off ~blocks
-  end
-
-  module C128be32 = struct
-    include C128be
-
-    let add (w1, w0) n =
-      let hi = 0xffffffff00000000L
-      and lo = 0x00000000ffffffffL in
-      w1, Int64.(logor (logand hi w0) (add n w0 |> logand lo))
-
-    let check_blocks = check_block_count 0xfffffffeL
-
-    let unsafe_count_into (w1, w0) buf ~off ~blocks =
-      let ctr = Bytes.create 16 in
-      Bytes.set_int64_be ctr 0 w1;
-      Bytes.set_int64_be ctr 8 w0;
-      Native.count16be4 ~ctr buf ~off ~blocks
-  end
+  let unsafe_count_into (w1, w0) buf ~off ~blocks =
+    let ctr = Bytes.create 16 in
+    Bytes.set_int64_be ctr 0 w1;
+    Bytes.set_int64_be ctr 8 w0;
+    Native.count16be4 ~ctr buf ~off ~blocks
 end
 
 let check_offset ~tag ~buf ~off ~len actual_len =
@@ -330,47 +166,6 @@ let check_offset ~tag ~buf ~off ~len actual_len =
 [@@inline always]
 
 module Modes = struct
-  module ECB_of (Core : Block.Core) : Block.ECB = struct
-    type key = Core.ekey * Core.dkey
-
-    let key_sizes, block_size = Core.(key, block)
-    let of_secret = Core.of_secret
-
-    let unsafe_ecb xform key src src_off dst dst_off len =
-      xform ~key ~blocks:(len / block_size) src src_off dst dst_off
-
-    let ecb xform key src src_off dst dst_off len =
-      if len mod block_size <> 0
-      then invalid_arg "ECB: length %u not of block size" len;
-      check_offset ~tag:"ECB" ~buf:"src" ~off:src_off ~len (String.length src);
-      check_offset ~tag:"ECB" ~buf:"dst" ~off:dst_off ~len (Bytes.length dst);
-      unsafe_ecb xform key src src_off dst dst_off len
-
-    let encrypt_into ~key:(key, _) src ~src_off dst ~dst_off len =
-      ecb Core.encrypt key src src_off dst dst_off len
-
-    let unsafe_encrypt_into ~key:(key, _) src ~src_off dst ~dst_off len =
-      unsafe_ecb Core.encrypt key src src_off dst dst_off len
-
-    let decrypt_into ~key:(_, key) src ~src_off dst ~dst_off len =
-      ecb Core.decrypt key src src_off dst dst_off len
-
-    let unsafe_decrypt_into ~key:(_, key) src ~src_off dst ~dst_off len =
-      unsafe_ecb Core.decrypt key src src_off dst dst_off len
-
-    let encrypt ~key src =
-      let len = String.length src in
-      let dst = Bytes.create len in
-      encrypt_into ~key src ~src_off:0 dst ~dst_off:0 len;
-      Bytes.unsafe_to_string dst
-
-    let decrypt ~key src =
-      let len = String.length src in
-      let dst = Bytes.create len in
-      decrypt_into ~key src ~src_off:0 dst ~dst_off:0 len;
-      Bytes.unsafe_to_string dst
-  end
-
   module CBC_of (Core : Block.Core) : Block.CBC = struct
     type key = Core.ekey * Core.dkey
 
@@ -448,66 +243,29 @@ module Modes = struct
       Bytes.unsafe_to_string msg
   end
 
-  module CTR_of (Core : Block.Core) (Ctr : Counters.S) :
-    Block.CTR with type key = Core.ekey and type ctr = Ctr.ctr = struct
+  module CTR_of (Core : Block.Core) = struct
     (* FIXME: CTR has more room for speedups. Like stitching. *)
 
-    assert (Core.block = Ctr.size);;
-
-    type key = Core.ekey
-    type ctr = Ctr.ctr
-
-    let key_sizes, block_size = Core.(key, block)
-    let of_secret = Core.e_of_secret
+    let block_size = Core.block
 
     let unsafe_stream_into ~key ~ctr buf ~off len =
       let blocks = imax 0 len / block_size in
       let slack = imax 0 len mod block_size in
-      Ctr.check_blocks (blocks + if slack = 0 then 0 else 1);
-      Ctr.unsafe_count_into ctr buf ~off ~blocks;
+      Counter.check_blocks (blocks + if slack = 0 then 0 else 1);
+      Counter.unsafe_count_into ctr buf ~off ~blocks;
       Core.encrypt ~key ~blocks (Bytes.unsafe_to_string buf) off buf off;
       if slack <> 0
       then begin
         let buf' = Bytes.create block_size in
-        let ctr = Ctr.add ctr (Int64.of_int blocks) in
-        Ctr.unsafe_count_into ctr buf' ~off:0 ~blocks:1;
+        let ctr = Counter.add ctr (Int64.of_int blocks) in
+        Counter.unsafe_count_into ctr buf' ~off:0 ~blocks:1;
         Core.encrypt ~key ~blocks:1 (Bytes.unsafe_to_string buf') 0 buf' 0;
         Bytes.unsafe_blit buf' 0 buf (off + (blocks * block_size)) slack
       end
 
-    let stream_into ~key ~ctr buf ~off len =
-      check_offset ~tag:"CTR" ~buf:"buf" ~off ~len (Bytes.length buf);
-      unsafe_stream_into ~key ~ctr buf ~off len
-
-    let stream ~key ~ctr n =
-      let buf = Bytes.create n in
-      unsafe_stream_into ~key ~ctr buf ~off:0 n;
-      Bytes.unsafe_to_string buf
-
     let unsafe_encrypt_into ~key ~ctr src ~src_off dst ~dst_off len =
       unsafe_stream_into ~key ~ctr dst ~off:dst_off len;
       Uncommon.unsafe_xor_into src ~src_off dst ~dst_off len
-
-    let encrypt_into ~key ~ctr src ~src_off dst ~dst_off len =
-      check_offset ~tag:"CTR" ~buf:"src" ~off:src_off ~len (String.length src);
-      check_offset ~tag:"CTR" ~buf:"dst" ~off:dst_off ~len (Bytes.length dst);
-      unsafe_encrypt_into ~key ~ctr src ~src_off dst ~dst_off len
-
-    let encrypt ~key ~ctr src =
-      let len = String.length src in
-      let dst = Bytes.create len in
-      encrypt_into ~key ~ctr src ~src_off:0 dst ~dst_off:0 len;
-      Bytes.unsafe_to_string dst
-
-    let decrypt = encrypt
-    let decrypt_into = encrypt_into
-    let unsafe_decrypt_into = unsafe_encrypt_into
-    let add_ctr = Ctr.add
-
-    let next_ctr ?(off = 0) msg ~ctr =
-      add_ctr ctr (Int64.of_int @@ ((String.length msg - off) // block_size))
-
-    let ctr_of_octets = Ctr.of_octets
   end
 
   module GHASH : sig
@@ -549,7 +307,7 @@ module Modes = struct
     Block.GCM = struct
     assert (C.block = 16);;
 
-    module CTR = CTR_of (C) (Counters.C128be32)
+    module CTR = CTR_of (C)
 
     type key =
       { key : C.ekey
@@ -583,7 +341,7 @@ module Modes = struct
         let w1, w2 = String.get_int64_be nonce 0, String.get_int32_be nonce 8 in
         w1, Int64.(shift_left (of_int32 w2) 32 |> add 1L)
       | _ ->
-        CTR.ctr_of_octets
+        Counter.of_octets
         @@ GHASH.digesti ~key:hkey
         @@ iter2 nonce (pack64s 0L (bits64 nonce))
 
@@ -621,7 +379,7 @@ module Modes = struct
 
     let check_blocks len =
       if len < 0 then invalid_arg "GCM: negative length %d" len;
-      Counters.C128be32.check_blocks (len // block_size)
+      Counter.check_blocks (len // block_size)
     [@@inline always]
 
     let unsafe_authenticate_encrypt_into
@@ -654,7 +412,7 @@ module Modes = struct
         CTR.(
           unsafe_encrypt_into
             ~key
-            ~ctr:(add_ctr ctr 1L)
+            ~ctr:(Counter.add ctr 1L)
             src
             ~src_off
             dst
@@ -716,11 +474,6 @@ module Modes = struct
         l;
       Bytes.unsafe_to_string dst
 
-    let authenticate_encrypt_tag ~key ~nonce ?adata data =
-      let r = authenticate_encrypt ~key ~nonce ?adata data in
-      ( String.sub r 0 (String.length data)
-      , String.sub r (String.length data) tag_size )
-
     let unsafe_authenticate_decrypt_into
           ~key:{ key; hkey; accel }
           ~nonce
@@ -769,7 +522,7 @@ module Modes = struct
            CTR.(
              unsafe_encrypt_into
                ~key
-               ~ctr:(add_ctr ctr 1L)
+               ~ctr:(Counter.add ctr 1L)
                src
                ~src_off
                dst
@@ -826,10 +579,6 @@ module Modes = struct
             l
         then Some (Bytes.unsafe_to_string data)
         else None
-
-    let authenticate_decrypt_tag ~key ~nonce ?adata ~tag:tag_data cipher =
-      let cdata = cipher ^ tag_data in
-      authenticate_decrypt ~key ~nonce ?adata cdata
   end
 
   module CCM16_of (C : Block.Core) : Block.CCM16 = struct
@@ -913,11 +662,6 @@ module Modes = struct
         l;
       Bytes.unsafe_to_string dst
 
-    let authenticate_encrypt_tag ~key ~nonce ?adata cs =
-      let res = authenticate_encrypt ~key ~nonce ?adata cs in
-      ( String.sub res 0 (String.length cs)
-      , String.sub res (String.length cs) tag_size )
-
     let unsafe_authenticate_decrypt_into
           ~key
           ~nonce
@@ -990,9 +734,6 @@ module Modes = struct
             dlen
         then Some (Bytes.unsafe_to_string dst)
         else None
-
-    let authenticate_decrypt_tag ~key ~nonce ?adata ~tag cs =
-      authenticate_decrypt ~key ~nonce ?adata (cs ^ tag)
   end
 end
 
@@ -1016,9 +757,8 @@ module AES = struct
       init key rk rounds;
       Bytes.unsafe_to_string rk, rounds
 
-    let derive_d ?e buf rk rs = Native.AES.derive_d buf rk rs e
+    let derive_d ~e buf rk rs = Native.AES.derive_d buf rk rs (Some e)
     let e_of_secret = of_secret_with Native.AES.derive_e
-    let d_of_secret = of_secret_with (derive_d ?e:None)
 
     let of_secret secret =
       let ((e, _) as ekey) = e_of_secret secret in
@@ -1034,9 +774,7 @@ module AES = struct
       Native.AES.dec src off1 dst off2 d rounds blocks
   end
 
-  module ECB = Modes.ECB_of (Core)
   module CBC = Modes.CBC_of (Core)
-  module CTR = Modes.CTR_of (Core) (Counters.C128be)
 
   module GCM_accel = struct
     type ekey = string * int
@@ -1091,9 +829,7 @@ module DES = struct
     let decrypt = encrypt
   end
 
-  module ECB = Modes.ECB_of (Core)
   module CBC = Modes.CBC_of (Core)
-  module CTR = Modes.CTR_of (Core) (Counters.C64be)
 end
 
 let accelerated =

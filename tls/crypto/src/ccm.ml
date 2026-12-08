@@ -162,24 +162,6 @@ let crypto_core_into
   loop 1 src src_off dst dst_off len;
   iv
 
-let crypto_core ~cipher ~mode ~key ~nonce ~adata data =
-  let datalen = String.length data in
-  let dst = Bytes.create datalen in
-  let t =
-    crypto_core_into
-      ~cipher
-      ~mode
-      ~key
-      ~nonce
-      ~adata
-      data
-      ~src_off:0
-      dst
-      ~dst_off:0
-      datalen
-  in
-  dst, t
-
 let crypto_t t nonce cipher key =
   let ctr = gen_ctr nonce 0 in
   cipher ~key (Bytes.unsafe_to_string ctr) ~src_off:0 ctr ~dst_off:0;
