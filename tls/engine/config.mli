@@ -50,7 +50,7 @@ type config = private
   ; alpn_protocols : string list
     (** optional ordered list of accepted alpn_protocols *)
   ; groups : group list
-    (** the first FFDHE will be used for TLS 1.2 and below if a DHE ciphersuite is used *)
+    (** ordered list of the ECDHE groups (regarding preference) *)
   ; zero_rtt : int32
     (** the maximum number of bytes of TLS 1.3 early data (0-RTT) that a server
         accepts on a resumed session; [0l], the default, accepts none. Early
@@ -137,61 +137,17 @@ val ip : client -> Ipaddr.t -> client
 
 (** {1 Utility functions} *)
 
-val default_signature_algorithms : signature_algorithm list
-(** [default_signature_algorithms] is a list of signature algorithms used by default *)
-
-val supported_signature_algorithms : signature_algorithm list
-(** [supported_signature_algorithms] is a list of supported signature algorithms by this library *)
-
-val min_dh_size : int
-(** [min_dh_size] is minimal diffie hellman group size in bits (currently 1024) *)
-
-val supported_groups : group list
-(** [supported_groups] are the Diffie-Hellman groups supported in this
-    library. *)
-
-val elliptic_curve : group -> bool
-(** [elliptic_curve group] is [true] if group is an elliptic curve, [false]
-    otherwise. *)
-
 val min_rsa_key_size : int
 (** [min_rsa_key_size] is minimal RSA modulus key size in bits (currently 1024) *)
 
-(** Cipher selection *)
-module Ciphers : sig
-  open Ciphersuite
-
-  (** Cipher selection related utilities. *)
-
-  (** {1 Cipher selection} *)
-
-  val default : ciphersuite list
-  (** [default] is a list of ciphersuites this library uses by default, in
-      order of preference. AES-GCM comes first when the CPU has AES
-      instructions that this library uses. Otherwise ChaCha20-Poly1305 comes
-      first: the portable AES uses lookup tables and is not constant-time.
-      The server's order decides the cipher, so a client without AES
-      instructions still uses the portable AES-GCM with a server that prefers
-      AES. *)
-
-  val supported : ciphersuite list
-  (** [supported] is a list of ciphersuites this library supports
-      (larger than [default]). *)
-
-  val fs : ciphersuite list
-  (** [fs] is a list of ciphersuites which provide forward secrecy
-      (sublist of [default]). *)
-
-  val http2 : ciphersuite list
-  (** [http2] is a list of ciphersuites which are allowed to be used with HTTP2:
-     not a member of
-     {{:https://httpwg.org/specs/rfc7540.html#BadCipherSuites}bad cipher
-     suites}. These are only ephemeral key exchanges with AEAD ciphers. *)
-
-  val fs_of : ciphersuite list -> ciphersuite list
-  (** [fs_of ciphers] selects all ciphersuites which provide forward
-      secrecy from [ciphers]. *)
-end
+val default_ciphers : Ciphersuite.ciphersuite list
+(** [default_ciphers] are all the ciphersuites of this library, in order of
+    preference. AES-GCM comes first when the CPU has AES instructions that this
+    library uses. Otherwise ChaCha20-Poly1305 comes first: the portable AES uses
+    lookup tables and is not constant-time. The server's order decides the
+    cipher, so a client without AES instructions still uses the portable AES-GCM
+    with a server that prefers AES. The defaults for signature algorithms and
+    groups are {!Core.signature_algorithms} and {!Core.supported_groups}. *)
 
 (** {1 Internal use only} *)
 

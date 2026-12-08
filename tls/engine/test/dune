@@ -51,13 +51,6 @@
  (modules pair)
  (libraries ache-tls x509 alcotest))
 
-(test
- (name cbc_large_write)
- (package ache-tls)
- (modules cbc_large_write)
- (deps server.key server.pem)
- (libraries ache-tls pair alcotest mirage-crypto-rng.unix))
-
 (executable
  (name transcript)
  (modules transcript)
@@ -147,6 +140,19 @@
  (modules into)
  (deps server.key server.pem)
  (libraries ache-tls pair alcotest mirage-crypto-rng mirage-crypto-rng.unix))
+
+(test
+ (name refused)
+ (package ache-tls)
+ (modules refused)
+ (deps server.key server.pem)
+ (libraries
+  ache-tls
+  ache_tls_engine
+  pair
+  alcotest
+  ohex
+  mirage-crypto-rng.unix))
 
 (test
  (name default_ciphers)

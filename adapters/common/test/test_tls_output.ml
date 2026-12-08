@@ -3,16 +3,16 @@ open Peers
 let record_size = 0x4000
 
 (* Tls.Config.client (tls/engine/config.ml) needs a suite for each key type of
-   its signature algorithms, and a TLS 1.3 suite counts as RSA. The server's key
-   is EC, so it cannot choose the RSA suite. *)
+   its signature algorithms. The server's key is EC, so it cannot choose the RSA
+   suite. *)
 let key_type_suites =
-  [ `ECDHE_ECDSA_WITH_AES_128_CBC_SHA256; `ECDHE_RSA_WITH_AES_128_CBC_SHA256 ]
+  [ `ECDHE_ECDSA_WITH_AES_128_GCM_SHA256; `ECDHE_RSA_WITH_AES_128_GCM_SHA256 ]
 
 let suites =
   [ "TLS 1.3 AES-128-GCM", `TLS_1_3, `AES_128_GCM_SHA256
-  ; ( "TLS 1.2 ECDHE-ECDSA AES-128-CBC-SHA256"
+  ; ( "TLS 1.2 ECDHE-ECDSA AES-128-GCM-SHA256"
     , `TLS_1_2
-    , `ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 )
+    , `ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 )
   ]
 
 let connect_with version cipher =
@@ -30,10 +30,8 @@ let connect_with version cipher =
         Tls.Config.server
           ~ciphers:
             (List.filter
-               (fun suite ->
-                  Tls.Ciphersuite.ciphersuite_tls13 suite
-                  || Tls.Ciphersuite.ciphersuite_keytype suite = `EC)
-               Tls.Config.Ciphers.supported)
+               (Tls.Ciphersuite.allows_key_type `EC)
+               Tls.Ciphersuite.all)
           ~certificates:(`Single ([ certs.certificate ], certs.key))
           ()
       with

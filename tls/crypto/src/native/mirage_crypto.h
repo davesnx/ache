@@ -71,9 +71,6 @@ extern struct _mc_cpu_features ache_mc_detected_cpu_features;
 #define _bp_uint8(bp) ((uint8_t *) Bp_val (bp))
 #define _bp_uint32(bp) ((uint32_t *) Bp_val (bp))
 
-#define __define_bc_6(f) \
-  CAMLprim value f ## _bc (value *v, int __unused(c) ) { return f(v[0], v[1], v[2], v[3], v[4], v[5]); }
-
 #define __define_bc_7(f) \
   CAMLprim value f ## _bc (value *v, int __unused(c) ) { return f(v[0], v[1], v[2], v[3], v[4], v[5], v[6]); }
 
@@ -85,13 +82,7 @@ CAMLprim value
 ache_mc_aes_derive_e_key_generic (value key, value rk, value rounds);
 
 CAMLprim value
-ache_mc_aes_derive_d_key_generic (value key, value kr, value rounds, value __unused (rk));
-
-CAMLprim value
 ache_mc_aes_enc_generic (value src, value off1, value dst, value off2, value rk, value rounds, value blocks);
-
-CAMLprim value
-ache_mc_aes_dec_generic (value src, value off1, value dst, value off2, value rk, value rounds, value blocks);
 
 CAMLprim value ache_mc_ghash_key_size_generic (__unit ());
 

@@ -60,11 +60,6 @@ SOFTWARE.
 Public domain, Philip J. Erdelsky,
 http://www.efgh.com/software/rijndael.htm.
 
-## src/native/des_generic.c
-
-D3DES (V5.09) by Richard Outerbridge, placed in the public domain by its
-author.
-
 ## Other files
 
 poly1305-donna-64.h names https://github.com/floodyberry/poly1305-donna.git

@@ -17,14 +17,18 @@ let secret0 =
 |}
 
 let cipher = `AES_128_GCM_SHA256
-let hash = Tls.Ciphersuite.hash13 cipher
+let hash = (Tls.Ciphersuite.suite cipher).hash
 let my_secret = ref None
 
 let extract_secret_early () =
   (* draft-ietf-tls-tls13-vectors-07 Sec 3*)
   let salt = ""
   and ikm = String.make 32 '\x00' in
-  Alcotest.check cs __LOC__ secret0 (Hkdf.extract ~hash ~salt ikm);
+  Alcotest.check
+    cs
+    __LOC__
+    secret0
+    (Hkdf.extract ~hash:(hash :> Digestif.hash') ~salt ikm);
   let t = Ache_tls_engine.Handshake_crypto13.(derive (empty cipher) ikm) in
   my_secret := Some t;
   Alcotest.check cs __LOC__ secret0 t.secret
@@ -37,7 +41,7 @@ let expand0 =
 |}
 
 let derive_hs_secret () =
-  let module H = (val Digestif.module_of_hash' hash) in
+  let module H = (val Tls.Ciphersuite.digest hash) in
   let hash_val = H.(to_raw_string (digest_string "")) in
   Alcotest.check
     cs
@@ -66,7 +70,11 @@ let ikm =
 |}
 
 let extract_handshake () =
-  Alcotest.check cs __LOC__ hs_secret (Hkdf.extract ~hash ~salt:expand0 ikm);
+  Alcotest.check
+    cs
+    __LOC__
+    hs_secret
+    (Hkdf.extract ~hash:(hash :> Digestif.hash') ~salt:expand0 ikm);
   match !my_secret with
   | None -> Alcotest.fail "expected some secret"
   | Some t ->
@@ -122,7 +130,7 @@ let read_handshake_iv = Ohex.decode {|
 let derive_c_hs_traffic () =
   let log = ch ^ sh in
   let hash_val =
-    let module H = (val Digestif.module_of_hash' hash) in
+    let module H = (val Tls.Ciphersuite.digest hash) in
     H.(to_raw_string (digest_string log))
   in
   Alcotest.check
@@ -189,7 +197,7 @@ let write_handshake_iv = Ohex.decode {|
 let derive_s_hs_traffic () =
   let log = ch ^ sh in
   let hash_val =
-    let module H = (val Digestif.module_of_hash' hash) in
+    let module H = (val Tls.Ciphersuite.digest hash) in
     H.(to_raw_string (digest_string log))
   in
   Alcotest.check
@@ -316,7 +324,7 @@ let derive_finished () =
        hash
        s_hs_traffic_secret
        "finished");
-  let module H = (val Digestif.module_of_hash' hash) in
+  let module H = (val Tls.Ciphersuite.digest hash) in
   let hash_val = H.(to_raw_string (digest_string log)) in
   Alcotest.check
     cs
@@ -358,7 +366,7 @@ let master =
 |}
 
 let derive_master () =
-  let module H = (val Digestif.module_of_hash' hash) in
+  let module H = (val Tls.Ciphersuite.digest hash) in
   let hash_val = H.(to_raw_string (digest_string "")) in
   Alcotest.check
     cs
@@ -382,7 +390,10 @@ let extract_master () =
     cs
     __LOC__
     master_secret
-    (Hkdf.extract ~hash ~salt:master (String.make 32 '\x00'));
+    (Hkdf.extract
+       ~hash:(hash :> Digestif.hash')
+       ~salt:master
+       (String.make 32 '\x00'));
   match !my_secret with
   | None -> Alcotest.fail "expected my secret"
   | Some t ->
@@ -433,7 +444,7 @@ let app_read_iv = Ohex.decode {|
 
 let derive_traffic_keys () =
   let log = String.concat "" [ ch; sh; enc_ext; cert; cert_verify; finished ] in
-  let module H = (val Digestif.module_of_hash' hash) in
+  let module H = (val Tls.Ciphersuite.digest hash) in
   let hash_val = H.(to_raw_string (digest_string log)) in
   Alcotest.check
     cs
@@ -681,7 +692,7 @@ let resumption () =
       ""
       [ ch; sh; enc_ext; cert; cert_verify; finished; c_finished ]
   in
-  let module H = (val Digestif.module_of_hash' hash) in
+  let module H = (val Tls.Ciphersuite.digest hash) in
   let hash_val = H.(to_raw_string (digest_string log)) in
   Alcotest.check
     cs
@@ -785,7 +796,7 @@ and cert =
   | Error _ -> None
 
 let self_signature () =
-  let module H = (val Digestif.module_of_hash' hash) in
+  let module H = (val Tls.Ciphersuite.digest hash) in
   match
     Ache_tls_engine.Handshake_common.signature
       `TLS_1_3
@@ -814,7 +825,7 @@ let self_signature () =
 let wire_signature () =
   (* let buf = Writer.assemble_handshake (CertificateVerify data) in
      Alcotest.check cs __LOC__ cert_verify buf *)
-  let module H = (val Digestif.module_of_hash' hash) in
+  let module H = (val Tls.Ciphersuite.digest hash) in
   match
     Ache_tls_engine.Handshake_common.verify_digitally_signed
       `TLS_1_3
@@ -829,12 +840,12 @@ let wire_signature () =
     Alcotest.fail ("trace-verification failed " ^ Tls.Engine.string_of_failure e)
 
 let pkcs1_certificate_verify_rejected context_string () =
-  let module H = (val Digestif.module_of_hash' hash) in
+  let module H = (val Tls.Ciphersuite.digest hash) in
   let tbs = H.(to_raw_string (digest_string log)) in
   let signed =
     Ache_tls_engine.Handshake_common.to_sign_1_3 (Some context_string) ^ tbs
   in
-  let sig_algs = Tls.Config.default_signature_algorithms in
+  let sig_algs = Tls.Core.signature_algorithms in
   Alcotest.(check bool)
     "defaults offer RSA_PKCS1_SHA256"
     true
@@ -911,7 +922,11 @@ let early_secret1 =
 let early1 () =
   let salt = ""
   and ikm = res_secret_00 in
-  Alcotest.check cs __LOC__ early_secret1 (Hkdf.extract ~hash ~salt ikm);
+  Alcotest.check
+    cs
+    __LOC__
+    early_secret1
+    (Hkdf.extract ~hash:(hash :> Digestif.hash') ~salt ikm);
   let t = Ache_tls_engine.Handshake_crypto13.(derive (empty cipher) ikm) in
   my_secret := Some t;
   Alcotest.check cs __LOC__ early_secret1 t.secret
@@ -952,7 +967,7 @@ be 7f d6 1d 28 27 db 27  9c ce 14 50 77 d4 54 a3
 |}
 
 let binder () =
-  let module H = (val Digestif.module_of_hash' hash) in
+  let module H = (val Tls.Ciphersuite.digest hash) in
   let binder_hash =
     Ohex.decode
       "63 22 4b 2e 45 73 f2 d3 45 4c a8 4b 9d 00 9a 04 f6 be 9e 05 71 1a 83 96 \

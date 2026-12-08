@@ -14,6 +14,14 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   (`ache-miou-tls.tls-miou-unix`). Replace `tls`, `tls-eio`, `tls-lwt` and
   `tls-miou-unix` in dune `libraries` with these names. A program cannot
   link them with the `tls` packages of opam.
+- TLS: only TLS 1.3, and TLS 1.2 with ECDHE key exchange and AES-GCM or
+  ChaCha20-Poly1305. TLS 1.0 and 1.1, CBC, 3DES, CCM, finite-field DHE, static
+  RSA key exchange, and MD5, SHA-1 and SHA-224 signatures are removed. A TLS
+  1.2 client must send `signature_algorithms` and `supported_groups`.
+  `Tls.Config.Ciphers`, `Tls.Config.min_dh_size`, `Tls.Config.supported_groups`
+  and `Tls.Config.supported_signature_algorithms` are removed: use
+  `Tls.Ciphersuite.all`, `Tls.Config.default_ciphers`,
+  `Tls.Core.supported_groups` and `Tls.Core.signature_algorithms`.
 - `Ache_eio_tls.Server.create_connection_handler`,
   `Ache_lwt_tls.server_of_fd`,
   `Ache_lwt_tls.Server.create_connection_handler_with_fd`,
@@ -500,10 +508,6 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 - `ache-lwt-tls` and the client of `ache-eio-tls` drive `Tls.Engine`
   themselves, as `ache-miou-tls` does, instead of `Tls_lwt.Unix` and
   `Tls_eio`.
-- TLS clients that allow at most TLS 1.0 complete the handshake. They
-  refused the server's `renegotiation_info` extension, the answer to the
-  `TLS_EMPTY_RENEGOTIATION_INFO_SCSV` they send, with an
-  `unsupported_extension` alert.
 - Server: a response with `` `Code 204 `` or `` `Code 304 `` has no body, as
   `` `No_content `` and `` `Not_modified `` do (RFC 9110 §15.3.5, §15.4.5).
   It was sent with its body and a `Content-Length`.

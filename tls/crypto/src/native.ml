@@ -11,18 +11,6 @@ module AES = struct
     = "ache_mc_aes_enc_bc" "ache_mc_aes_enc"
   [@@noalloc]
 
-  external dec :
-     string
-    -> int
-    -> bytes
-    -> int
-    -> string
-    -> int
-    -> int
-    -> unit
-    = "ache_mc_aes_dec_bc" "ache_mc_aes_dec"
-  [@@noalloc]
-
   external derive_e :
      string
     -> bytes
@@ -31,35 +19,8 @@ module AES = struct
     = "ache_mc_aes_derive_e_key"
   [@@noalloc]
 
-  external derive_d :
-     string
-    -> bytes
-    -> int
-    -> string option
-    -> unit
-    = "ache_mc_aes_derive_d_key"
-  [@@noalloc]
-
   external rk_s : int -> int = "ache_mc_aes_rk_size" [@@noalloc]
   external mode : unit -> int = "ache_mc_aes_mode" [@@noalloc]
-end
-
-module DES = struct
-  external ddes :
-     string
-    -> int
-    -> bytes
-    -> int
-    -> int
-    -> string
-    -> unit
-    = "ache_mc_des_ddes_bc" "ache_mc_des_ddes"
-  [@@noalloc]
-
-  external des3key : bytes -> int -> bytes -> unit = "ache_mc_des_des3key"
-  [@@noalloc]
-
-  external k_s : unit -> int = "ache_mc_des_key_size" [@@noalloc]
 end
 
 module Chacha = struct

@@ -3,11 +3,6 @@ open State
 open Handshake_common
 open Config
 
-let state_version state =
-  match state.protocol_version with
-  | #tls_before_13 as v -> v
-  | _ -> assert false
-
 let hello_request state =
   if state.config.use_reneg
   then (
@@ -21,7 +16,6 @@ let answer_client_finished state (session : session_data) client_fin raw log =
   let client, server =
     let checksum =
       Handshake_crypto.finished
-        (state_version state)
         session.ciphersuite
         session.common_session_data.master_secret
     in
@@ -56,7 +50,6 @@ let answer_client_finished_resume
   =
   let client_verify =
     Handshake_crypto.finished
-      (state_version state)
       session.ciphersuite
       session.common_session_data.master_secret
       "client finished"
@@ -84,11 +77,7 @@ let establish_master_secret
   =
   let log = log @ [ raw ] in
   let master_secret =
-    Handshake_crypto.derive_master_secret
-      (state_version state)
-      session
-      premastersecret
-      log
+    Handshake_crypto.derive_master_secret session premastersecret log
   in
   let session =
     let common_session_data =
@@ -96,9 +85,7 @@ let establish_master_secret
     in
     { session with common_session_data }
   in
-  let client_ctx, server_ctx =
-    Handshake_crypto.initialise_crypto_ctx (state_version state) session
-  in
+  let client_ctx, server_ctx = Handshake_crypto.initialise_crypto_ctx session in
   let machina =
     match session.common_session_data.peer_certificate with
     | None -> AwaitClientChangeCipherSpec (session, server_ctx, client_ctx, log)
@@ -132,14 +119,7 @@ let validate_certs certs authenticator ip (session : session_data) =
   in
   Ok { session with common_session_data }
 
-let answer_client_certificate_RSA state (session : session_data) certs raw log =
-  let* session =
-    validate_certs certs state.config.authenticator state.config.ip session
-  in
-  let machina = AwaitClientKeyExchange_RSA (session, log @ [ raw ]) in
-  Ok ({ state with machina = Server machina }, [])
-
-let answer_client_certificate_DHE
+let answer_client_certificate
       state
       (session : session_data)
       dh_sent
@@ -150,7 +130,7 @@ let answer_client_certificate_DHE
   let* session =
     validate_certs certs state.config.authenticator state.config.ip session
   in
-  let machina = AwaitClientKeyExchange_DHE (session, dh_sent, log @ [ raw ]) in
+  let machina = AwaitClientKeyExchange (session, dh_sent, log @ [ raw ]) in
   Ok ({ state with machina = Server machina }, [])
 
 let answer_client_certificate_verify
@@ -176,63 +156,9 @@ let answer_client_certificate_verify
   in
   Ok ({ state with machina = Server machina }, [])
 
-let answer_client_key_exchange_RSA state (session : session_data) kex raw log =
-  (* due to bleichenbacher attach, we should use a random pms *)
-  (* then we do not leak any decryption or padding errors! *)
-  let other =
-    Writer.assemble_protocol_version state.protocol_version
-    ^ Mirage_crypto_rng.generate 46
-  in
-  let validate_premastersecret k =
-    (* Client implementations MUST always send the correct version number in
-       PreMasterSecret.  If ClientHello.client_version is TLS 1.1 or higher,
-       server implementations MUST check the version number as described in
-       the note below.  If the version number is TLS 1.0 or earlier, server
-       implementations SHOULD check the version number, but MAY have a
-       configuration option to disable the check.  Note that if the check
-       fails, the PreMasterSecret SHOULD be randomized as described below *)
-    (* we do not provide an option to disable the version checking (yet!) *)
-    match String.length k = 48, Reader.parse_any_version k with
-    | true, Ok c_ver when c_ver = session.client_version -> k
-    | _ -> other
-  in
-
-  let* k = private_key session in
-  match k with
-  | `RSA key ->
-    let pms =
-      match Mirage_crypto_pk.Rsa.PKCS1.decrypt ~key kex with
-      | None -> validate_premastersecret other
-      | Some k -> validate_premastersecret k
-    in
-    Ok (establish_master_secret state session pms raw log)
-  | _ -> Error (`Fatal (`Bad_certificate "expected RSA certificate"))
-
-let answer_client_key_exchange_DHE state session secret kex raw log =
-  let* pms =
-    let open Tls_ec in
-    let map_ecdh_error =
-      Result.map_error (fun e -> `Fatal (`Handshake (`BadECDH e)))
-    in
-    match secret with
-    | `P256 priv ->
-      let* share = map_reader_error (Reader.parse_client_ec_key_exchange kex) in
-      map_ecdh_error (P256.Dh.key_exchange priv share)
-    | `P384 priv ->
-      let* share = map_reader_error (Reader.parse_client_ec_key_exchange kex) in
-      map_ecdh_error (P384.Dh.key_exchange priv share)
-    | `P521 priv ->
-      let* share = map_reader_error (Reader.parse_client_ec_key_exchange kex) in
-      map_ecdh_error (P521.Dh.key_exchange priv share)
-    | `X25519 priv ->
-      let* share = map_reader_error (Reader.parse_client_ec_key_exchange kex) in
-      map_ecdh_error (X25519.key_exchange priv share)
-    | `Finite_field secret ->
-      let* share = map_reader_error (Reader.parse_client_dh_key_exchange kex) in
-      Option.to_result
-        ~none:(`Fatal (`Handshake (`BadDH "invalid FF")))
-        (Mirage_crypto_pk.Dh.shared secret share)
-  in
+let answer_client_key_exchange state session secret kex raw log =
+  let* share = map_reader_error (Reader.parse_client_ec_key_exchange kex) in
+  let* pms = Handshake_crypto13.dh_shared secret share in
   Ok (establish_master_secret state session pms raw log)
 
 let sig_algs (client_hello : client_hello) =
@@ -240,24 +166,10 @@ let sig_algs (client_hello : client_hello) =
     ~f:(function `SignatureAlgorithms xs -> Some xs | _ -> None)
     client_hello.extensions
 
-let ecc_group configured_groups requested_groups =
-  Utils.first_match requested_groups configured_groups
-
-let agreed_cipher cert ecc requested =
-  let usage_matches cipher =
-    let csusage = Ciphersuite.(required_usage @@ ciphersuite_kex cipher) in
-    supports_key_usage ~not_present:true csusage cert
-  in
-  let cciphers = List.filter usage_matches requested in
-  if ecc
-  then cciphers
-  else List.filter (fun x -> not (Ciphersuite.ecdhe x)) cciphers
-
 let server_hello
       config
       (client_hello : client_hello)
       (session : session_data)
-      version
       reneg
   =
   (* RFC 4366: server shall reply with an empty hostname extension *)
@@ -268,10 +180,9 @@ let server_hello
       session.common_session_data.own_name
   and server_random =
     let suffix =
-      match version, max_protocol_version config.protocol_versions with
-      | `TLS_1_2, `TLS_1_3 -> Packet.downgrade12
-      | _, `TLS_1_3 -> Packet.downgrade11
-      | _ -> ""
+      match max_protocol_version config.protocol_versions with
+      | `TLS_1_3 -> Packet.downgrade12
+      | `TLS_1_2 -> ""
     in
     let rst = Mirage_crypto_rng.generate (32 - String.length suffix) in
     rst ^ suffix
@@ -289,25 +200,21 @@ let server_hello
     | None -> []
     | Some protocol -> [ `ALPN protocol ]
   and ecpointformat =
-    match
-      Utils.map_find
-        ~f:(function `ECPointFormats -> Some () | _ -> None)
-        client_hello.extensions
-    with
-    | Some () when Ciphersuite.ecdhe session.ciphersuite -> [ `ECPointFormats ]
-    | _ -> []
+    if List.mem `ECPointFormats client_hello.extensions
+    then [ `ECPointFormats ]
+    else []
   in
   let sh =
     ServerHello
-      { server_version = version
+      { server_version = `TLS_1_2
       ; server_random
       ; sessionid = Some session_id
-      ; ciphersuite = session.ciphersuite
+      ; ciphersuite = (session.ciphersuite :> Ciphersuite.ciphersuite)
       ; extensions = (secren :: host) @ ems @ alpn @ ecpointformat
       }
   in
   trace_cipher session.ciphersuite;
-  Tracing.debug (fun m -> m "version %a" pp_tls_version version);
+  Tracing.debug (fun m -> m "version %a" pp_tls_version `TLS_1_2);
   Tracing.hs ~tag:"handshake-out" sh;
   let common_session_data =
     { session.common_session_data with server_random }
@@ -319,88 +226,54 @@ let answer_client_hello_common state reneg ch raw =
     let host = hostname ch
     and groups = groups ch
     and cciphers =
-      List.filter_map Ciphersuite.any_ciphersuite_to_ciphersuite ch.ciphersuites
+      List.filter_map
+        (fun c ->
+           Option.bind
+             (Ciphersuite.offered_to_ciphersuite c)
+             Ciphersuite.ciphersuite_to_ciphersuite12)
+        ch.ciphersuites
     in
-    let configured_ecc_groups, other_groups =
-      List.partition Config.elliptic_curve config.groups
+    let configured =
+      List.filter_map Ciphersuite.ciphersuite_to_ciphersuite12 config.ciphers
     in
-    let ecc_group = ecc_group configured_ecc_groups groups
-    and cciphers =
-      List.filter (fun c -> not (Ciphersuite.ciphersuite_tls13 c)) cciphers
-    in
-    let cciphers = List.filter (fun c -> List.mem c config.ciphers) cciphers in
-    let f =
-      (* from the ciphers, figure out: - (a) RSA only (b) EC only - (c) static
-         RSA only (keyUsage = KeyEncipherment) (d) DHE only (keyUsage =
-         DigitalSignature) - (e) from the groups (they indicate the key
-         type!) *)
-      let kt_filter =
-        match
-          List.partition
-            (fun c -> Ciphersuite.ciphersuite_keytype c = `RSA)
-            cciphers
-        with
-        | _ :: _, [] ->
-          begin fun s ->
-            match X509.Certificate.public_key s with
-            | `RSA _ -> true
-            | _ -> false
-          end
-        | [], _ :: _ ->
-          begin fun s ->
-            match X509.Certificate.public_key s with
-            | `ED25519 _ | `P256 _ | `P384 _ | `P521 _ -> true
-            | _ -> false
-          end
-        | _, _ ->
-          begin fun _s -> true
-          end
+    let cciphers = List.filter (fun c -> List.mem c configured) cciphers in
+    let f s =
+      let kt_matches_cipher =
+        cciphers = []
+        || List.exists
+             (Ciphersuite.allows_key_type (certificate_key_type s))
+             cciphers
+      and kt_matches_group =
+        match X509.Public_key.key_type (X509.Certificate.public_key s) with
+        | `RSA -> true
+        | `ED25519 -> List.mem `X25519 groups
+        | (`P256 | `P384 | `P521) as group -> List.mem group groups
       in
-      let ku_filter =
-        match
-          List.partition
-            (fun c -> Ciphersuite.ciphersuite_kex c = `RSA)
-            cciphers
-        with
-        | _ :: _, [] -> supports_key_usage ~not_present:true `Key_encipherment
-        | [], _ :: _ -> supports_key_usage ~not_present:true `Digital_signature
-        | _ ->
-          begin fun _ -> true
-          end
-      in
-      let kt_matches_group s =
-        match X509.Certificate.public_key s with
-        | `RSA _ -> true
-        | `ED25519 _ -> List.mem `X25519 groups
-        | `P256 _ -> List.mem `P256 groups
-        | `P384 _ -> List.mem `P384 groups
-        | `P521 _ -> List.mem `P521 groups
-      in
-      fun s -> kt_filter s && ku_filter s && kt_matches_group s
+      kt_matches_cipher
+      && kt_matches_group
+      && supports_key_usage ~not_present:true `Digital_signature s
     in
     let signature_algorithms = sig_algs ch in
-    let* cciphers, chain, priv =
-      let* r =
-        agreed_cert ~f ?signature_algorithms config.own_certificates host
-      in
-      match r with
-      | c :: cs, priv ->
-        let cciphers = agreed_cipher c (ecc_group <> None) cciphers in
-        Ok (cciphers, c :: cs, Some priv)
-      | [], _ ->
-        Error (`Fatal (`Handshake (`Message "couldn't find certificate chain")))
+    let* chain, priv =
+      agreed_cert ~f ?signature_algorithms config.own_certificates host
     in
-
+    let* group =
+      Option.to_result
+        ~none:(`Fatal (`Handshake (`Message "no supported group found")))
+        (Utils.first_match groups config.groups)
+    in
     let* cipher =
-      match Utils.first_match cciphers config.ciphers with
-      | Some x -> Ok x
-      | None ->
-        let* _ =
-          Option.to_result
-            ~none:(`Fatal (`Handshake (`Message "no supported ciphersuite")))
-            (Utils.first_match cciphers Config.Ciphers.supported)
-        in
-        Error (`Error (`NoConfiguredCiphersuite cciphers))
+      Option.to_result
+        ~none:
+          (`Error
+              (`NoConfiguredCiphersuite
+                  (cciphers :> Ciphersuite.ciphersuite list)))
+        (Utils.first_match
+           (List.filter
+              (Ciphersuite.allows_key_type
+                 (key_type_of_x509 (X509.Private_key.key_type priv)))
+              cciphers)
+           configured)
     in
 
     let extended_ms = List.mem `ExtendedMasterSecret ch.extensions in
@@ -409,31 +282,20 @@ let answer_client_hello_common state reneg ch raw =
 
     let* alpn_protocol = alpn_protocol config ch in
 
-    let group =
-      if Ciphersuite.ecdhe cipher
-      then ecc_group
-      else match other_groups with [] -> None | c :: _ -> Some c
-    in
     let session =
-      let session = empty_session in
+      let session = empty_session cipher in
       let common_session_data =
         { session.common_session_data with
           client_random = ch.client_random
         ; own_certificate = chain
-        ; own_private_key = priv
+        ; own_private_key = Some priv
         ; own_name = host
         ; alpn_protocol
         }
       in
-      { session with
-        common_session_data
-      ; client_version = ch.client_version
-      ; ciphersuite = cipher
-      ; group
-      ; extended_ms
-      }
+      { session with common_session_data; extended_ms }
     in
-    Ok session
+    Ok (session, group)
   and server_cert (session : session_data) =
     match session.common_session_data.own_certificate with
     | [] -> []
@@ -442,59 +304,26 @@ let answer_client_hello_common state reneg ch raw =
       let cert = Certificate (Writer.assemble_certificates cs) in
       Tracing.hs ~tag:"handshake-out" cert;
       [ Writer.assemble_handshake cert ]
-  and cert_request version config (session : session_data) =
+  and cert_request config (session : session_data) =
     let open Writer in
     match config.authenticator with
-    | None -> Ok ([], session)
+    | None -> [], session
     | Some _ ->
       let cas =
         List.map X509.Distinguished_name.encode_der config.acceptable_cas
       and certs = [ Packet.RSA_SIGN; Packet.ECDSA_SIGN ] in
-      let* data =
-        match version with
-        | `TLS_1_0 | `TLS_1_1 -> Ok (assemble_certificate_request certs cas)
-        | `TLS_1_2 ->
-          Ok
-            (assemble_certificate_request_1_2
-               certs
-               config.signature_algorithms
-               cas)
+      let data =
+        assemble_certificate_request_1_2 certs config.signature_algorithms cas
       in
       let certreq = CertificateRequest data in
       Tracing.hs ~tag:"handshake-out" certreq;
       let common_session_data =
         { session.common_session_data with client_auth = true }
       in
-      Ok ([ assemble_handshake certreq ], { session with common_session_data })
-  and kex_dhe config (session : session_data) version sig_algs =
-    let* secret, written =
-      match session.group with
-      | None -> assert false (* can not happen *)
-      | Some g ->
-        let open Tls_ec in
-        (match group_to_impl g with
-        | `Finite_field g ->
-          let secret, msg = Mirage_crypto_pk.Dh.gen_key g in
-          let dh_param = Crypto.dh_params_pack g msg in
-          let dh_params = Writer.assemble_dh_parameters dh_param in
-          Ok (`Finite_field secret, dh_params)
-        | `P256 ->
-          let secret, shared = P256.Dh.gen_key () in
-          let params = Writer.assemble_ec_parameters `P256 shared in
-          Ok (`P256 secret, params)
-        | `P384 ->
-          let secret, shared = P384.Dh.gen_key () in
-          let params = Writer.assemble_ec_parameters `P384 shared in
-          Ok (`P384 secret, params)
-        | `P521 ->
-          let secret, shared = P521.Dh.gen_key () in
-          let params = Writer.assemble_ec_parameters `P521 shared in
-          Ok (`P521 secret, params)
-        | `X25519 ->
-          let secret, shared = X25519.gen_key () in
-          let params = Writer.assemble_ec_parameters `X25519 shared in
-          Ok (`X25519 secret, params))
-    in
+      [ assemble_handshake certreq ], { session with common_session_data }
+  and key_exchange config (session : session_data) group sig_algs =
+    let secret, share = Handshake_crypto13.dh_gen_key group in
+    let written = Writer.assemble_ec_parameters group share in
     let data =
       String.concat
         ""
@@ -505,7 +334,7 @@ let answer_client_hello_common state reneg ch raw =
     in
     let* priv = private_key session in
     let* sgn =
-      signature version data sig_algs config.signature_algorithms priv
+      signature `TLS_1_2 data sig_algs config.signature_algorithms priv
     in
     let kex = ServerKeyExchange (written ^ sgn) in
     let hs = Writer.assemble_handshake kex in
@@ -513,48 +342,25 @@ let answer_client_hello_common state reneg ch raw =
     Ok (hs, secret)
   in
 
-  let* session = process_client_hello ch state.config in
-  let sh, session =
-    server_hello state.config ch session state.protocol_version reneg
-  in
+  let* session, group = process_client_hello ch state.config in
+  let sh, session = server_hello state.config ch session reneg in
   let certificates = server_cert session
   and hello_done = Writer.assemble_handshake ServerHelloDone in
-  let* cert_req, session =
-    cert_request (state_version state) state.config session
+  let cert_req, session = cert_request state.config session in
+  let* kex, dh = key_exchange state.config session group (sig_algs ch) in
+  let out_recs = (sh :: certificates) @ [ kex ] @ cert_req @ [ hello_done ] in
+  let log = raw :: out_recs in
+  let machina =
+    if session.common_session_data.client_auth
+    then AwaitClientCertificate (session, dh, log)
+    else AwaitClientKeyExchange (session, dh, log)
   in
-
-  let* out_recs, machina =
-    match Ciphersuite.ciphersuite_kex session.ciphersuite with
-    | #Ciphersuite.key_exchange_algorithm_dhe ->
-      let* kex, dh =
-        kex_dhe state.config session state.protocol_version (sig_algs ch)
-      in
-      let outs = (sh :: certificates) @ [ kex ] @ cert_req @ [ hello_done ] in
-      let log = raw :: outs in
-      let machina =
-        if session.common_session_data.client_auth
-        then AwaitClientCertificate_DHE (session, dh, log)
-        else AwaitClientKeyExchange_DHE (session, dh, log)
-      in
-      Tracing.hs ~tag:"handshake-out" ServerHelloDone;
-      Ok (outs, machina)
-    | `RSA ->
-      let outs = (sh :: certificates) @ cert_req @ [ hello_done ] in
-      let log = raw :: outs in
-      let machina =
-        if session.common_session_data.client_auth
-        then AwaitClientCertificate_RSA (session, log)
-        else AwaitClientKeyExchange_RSA (session, log)
-      in
-      Tracing.hs ~tag:"handshake-out" ServerHelloDone;
-      Ok (outs, machina)
-  in
+  Tracing.hs ~tag:"handshake-out" ServerHelloDone;
 
   Ok
     ( { state with machina = Server machina }
     , [ `Record (Packet.HANDSHAKE, String.concat "" out_recs) ] )
 
-(* TODO could benefit from result monadd *)
 let agreed_version supported (client_hello : client_hello) =
   let* raw_client_versions =
     match
@@ -568,33 +374,22 @@ let agreed_version supported (client_hello : client_hello) =
       Error
         (`Fatal (`Handshake (`Message "multiple supported version extensions")))
   in
-  let supported_versions =
-    List.fold_left
-      (fun acc v ->
-         match any_version_to_version v with None -> acc | Some v -> v :: acc)
-      []
-      raw_client_versions
+  let client_versions =
+    List.filter_map any_version_to_version raw_client_versions
   in
-  let client_versions = List.sort_uniq compare_tls_version supported_versions in
   match
-    List.fold_left
-      (fun r v ->
-         match supported_protocol_version supported v with
-         | None -> r
-         | Some v -> Some v)
-      None
-      client_versions
+    List.find_opt (fun v -> List.mem v client_versions) (all_versions supported)
   with
-  | Some x -> Ok x
+  | Some v -> Ok v
   | None ->
-    (match supported_versions with
+    (match client_versions with
     | [] ->
       Error (`Fatal (`Protocol_version (`None_supported raw_client_versions)))
-    | _ -> Error (`Error (`NoConfiguredVersions supported_versions)))
+    | _ :: _ -> Error (`Error (`NoConfiguredVersions client_versions)))
 
 let answer_client_hello state (ch : client_hello) raw =
   let ensure_reneg ciphers their_data =
-    let reneg_cs = List.mem Packet.TLS_EMPTY_RENEGOTIATION_INFO_SCSV ciphers in
+    let reneg_cs = List.mem `EMPTY_RENEGOTIATION_INFO_SCSV ciphers in
     let err = `Fatal (`Handshake (`Message "invalid renegotiation")) in
     match reneg_cs, their_data with
     | _, Some x -> guard (String.length x = 0) err
@@ -602,10 +397,7 @@ let answer_client_hello state (ch : client_hello) raw =
     | _ -> Error err
   and resume (ch : client_hello) state =
     let epoch_matches (epoch : Core.epoch_data) version ciphers extensions =
-      let cciphers =
-        List.filter_map Ciphersuite.any_ciphersuite_to_ciphersuite ciphers
-      in
-      List.mem epoch.ciphersuite cciphers
+      List.mem (epoch.ciphersuite :> Ciphersuite.offered) ciphers
       && version = epoch.protocol_version
       && ((not state.config.use_reneg)
          || (List.mem `ExtendedMasterSecret extensions && epoch.extended_ms))
@@ -623,21 +415,20 @@ let answer_client_hello state (ch : client_hello) raw =
              state.protocol_version
              ch.ciphersuites
              ch.extensions ->
-      let session =
-        let session = session_of_epoch epoch in
-        let common_session_data =
-          { session.common_session_data with
-            client_random = ch.client_random
-          ; client_auth = epoch.peer_certificate <> None
-          }
-        in
-        { session with common_session_data; client_version = ch.client_version }
-      in
-      Some session
+      Option.map
+        (fun cipher ->
+           let session = session_of_epoch cipher epoch in
+           let common_session_data =
+             { session.common_session_data with
+               client_random = ch.client_random
+             ; client_auth = epoch.peer_certificate <> None
+             }
+           in
+           { session with common_session_data })
+        (Ciphersuite.ciphersuite_to_ciphersuite12 epoch.ciphersuite)
     | _ -> None
   and answer_resumption session state =
-    let version = state_version state in
-    let sh, session = server_hello state.config ch session version None in
+    let sh, session = server_hello state.config ch session None in
     (* we really do not want to have any leftover handshake fragments *)
     let* () =
       guard
@@ -645,13 +436,12 @@ let answer_client_hello state (ch : client_hello) raw =
         (`Fatal (`Handshake `Fragments))
     in
     let client_ctx, server_ctx =
-      Handshake_crypto.initialise_crypto_ctx version session
+      Handshake_crypto.initialise_crypto_ctx session
     in
     let ccs = change_cipher_spec in
     let log = [ raw; sh ] in
     let server =
       Handshake_crypto.finished
-        version
         session.ciphersuite
         session.common_session_data.master_secret
         "server finished"
@@ -680,7 +470,7 @@ let answer_client_hello state (ch : client_hello) raw =
     let* () = client_hello_valid version ch in
     let* () =
       guard
-        ((not (List.mem Packet.TLS_FALLBACK_SCSV cciphers))
+        ((not (List.mem `FALLBACK_SCSV cciphers))
         || version = max_protocol_version config.protocol_versions)
         (`Fatal `Inappropriate_fallback)
     in
@@ -699,7 +489,7 @@ let answer_client_hello state (ch : client_hello) raw =
   let* v = agreed_version state.config.protocol_versions ch in
   match v with
   | `TLS_1_3 -> Handshake_server13.answer_client_hello ~hrr:false state ch raw
-  | protocol_version -> process protocol_version
+  | `TLS_1_2 -> process `TLS_1_2
 
 let answer_client_hello_reneg state (ch : client_hello) raw =
   (* ensure reneg allowed and supplied *)
@@ -775,17 +565,11 @@ let handle_handshake ss hs buf =
   Tracing.hs ~tag:"handshake-in" handshake;
   match ss, handshake with
   | AwaitClientHello, ClientHello ch -> answer_client_hello hs ch buf
-  | AwaitClientCertificate_RSA (session, log), Certificate cs ->
+  | AwaitClientCertificate (session, dh_sent, log), Certificate cs ->
     let* cs = map_reader_error (Reader.parse_certificates cs) in
-    answer_client_certificate_RSA hs session cs buf log
-  | AwaitClientCertificate_DHE (session, dh_sent, log), Certificate cs ->
-    let* cs = map_reader_error (Reader.parse_certificates cs) in
-    answer_client_certificate_DHE hs session dh_sent cs buf log
-  | AwaitClientKeyExchange_RSA (session, log), ClientKeyExchange cs ->
-    let* kex = map_reader_error (Reader.parse_client_dh_key_exchange cs) in
-    answer_client_key_exchange_RSA hs session kex buf log
-  | AwaitClientKeyExchange_DHE (session, dh_sent, log), ClientKeyExchange kex ->
-    answer_client_key_exchange_DHE hs session dh_sent kex buf log
+    answer_client_certificate hs session dh_sent cs buf log
+  | AwaitClientKeyExchange (session, dh_sent, log), ClientKeyExchange kex ->
+    answer_client_key_exchange hs session dh_sent kex buf log
   | ( AwaitClientCertificateVerify (session, sctx, cctx, log)
     , CertificateVerify ver ) ->
     answer_client_certificate_verify hs session sctx cctx ver buf log

@@ -1,45 +1,11 @@
 open Tls_crypto
 open Ciphersuite
 
-(* on-the-wire dh_params <-> (group, pub_message) *)
-let dh_params_pack { Mirage_crypto_pk.Dh.p; gg; _ } message =
-  let cs_of_z = Mirage_crypto_pk.Z_extra.to_octets_be ?size:None in
-  { Core.dh_p = cs_of_z p; dh_g = cs_of_z gg; dh_Ys = message }
-
-and dh_params_unpack { Core.dh_p; dh_g; dh_Ys } =
-  let z_of_cs = Mirage_crypto_pk.Z_extra.of_octets_be ?bits:None in
-  match Mirage_crypto_pk.Dh.group ~p:(z_of_cs dh_p) ~gg:(z_of_cs dh_g) () with
-  | Ok dh -> Ok (dh, dh_Ys)
-  | Error _ as e -> e
-
 module Ciphers = struct
-  (* I'm not sure how to get rid of this type, but would welcome a solution *)
-  (* only used as result of get_block, which is called by get_cipher below *)
-  type keyed = K_CBC : 'k State.cbc_cipher * (string -> 'k) -> keyed
-
-  let get_block = function
-    | TRIPLE_DES_EDE_CBC ->
-      K_CBC
-        ( (module DES.CBC : Block.CBC with type key = DES.CBC.key)
-        , DES.CBC.of_secret )
-    | AES_128_CBC ->
-      K_CBC
-        ( (module AES.CBC : Block.CBC with type key = AES.CBC.key)
-        , AES.CBC.of_secret )
-    | AES_256_CBC ->
-      K_CBC
-        ( (module AES.CBC : Block.CBC with type key = AES.CBC.key)
-        , AES.CBC.of_secret )
-
   type aead_keyed =
     | K_AEAD : 'k State.aead_cipher * (string -> 'k) * bool -> aead_keyed
 
   let get_aead = function
-    | AES_128_CCM | AES_256_CCM ->
-      K_AEAD
-        ( (module AES.CCM16 : AEAD with type key = AES.CCM16.key)
-        , AES.CCM16.of_secret
-        , true )
     | AES_128_GCM | AES_256_GCM ->
       K_AEAD
         ( (module AES.GCM : AEAD with type key = AES.GCM.key)
@@ -56,14 +22,6 @@ module Ciphers = struct
     | K_AEAD (cipher, sec, explicit_nonce) ->
       let cipher_secret = sec secret in
       State.(AEAD { cipher; cipher_secret; nonce; explicit_nonce })
-
-  let get_cipher ~secret ~hmac_secret ~iv_mode ~nonce = function
-    | `Block (cipher, hmac) ->
-      (match get_block cipher with
-      | K_CBC (cipher, sec) ->
-        let cipher_secret = sec secret in
-        State.(CBC { cipher; cipher_secret; iv_mode; hmac; hmac_secret }))
-    | `AEAD cipher -> get_aead_cipher ~secret ~nonce cipher
 end
 
 let sequence_buf seq =
@@ -88,46 +46,14 @@ let adata_1_3 len =
   Bytes.set_uint16_be buf 3 len;
   Bytes.unsafe_to_string buf
 
-let pseudo_header seq ty (v_major, v_minor) v_length =
+let pseudo_header seq ty v_length =
   let buf = Bytes.create 13 in
   Bytes.set_int64_be buf 0 seq;
   Bytes.set_uint8 buf 8 (Packet.content_type_to_int ty);
-  Bytes.set_uint8 buf 9 v_major;
-  Bytes.set_uint8 buf 10 v_minor;
+  Bytes.set_uint8 buf 9 3;
+  Bytes.set_uint8 buf 10 3;
   Bytes.set_uint16_be buf 11 v_length;
   Bytes.unsafe_to_string buf
-
-(* MAC used in TLS *)
-let mac hash key pseudo_hdr data =
-  let module H = (val Digestif.module_of_hash' hash) in
-  H.(to_raw_string (hmacv_string ~key [ pseudo_hdr; data ]))
-
-let cbc_block (type a) cipher =
-  let module C = (val cipher : Block.CBC with type key = a) in
-  C.block_size
-
-(* crazy CBC padding and unpadding for TLS *)
-let cbc_pad block data =
-  (* 1 is the padding length, encoded as 8 bit at the end of the fragment *)
-  let len = 1 + String.length data in
-  (* we might want to add additional blocks of padding *)
-  let padding_length = block - (len mod block) in
-  (* 1 is again padding length field *)
-  let cstruct_len = padding_length + 1 in
-  String.make cstruct_len (Char.unsafe_chr padding_length)
-
-let cbc_unpad data =
-  let len = String.length data in
-  let padlen = String.get_uint8 data (pred len) in
-
-  let rec check = function
-    | i when i > padlen -> true
-    | i ->
-      String.get_uint8 data (len - padlen - 1 + i) = padlen && check (succ i)
-  in
-
-  try if check 0 then Some (String.sub data 0 (len - padlen - 1)) else None with
-  | Invalid_argument _ -> None
 
 let tag_len (type a) cipher =
   let module C = (val cipher : AEAD with type key = a) in
@@ -184,21 +110,3 @@ let decrypt_aead_off ~cipher ~key ~nonce ?adata src off len =
     if decrypt_aead_into ~cipher ~key ~nonce ?adata src off len dst
     then Some (Bytes.unsafe_to_string dst)
     else None
-
-let encrypt_cbc (type a) ~cipher ~key ~iv data =
-  let module C = (val cipher : Block.CBC with type key = a) in
-  let message = C.encrypt ~key ~iv (data ^ cbc_pad C.block_size data) in
-  message, C.next_iv ~iv message
-
-let decrypt_cbc (type a) ~cipher ~key ~iv data =
-  let module C = (val cipher : Block.CBC with type key = a) in
-  try
-    let message = C.decrypt ~key ~iv data in
-    match cbc_unpad message with
-    | Some res -> Some (res, C.next_iv ~iv data)
-    | None -> None
-  with
-  (* This bails out immediately on mis-alignment, making it very timeable.
-   * However, decryption belongs to the outermost level and this operation's
-   * timing does not leak information ala padding oracle and friends. *)
-  | Invalid_argument _ -> None

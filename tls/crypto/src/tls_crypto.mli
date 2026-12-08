@@ -7,10 +7,6 @@
     The overarching API principle is simply mapping inputs to outputs, wherever
     feasible.
 
-    Similar algorithms in the same class (like {{!AES}AES} and {{!DES}DES}
-    block ciphers) are presented as distinct modules sharing the same
-    signature.
-
     The opam package mirage-crypto-rng provides a cryptographically secure
     pseudo-random number generator, the package mirage-crypto-pk provides
     public key cryptography.
@@ -203,157 +199,8 @@ end
 module Block : sig
   (** Modes of operation: *)
 
-  (** {e Cipher-block chaining} mode. *)
-  module type CBC = sig
-    type key
-
-    val of_secret : string -> key
-    (** Construct the encryption key corresponding to [secret].
-
-        @raise Invalid_argument if the length of [secret] is not in
-        {{!key_sizes}[key_sizes]}. *)
-
-    val key_sizes : int array
-    (** Key sizes allowed with this cipher. *)
-
-    val block_size : int
-    (** The size of a single block. *)
-
-    val encrypt : key:key -> iv:string -> string -> string
-    (** [encrypt ~key ~iv msg] is [msg] encrypted under [key], using [iv] as the
-        CBC initialization vector.
-
-        @raise Invalid_argument if [iv] is not [block_size], or [msg] is not
-        [k * block_size] long. *)
-
-    val decrypt : key:key -> iv:string -> string -> string
-    (** [decrypt ~key ~iv msg] is the inverse of [encrypt].
-
-        @raise Invalid_argument if [iv] is not [block_size], or [msg] is not
-        [k * block_size] long. *)
-
-    val next_iv : ?off:int -> string -> iv:string -> string
-    (** [next_iv ~iv ciphertext ~off] is the first [iv] {e following} the
-        encryption that used [iv] to produce [ciphertext].
-
-        For protocols which perform inter-message chaining, this is the [iv]
-        for the next message.
-
-        It is either [iv], when [String.length ciphertext - off = 0], or the
-        last block of [ciphertext]. Note that
-
-{[encrypt ~iv msg1 || encrypt ~iv:(next_iv ~iv (encrypt ~iv msg1)) msg2
-  == encrypt ~iv (msg1 || msg2)]}
-
-        @raise Invalid_argument if the length of [iv] is not [block_size].
-        @raise Invalid_argument if the length of [ciphertext] is not a multiple
-        of [block_size]. *)
-
-    val encrypt_into :
-       key:key
-      -> iv:string
-      -> string
-      -> src_off:int
-      -> bytes
-      -> dst_off:int
-      -> int
-      -> unit
-    (** [encrypt_into ~key ~iv src ~src_off dst dst_off len] encrypts [len]
-        octets from [src] starting at [src_off] into [dst] starting at [dst_off].
-
-        @raise Invalid_argument if the length of [iv] is not {!block_size}.
-        @raise Invalid_argument if [len] is not a multiple of {!block_size}.
-        @raise Invalid_argument if [src_off < 0 || String.length src - src_off < len].
-        @raise Invalid_argument if [dst_off < 0 || Bytes.length dst - dst_off < len]. *)
-
-    val decrypt_into :
-       key:key
-      -> iv:string
-      -> string
-      -> src_off:int
-      -> bytes
-      -> dst_off:int
-      -> int
-      -> unit
-    (** [decrypt_into ~key ~iv src ~src_off dst dst_off len] decrypts [len]
-        octets from [src] starting at [src_off] into [dst] starting at [dst_off].
-
-        @raise Invalid_argument if the length of [iv] is not {!block_size}.
-        @raise Invalid_argument if [len] is not a multiple of {!block_size}.
-        @raise Invalid_argument if [src_off < 0 || String.length src - src_off < len].
-        @raise Invalid_argument if [dst_off < 0 || Bytes.length dst - dst_off < len]. *)
-
-    (**/**)
-
-    val unsafe_encrypt_into :
-       key:key
-      -> iv:string
-      -> string
-      -> src_off:int
-      -> bytes
-      -> dst_off:int
-      -> int
-      -> unit
-    (** [unsafe_encrypt_into] is {!encrypt_into}, but without bounds checks.
-
-        This may casue memory issues if an invariant is violated:
-        {ul
-        {- the length of [iv] must be {!block_size},}
-        {- [len] must be a multiple of {!block_size},}
-        {- [src_off >= 0 && String.length src - src_off >= len],}
-        {- [dst_off >= 0 && Bytes.length dst - dst_off >= len].}} *)
-
-    val unsafe_decrypt_into :
-       key:key
-      -> iv:string
-      -> string
-      -> src_off:int
-      -> bytes
-      -> dst_off:int
-      -> int
-      -> unit
-    (** [unsafe_decrypt_into] is {!decrypt_into}, but without bounds checks.
-
-        This may casue memory issues if an invariant is violated:
-        {ul
-        {- the length of [iv] must be {!block_size},}
-        {- [len] must be a multiple of {!block_size},}
-        {- [src_off >= 0 && String.length src - src_off >= len],}
-        {- [dst_off >= 0 && Bytes.length dst - dst_off >= len].}} *)
-
-    val unsafe_encrypt_into_inplace :
-       key:key
-      -> iv:string
-      -> bytes
-      -> dst_off:int
-      -> int
-      -> unit
-    (** [unsafe_encrypt_into_inplace] is {!unsafe_encrypt_into}, but assumes
-        that [dst] already contains the mesage to be encrypted.
-
-        This may casue memory issues if an invariant is violated:
-        {ul
-        {- the length of [iv] must be {!block_size},}
-        {- [len] must be a multiple of {!block_size},}
-        {- [src_off >= 0 && String.length src - src_off >= len],}
-        {- [dst_off >= 0 && Bytes.length dst - dst_off >= len].}} *)
-
-    (**/**)
-  end
-
   (** {e Galois/Counter Mode}. Messages may span at most [2^32 - 2] blocks. *)
   module type GCM = sig
-    include AEAD
-
-    val key_sizes : int array
-    (** Key sizes allowed with this cipher. *)
-
-    val block_size : int
-    (** The size of a single block. *)
-  end
-
-  (** {e Counter with CBC-MAC} mode. *)
-  module type CCM16 = sig
     include AEAD
 
     val key_sizes : int array
@@ -365,13 +212,7 @@ module Block : sig
 end
 
 module AES : sig
-  module CBC : Block.CBC
   module GCM : Block.GCM
-  module CCM16 : Block.CCM16
-end
-
-module DES : sig
-  module CBC : Block.CBC
 end
 
 val accelerated : [ `XOR | `AES | `GHASH ] list
