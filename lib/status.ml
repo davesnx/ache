@@ -119,152 +119,118 @@ type t =
   | `Code of int
   ]
 
-let default_reason_phrase = function
-  (* Informational *)
-  | `Continue -> "Continue"
-  | `Switching_protocols -> "Switching Protocols"
-  | `Processing -> "Processing"
-  | `Early_hints -> "Early Hints"
-  (* Successful *)
-  | `OK -> "OK"
-  | `Created -> "Created"
-  | `Accepted -> "Accepted"
-  | `Non_authoritative_information -> "Non-Authoritative Information"
-  | `No_content -> "No Content"
-  | `Reset_content -> "Reset Content"
-  | `Partial_content -> "Partial Content"
-  | `Multi_status -> "Multi-Status"
-  | `Already_reported -> "Already Reported"
-  | `Im_used -> "IM Used"
-  (* Redirection *)
-  | `Multiple_choices -> "Multiple Choices"
-  | `Moved_permanently -> "Moved Permanently"
-  | `Found -> "Found"
-  | `See_other -> "See Other"
-  | `Not_modified -> "Not Modified"
-  | `Use_proxy -> "Use Proxy"
-  | `Temporary_redirect -> "Temporary Redirect"
-  | `Permanent_redirect -> "Permanent Redirect"
-  (* Client error *)
-  | `Bad_request -> "Bad Request"
-  | `Unauthorized -> "Unauthorized"
-  | `Payment_required -> "Payment Required"
-  | `Forbidden -> "Forbidden"
-  | `Not_found -> "Not Found"
-  | `Method_not_allowed -> "Method Not Allowed"
-  | `Not_acceptable -> "Not Acceptable"
-  | `Proxy_authentication_required -> "Proxy Authentication Required"
-  | `Request_timeout -> "Request Timeout"
-  | `Conflict -> "Conflict"
-  | `Gone -> "Gone"
-  | `Length_required -> "Length Required"
-  | `Precondition_failed -> "Precondition Failed"
-  | `Content_too_large -> "Content Too Large"
-  | `Uri_too_long -> "URI Too Long"
-  | `Unsupported_media_type -> "Unsupported Media Type"
-  | `Range_not_satisfiable -> "Range Not Satisfiable"
-  | `Expectation_failed -> "Expectation Failed"
-  | `I_m_a_teapot -> "I'm a teapot" (* RFC 2342 *)
-  | `Enhance_your_calm -> "Enhance Your Calm"
-  | `Misdirected_request -> "Misdirected Request"
-  | `Unprocessable_content -> "Unprocessable Content"
-  | `Locked -> "Locked"
-  | `Failed_dependency -> "Failed Dependency"
-  | `Too_early -> "Too Early"
-  | `Upgrade_required -> "Upgrade Required"
-  | `Precondition_required -> "Precondition Required"
-  | `Too_many_requests -> "Too Many Requests"
-  | `Request_header_fields_too_large -> "Request Header Fields Too Large"
-  | `Unavailable_for_legal_reasons -> "Unavailable For Legal Reasons"
-  (* Server error *)
-  | `Internal_server_error -> "Internal Server Error"
-  | `Not_implemented -> "Not Implemented"
-  | `Bad_gateway -> "Bad Gateway"
-  | `Service_unavailable -> "Service Unavailable"
-  | `Gateway_timeout -> "Gateway Timeout"
-  | `Http_version_not_supported -> "HTTP Version Not Supported"
-  | `Variant_also_negotiates -> "Variant Also Negotiates"
-  | `Insufficient_storage -> "Insufficient Storage"
-  | `Loop_detected -> "Loop Detected"
-  | `Network_authentication_required -> "Network Authentication Required"
+type info =
+  { code : int
+  ; text : string
+  ; reason : string
+  }
 
-let to_code = function
-  (* Informational *)
-  | `Continue -> 100
-  | `Switching_protocols -> 101
-  | `Processing -> 102
-  | `Early_hints -> 103
-  (* Successful *)
-  | `OK -> 200
-  | `Created -> 201
-  | `Accepted -> 202
-  | `Non_authoritative_information -> 203
-  | `No_content -> 204
-  | `Reset_content -> 205
-  | `Partial_content -> 206
-  | `Multi_status -> 207
-  | `Already_reported -> 208
-  | `Im_used -> 226
-  (* Redirection *)
-  | `Multiple_choices -> 300
-  | `Moved_permanently -> 301
-  | `Found -> 302
-  | `See_other -> 303
-  | `Not_modified -> 304
-  | `Use_proxy -> 305
-  | `Temporary_redirect -> 307
-  | `Permanent_redirect -> 308
-  (* Client error *)
-  | `Bad_request -> 400
-  | `Unauthorized -> 401
-  | `Payment_required -> 402
-  | `Forbidden -> 403
-  | `Not_found -> 404
-  | `Method_not_allowed -> 405
-  | `Not_acceptable -> 406
-  | `Proxy_authentication_required -> 407
-  | `Request_timeout -> 408
-  | `Conflict -> 409
-  | `Gone -> 410
-  | `Length_required -> 411
-  | `Precondition_failed -> 412
-  | `Content_too_large -> 413
-  | `Uri_too_long -> 414
-  | `Unsupported_media_type -> 415
-  | `Range_not_satisfiable -> 416
-  | `Expectation_failed -> 417
-  | `I_m_a_teapot -> 418
-  | `Enhance_your_calm -> 420
-  | `Misdirected_request -> 421
-  | `Unprocessable_content -> 422
-  | `Locked -> 423
-  | `Failed_dependency -> 424
-  | `Too_early -> 425
-  | `Upgrade_required -> 426
-  | `Precondition_required -> 428
-  | `Too_many_requests -> 429
-  | `Request_header_fields_too_large -> 431
-  | `Unavailable_for_legal_reasons -> 451
-  (* Server error *)
-  | `Internal_server_error -> 500
-  | `Not_implemented -> 501
-  | `Bad_gateway -> 502
-  | `Service_unavailable -> 503
-  | `Gateway_timeout -> 504
-  | `Http_version_not_supported -> 505
-  | `Variant_also_negotiates -> 506
-  | `Insufficient_storage -> 507
-  | `Loop_detected -> 508
-  | `Network_authentication_required -> 511
-  | `Code c -> c
+let info : standard -> info = function
+  | `Continue -> { code = 100; text = "100"; reason = "Continue" }
+  | `Switching_protocols ->
+    { code = 101; text = "101"; reason = "Switching Protocols" }
+  | `Processing -> { code = 102; text = "102"; reason = "Processing" }
+  | `Early_hints -> { code = 103; text = "103"; reason = "Early Hints" }
+  | `OK -> { code = 200; text = "200"; reason = "OK" }
+  | `Created -> { code = 201; text = "201"; reason = "Created" }
+  | `Accepted -> { code = 202; text = "202"; reason = "Accepted" }
+  | `Non_authoritative_information ->
+    { code = 203; text = "203"; reason = "Non-Authoritative Information" }
+  | `No_content -> { code = 204; text = "204"; reason = "No Content" }
+  | `Reset_content -> { code = 205; text = "205"; reason = "Reset Content" }
+  | `Partial_content -> { code = 206; text = "206"; reason = "Partial Content" }
+  | `Multi_status -> { code = 207; text = "207"; reason = "Multi-Status" }
+  | `Already_reported ->
+    { code = 208; text = "208"; reason = "Already Reported" }
+  | `Im_used -> { code = 226; text = "226"; reason = "IM Used" }
+  | `Multiple_choices ->
+    { code = 300; text = "300"; reason = "Multiple Choices" }
+  | `Moved_permanently ->
+    { code = 301; text = "301"; reason = "Moved Permanently" }
+  | `Found -> { code = 302; text = "302"; reason = "Found" }
+  | `See_other -> { code = 303; text = "303"; reason = "See Other" }
+  | `Not_modified -> { code = 304; text = "304"; reason = "Not Modified" }
+  | `Use_proxy -> { code = 305; text = "305"; reason = "Use Proxy" }
+  | `Temporary_redirect ->
+    { code = 307; text = "307"; reason = "Temporary Redirect" }
+  | `Permanent_redirect ->
+    { code = 308; text = "308"; reason = "Permanent Redirect" }
+  | `Bad_request -> { code = 400; text = "400"; reason = "Bad Request" }
+  | `Unauthorized -> { code = 401; text = "401"; reason = "Unauthorized" }
+  | `Payment_required ->
+    { code = 402; text = "402"; reason = "Payment Required" }
+  | `Forbidden -> { code = 403; text = "403"; reason = "Forbidden" }
+  | `Not_found -> { code = 404; text = "404"; reason = "Not Found" }
+  | `Method_not_allowed ->
+    { code = 405; text = "405"; reason = "Method Not Allowed" }
+  | `Not_acceptable -> { code = 406; text = "406"; reason = "Not Acceptable" }
+  | `Proxy_authentication_required ->
+    { code = 407; text = "407"; reason = "Proxy Authentication Required" }
+  | `Request_timeout -> { code = 408; text = "408"; reason = "Request Timeout" }
+  | `Conflict -> { code = 409; text = "409"; reason = "Conflict" }
+  | `Gone -> { code = 410; text = "410"; reason = "Gone" }
+  | `Length_required -> { code = 411; text = "411"; reason = "Length Required" }
+  | `Precondition_failed ->
+    { code = 412; text = "412"; reason = "Precondition Failed" }
+  | `Content_too_large ->
+    { code = 413; text = "413"; reason = "Content Too Large" }
+  | `Uri_too_long -> { code = 414; text = "414"; reason = "URI Too Long" }
+  | `Unsupported_media_type ->
+    { code = 415; text = "415"; reason = "Unsupported Media Type" }
+  | `Range_not_satisfiable ->
+    { code = 416; text = "416"; reason = "Range Not Satisfiable" }
+  | `Expectation_failed ->
+    { code = 417; text = "417"; reason = "Expectation Failed" }
+  | `I_m_a_teapot -> { code = 418; text = "418"; reason = "I'm a teapot" }
+  | `Enhance_your_calm ->
+    { code = 420; text = "420"; reason = "Enhance Your Calm" }
+  | `Misdirected_request ->
+    { code = 421; text = "421"; reason = "Misdirected Request" }
+  | `Unprocessable_content ->
+    { code = 422; text = "422"; reason = "Unprocessable Content" }
+  | `Locked -> { code = 423; text = "423"; reason = "Locked" }
+  | `Failed_dependency ->
+    { code = 424; text = "424"; reason = "Failed Dependency" }
+  | `Too_early -> { code = 425; text = "425"; reason = "Too Early" }
+  | `Upgrade_required ->
+    { code = 426; text = "426"; reason = "Upgrade Required" }
+  | `Precondition_required ->
+    { code = 428; text = "428"; reason = "Precondition Required" }
+  | `Too_many_requests ->
+    { code = 429; text = "429"; reason = "Too Many Requests" }
+  | `Request_header_fields_too_large ->
+    { code = 431; text = "431"; reason = "Request Header Fields Too Large" }
+  | `Unavailable_for_legal_reasons ->
+    { code = 451; text = "451"; reason = "Unavailable For Legal Reasons" }
+  | `Internal_server_error ->
+    { code = 500; text = "500"; reason = "Internal Server Error" }
+  | `Not_implemented -> { code = 501; text = "501"; reason = "Not Implemented" }
+  | `Bad_gateway -> { code = 502; text = "502"; reason = "Bad Gateway" }
+  | `Service_unavailable ->
+    { code = 503; text = "503"; reason = "Service Unavailable" }
+  | `Gateway_timeout -> { code = 504; text = "504"; reason = "Gateway Timeout" }
+  | `Http_version_not_supported ->
+    { code = 505; text = "505"; reason = "HTTP Version Not Supported" }
+  | `Variant_also_negotiates ->
+    { code = 506; text = "506"; reason = "Variant Also Negotiates" }
+  | `Insufficient_storage ->
+    { code = 507; text = "507"; reason = "Insufficient Storage" }
+  | `Loop_detected -> { code = 508; text = "508"; reason = "Loop Detected" }
+  | `Network_authentication_required ->
+    { code = 511; text = "511"; reason = "Network Authentication Required" }
+
+let default_reason_phrase s = (info s).reason
+let to_code = function #standard as s -> (info s).code | `Code c -> c
+
+let to_string = function
+  | #standard as s -> (info s).text
+  | `Code c -> string_of_int c
 
 let really_unsafe_of_code = function
-  (* Informational *)
   | 100 -> `Continue
   | 101 -> `Switching_protocols
   | 102 -> `Processing
   | 103 -> `Early_hints
-  (* Successful *)
   | 200 -> `OK
   | 201 -> `Created
   | 202 -> `Accepted
@@ -275,7 +241,6 @@ let really_unsafe_of_code = function
   | 207 -> `Multi_status
   | 208 -> `Already_reported
   | 226 -> `Im_used
-  (* Redirection *)
   | 300 -> `Multiple_choices
   | 301 -> `Moved_permanently
   | 302 -> `Found
@@ -284,7 +249,6 @@ let really_unsafe_of_code = function
   | 305 -> `Use_proxy
   | 307 -> `Temporary_redirect
   | 308 -> `Permanent_redirect
-  (* Client error *)
   | 400 -> `Bad_request
   | 401 -> `Unauthorized
   | 402 -> `Payment_required
@@ -315,7 +279,6 @@ let really_unsafe_of_code = function
   | 429 -> `Too_many_requests
   | 431 -> `Request_header_fields_too_large
   | 451 -> `Unavailable_for_legal_reasons
-  (* Server error *)
   | 500 -> `Internal_server_error
   | 501 -> `Not_implemented
   | 502 -> `Bad_gateway
@@ -377,77 +340,6 @@ let is_server_error t =
   | _ -> false
 
 let is_error t = is_client_error t || is_server_error t
-
-let to_string = function
-  (* don't allocate *)
-  (* Informational *)
-  | `Continue -> "100"
-  | `Switching_protocols -> "101"
-  | `Processing -> "102"
-  | `Early_hints -> "103"
-  (* Successful *)
-  | `OK -> "200"
-  | `Created -> "201"
-  | `Accepted -> "202"
-  | `Non_authoritative_information -> "203"
-  | `No_content -> "204"
-  | `Reset_content -> "205"
-  | `Partial_content -> "206"
-  | `Multi_status -> "207"
-  | `Already_reported -> "208"
-  | `Im_used -> "226"
-  (* Redirection *)
-  | `Multiple_choices -> "300"
-  | `Moved_permanently -> "301"
-  | `Found -> "302"
-  | `See_other -> "303"
-  | `Not_modified -> "304"
-  | `Use_proxy -> "305"
-  | `Temporary_redirect -> "307"
-  | `Permanent_redirect -> "308"
-  (* Client error *)
-  | `Bad_request -> "400"
-  | `Unauthorized -> "401"
-  | `Payment_required -> "402"
-  | `Forbidden -> "403"
-  | `Not_found -> "404"
-  | `Method_not_allowed -> "405"
-  | `Not_acceptable -> "406"
-  | `Proxy_authentication_required -> "407"
-  | `Request_timeout -> "408"
-  | `Conflict -> "409"
-  | `Gone -> "410"
-  | `Length_required -> "411"
-  | `Precondition_failed -> "412"
-  | `Content_too_large -> "413"
-  | `Uri_too_long -> "414"
-  | `Unsupported_media_type -> "415"
-  | `Range_not_satisfiable -> "416"
-  | `Expectation_failed -> "417"
-  | `I_m_a_teapot -> "418"
-  | `Enhance_your_calm -> "420"
-  | `Misdirected_request -> "421"
-  | `Unprocessable_content -> "422"
-  | `Locked -> "423"
-  | `Failed_dependency -> "424"
-  | `Too_early -> "425"
-  | `Upgrade_required -> "426"
-  | `Precondition_required -> "428"
-  | `Too_many_requests -> "429"
-  | `Request_header_fields_too_large -> "431"
-  | `Unavailable_for_legal_reasons -> "451"
-  (* Server error *)
-  | `Internal_server_error -> "500"
-  | `Not_implemented -> "501"
-  | `Bad_gateway -> "502"
-  | `Service_unavailable -> "503"
-  | `Gateway_timeout -> "504"
-  | `Http_version_not_supported -> "505"
-  | `Variant_also_negotiates -> "506"
-  | `Insufficient_storage -> "507"
-  | `Loop_detected -> "508"
-  | `Network_authentication_required -> "511"
-  | `Code c -> string_of_int c (* except for this *)
 
 let of_string s =
   if
