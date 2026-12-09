@@ -40,6 +40,9 @@ interface Cell {
   eioBackend: EioBackend | null;
   runtimes: Runtime[];
   ocamlrunparam: string | null;
+  minDuration: number;
+  minTimeout: number;
+  maxRssGrowthKb: number;
   note: string | null;
 }
 
@@ -83,7 +86,9 @@ interface Metrics {
   cpu_us_per_req: number;
   minor_words_per_req: number;
   major_collections: number;
+  rss_start_kb: number;
   rss_peak_kb: number;
+  top_heap_kb: number;
   involuntary_switches: number;
   open_fds: number;
   sibling_busy_pct: number;
@@ -174,9 +179,15 @@ const SERVERS: Server[] = [
   { id: "httpcats-miou", lib: "httpcats", runtime: "miou", exe: "server_httpcats_miou.exe" },
 ];
 
+const SERVER_NOFILE = (() => {
+  const hard = spawnSync("sh", ["-c", "ulimit -Hn"], { encoding: "utf8" }).stdout.trim();
+  return hard === "unlimited" ? 65536 : Math.min(65536, Number(hard));
+})();
+
 const DEFAULT_BUFFERS: Buffers = { read: 4096, requestBody: 4096, response: 1024, responseBody: 4096 };
 const KiB = 1024;
 const MiB = 1024 * KiB;
+const GiB = 1024 * MiB;
 
 const BASE: Cell = {
   id: "base",
@@ -194,6 +205,9 @@ const BASE: Cell = {
   eioBackend: null,
   runtimes: ["lwt", "eio", "miou"],
   ocamlrunparam: null,
+  minDuration: 0,
+  minTimeout: 0,
+  maxRssGrowthKb: 0,
   note: null,
 };
 
@@ -221,6 +235,16 @@ function matrix(): Cell[] {
   cells.push(cell("stream-1kx16", "streaming", "chunked, 1 KiB x 16", { target: `/stream/${KiB}/16` }));
   cells.push(cell("stream-16kx16", "streaming", "chunked, 16 KiB x 16", { target: `/stream/${16 * KiB}/16` }));
   cells.push(cell("stream-64kx64", "streaming", "chunked, 64 KiB x 64", { target: `/stream/${64 * KiB}/64` }));
+  cells.push(
+    cell("stream-1g", "streaming", "chunked response of 1 GiB (64 KiB x 16384), 1 connection", {
+      target: `/stream/${64 * KiB}/${16 * KiB}`,
+      connections: 1,
+      minDuration: 20,
+      minTimeout: 60,
+      maxRssGrowthKb: 64 * KiB,
+      note: "Checks that the server streams a 1 GiB body without holding it in memory: the run fails when the server's peak RSS is more than 64 MiB above its RSS after start. The gate checks both 1 GiB bodies as they arrive. The run lasts at least 20 s and wrk's timeout is at least 60 s, so that wrk completes several responses and does not count them as timeouts.",
+    }),
+  );
   cells.push(cell("streamcl-16kx16", "streaming", "content-length, 16 KiB x 16", { target: `/streamcl/${16 * KiB}/16` }));
   const post = (id: string, label: string, target: string, body: number, chunked: boolean): Cell =>
     cell(id, "request body", label, { method: "POST", target, body, chunked });
@@ -228,6 +252,18 @@ function matrix(): Cell[] {
   cells.push(post("sink-64k", "POST /sink 64 KiB", "/sink", 64 * KiB, false));
   cells.push(post("sink-4m", "POST /sink 4 MiB", "/sink", 4 * MiB, false));
   cells.push(post("sink-64k-chunked", "POST /sink 64 KiB chunked", "/sink", 64 * KiB, true));
+  cells.push(
+    cell("sink-1g-chunked", "request body", "POST /sink, chunked request body of 1 GiB (64 KiB chunks), 1 connection", {
+      method: "POST",
+      target: "/sink",
+      body: GiB,
+      chunked: true,
+      connections: 1,
+      minDuration: 20,
+      maxRssGrowthKb: 64 * KiB,
+      note: "Checks that the server reads a 1 GiB body without holding it in memory: the run fails when the server's peak RSS is more than 64 MiB above its RSS after start. wrk keeps the whole request in memory, so the driver sends these requests itself, one after the other on one connection, writing 64 KiB chunks as the socket accepts them, and checks that each answer is the byte count 1073741824. No warm-up; latency is per request, from the first byte sent to the answer.",
+    }),
+  );
   cells.push(post("echo-64k", "POST /echo 64 KiB", "/echo", 64 * KiB, false));
   for (const n of [8, 32, 96]) cells.push(cell(`fields-${n}`, "request head", `${n} header fields`, { fields: n }));
   const longTarget = "/fixed/12?" + "a".repeat(4 * KiB - "/fixed/12?".length);
@@ -283,6 +319,138 @@ function expectedBody(c: Cell): Buffer {
   throw new Error(`no expected body for ${c.target}`);
 }
 
+function streamLength(c: Cell): number | null {
+  const parts = c.target.split("?")[0]!.split("/");
+  return parts[1] === "stream" ? Number(parts[2]) * Number(parts[3]) : null;
+}
+
+const LARGE_BODY = 64 * MiB;
+const xs = Buffer.alloc(64 * KiB, "x");
+
+function allX(b: Buffer): boolean {
+  for (let at = 0; at < b.length; at += xs.length) {
+    const n = Math.min(xs.length, b.length - at);
+    if (!b.subarray(at, at + n).equals(xs.subarray(0, n))) return false;
+  }
+  return true;
+}
+
+function largeStreamGate(c: Cell, port: number, size: number): Promise<Wire> {
+  const req = requestBytes(c, port);
+  const timeoutMs = 10000 + (2 * size) / 50e3;
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1");
+    let buf: Buffer = Buffer.alloc(0);
+    let state: "head" | "size" | "data" | "crlf" | "trailer" | "done" = "head";
+    let head = "";
+    let left = 0;
+    let body = 0;
+    let raw = 0;
+    let hash = createHash("sha256");
+    let ended = false;
+    const replies: { head: string; raw: number; sha256: string }[] = [];
+    const timer = setTimeout(
+      () => fail(`timeout after ${(timeoutMs / 1000).toFixed(0)} s, ${replies.length} of 2 replies and ${body} body bytes`),
+      timeoutMs,
+    );
+    const fail = (msg: string): void => {
+      clearTimeout(timer);
+      state = "done";
+      socket.destroy();
+      reject(new Error(msg));
+    };
+    const finish = (): void => {
+      clearTimeout(timer);
+      socket.destroy();
+      const first = replies[0]!;
+      resolve({
+        status: 200,
+        head: first.head,
+        raw_bytes: first.raw,
+        body_bytes: size,
+        sha256: first.sha256,
+        closed: ended,
+        close_headers: first.head.split("\r\n").filter((l) => /^connection:\s*close\s*$/i.test(l)).length,
+        adds_close_header: null,
+        pipeline_probe: null,
+      });
+    };
+    const consume = (n: number): void => {
+      hash.update(buf.subarray(0, n));
+      raw += n;
+      buf = buf.subarray(n);
+    };
+    const step = (): void => {
+      for (;;) {
+        if (state === "done") return;
+        if (state === "head") {
+          const end = buf.indexOf("\r\n\r\n");
+          if (end < 0) return buf.length > 64 * KiB ? fail("response head over 64 KiB") : undefined;
+          head = buf.subarray(0, end).toString("latin1");
+          consume(end + 4);
+          const status = Number(head.split("\r\n")[0]!.split(" ")[1]);
+          if (status !== 200) return fail(`status ${status}, head ${JSON.stringify(head)}`);
+          if (!/\r\ntransfer-encoding:\s*chunked\s*(\r\n|$)/i.test(head)) return fail(`response is not chunked, head ${JSON.stringify(head)}`);
+          state = "size";
+        } else if (state === "size") {
+          const eol = buf.indexOf("\r\n");
+          if (eol < 0) return buf.length > KiB ? fail("chunk size line over 1 KiB") : undefined;
+          const n = parseInt(buf.subarray(0, eol).toString("latin1"), 16);
+          if (Number.isNaN(n)) return fail("bad chunk size");
+          consume(eol + 2);
+          if (body + n > size) return fail(`body over ${size} bytes`);
+          if (n === 0) state = "trailer";
+          else {
+            left = n;
+            state = "data";
+          }
+        } else if (state === "data") {
+          if (buf.length === 0) return;
+          const n = Math.min(left, buf.length);
+          if (!allX(buf.subarray(0, n))) return fail(`a body byte other than x after body byte ${body}`);
+          consume(n);
+          body += n;
+          left -= n;
+          if (left === 0) state = "crlf";
+        } else {
+          if (buf.length < 2) return;
+          if (buf[0] !== 13 || buf[1] !== 10)
+            return fail(state === "crlf" ? "chunk data not followed by CRLF" : "trailers are not expected");
+          consume(2);
+          if (state === "crlf") {
+            state = "size";
+            continue;
+          }
+          if (body !== size) return fail(`body of ${body} bytes, expected ${size} bytes`);
+          replies.push({ head, raw, sha256: hash.digest("hex") });
+          hash = createHash("sha256");
+          raw = 0;
+          body = 0;
+          state = "head";
+          if (replies.length === 2) {
+            state = "done";
+            setTimeout(finish, 200);
+            return;
+          }
+          socket.write(req);
+        }
+      }
+    };
+    socket.on("connect", () => socket.write(req));
+    socket.on("data", (d: Buffer) => {
+      buf = buf.length > 0 ? Buffer.concat([buf, d]) : d;
+      step();
+    });
+    socket.on("end", () => {
+      ended = true;
+      if (replies.length < 2 && state !== "done") fail(`connection closed after ${replies.length} of 2 replies and ${body} body bytes`);
+    });
+    socket.on("error", (e) => {
+      if (replies.length < 2 && state !== "done") fail(e.message);
+    });
+  });
+}
+
 function chunkedBody(size: number, chunk: number): Buffer {
   const parts: Buffer[] = [];
   for (let left = size; left > 0; left -= chunk) {
@@ -293,22 +461,179 @@ function chunkedBody(size: number, chunk: number): Buffer {
   return Buffer.concat(parts);
 }
 
-function requestBytes(c: Cell, port: number): Buffer {
+function requestHead(c: Cell, port: number): Buffer {
   const lines = [`${c.method} ${c.target} HTTP/1.1`, `Host: 127.0.0.1:${port}`];
   for (let i = 1; i < c.fields; i++)
     lines.push(`X-Bench-${String(i).padStart(2, "0")}: value-${String(i).padStart(2, "0")}-abcdefghij`);
   if (c.close) lines.push("Connection: close");
-  let body: Buffer = Buffer.alloc(0);
-  if (c.method === "POST") {
-    if (c.chunked) {
-      lines.push("Transfer-Encoding: chunked");
-      body = chunkedBody(c.body, 4 * KiB);
-    } else {
-      lines.push(`Content-Length: ${c.body}`);
-      body = Buffer.alloc(c.body, "x");
+  if (c.method === "POST") lines.push(c.chunked ? "Transfer-Encoding: chunked" : `Content-Length: ${c.body}`);
+  return Buffer.from(lines.join("\r\n") + "\r\n\r\n", "latin1");
+}
+
+function requestBytes(c: Cell, port: number): Buffer {
+  const head = requestHead(c, port);
+  if (c.method !== "POST") return head;
+  return Buffer.concat([head, c.chunked ? chunkedBody(c.body, 4 * KiB) : Buffer.alloc(c.body, "x")]);
+}
+
+function streamedUpload(c: Cell): boolean {
+  return c.method === "POST" && c.chunked && c.body > LARGE_BODY;
+}
+
+function uploadFrames(size: number): Buffer[] {
+  const frame = (n: number): Buffer => Buffer.concat([Buffer.from(`${n.toString(16)}\r\n`), xs.subarray(0, n), Buffer.from("\r\n")]);
+  const frames: Buffer[] = [frame(xs.length)];
+  if (size % xs.length > 0) frames.push(frame(size % xs.length));
+  return frames;
+}
+
+function uploadLength(c: Cell, port: number): number {
+  const full = Math.floor(c.body / xs.length);
+  const [whole, rest] = uploadFrames(c.body);
+  return requestHead(c, port).length + full * whole!.length + (rest?.length ?? 0) + 5;
+}
+
+interface Uploads {
+  requests: number;
+  duration_us: number;
+  bytes_read: number;
+  latencies_us: number[];
+  first: Reply | null;
+  closed: boolean;
+}
+
+async function streamUploads(c: Cell, port: number, more: (requests: number, elapsedMs: number) => boolean, timeoutMs: number, lingerMs: number): Promise<Uploads> {
+  const head = requestHead(c, port);
+  const [whole, rest] = uploadFrames(c.body);
+  const full = Math.floor(c.body / xs.length);
+  const last = Buffer.from("0\r\n\r\n");
+  const expected = String(c.body);
+  const socket = net.connect(port, "127.0.0.1");
+  let buf: Buffer = Buffer.alloc(0);
+  let ended = false;
+  let failure: Error | null = null;
+  let waiter: (() => void) | null = null;
+  const wake = (): void => {
+    const w = waiter;
+    waiter = null;
+    w?.();
+  };
+  const timer = setTimeout(() => {
+    failure = new Error(`timeout after ${(timeoutMs / 1000).toFixed(0)} s`);
+    socket.destroy();
+  }, timeoutMs);
+  socket.on("data", (d: Buffer) => {
+    buf = buf.length > 0 ? Buffer.concat([buf, d]) : d;
+    wake();
+  });
+  socket.on("end", () => {
+    ended = true;
+    wake();
+  });
+  socket.on("error", (e) => {
+    failure ??= e;
+    wake();
+  });
+  socket.on("close", wake);
+  const wait = (event: "drain" | "connect"): Promise<void> =>
+    new Promise((resolve) => {
+      const done = (): void => {
+        socket.off(event, done);
+        socket.off("close", done);
+        resolve();
+      };
+      socket.on(event, done);
+      socket.on("close", done);
+    });
+  const check = (): void => {
+    if (failure) throw failure;
+    if (socket.destroyed) throw new Error("connection closed");
+  };
+  const write = async (b: Buffer): Promise<void> => {
+    check();
+    if (!socket.write(b)) await wait("drain");
+  };
+  const reply = async (): Promise<Reply> => {
+    for (;;) {
+      const parsed = parseReply(buf, ended);
+      if (parsed) {
+        buf = buf.subarray(parsed.used);
+        return parsed.reply;
+      }
+      if (ended) throw new Error("connection closed before the answer");
+      check();
+      await new Promise<void>((resolve) => (waiter = resolve));
     }
+  };
+  const out: Uploads = { requests: 0, duration_us: 0, bytes_read: 0, latencies_us: [], first: null, closed: false };
+  try {
+    await wait("connect");
+    check();
+    const t0 = performance.now();
+    while (more(out.requests, performance.now() - t0)) {
+      const r0 = performance.now();
+      await write(head);
+      for (let i = 0; i < full; i++) await write(whole!);
+      if (rest) await write(rest);
+      await write(last);
+      const r = await reply();
+      if (r.status !== 200) throw new Error(`status ${r.status}, head ${JSON.stringify(r.head)}`);
+      if (r.body.toString("latin1") !== expected)
+        throw new Error(`answer ${JSON.stringify(r.body.toString("latin1").slice(0, 64))}, expected ${expected}`);
+      out.latencies_us.push((performance.now() - r0) * 1000);
+      out.bytes_read += r.raw.length;
+      out.first ??= { ...r, raw: Buffer.from(r.raw) };
+      out.requests++;
+    }
+    out.duration_us = (performance.now() - t0) * 1000;
+    if (lingerMs > 0) await sleep(lingerMs);
+    out.closed = ended || socket.destroyed;
+    return out;
+  } catch (e) {
+    throw new Error(`after ${out.requests} answers: ${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    clearTimeout(timer);
+    socket.destroy();
   }
-  return Buffer.concat([Buffer.from(lines.join("\r\n") + "\r\n\r\n", "latin1"), body]);
+}
+
+async function uploadGate(c: Cell, port: number): Promise<Wire> {
+  const u = await streamUploads(c, port, (n) => n < 2, 10000 + (2 * c.body) / 50e3, 200);
+  if (u.closed) throw new Error("connection closed after a keep-alive request");
+  const first = u.first!;
+  return {
+    status: first.status,
+    head: first.head,
+    raw_bytes: first.raw.length,
+    body_bytes: first.body.length,
+    sha256: createHash("sha256").update(first.raw).digest("hex"),
+    closed: false,
+    close_headers: 0,
+    adds_close_header: null,
+    pipeline_probe: null,
+  };
+}
+
+async function uploadRun(c: Cell, port: number, duration: number): Promise<WrkResult> {
+  const u = await streamUploads(c, port, (_, ms) => ms < duration * 1000, duration * 1000 + 10000 + c.body / 50e3, 0);
+  const l = u.latencies_us.slice().sort((x, y) => x - y);
+  const pct = (p: number): number => (l.length > 0 ? l[Math.min(l.length - 1, Math.floor((p / 100) * l.length))]! : 0);
+  const mean = l.reduce((x, y) => x + y, 0) / Math.max(1, l.length);
+  return {
+    requests: u.requests,
+    duration_us: u.duration_us,
+    bytes: u.bytes_read,
+    errors: { connect: 0, read: 0, write: 0, status: 0, timeout: 0 },
+    latency_us: { p50: pct(50), p90: pct(90) },
+    latency_unreliable_us: {
+      min: l[0] ?? 0,
+      mean,
+      stdev: Math.sqrt(l.reduce((x, y) => x + (y - mean) ** 2, 0) / Math.max(1, l.length)),
+      max: l[l.length - 1] ?? 0,
+      p99: pct(99),
+      p999: pct(99.9),
+    },
+  };
 }
 
 const children = new Set<ChildProcess>();
@@ -582,6 +907,8 @@ interface Started {
 
 async function startServer(s: Server, c: Cell, settings: Settings, cpus: Cpus): Promise<Started> {
   const args = [
+    `--nofile=${SERVER_NOFILE}:${SERVER_NOFILE}`,
+    "taskset",
     "-c",
     String(cpus.server),
     path.join(buildDir, s.exe),
@@ -602,7 +929,7 @@ async function startServer(s: Server, c: Cell, settings: Settings, cpus: Cpus): 
   delete env["OCAMLRUNPARAM"];
   if (c.ocamlrunparam !== null) env["OCAMLRUNPARAM"] = c.ocamlrunparam;
   if (!(await portFree(settings.port, 10000))) throw new Error(`port ${settings.port} is in use before ${s.id} starts`);
-  const child = spawn("taskset", args, { env, stdio: ["ignore", "ignore", "pipe"] });
+  const child = spawn("prlimit", args, { env, stdio: ["ignore", "ignore", "pipe"] });
   children.add(child);
   let stderr = "";
   child.stderr?.on("data", (d: Buffer) => {
@@ -639,19 +966,21 @@ async function stopServer(st: Started, port: number): Promise<number> {
   return Date.now() - t0;
 }
 
-function procStat(pid: number): { cpuTicks: number; rssPeakKb: number; involuntary: number } {
+function procStat(pid: number): { cpuTicks: number; rssKb: number; rssPeakKb: number; involuntary: number } {
   const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
   const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
   const cpuTicks = Number(fields[11]) + Number(fields[12]);
   const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
   const hwm = /VmHWM:\s+(\d+) kB/.exec(status);
+  const rss = /VmRSS:\s+(\d+) kB/.exec(status);
   const nv = /nonvoluntary_ctxt_switches:\s+(\d+)/.exec(status);
-  return { cpuTicks, rssPeakKb: hwm ? Number(hwm[1]) : NaN, involuntary: nv ? Number(nv[1]) : NaN };
+  return { cpuTicks, rssKb: rss ? Number(rss[1]) : NaN, rssPeakKb: hwm ? Number(hwm[1]) : NaN, involuntary: nv ? Number(nv[1]) : NaN };
 }
 
 interface GcStat {
   minor_words: number;
   major_collections: number;
+  top_heap_words: number;
 }
 
 async function gcStat(port: number): Promise<GcStat> {
@@ -666,6 +995,7 @@ async function runWrk(
   cpus: Cpus,
   connections: number,
   duration: number,
+  timeout: number,
   requestFile: string,
 ): Promise<WrkResult> {
   const threads = Math.min(settings.threads, connections);
@@ -680,7 +1010,7 @@ async function runWrk(
     "-d",
     `${duration}s`,
     "--timeout",
-    `${settings.timeout}s`,
+    `${timeout}s`,
     "-s",
     luaScript,
     `http://127.0.0.1:${settings.port}/`,
@@ -716,6 +1046,12 @@ function wrkFailure(w: WrkResult): string | null {
 }
 
 async function gate(c: Cell, port: number): Promise<Wire> {
+  const large = streamLength(c);
+  if (large !== null && large > LARGE_BODY && !c.close && c.pipeline === 1) {
+    const wire = await largeStreamGate(c, port, large);
+    if (wire.closed) throw new Error("connection closed after a keep-alive request");
+    return wire;
+  }
   const req = requestBytes(c, port);
   const expected = expectedBody(c);
   const requests = c.close ? [req] : [req, req];
@@ -809,16 +1145,21 @@ async function runOne(c: Cell, s: Server, rep: number, settings: Settings, cpus:
     sibling_flagged: false,
     server_stderr: "",
   };
-  const single = requestBytes(c, settings.port);
+  const upload = streamedUpload(c);
+  const requestLength = upload ? uploadLength(c, settings.port) : requestBytes(c, settings.port).length;
   const requestFile = path.join(tmp, `${c.id}.req`);
-  fs.writeFileSync(requestFile, Buffer.concat(Array.from({ length: c.pipeline }, () => single)));
+  if (!upload) {
+    const single = requestBytes(c, settings.port);
+    fs.writeFileSync(requestFile, Buffer.concat(Array.from({ length: c.pipeline }, () => single)));
+  }
   let st: Started | null = null;
   let stage = "start";
   try {
     st = await startServer(s, c, settings, cpus);
     stage = "gate";
     const pid = st.child.pid!;
-    run.wire = await gate(c, settings.port);
+    const rssStart = procStat(pid).rssKb;
+    run.wire = upload ? await uploadGate(c, settings.port) : await gate(c, settings.port);
     if (c.pipeline > 1) {
       const probe = await pipelineProbe(c, settings.port);
       run.wire.pipeline_probe = probe;
@@ -828,13 +1169,17 @@ async function runOne(c: Cell, s: Server, rep: number, settings: Settings, cpus:
         );
     }
     stage = "warm-up";
-    if (settings.warmup > 0) await runWrk(settings, cpus, c.connections, settings.warmup, requestFile);
+    const timeout = Math.max(settings.timeout, c.minTimeout);
+    if (settings.warmup > 0 && !upload) await runWrk(settings, cpus, c.connections, settings.warmup, timeout, requestFile);
     stage = "GET /gc before the measured run";
     const gc0 = await gcStat(settings.port);
     stage = "measured run";
     const p0 = procStat(pid);
     const s0 = cpuTimes();
-    const w = await runWrk(settings, cpus, c.connections, settings.duration, requestFile);
+    const duration = Math.max(settings.duration, c.minDuration);
+    const w = upload
+      ? await uploadRun(c, settings.port, duration)
+      : await runWrk(settings, cpus, c.connections, duration, timeout, requestFile);
     const s1 = cpuTimes();
     const p1 = procStat(pid);
     const openFds = fs.readdirSync(`/proc/${pid}/fd`).length;
@@ -850,7 +1195,7 @@ async function runOne(c: Cell, s: Server, rep: number, settings: Settings, cpus:
     run.metrics = {
       rps: w.requests / seconds,
       response_mbps: w.bytes / seconds / 1e6,
-      request_mbps: (w.requests * single.length) / seconds / 1e6,
+      request_mbps: (w.requests * requestLength) / seconds / 1e6,
       p50_us: w.latency_us.p50,
       p90_us: w.latency_us.p90,
       cpu_s: cpu,
@@ -858,7 +1203,9 @@ async function runOne(c: Cell, s: Server, rep: number, settings: Settings, cpus:
       cpu_us_per_req: w.requests > 0 ? (cpu * 1e6) / w.requests : NaN,
       minor_words_per_req: gc1 && w.requests > 0 ? (gc1.minor_words - gc0.minor_words) / w.requests : NaN,
       major_collections: gc1 ? gc1.major_collections - gc0.major_collections : NaN,
+      rss_start_kb: rssStart,
       rss_peak_kb: p1.rssPeakKb,
+      top_heap_kb: gc1 ? (gc1.top_heap_words * 8) / KiB : NaN,
       involuntary_switches: p1.involuntary - p0.involuntary,
       open_fds: openFds,
       sibling_busy_pct: 100 * busy(s0, s1, siblings),
@@ -869,7 +1216,10 @@ async function runOne(c: Cell, s: Server, rep: number, settings: Settings, cpus:
       (wrkFailed && c.close && run.wire && !/\r\nconnection: *close/i.test(run.wire.head)
         ? `${wrkFailed}; the response has no Connection: close`
         : wrkFailed) ??
-      (gc1 ? null : "the server stopped answering after the measured run; its wrk numbers are kept here");
+      (gc1 ? null : "the server stopped answering after the measured run; its wrk numbers are kept here") ??
+      (c.maxRssGrowthKb > 0 && !(p1.rssPeakKb - rssStart <= c.maxRssGrowthKb)
+        ? `peak RSS ${(p1.rssPeakKb / KiB).toFixed(1)} MiB, ${((p1.rssPeakKb - rssStart) / KiB).toFixed(1)} MiB above the RSS after start, more than the cell's bound of ${(c.maxRssGrowthKb / KiB).toFixed(0)} MiB`
+        : null);
     run.ok = failure === null;
     run.reason = failure;
   } catch (e) {
@@ -1090,10 +1440,12 @@ async function main(argv: string[]): Promise<void> {
   for (let rep = 1; rep <= settings.reps; rep++)
     for (const c of cells) for (const s of shuffle(servers)) plan.push({ c, s, rep });
   const active = plan.filter(({ c, s }) => skipReason(c, s, settings) === null).length;
-  const perRun = settings.duration + settings.warmup + 2;
+  const activeSeconds = plan
+    .filter(({ c, s }) => skipReason(c, s, settings) === null)
+    .reduce((sum, { c }) => sum + Math.max(settings.duration, c.minDuration) + settings.warmup + 2, 0);
   const picks = serverCpu === null ? cells.length * 3.5 : 0;
   process.stderr.write(
-    `${plan.length} runs (${active} active), about ${Math.ceil((active * perRun + picks) / 60)} min, at most ${Math.ceil((active * perRun * (1 + settings.retries) + picks) / 60)} min with retries\n${file}\n`,
+    `${plan.length} runs (${active} active), about ${Math.ceil((activeSeconds + picks) / 60)} min, at most ${Math.ceil((activeSeconds * (1 + settings.retries) + picks) / 60)} min with retries\n${file}\n`,
   );
   if (settings.core) {
     const cpus = await choose();
@@ -1251,7 +1603,7 @@ function report(r: Results): string {
 
   out.push("## Details", "");
   out.push(
-    "req/s median [min–max]; response and request MB/s; latency p50 and p90 from wrk (closed loop; wrk 4.1 corrects for coordinated omission by adding samples after a slow response, so its p99 and max are not reported, and a 0 percentile shows as -); server CPU % of one core; CPU µs and minor words per request; major collections in the measured window; peak RSS; open file descriptors of the server at the end of the measured run; involuntary context switches of the server (preempted); busy % of the server core's SMT sibling and busy CPUs among the other CPUs that share its L3 cache (other tenants of the machine), medians; flagged runs.",
+    "req/s median [min–max]; response and request MB/s; latency p50 and p90 from wrk (closed loop; wrk 4.1 corrects for coordinated omission by adding samples after a slow response, so its p99 and max are not reported, and a 0 percentile shows as -); server CPU % of one core; CPU µs and minor words per request; major collections in the measured window; RSS of the server after it starts (before the gate) and its peak RSS over its life; the largest major heap at the end (Gc top_heap_words); open file descriptors of the server at the end of the measured run; involuntary context switches of the server (preempted); busy % of the server core's SMT sibling and busy CPUs among the other CPUs that share its L3 cache (other tenants of the machine), medians; flagged runs.",
     "",
     wordsCaveat,
     "",
@@ -1263,8 +1615,8 @@ function report(r: Results): string {
       `${c.note ? `${c.note}\n\n` : ""}${c.connections} connections${c.pipeline > 1 ? `, pipelining ${c.pipeline}` : ""}${c.close ? ", Connection: close" : ""}, ${c.fields} header fields, buffers read ${c.buffers.read} / response ${c.buffers.response} / response body ${c.buffers.responseBody}${c.eioBackend ? `, EIO_BACKEND=${c.eioBackend}` : ""}, OCAMLRUNPARAM ${c.ocamlrunparam ?? "unset"}${cpus ? `; server CPU ${cpus.server}, wrk CPUs ${cpus.clients.join(",")} (${cpus.note})` : ""}`,
       "",
     );
-    out.push("| server | ok | req/s | resp MB/s | req MB/s | p50 ms | p90 ms | CPU % | CPU µs/req | words/req | major GCs | RSS MB | open fds | preempted | sibling % | L3 busy | flagged |");
-    out.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    out.push("| server | ok | req/s | resp MB/s | req MB/s | p50 ms | p90 ms | CPU % | CPU µs/req | words/req | major GCs | RSS start MB | RSS peak MB | top heap MB | open fds | preempted | sibling % | L3 busy | flagged |");
+    out.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (const srv of r.servers) {
       const all = r.runs.filter((x) => x.cell === c.id && x.server === srv.id);
       if (all.length === 0 || all.every((x) => x.skipped)) continue;
@@ -1272,12 +1624,12 @@ function report(r: Results): string {
       const ok = `${runs.length}/${all.length}`;
       const nFlagged = all.filter((x) => x.sibling_flagged).length;
       if (runs.length === 0) {
-        out.push(`| ${srv.id} | ${ok} |${" |".repeat(14)} ${nFlagged} |`);
+        out.push(`| ${srv.id} | ${ok} |${" |".repeat(16)} ${nFlagged} |`);
         continue;
       }
       const rps = runs.map((x) => x.metrics!.rps);
       out.push(
-        `| ${srv.id} | ${ok} | ${fmt(median(rps))} [${fmt(Math.min(...rps))}–${fmt(Math.max(...rps))}] | ${fmt(med(runs, (m) => m.response_mbps), 1)} | ${fmt(med(runs, (m) => m.request_mbps), 1)} | ${us(med(runs, (m) => m.p50_us))} | ${us(med(runs, (m) => m.p90_us))} | ${fmt(med(runs, (m) => m.cpu_pct))} | ${fmt(med(runs, (m) => m.cpu_us_per_req), 2)} | ${fmt(med(runs, (m) => m.minor_words_per_req), 0)} | ${fmt(med(runs, (m) => m.major_collections))} | ${fmt(med(runs, (m) => m.rss_peak_kb) / 1024, 1)} | ${fmt(med(runs, (m) => m.open_fds))} | ${fmt(med(runs, (m) => m.involuntary_switches))} | ${fmt(med(runs, (m) => m.sibling_busy_pct))} | ${fmt(med(runs, (m) => m.l3_busy_cpus), 1)} | ${nFlagged} |`,
+        `| ${srv.id} | ${ok} | ${fmt(median(rps))} [${fmt(Math.min(...rps))}–${fmt(Math.max(...rps))}] | ${fmt(med(runs, (m) => m.response_mbps), 1)} | ${fmt(med(runs, (m) => m.request_mbps), 1)} | ${us(med(runs, (m) => m.p50_us))} | ${us(med(runs, (m) => m.p90_us))} | ${fmt(med(runs, (m) => m.cpu_pct))} | ${fmt(med(runs, (m) => m.cpu_us_per_req), 2)} | ${fmt(med(runs, (m) => m.minor_words_per_req), 0)} | ${fmt(med(runs, (m) => m.major_collections))} | ${fmt(med(runs, (m) => m.rss_start_kb) / 1024, 1)} | ${fmt(med(runs, (m) => m.rss_peak_kb) / 1024, 1)} | ${fmt(med(runs, (m) => m.top_heap_kb) / 1024, 1)} | ${fmt(med(runs, (m) => m.open_fds))} | ${fmt(med(runs, (m) => m.involuntary_switches))} | ${fmt(med(runs, (m) => m.sibling_busy_pct))} | ${fmt(med(runs, (m) => m.l3_busy_cpus), 1)} | ${nFlagged} |`,
       );
     }
     out.push("");
