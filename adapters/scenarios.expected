@@ -115,6 +115,7 @@ a head timeout fires while the leader blocks in a flush callback	miou
 a head timeout fires while the leader blocks in a pipelined handler	miou
 a head timeout of 1e30 s	eio,miou
 a head timeout's error handler runs in the domain's timer	eio
+a malformed request or a reset mid-body gives the buffers back	eio,miou
 a pending stop does not grow with connections or requests	lwt
 a read of a closed descriptor is the end of input	lwt
 a request after the idle timeout is not handled	miou

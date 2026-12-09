@@ -856,15 +856,21 @@ let test_connect_tunnel_bytes_after_head () =
     Miou_unix.close socket;
     wait_connection_done ())
 
+let pooled () =
+  ( Ache.Ache_private.Buffer_pool.pooled Config.default.read_buffer_size
+  , Ache.Ache_private.Buffer_pool.pooled Config.default.response_buffer_size )
+
+let check_given_back (read, write) =
+  Alcotest.(check (pair int int))
+    "read and write buffers given back"
+    (Int.max read 1, Int.max write 1)
+    (pooled ())
+
 (* A closed connection gives its read and write buffers to the pool of the
    domain, and the next connection, which takes them, answers from its own bytes
    only. A CONNECT tunnel's protocol received slices of the read buffer: that
    buffer stays out of the pool. *)
 let test_buffer_pool () =
-  let pooled () =
-    ( Ache.Ache_private.Buffer_pool.pooled Config.default.read_buffer_size
-    , Ache.Ache_private.Buffer_pool.pooled Config.default.response_buffer_size )
-  in
   with_server (fun addr ->
     let exchange request =
       let socket = connect addr in
@@ -956,6 +962,7 @@ let test_upgrade_incomplete_token_reaches_new_protocol () =
 let test_eof_mid_body () =
   partial_body_cut := false;
   with_server (fun addr ->
+    let before = pooled () in
     let socket = connect addr in
     send
       socket
@@ -966,7 +973,9 @@ let test_eof_mid_body () =
        only ten b";
     shutdown_send socket;
     let (_ : string) = read_all socket in
-    Miou_unix.close socket);
+    Miou_unix.close socket;
+    wait_connection_done ();
+    check_given_back before);
   Alcotest.(check bool) "request body cut" true !partial_body_cut;
   match !server_errors with
   | [ `Bad_request _ ] -> ()
@@ -993,6 +1002,7 @@ let test_websocket_peer_reset () =
   let closed = Miou.Computation.create () in
   on_ws_closed := resolve closed;
   with_server (fun addr ->
+    let before = pooled () in
     let socket = connect addr in
     send socket ws_flood_request;
     Alcotest.(check string) "101" ws_101 (take socket (String.length ws_101));
@@ -1016,7 +1026,8 @@ let test_websocket_peer_reset () =
     Alcotest.(check bool)
       (Printf.sprintf "ended within 1 s (%.3f s)" elapsed)
       true
-      (elapsed < 1.0));
+      (elapsed < 1.0);
+    check_given_back before);
   on_ws_closed := ignore
 
 let read_ws_frame socket =
@@ -1048,6 +1059,7 @@ let ws_connect addr target =
 let test_websocket_echo () =
   let ended = wait_ws_end () in
   with_server (fun addr ->
+    let before = pooled () in
     let socket = ws_connect addr "/ws-echo" in
     send socket (ws_frame 0x1 "hello");
     let first = read_ws_frame socket in
@@ -1075,7 +1087,8 @@ let test_websocket_echo () =
       (Ok "receive None, client close 1000 \"bye\"")
       (await ended);
     Miou_unix.close socket;
-    wait_connection_done ())
+    wait_connection_done ();
+    check_given_back before)
 
 let test_websocket_server_close () =
   let ended = wait_ws_end () in
@@ -1713,6 +1726,7 @@ let test_close_with_trailing_bytes () =
 
 let test_handler_exception () =
   with_server (fun addr ->
+    let before = pooled () in
     let socket = connect addr in
     send socket "GET /raise HTTP/1.1\r\nhost: localhost\r\n\r\n";
     Alcotest.(check string)
@@ -1720,7 +1734,42 @@ let test_handler_exception () =
       "HTTP/1.1 500 Internal Server Error"
       (status_line (read_all socket));
     Miou_unix.close socket;
-    wait_connection_done ())
+    wait_connection_done ();
+    check_given_back before)
+
+(* A connection that ends on a malformed request, or on a peer reset in the
+   middle of a request body, gives its read and write buffers to the pool. *)
+let test_buffer_pool_failures () =
+  with_server (fun addr ->
+    let before = pooled () in
+    let socket = connect addr in
+    send socket "GET / HTTP/1.1\r\nhost localhost\r\n\r\n";
+    Alcotest.(check string)
+      "status line"
+      "HTTP/1.1 400 Bad Request"
+      (status_line (read_all socket));
+    Miou_unix.close socket;
+    wait_connection_done ();
+    check_given_back before;
+    let before = pooled () in
+    let socket = connect addr in
+    send
+      socket
+      "POST /partial HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 100\r\n\
+       \r\n\
+       only ten b";
+    while !requests_seen < 1 do
+      Miou_unix.sleep 0.001
+    done;
+    Unix.setsockopt_optint
+      (Miou_unix.to_file_descr socket)
+      Unix.SO_LINGER
+      (Some 0);
+    Miou_unix.close socket;
+    wait_connection_done ();
+    check_given_back before)
 
 let rec respond_late () =
   match !late_error_response with
@@ -4672,6 +4721,9 @@ let () =
         ; ( "a cancelled connection gives its read buffer back"
           , `Quick
           , test_buffer_pool_cancelled )
+        ; ( "a malformed request or a reset mid-body gives the buffers back"
+          , `Quick
+          , test_buffer_pool_failures )
         ; ( "CONNECT tunnel gets the bytes sent with the head"
           , `Quick
           , test_connect_tunnel_bytes_after_head )
