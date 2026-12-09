@@ -156,13 +156,16 @@ jobs:
   release:
     name: Release to opam
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [build, lower-bounds, distrib]
+    needs: [build, lower-bounds, distrib, docs]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: write
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
 
       - name: Setup OCaml and dependencies
         uses: ml-in-barcelona/gh-ci-action@2fe3c2cc9a4be30de32a4f137656792682924faa # v1.2.0
