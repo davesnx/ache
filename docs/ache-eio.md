@@ -6,7 +6,7 @@ HTTP/1.1 features, request/response handling, configuration, and handler testing
 
 ## Installation
 
-Requires OCaml 5.3+, Eio 1.4+, and Linux or macOS.
+Requires OCaml 5.3+, Eio 1.4+, and a 64-bit Linux or macOS platform.
 
 ```sh
 opam pin add ache https://github.com/davesnx/ache.git

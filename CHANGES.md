@@ -312,6 +312,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
 
 ### Changed
 
+- `ache`, `ache-eio`, `ache-lwt` and `ache-miou` are available only on 64-bit
+  Linux and macOS, as `ache-tls` is. The date the core reads with `time(2)`
+  does not fit in a 31-bit OCaml `int`.
 - `ache-eio`: the server timeouts of all connections of a domain share one
   timer, in place of a fiber and two sleeps per connection (about -20 %
   user instructions per request for a request on its own connection). The

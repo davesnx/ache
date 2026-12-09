@@ -41,8 +41,8 @@ Status: experimental. The API may change before 1.0.
 
 ## Installation
 
-ache requires OCaml 5.3 or later on Linux or macOS. Windows is not supported.
-`ache-lwt` and `ache-tls` require a 64-bit platform.
+ache requires OCaml 5.3 or later on 64-bit Linux or macOS. Windows is not
+supported.
 
 ache is not published to opam yet. Pin the packages you need from GitHub:
 
