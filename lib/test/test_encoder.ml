@@ -173,6 +173,23 @@ let test_bytes () =
     true
     (String.equal (Buffer.contents expected) (Buffer.contents written))
 
+let test_write_hex () =
+  List.iter
+    (fun n ->
+       let expected = Printf.sprintf "[%x]" n in
+       List.iter
+         (fun size ->
+            let t = Encoder.create size in
+            Encoder.write_char t '[';
+            Encoder.write_hex t n;
+            Encoder.write_char t ']';
+            Alcotest.(check string)
+              "hex digits"
+              expected
+              (Encoder.serialize_to_string t))
+         [ 1; String.length expected - 1; 32 ])
+    [ 0; 1; 15; 16; 255; 256; 4095; 4096; 65535; 65536; max_int; min_int; -1 ]
+
 let test_partial_flushes () =
   let t = Encoder.create 16 in
   let flushed = Buffer.create 10 in
@@ -242,6 +259,7 @@ let tests =
         Encoder.write_bigstring t (bigstring_of_string s)) )
   ; "growth stops at the cap", `Quick, test_cap
   ; "output bytes are the written bytes", `Quick, test_bytes
+  ; "hexadecimal widths and growth", `Quick, test_write_hex
   ; "flushes across partial writes and growth", `Quick, test_partial_flushes
   ; "drain returns on an open encoder", `Quick, test_drain_open
   ; "a range outside the source raises", `Quick, test_range

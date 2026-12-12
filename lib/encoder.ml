@@ -329,6 +329,26 @@ let write_char t c =
   Bigstring.unsafe_set t.buffer t.write_pos c;
   t.write_pos <- t.write_pos + 1
 
+let rec hex_width n width =
+  let rest = n lsr 4 in
+  if rest = 0 then width else (hex_width [@tailcall]) rest (width + 1)
+
+let rec put_hex buffer pos n =
+  Bigstring.unsafe_set
+    buffer
+    pos
+    (String.unsafe_get "0123456789abcdef" (n land 15));
+  let rest = n lsr 4 in
+  if rest <> 0 then (put_hex [@tailcall]) buffer (pos - 1) rest
+
+let write_hex t n =
+  writable_exn t;
+  let width = hex_width n 1 in
+  ensure_space t width;
+  let stop = t.write_pos + width in
+  put_hex t.buffer (stop - 1) n;
+  t.write_pos <- stop
+
 module LE = struct
   external bswap16 : int -> int = "%bswap16"
   external bswap_int64 : int64 -> int64 = "%bswap_int64"
