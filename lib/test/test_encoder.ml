@@ -173,6 +173,28 @@ let test_bytes () =
     true
     (String.equal (Buffer.contents expected) (Buffer.contents written))
 
+let test_partial_flushes () =
+  let t = Encoder.create 16 in
+  let flushed = Buffer.create 10 in
+  let enqueue c =
+    Encoder.write_char t c;
+    Encoder.flush_with_reason t (function
+      | Shift -> Buffer.add_char flushed c
+      | _ -> Alcotest.fail "unexpected flush reason")
+  in
+  String.iter enqueue "abcd";
+  Encoder.shift t 2;
+  Alcotest.(check string) "first two" "ab" (Buffer.contents flushed);
+  String.iter enqueue "efghi";
+  let _, rest = write_all t in
+  Alcotest.(check string) "remaining bytes" "cdefghi" rest;
+  enqueue 'j';
+  Encoder.shift t 1;
+  Alcotest.(check string)
+    "callback order"
+    "abcdefghij"
+    (Buffer.contents flushed)
+
 let test_drain_open () =
   let t = Encoder.create 16 in
   Alcotest.(check int) "empty" 0 (Encoder.drain t);
@@ -220,6 +242,7 @@ let tests =
         Encoder.write_bigstring t (bigstring_of_string s)) )
   ; "growth stops at the cap", `Quick, test_cap
   ; "output bytes are the written bytes", `Quick, test_bytes
+  ; "flushes across partial writes and growth", `Quick, test_partial_flushes
   ; "drain returns on an open encoder", `Quick, test_drain_open
   ; "a range outside the source raises", `Quick, test_range
   ]

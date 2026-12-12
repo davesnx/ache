@@ -50,7 +50,7 @@ module Deque (T : sig
   val enqueue : elem -> t -> unit
   val dequeue_nonempty : t -> elem
   val enqueue_front : elem -> t -> unit
-  val map_to_list : t -> f:(elem -> 'b) -> 'b list
+  val to_list : t -> elem list
 end = struct
   type elem = T.t
 
@@ -64,34 +64,29 @@ end = struct
   let create size = { elements = Array.make size sentinel; front = 0; back = 0 }
   let is_empty t = t.front = t.back
 
-  let ensure_space t =
-    if t.front = t.back && t.front > 0
+  let compact_or_grow t =
+    let len = t.back - t.front in
+    if t.front = 0
+    then begin
+      let new_ = Array.make (2 * len) sentinel in
+      Array.blit t.elements 0 new_ 0 len;
+      t.elements <- new_
+    end
+    else begin
+      Array.blit t.elements t.front t.elements 0 len;
+      Array.fill t.elements len t.front sentinel
+    end;
+    t.front <- 0;
+    t.back <- len
+
+  let enqueue e t =
+    if is_empty t
     then begin
       t.front <- 0;
       t.back <- 0
     end
-    else if t.back = Array.length t.elements - 1
-    then begin
-      let len = t.back - t.front in
-      if t.front > 0
-      then begin
-        (* Shift everything to the front of the array and then clear out
-         * dangling pointers to elements from their previous locations. *)
-        Array.blit t.elements t.front t.elements 0 len;
-        Array.fill t.elements len t.front sentinel
-      end
-      else begin
-        let old = t.elements in
-        let new_ = Array.(make (2 * length old) sentinel) in
-        Array.blit old t.front new_ 0 len;
-        t.elements <- new_
-      end;
-      t.front <- 0;
-      t.back <- len
-    end
-
-  let enqueue e t =
-    ensure_space t;
+    else if t.back = Array.length t.elements
+    then compact_or_grow t;
     t.elements.(t.back) <- e;
     t.back <- t.back + 1
 
@@ -111,10 +106,10 @@ end = struct
     t.front <- t.front - 1;
     t.elements.(t.front) <- e
 
-  let map_to_list t ~f =
+  let to_list t =
     let result = ref [] in
     for i = t.back - 1 downto t.front do
-      result := f t.elements.(i) :: !result
+      result := t.elements.(i) :: !result
     done;
     !result
 end
@@ -436,10 +431,7 @@ let operation t =
     t.yield <- false;
     `Yield
   end
-  else begin
-    let iovecs = Buffers.map_to_list t.scheduled ~f:(fun x -> x) in
-    `Writev iovecs
-  end
+  else `Writev (Buffers.to_list t.scheduled)
 
 let serialize_to_string t =
   close t;
