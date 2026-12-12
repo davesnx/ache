@@ -40,6 +40,7 @@ module Ache_private = struct
     type t = Response_descriptor.t
 
     let awaiting request response_handler =
+      Serialize.check_request_head request;
       let writer = Serialize.Writer.create () in
       let respd =
         Response_descriptor.create

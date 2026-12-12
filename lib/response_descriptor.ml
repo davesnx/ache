@@ -102,7 +102,7 @@ let write_request t =
   if Writer.is_closed t.writer
   then report_error t `Connection_closed
   else (
-    Writer.write_request t.writer t.request;
+    Writer.write_checked_request t.writer t.request;
     t.state <- Awaiting_response)
 
 let persistent_connection t =

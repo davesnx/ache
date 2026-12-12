@@ -134,7 +134,7 @@ let check_request ({ Request.meth; target; version; headers } as request) =
   if (not http_1_1) && Headers.mem headers "transfer-encoding"
   then invalid_arg "ache: transfer-encoding in an HTTP/1.0 request";
   match Request.body_length request with
-  | `Fixed _ | `Chunked -> ()
+  | (`Fixed _ | `Chunked) as encoding -> encoding
   | `Error `Bad_request ->
     if Headers.mem headers "content-length"
     then
@@ -146,8 +146,7 @@ let check_request ({ Request.meth; target; version; headers } as request) =
           (String.concat ", " (Headers.get_multi headers "content-length"))
     else invalid_arg "ache: transfer-encoding does not end with chunked"
 
-let write_request t ({ Request.meth; target; version; headers } as request) =
-  check_request_head request;
+let write_checked_request t { Request.meth; target; version; headers } =
   write_string t (Method.to_string meth);
   write_space t;
   write_string t target;
@@ -155,6 +154,10 @@ let write_request t ({ Request.meth; target; version; headers } as request) =
   write_version t version;
   write_crlf t;
   write_headers t headers
+
+let write_request t request =
+  check_request_head request;
+  write_checked_request t request
 
 let checked_fields_length { Response.status; reason; headers; _ } =
   (match status with
@@ -334,7 +337,7 @@ module Writer = struct
 
   let buffer t = t.buffer
   let encoder t = t.encoder
-  let write_request t request = write_request t.encoder request
+  let write_checked_request t request = write_checked_request t.encoder request
   let write_response t response = write_response t.encoder response
 
   let write_response_with t response ~date ~keep_alive =
