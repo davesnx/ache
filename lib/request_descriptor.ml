@@ -146,9 +146,7 @@ let response_exn { response_state; _ } =
    unread body after the response, so a longer known remainder closes it. A body
    the application closed is dropped the same way. *)
 let unread_body_too_large t =
-  match Reader.body_remaining t.reader t.request_body with
-  | Some n -> Int64.compare n (Int64.of_int t.max_discard_body) > 0
-  | None -> false
+  Reader.fixed_body_exceeds t.reader t.request_body t.max_discard_body
 
 (* After a CONNECT the next bytes may be tunnel data, so a response that does
    not start the tunnel closes the connection. *)

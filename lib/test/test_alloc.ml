@@ -54,39 +54,53 @@ let test_parse_get () =
   Alcotest.(check int) "whole request read" len !consumed;
   Alcotest.(check int) "every request parsed" (10 + runs) !heads
 
+let framing_words ~window header payload =
+  let head = "POST / HTTP/1.1\r\nHost: a\r\n" ^ header ^ "\r\n\r\n" in
+  let input = head ^ payload in
+  let len = String.length input in
+  let bs = Bigstring.of_string input ~off:0 ~len in
+  let received = ref 0 in
+  let reader =
+    Parse.Reader.request
+      ~max_header_size:4096
+      ~max_header_fields:10
+      (fun _ body ->
+         Body.Reader.schedule_read
+           body
+           ~on_eof:ignore
+           ~on_error:(fun () -> Alcotest.fail "incomplete request")
+           ~on_read:(fun _ ~off:_ ~len -> received := !received + len))
+  in
+  let rec read off size =
+    let n =
+      Parse.Reader.read_with_more reader bs ~off ~len:size Parse.Incomplete
+    in
+    if n <> size then Alcotest.fail "short read";
+    let off = off + n in
+    if off < len then read off (min window (len - off))
+  in
+  let count = words (fun () -> read 0 (String.length head)) in
+  Alcotest.(check int) "all bytes delivered" (32 * (runs + 10)) !received;
+  count
+
 let test_chunk_framing () =
   let measure chunks =
-    let input =
-      "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
-      ^ chunks
-      ^ "0\r\n\r\n"
-    in
-    let len = String.length input in
-    let bs = Bigstring.of_string input ~off:0 ~len in
-    let received = ref 0 in
-    let reader =
-      Parse.Reader.request
-        ~max_header_size:4096
-        ~max_header_fields:10
-        (fun _ body ->
-           Body.Reader.schedule_read
-             body
-             ~on_eof:ignore
-             ~on_error:(fun () -> Alcotest.fail "incomplete chunked request")
-             ~on_read:(fun _ ~off:_ ~len -> received := !received + len))
-    in
-    let count =
-      words (fun () ->
-        Parse.Reader.read_with_more reader bs ~off:0 ~len Parse.Incomplete)
-    in
-    Alcotest.(check int) "all bytes delivered" (32 * (runs + 10)) !received;
-    count
+    framing_words
+      ~window:max_int
+      "Transfer-Encoding: chunked"
+      (chunks ^ "0\r\n\r\n")
   in
   let single = measure ("20\r\n" ^ String.make 32 'x' ^ "\r\n") in
   let many =
     measure (String.concat "" (List.init 32 (fun _ -> "1\r\nx\r\n")))
   in
   Alcotest.(check int) "no extra words per chunk" single many
+
+let test_fixed_framing () =
+  let measure window =
+    framing_words ~window "Content-Length: 32" (String.make 32 'x')
+  in
+  Alcotest.(check int) "no extra words per read" (measure 32) (measure 1)
 
 let headers =
   Headers.of_list
@@ -194,6 +208,7 @@ let test_write_response () =
 let tests =
   [ "parse a GET", `Quick, test_parse_get
   ; "chunk framing", `Quick, test_chunk_framing
+  ; "fixed framing", `Quick, test_fixed_framing
   ; "Headers.get hit", `Quick, test_get_hit
   ; "Headers.get miss", `Quick, test_get_miss
   ; "Headers.mem hit", `Quick, test_mem_hit

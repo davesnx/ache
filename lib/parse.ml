@@ -43,7 +43,7 @@ type out =
   ; mutable status : Status.t
   ; mutable fields : (string * string) list
   ; mutable folds : string list
-  ; mutable chunk_remaining : int
+  ; mutable remaining : int
   ; mutable error : string
   ; mutable run : int
   ; mutable resume : int
@@ -56,7 +56,7 @@ let out () =
   ; status = `OK
   ; fields = []
   ; folds = []
-  ; chunk_remaining = 0
+  ; remaining = 0
   ; error = ""
   ; run = 0
   ; resume = 0
@@ -710,7 +710,7 @@ let chunk_size_line ~eof o bs off stop =
   else
     let p = chunk_ext ~eof o bs stop digits_end where in
     let p = if p < 0 then p else end_line ~eof o bs stop p where in
-    if p >= 0 then o.chunk_remaining <- hex_number bs 0 digits digits_end;
+    if p >= 0 then o.remaining <- hex_number bs 0 digits digits_end;
     p
 
 module Grammar = struct
@@ -759,7 +759,7 @@ module Grammar = struct
   let chunk_size =
     run
       (fun o bs stop -> chunk_size_line ~eof:true o bs 0 stop)
-      (fun o -> Int64.of_int o.chunk_remaining)
+      (fun o -> Int64.of_int o.remaining)
       "chunk-size line"
 
   let trailers =
@@ -787,7 +787,7 @@ module Reader = struct
     ]
 
   type framing =
-    | Fixed of int64
+    | Fixed
     | Chunk_line
     | Chunk_data
     | Chunk_cr
@@ -895,6 +895,14 @@ module Reader = struct
     t.stage <- Chunk_size;
     Chunk_line
 
+  (* On 64-bit OCaml a nonnegative int64 fits exactly in an unsigned int. A
+     negative representation exceeds any buffer size or discard limit. *)
+  let exceeds remaining limit = remaining < 0 || remaining > limit
+
+  let fixed t n =
+    t.out.remaining <- Int64.to_int n;
+    Fixed
+
   (* RFC 9110 §7.8, §9.3.6: the connection may stop carrying HTTP/1.1 after the
      response to this request. *)
   let asks_to_upgrade (request : Request.t) =
@@ -920,7 +928,7 @@ module Reader = struct
       | Ok ((`Fixed _ | `Chunked) as encoding) ->
         let body = create_body t in
         let framing =
-          match encoding with `Fixed n -> Fixed n | `Chunked -> chunk_line t
+          match encoding with `Fixed n -> fixed t n | `Chunked -> chunk_line t
         in
         t.state <- Body { reader = body; framing };
         handler request body
@@ -984,7 +992,7 @@ module Reader = struct
             let body = create_body t in
             let framing =
               match encoding with
-              | `Fixed n -> Fixed n
+              | `Fixed n -> fixed t n
               | `Chunked -> chunk_line t
               | `Close_delimited -> Close_delimited
             in
@@ -1095,7 +1103,7 @@ module Reader = struct
       t.state <- Head_done;
       t.on_head t
     | Body ({ framing = Chunk_line; _ } as b) ->
-      let size = t.out.chunk_remaining in
+      let size = t.out.remaining in
       t.excess <- Int.max 0 (t.excess + line - 16 - (2 * size));
       if t.excess > max_chunk_overhead
       then failed t (`Parse "chunked encoding contains too much non-data")
@@ -1244,24 +1252,17 @@ module Reader = struct
         t
         (`Parse
             (match framing with
-            | Fixed _ -> "expected more from fixed body"
+            | Fixed -> "expected more from fixed body"
             | _ -> "expected more from body chunk"));
       0
-    | Body ({ framing = Fixed remaining; _ } as b) ->
-      let n =
-        if Int64.compare remaining (Int64.of_int len) < 0
-        then Int64.to_int remaining
-        else len
-      in
+    | Body ({ framing = Fixed | Chunk_data; _ } as b) ->
+      let remaining = t.out.remaining in
+      let n = if exceeds remaining len then len else remaining in
       Body.Reader.write b.reader bs ~off ~len:n;
-      let remaining = Int64.sub remaining (Int64.of_int n) in
-      if remaining = 0L then finish t b.reader else b.framing <- Fixed remaining;
-      n
-    | Body ({ framing = Chunk_data; _ } as b) ->
-      let n = Int.min len t.out.chunk_remaining in
-      Body.Reader.write b.reader bs ~off ~len:n;
-      t.out.chunk_remaining <- t.out.chunk_remaining - n;
-      if t.out.chunk_remaining = 0 then b.framing <- Chunk_cr;
+      t.out.remaining <- remaining - n;
+      if t.out.remaining = 0
+      then
+        if b.framing = Fixed then finish t b.reader else b.framing <- Chunk_cr;
       n
     | Body ({ framing = Chunk_cr | Chunk_lf; _ } as b) ->
       let cr = b.framing = Chunk_cr in
@@ -1301,11 +1302,11 @@ module Reader = struct
       t.buffer <- Bigstring.empty
     | Done | Head | Head_done | Body _ | Fail _ | Cancelled_parse -> ()
 
-  let body_remaining t body =
+  let fixed_body_exceeds t body limit =
     match t.state with
-    | Body { reader; framing = Fixed n } when reader == body -> Some n
-    | Body { reader; _ } when reader == body -> None
-    | Done | Head | Head_done | Body _ | Fail _ | Cancelled_parse -> Some 0L
+    | Body { reader; framing = Fixed } when reader == body ->
+      exceeds t.out.remaining limit
+    | Done | Head | Head_done | Body _ | Fail _ | Cancelled_parse -> false
 
   let in_body t body =
     match t.state with

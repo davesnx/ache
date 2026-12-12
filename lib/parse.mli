@@ -60,10 +60,9 @@ module Reader : sig
     -> Response_descriptor.t Queue.t
     -> response
 
-  val body_remaining : (_, _) t -> Body.Reader.t -> int64 option
-  (** The bytes of [body] the reader has yet to read: [Some n] for a body
-      framed by Content-Length, [None] while a chunked body is unfinished,
-      [Some 0L] once the reader is past [body]. *)
+  val fixed_body_exceeds : (_, _) t -> Body.Reader.t -> int -> bool
+  (** Whether [body] has a known unread length above the nonnegative limit.
+      A chunk size does not give the length of the whole body. *)
 
   val read_with_more :
      (_, _) t

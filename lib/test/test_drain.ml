@@ -61,6 +61,32 @@ let check_state msg expected actual =
     expected
     (match actual with `Yield -> "Yield" | `Close -> "Close")
 
+let test_wide_content_length () =
+  let check length payload expected =
+    let config = { Config.default with max_discard_body = max_int } in
+    let pending = ref None in
+    let conn =
+      Server_connection.create ~config (fun reqd -> pending := Some reqd)
+    in
+    let input =
+      Printf.sprintf
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %Ld\r\n\r\n%s"
+        length
+        payload
+    in
+    Alcotest.(check int)
+      "input consumed"
+      (String.length input)
+      (feed conn input);
+    respond (Option.get !pending);
+    check_string "discard limit" expected (fst (output conn))
+  in
+  let limit = Int64.of_int max_int in
+  check limit "" ok;
+  check (Int64.succ limit) "" ok_close;
+  check (Int64.succ limit) "x" ok;
+  check Int64.max_int "xy" ok_close
+
 let test_drain_idle () =
   let conn = Server_connection.create respond in
   ignore (feed conn get : int);
@@ -444,6 +470,9 @@ let test_client_reuse_timeout () =
 
 let tests =
   [ "drain: idle connection closes", `Quick, test_drain_idle
+  ; ( "discard limit across the signed int boundary"
+    , `Quick
+    , test_wide_content_length )
   ; "drain: before any request", `Quick, test_drain_before_any_request
   ; "drain: head partly read", `Quick, test_drain_mid_head
   ; "drain: body partly read", `Quick, test_drain_mid_body
