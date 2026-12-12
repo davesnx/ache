@@ -37,8 +37,6 @@ type 'a iovec =
   ; len : int
   }
 
-exception Dequeue_empty
-
 module Deque (T : sig
     type t
 
@@ -50,7 +48,7 @@ module Deque (T : sig
   val create : int -> t
   val is_empty : t -> bool
   val enqueue : elem -> t -> unit
-  val dequeue_exn : t -> elem
+  val dequeue_nonempty : t -> elem
   val enqueue_front : elem -> t -> unit
   val map_to_list : t -> f:(elem -> 'b) -> 'b list
 end = struct
@@ -97,14 +95,12 @@ end = struct
     t.elements.(t.back) <- e;
     t.back <- t.back + 1
 
-  let dequeue_exn t =
-    if is_empty t
-    then raise_notrace Dequeue_empty
-    else
-      let result = Array.unsafe_get t.elements t.front in
-      Array.unsafe_set t.elements t.front sentinel;
-      t.front <- t.front + 1;
-      result
+  let dequeue_nonempty t =
+    assert (not (is_empty t));
+    let result = Array.unsafe_get t.elements t.front in
+    Array.unsafe_set t.elements t.front sentinel;
+    t.front <- t.front + 1;
+    result
 
   let enqueue_front e t =
     (* This is in general not true for Deque data structures, but the usage
@@ -375,15 +371,18 @@ let yield t = t.yield <- true
 let unyield t = t.yield <- false
 
 let rec shift_buffers t written =
-  match Buffers.dequeue_exn t.scheduled with
-  | exception Dequeue_empty ->
+  if Buffers.is_empty t.scheduled
+  then begin
     assert (written = 0);
     if t.scheduled_pos = t.write_pos
     then begin
       t.scheduled_pos <- 0;
       t.write_pos <- 0
     end
-  | { len; _ } as iovec ->
+  end
+  else
+    let iovec = Buffers.dequeue_nonempty t.scheduled in
+    let len = iovec.len in
     if len <= written
     then begin
       (shift_buffers [@tailcall]) t (written - len)
@@ -391,9 +390,9 @@ let rec shift_buffers t written =
     else Buffers.enqueue_front (Iovec.shift iovec written) t.scheduled
 
 let rec shift_flushes t ~reason =
-  match Flushes.dequeue_exn t.flushed with
-  | exception Dequeue_empty -> ()
-  | (threshold, f) as flush ->
+  if not (Flushes.is_empty t.flushed)
+  then
+    let ((threshold, f) as flush) = Flushes.dequeue_nonempty t.flushed in
     (* Edited notes from @dinosaure:
      *
      * The quantities [t.bytes_written] and [threshold] are always going to be
