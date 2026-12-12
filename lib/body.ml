@@ -399,22 +399,25 @@ module Writer = struct
       match Encoder.operation encoder with
       | `Yield -> ()
       | `Close -> write_final_chunk t
-      | `Writev iovecs when t.encoding = Discard ->
-        Encoder.shift encoder (Iovec.lengthv iovecs)
+      | `Writev _ when t.encoding = Discard ->
+        Encoder.shift encoder (Encoder.pending_bytes encoder)
       | `Writev iovecs ->
         (match Iovec.shiftv iovecs t.buffered_bytes with
         | [] -> ()
         | iovecs ->
-          let lengthv = Iovec.lengthv iovecs in
-          t.buffered_bytes <- t.buffered_bytes + lengthv;
+          let pending = Encoder.pending_bytes encoder in
+          let lengthv = pending - t.buffered_bytes in
+          t.buffered_bytes <- pending;
           (match t.encoding with
           | Identity | Fixed _ | Discard ->
             Serialize.Writer.schedule_fixed t.writer iovecs
           | Chunked _ ->
             Serialize.Writer.schedule_chunk t.writer ~length:lengthv iovecs);
-          Serialize.Writer.flush t.writer (function
-            | `Closed -> close_and_drain t
-            | `Written ->
+          Encoder.flush_with_reason
+            (Serialize.Writer.encoder t.writer)
+            (function
+            | Drain -> close_and_drain t
+            | Nothing_pending | Shift ->
               if t.buffered_bytes > 0
               then (
                 Encoder.shift encoder lengthv;

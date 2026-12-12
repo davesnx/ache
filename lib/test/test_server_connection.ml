@@ -535,6 +535,26 @@ let test_streaming_response () =
   write_string t "world!";
   writer_yielded t
 
+let test_append_after_partial_chunk () =
+  let body = ref None in
+  let t =
+    create (fun reqd ->
+      body :=
+        Some
+          (Request_descriptor.respond_with_streaming reqd (Response.create `OK)))
+  in
+  read_string t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  let body = Option.get !body in
+  Body.Writer.write_string body "abc";
+  Body.Writer.flush body ignore;
+  let first =
+    "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n"
+  in
+  Body.Writer.write_string body "de";
+  Body.Writer.close body;
+  let rest = write_partial_string t first (String.length first - 4) in
+  write_string t (rest ^ "2\r\nde\r\n0\r\n\r\n")
+
 let test_asynchronous_streaming_response () =
   let request = Request.create `GET "/" ~headers:Headers.connection_close in
   let response = Response.create `OK in
@@ -5445,6 +5465,7 @@ let tests =
   ; ( "asynchronous streaming response"
     , `Quick
     , test_asynchronous_streaming_response )
+  ; "append after a partial chunk", `Quick, test_append_after_partial_chunk
   ; ( "asynchronous streaming response, immediate flush"
     , `Quick
     , test_asynchronous_streaming_response_with_immediate_flush )
