@@ -1,6 +1,8 @@
 (library
  (name ache)
  (public_name ache)
+ (ocamlopt_flags
+  (:standard -inline 10))
  (foreign_stubs
   (language c)
   (names ache_bigstring_stubs ache_clock_stubs)))
