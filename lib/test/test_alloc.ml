@@ -148,6 +148,31 @@ let test_schedule_iovec () =
     "abcd"
     (Encoder.serialize_to_string encoder)
 
+let test_write_request () =
+  let request = Request.create ~headers `GET "/index.html" in
+  let write encoder = Ache_private.Serialize.write_request encoder request in
+  let expected =
+    "GET /index.html HTTP/1.1\r\n\
+     Host: example.com\r\n\
+     User-Agent: curl/8.5.0\r\n\
+     Accept: */*\r\n\
+     Content-Length: 0\r\n\
+     \r\n"
+  in
+  let encoder = Encoder.create (String.length expected) in
+  let reset () = ignore (Encoder.drain encoder : int) in
+  check ~reset "words to write a request head" 0 (fun () -> write encoder);
+  List.iter
+    (fun size ->
+       let encoder = Encoder.create size in
+       Encoder.write_char encoder '!';
+       write encoder;
+       Alcotest.(check string)
+         "request at nonzero offset"
+         ("!" ^ expected)
+         (Encoder.serialize_to_string encoder))
+    [ String.length expected; String.length expected + 1 ]
+
 let test_write_response () =
   let encoder = Encoder.create 0x400 in
   let response =
@@ -176,5 +201,6 @@ let tests =
   ; "transfer codings", `Quick, test_transfer_codings
   ; "Date cache hit", `Quick, test_date_hit
   ; "forward a slice", `Quick, test_schedule_iovec
+  ; "write a request head", `Quick, test_write_request
   ; "write a response head", `Quick, test_write_response
   ]

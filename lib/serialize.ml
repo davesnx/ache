@@ -108,18 +108,19 @@ let write_headers t headers =
   write_fields t (Headers.to_list headers);
   write_crlf t
 
-let check_request_head { Request.meth; target; headers; _ } =
+let checked_request_fields_length { Request.meth; target; headers; _ } =
   let meth = Method.to_string meth in
   if not (is_token meth) then invalid_argf "ache: invalid method %S" meth;
   if has_non_target_char target 0
   then invalid_argf "ache: invalid request target %S" target;
-  check_headers headers
+  check_fields 0 (Headers.to_rev_list headers)
 
 (* RFC 9112 §3.2: a target that fits the method, and one Host field in an
    HTTP/1.1 request (RFC 9110 §7.2). RFC 9112 §6.1-6.3: a body length the
    recipient can read. *)
-let check_request ({ Request.meth; target; version; headers } as request) =
-  check_request_head request;
+let checked_request_encoding
+      ({ Request.meth; target; version; headers } as request)
+  =
   if not (Request.target_fits_method meth target)
   then
     invalid_argf
@@ -145,19 +146,6 @@ let check_request ({ Request.meth; target; version; headers } as request) =
           "ache: invalid content-length %S"
           (String.concat ", " (Headers.get_multi headers "content-length"))
     else invalid_arg "ache: transfer-encoding does not end with chunked"
-
-let write_checked_request t { Request.meth; target; version; headers } =
-  write_string t (Method.to_string meth);
-  write_space t;
-  write_string t target;
-  write_space t;
-  write_version t version;
-  write_crlf t;
-  write_headers t headers
-
-let write_request t request =
-  check_request_head request;
-  write_checked_request t request
 
 let checked_fields_length { Response.status; reason; headers; _ } =
   (match status with
@@ -226,6 +214,46 @@ let rec put_fields_before buf stop = function
     Bigstring.unsafe_set_int16_ne buf p colon_space_ne;
     ignore (put_crlf buf (put buf (p + 2) value) : int);
     (put_fields_before [@tailcall]) buf start rest
+
+let write_checked_request
+      t
+      ~fields_length
+      { Request.meth; target; version; headers }
+  =
+  let meth = Method.to_string meth in
+  let version = Version.to_string version in
+  let len =
+    String.length meth
+    + String.length target
+    + String.length version
+    + fields_length
+    + 6
+  in
+  let pos = reserve t len in
+  if pos < 0
+  then (
+    write_string t meth;
+    write_space t;
+    write_string t target;
+    write_space t;
+    write_string t version;
+    write_crlf t;
+    write_headers t headers)
+  else
+    let buf = buffer t in
+    let p = put buf pos meth in
+    Bigstring.unsafe_set buf p ' ';
+    let p = put buf (p + 1) target in
+    Bigstring.unsafe_set buf p ' ';
+    let p = put_crlf buf (put buf (p + 1) version) + fields_length in
+    put_fields_before buf p (Headers.to_rev_list headers);
+    let stop = put_crlf buf p in
+    assert (stop - pos = len);
+    advance t len
+
+let write_request t request =
+  let fields_length = checked_request_fields_length request in
+  write_checked_request t ~fields_length request
 
 let version_and_space : Version.t -> string = function
   | { major = 1; minor = 1 } -> "HTTP/1.1 "
@@ -337,7 +365,10 @@ module Writer = struct
 
   let buffer t = t.buffer
   let encoder t = t.encoder
-  let write_checked_request t request = write_checked_request t.encoder request
+
+  let write_checked_request t ~fields_length request =
+    write_checked_request t.encoder ~fields_length request
+
   let write_response t response = write_response t.encoder response
 
   let write_response_with t response ~date ~keep_alive =

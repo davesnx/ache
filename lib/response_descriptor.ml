@@ -18,6 +18,7 @@ end
 
 type t =
   { request : Request.t
+  ; fields_length : int
   ; request_body : Body.Writer.t
   ; response_handler : Response.t -> Body.Reader.t -> unit
   ; error_handler : error -> unit
@@ -27,8 +28,16 @@ type t =
   ; mutable persistent : bool
   }
 
-let create ~error_handler ~writer ~response_handler request request_body =
+let create
+      ~error_handler
+      ~writer
+      ~response_handler
+      ~fields_length
+      request
+      request_body
+  =
   { request
+  ; fields_length
   ; request_body
   ; response_handler
   ; error_handler
@@ -102,7 +111,10 @@ let write_request t =
   if Writer.is_closed t.writer
   then report_error t `Connection_closed
   else (
-    Writer.write_checked_request t.writer t.request;
+    Writer.write_checked_request
+      t.writer
+      ~fields_length:t.fields_length
+      t.request;
     t.state <- Awaiting_response)
 
 let persistent_connection t =

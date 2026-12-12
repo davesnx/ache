@@ -101,13 +101,15 @@ let request
       ~error_handler
       ~response_handler
   =
-  let encoding = Serialize.check_request request in
+  let fields_length = Serialize.checked_request_fields_length request in
+  let encoding = Serialize.checked_request_encoding request in
   let request_body = create_request_body t encoding in
   let respd =
     Response_descriptor.create
       ~error_handler
       ~writer:t.writer
       ~response_handler
+      ~fields_length
       request
       request_body
   in
