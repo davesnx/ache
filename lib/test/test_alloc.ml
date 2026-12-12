@@ -112,6 +112,21 @@ let test_mem_miss () =
   check "words of Headers.mem on an absent field" 0 (fun () ->
     Headers.mem headers "transfer-encoding")
 
+let test_transfer_codings () =
+  let headers =
+    Headers.of_list
+      [ "Transfer-Encoding", "gzip, deflate"
+      ; "transfer-encoding", " , ChUnKeD\t,"
+      ]
+  in
+  let request = Request.create ~headers `POST "/" in
+  Alcotest.(check bool)
+    "final coding"
+    true
+    (Request.body_length request = `Chunked);
+  check "words to scan transfer codings" 0 (fun () ->
+    Request.body_length request)
+
 let second = 1_700_000_000
 
 let test_date_hit () =
@@ -158,6 +173,7 @@ let tests =
   ; "Headers.get miss", `Quick, test_get_miss
   ; "Headers.mem hit", `Quick, test_mem_hit
   ; "Headers.mem miss", `Quick, test_mem_miss
+  ; "transfer codings", `Quick, test_transfer_codings
   ; "Date cache hit", `Quick, test_date_hit
   ; "forward a slice", `Quick, test_schedule_iovec
   ; "write a response head", `Quick, test_write_response

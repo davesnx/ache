@@ -75,7 +75,7 @@ end
 
 type fields =
   { mutable lengths : string list
-  ; mutable codings : string list
+  ; mutable coding : Message.Transfer_encoding.t
   ; mutable options : string list
   }
 
@@ -86,7 +86,7 @@ let rec collect_fields f = function
     | 14 when Headers.ci_equal name "content-length" ->
       f.lengths <- value :: f.lengths
     | 17 when Headers.ci_equal name "transfer-encoding" ->
-      f.codings <- value :: f.codings
+      f.coding <- Message.Transfer_encoding.prepend value f.coding
     | 10 when Headers.ci_equal name "connection" ->
       f.options <- value :: f.options
     | _ -> ());
@@ -94,32 +94,18 @@ let rec collect_fields f = function
 
 let fields headers =
   collect_fields
-    { lengths = []; codings = []; options = [] }
+    { lengths = []; coding = Absent; options = [] }
     (Headers.to_rev_list headers)
-
-let final_coding = function
-  | [] -> None
-  | codings ->
-    codings
-    |> List.concat_map (String.split_on_char ',')
-    |> List.map String.trim
-    |> List.filter (fun coding -> coding <> "")
-    |> List.rev
-    |> ( function
-     | [] -> Some ""
-     | coding :: _ -> Some coding )
 
 (* RFC 9112 §6.1: a Transfer-Encoding field that lists no coding. *)
 let has_empty_transfer_encoding { headers; _ } =
-  match final_coding (fields headers).codings with
-  | Some "" -> true
-  | Some _ | None -> false
+  Message.Transfer_encoding.of_headers headers = Empty
 
 let length_of_fields ~proxy f : Body_length.t =
-  match final_coding f.codings with
-  | Some coding when Headers.ci_equal coding "chunked" -> `Chunked
-  | Some _ -> `Close_delimited
-  | None ->
+  match f.coding with
+  | Chunked | Other_then_chunked | Repeated_chunked -> `Chunked
+  | Empty | Not_chunked -> `Close_delimited
+  | Absent ->
     (match f.lengths with
     | [] -> `Close_delimited
     | value :: values ->
@@ -162,7 +148,7 @@ let frame ~fn ~request_method ~request_version ~persistent ~length t =
   in
   let f = fields t.headers in
   let has_length = f.lengths <> [] in
-  let has_coding = f.codings <> [] in
+  let has_coding = f.coding <> Absent in
   let http_1_1 = Message.at_least_v1_1 request_version in
   let tunnel = request_method = `CONNECT && Status.is_successful t.status in
   let persists = persistent && persistent_of_options t.version f.options in

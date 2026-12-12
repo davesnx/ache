@@ -55,26 +55,17 @@ module Body_length = struct
     | `Error `Bad_request -> Format.pp_print_string fmt "Error: Bad request"
 end
 
-let transfer_codings headers =
-  List.filter
-    (fun coding -> coding <> "")
-    (Message.list_members (Headers.get_multi headers "transfer-encoding"))
-
 let body_length { headers; _ } : Body_length.t =
-  if Headers.mem headers "transfer-encoding"
-  then
-    if Headers.mem headers "content-length"
-    then bad_request
-    else
-      match List.rev (transfer_codings headers) with
-      | last :: _ when Headers.ci_equal last "chunked" -> `Chunked
-      | _ -> bad_request
-  else
-    match Headers.get_multi headers "content-length" with
+  match Message.Transfer_encoding.of_headers headers with
+  | Empty | Not_chunked -> bad_request
+  | Chunked | Other_then_chunked | Repeated_chunked ->
+    if Headers.mem headers "content-length" then bad_request else `Chunked
+  | Absent ->
+    (match Headers.get_multi headers "content-length" with
     | [] -> `Fixed 0L
     | value :: values ->
       let len = Message.content_length value values in
-      if len >= 0L then `Fixed len else bad_request
+      if len >= 0L then `Fixed len else bad_request)
 
 type error =
   [ `Bad_request of string
@@ -217,56 +208,42 @@ let target_fits_method meth target =
     String.starts_with ~prefix:"/" target
     || (is_absolute_form target && has_valid_authority target)
 
-let transfer_coding_error { version; headers; _ } =
-  if not (Headers.mem headers "transfer-encoding")
-  then None
-  else if not (Message.at_least_v1_1 version)
-  then Some (`Bad_request "Transfer-Encoding in an HTTP/1.0 request")
-  else
-    match List.rev (transfer_codings headers) with
-    | last :: rest when Headers.ci_equal last "chunked" ->
-      if List.exists (Headers.ci_equal "chunked") rest
-      then Some (`Bad_request "chunked transfer coding applied twice")
-      else if rest <> []
-      then Some `Not_implemented
-      else None
-    | _ -> Some (`Bad_request "chunked is not the final transfer coding")
-
 (* [content_lengths] holds the Content-Length values in received order, as
    [Headers.get_multi] returns them. *)
 let received_framing
-      ({ headers; _ } as t)
-      ~has_transfer_encoding
+      version
+      ~(coding : Message.Transfer_encoding.t)
       content_lengths
   =
-  if has_transfer_encoding
-  then
-    match transfer_coding_error t with
-    | Some error -> Error error
-    | None ->
-      (match body_length t with
-      | `Error `Bad_request ->
-        if Headers.mem headers "transfer-encoding"
-        then Error (`Bad_request "both Content-Length and Transfer-Encoding")
-        else Error (`Bad_request "invalid Content-Length")
-      | (`Fixed _ | `Chunked) as length -> Ok length)
-  else
-    match content_lengths with
+  match coding with
+  | Absent ->
+    (match content_lengths with
     | [] -> Ok (`Fixed 0L)
     | value :: values ->
       let len = Message.content_length value values in
       if len >= 0L
       then Ok (`Fixed len)
-      else Error (`Bad_request "invalid Content-Length")
+      else Error (`Bad_request "invalid Content-Length"))
+  | _ when not (Message.at_least_v1_1 version) ->
+    Error (`Bad_request "Transfer-Encoding in an HTTP/1.0 request")
+  | Empty | Not_chunked ->
+    Error (`Bad_request "chunked is not the final transfer coding")
+  | Repeated_chunked ->
+    Error (`Bad_request "chunked transfer coding applied twice")
+  | Other_then_chunked -> Error `Not_implemented
+  | Chunked ->
+    if content_lengths = []
+    then Ok `Chunked
+    else Error (`Bad_request "both Content-Length and Transfer-Encoding")
 
 let is_origin_form target =
   String.length target > 0 && String.unsafe_get target 0 = '/'
 
 let check_received
-      ({ meth; target; version; _ } as t)
+      { meth; target; version; _ }
       ~hosts
       ~host
-      ~has_transfer_encoding
+      ~coding
       content_lengths
   =
   if hosts = 0 && Message.at_least_v1_1 version
@@ -276,7 +253,7 @@ let check_received
   else if hosts = 1 && not (is_host_field host)
   then Error (`Bad_request "invalid Host field value")
   else if meth <> `CONNECT && is_origin_form target
-  then received_framing t ~has_transfer_encoding content_lengths
+  then received_framing version ~coding content_lengths
   else if
     meth <> `CONNECT
     && is_absolute_form target
@@ -289,14 +266,13 @@ let check_received
        ignored (decision 0016). *)
   else if meth = `CONNECT
   then Ok (`Fixed 0L)
-  else received_framing t ~has_transfer_encoding content_lengths
+  else received_framing version ~coding content_lengths
 
 (* One pass over the fields for Host, Transfer-Encoding and Content-Length. The
    fields are in reverse order, so consing gives the received order. *)
-let rec scan_fields t fields ~hosts ~host ~has_transfer_encoding content_lengths
-  =
+let rec scan_fields t fields ~hosts ~host ~coding content_lengths =
   match fields with
-  | [] -> check_received t ~hosts ~host ~has_transfer_encoding content_lengths
+  | [] -> check_received t ~hosts ~host ~coding content_lengths
   | (name, value) :: fields ->
     (match String.length name with
     | 4 when Headers.ci_equal name "host" ->
@@ -305,7 +281,7 @@ let rec scan_fields t fields ~hosts ~host ~has_transfer_encoding content_lengths
         fields
         ~hosts:(hosts + 1)
         ~host:value
-        ~has_transfer_encoding
+        ~coding
         content_lengths
     | 14 when Headers.ci_equal name "content-length" ->
       (scan_fields [@tailcall])
@@ -313,7 +289,7 @@ let rec scan_fields t fields ~hosts ~host ~has_transfer_encoding content_lengths
         fields
         ~hosts
         ~host
-        ~has_transfer_encoding
+        ~coding
         (value :: content_lengths)
     | 17 when Headers.ci_equal name "transfer-encoding" ->
       (scan_fields [@tailcall])
@@ -321,16 +297,10 @@ let rec scan_fields t fields ~hosts ~host ~has_transfer_encoding content_lengths
         fields
         ~hosts
         ~host
-        ~has_transfer_encoding:true
+        ~coding:(Message.Transfer_encoding.prepend value coding)
         content_lengths
     | _ ->
-      (scan_fields [@tailcall])
-        t
-        fields
-        ~hosts
-        ~host
-        ~has_transfer_encoding
-        content_lengths)
+      (scan_fields [@tailcall]) t fields ~hosts ~host ~coding content_lengths)
 
 let received_body_length ({ version; headers; _ } as t) =
   if version.major <> 1
@@ -341,7 +311,7 @@ let received_body_length ({ version; headers; _ } as t) =
       (Headers.to_rev_list headers)
       ~hosts:0
       ~host:""
-      ~has_transfer_encoding:false
+      ~coding:Absent
       []
 
 let persistent_connection { version; headers; _ } =

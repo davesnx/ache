@@ -489,6 +489,13 @@ let framing_rejected () =
          \r\n" )
     ; ( 400
       , "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked;x=1\r\n\r\n" )
+    ; ( 400
+      , "POST / HTTP/1.1\r\n\
+         Host: a\r\n\
+         Transfer-Encoding: ChUnKeD, gzip\r\n\
+         Transfer-Encoding: , chunked, \r\n\
+         \r\n" )
+    ; 400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: , \t,\r\n\r\n"
     ; ( 501
       , "POST / HTTP/1.1\r\n\
          Host: a\r\n\
@@ -526,6 +533,16 @@ let framing_accepted () =
     ; ( "POST / HTTP/1.1\r\n\
          Host: a\r\n\
          Transfer-Encoding: ,chunked\r\n\
+         \r\n\
+         3\r\n\
+         abc\r\n\
+         0\r\n\
+         \r\n"
+      , "abc" )
+    ; ( "POST / HTTP/1.1\r\n\
+         Host: a\r\n\
+         Transfer-Encoding: , cHuNkEd \t, \r\n\
+         Transfer-Encoding: , ,\r\n\
          \r\n\
          3\r\n\
          abc\r\n\
