@@ -225,7 +225,7 @@ let content_length_of_span s first last =
 
 (* RFC 9110 §8.6, RFC 9112 §6.3: Content-Length = 1*DIGIT; a list of identical
    values is one value. [-1L] marks an invalid value. *)
-let content_length value values =
+let content_length_members value values =
   let stop = member_end value 0 in
   let first = skip_forward value 0 stop in
   let last = skip_backward value first stop in
@@ -235,3 +235,11 @@ let content_length value values =
     && values_equal values value first last
   then content_length_of_span value first last
   else -1L
+
+let content_length value values =
+  let len = String.length value in
+  if values = [] && len > 0 && len <= max_int_digits
+  then
+    let n = digits_value value 0 len 0 in
+    if n >= 0 then Int64.of_int n else content_length_members value values
+  else content_length_members value values

@@ -676,7 +676,13 @@ let content_length_shared () =
        match Response.body_length ~request_method:`GET (response cl) with
        | `Fixed m -> Alcotest.(check int64) cl n m
        | len -> Alcotest.failf "%S: %a" cl Response.Body_length.pp_hum len)
-    [ "5", 5L; "5, 5", 5L; "05", 5L ]
+    [ "5", 5L
+    ; "5, 5", 5L
+    ; "05", 5L
+    ; " 42\t", 42L
+    ; "999999999999999999", 999999999999999999L
+    ; "9223372036854775807", Int64.max_int
+    ]
 
 let connection_close_option () =
   List.iter
