@@ -171,7 +171,7 @@ let frame ~fn ~request_method ~request_version ~persistent ~length t =
     | Some length -> length
     | None -> length_of_fields ~proxy:false f
   in
-  let t, encoding =
+  let ((t, encoding) as framed) =
     match body_length with
     | `Error (`Bad_gateway | `Internal_server_error) ->
       reject
@@ -180,7 +180,7 @@ let frame ~fn ~request_method ~request_version ~persistent ~length t =
            "invalid content-length %S"
            (String.concat ", " (Headers.get_multi t.headers "content-length")))
     | `No_body -> t, `No_body
-    | `Fixed n ->
+    | `Fixed n as encoding ->
       (match length with
       | Some length when Int64.of_int length <> n ->
         reject
@@ -189,7 +189,7 @@ let frame ~fn ~request_method ~request_version ~persistent ~length t =
              "content-length is %Ld but the body has %d bytes"
              n
              length)
-      | _ -> t, `Fixed n)
+      | _ -> t, encoding)
     | `Close_delimited when tunnel -> t, `Close_delimited
     | (`Chunked | `Close_delimited) when length <> None && has_coding ->
       reject fn "transfer-encoding is set on a body of known length"
@@ -212,7 +212,7 @@ let frame ~fn ~request_method ~request_version ~persistent ~length t =
   then add "connection" "close" t, encoding
   else if (not http_1_1) && persists && f.options = []
   then add "connection" "keep-alive" t, encoding
-  else t, encoding
+  else framed
 
 let pp_hum fmt { version; status; reason; headers } =
   Format.fprintf
