@@ -221,6 +221,9 @@ type 'a iovec =
 (** A view into {!iovec.buffer} starting at {!iovec.off} and with length
     {!iovec.len}. *)
 
+val schedule_iovec : t -> bigstring iovec -> unit
+(** Same lifetime and range requirements as {!schedule_bigstring}. *)
+
 type operation =
   [ `Writev of bigstring iovec list
   | `Yield

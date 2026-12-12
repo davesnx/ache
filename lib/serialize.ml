@@ -350,12 +350,11 @@ module Writer = struct
 
   let rec schedule_fixed t = function
     | [] -> ()
-    | { Iovec.buffer; off; len } :: iovecs ->
-      schedule_bigstring t ~off ~len buffer;
-      (schedule_fixed [@tailcall]) t iovecs
+    | iovec :: rest ->
+      Encoder.schedule_iovec t.encoder iovec;
+      (schedule_fixed [@tailcall]) t rest
 
-  let schedule_chunk t iovecs =
-    let length = Iovec.lengthv iovecs in
+  let schedule_chunk t ~length iovecs =
     write_chunk_length t.encoder length;
     schedule_fixed t iovecs;
     write_crlf t.encoder

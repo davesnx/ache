@@ -197,16 +197,16 @@ let of_bigstring buffer =
 let create size = of_bigstring (Bigstring.create size)
 let writable_exn t = if t.closed then failwith "cannot write to closed writer"
 
-let schedule_iovec t ?(off = 0) ~len buffer =
-  t.bytes_received <- t.bytes_received + len;
-  Buffers.enqueue (Iovec.create buffer ~off ~len) t.scheduled
+let enqueue_iovec t iovec =
+  t.bytes_received <- t.bytes_received + iovec.len;
+  Buffers.enqueue iovec t.scheduled
 
 let flush_buffer t =
   let len = t.write_pos - t.scheduled_pos in
   if len > 0
   then begin
     let off = t.scheduled_pos in
-    schedule_iovec t ~off ~len t.buffer;
+    enqueue_iovec t (Iovec.create t.buffer ~off ~len);
     t.scheduled_pos <- t.write_pos
   end
 
@@ -234,13 +234,17 @@ let[@inline] check_range op ~off ~len ~size =
   if off < 0 || len < 0 || size - off < len
   then invalid_range op ~off ~len ~size
 
-let schedule_bigstring t ?(off = 0) ?len a =
+let schedule_iovec t ({ buffer; off; len } as iovec) =
   writable_exn t;
-  let size = Bigstring.length a in
-  let len = match len with None -> size - off | Some len -> len in
-  check_range "schedule_bigstring" ~off ~len ~size;
+  check_range "schedule_bigstring" ~off ~len ~size:(Bigstring.length buffer);
   flush_buffer t;
-  if len > 0 then schedule_iovec t ~off ~len a
+  if len > 0 then enqueue_iovec t iovec
+
+let schedule_bigstring t ?(off = 0) ?len buffer =
+  let len =
+    match len with None -> Bigstring.length buffer - off | Some len -> len
+  in
+  schedule_iovec t (Iovec.create buffer ~off ~len)
 
 (* The size up to which a full buffer is replaced by a larger one. The
    replacement becomes the serializer's buffer for good: once all its output is
@@ -287,7 +291,7 @@ let advance t len = t.write_pos <- t.write_pos + len
 
 let schedule_copy t buffer ~len =
   flush_buffer t;
-  schedule_iovec t ~len buffer
+  enqueue_iovec t (Iovec.create buffer ~off:0 ~len)
 
 let write_string t ?(off = 0) ?len a =
   writable_exn t;

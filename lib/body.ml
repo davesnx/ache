@@ -410,7 +410,8 @@ module Writer = struct
           (match t.encoding with
           | Identity | Fixed _ | Discard ->
             Serialize.Writer.schedule_fixed t.writer iovecs
-          | Chunked _ -> Serialize.Writer.schedule_chunk t.writer iovecs);
+          | Chunked _ ->
+            Serialize.Writer.schedule_chunk t.writer ~length:lengthv iovecs);
           Serialize.Writer.flush t.writer (function
             | `Closed -> close_and_drain t
             | `Written ->

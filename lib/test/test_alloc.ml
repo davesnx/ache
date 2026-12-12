@@ -84,6 +84,21 @@ let test_date_hit () =
   check "words of a Date cache hit" 0 (fun () ->
     Ache_private.Http_date.cached second)
 
+let test_schedule_iovec () =
+  let encoder = Encoder.create 16 in
+  let buffer = Bigstring.of_string "abcd" ~off:0 ~len:4 in
+  let slice = { Encoder.buffer; off = 1; len = 2 } in
+  let reset () = ignore (Encoder.drain encoder : int) in
+  check ~reset "words to forward a slice" 0 (fun () ->
+    Encoder.schedule_iovec encoder slice);
+  Encoder.write_char encoder 'a';
+  Encoder.schedule_iovec encoder slice;
+  Encoder.write_char encoder 'd';
+  Alcotest.(check string)
+    "slice order"
+    "abcd"
+    (Encoder.serialize_to_string encoder)
+
 let test_write_response () =
   let encoder = Encoder.create 0x400 in
   let response =
@@ -109,5 +124,6 @@ let tests =
   ; "Headers.mem hit", `Quick, test_mem_hit
   ; "Headers.mem miss", `Quick, test_mem_miss
   ; "Date cache hit", `Quick, test_date_hit
+  ; "forward a slice", `Quick, test_schedule_iovec
   ; "write a response head", `Quick, test_write_response
   ]
