@@ -429,7 +429,13 @@ if [ -n "${BREAK_AT:-}" ]; then
   events+=$(printf ',mem:0x%x:x' $((0x$base + 0x$offset)))
 fi
 
-run_wrk 2 >"$tmp/warmup.out" 2>&1
+load_failed() {
+  echo "cost.sh: $1" >&2
+  cat "$tmp/$2.out" >&2
+  server_failed
+}
+
+run_wrk 2 >"$tmp/warmup.out" 2>&1 || load_failed "warmup failed" warmup
 run_wrk "$duration" >"$tmp/wrk.out" 2>&1 &
 wrk_pid=$!
 sleep 1
@@ -456,7 +462,17 @@ if [ -n "$record_pid" ] && ! wait "$record_pid"; then
   exit 1
 fi
 wait "$wrk_pid"
+wrk_status=$?
 wrk_pid=
+[ "$wrk_status" -eq 0 ] || load_failed "load generator exited with $wrk_status" wrk
+
+req_s=$(awk '
+  /Socket errors|Non-2xx/ { exit 1 }
+  /^Requests\/sec:/ { rate = $2 }
+  END {
+    if (rate !~ /^[0-9]+([.][0-9]+)?$/ || rate + 0 <= 0) exit 1
+    printf "%.0f", rate
+  }' "$tmp/wrk.out") || load_failed "invalid workload" wrk
 
 first=$(counters 1) || server_failed
 second=$(counters 2) || server_failed
@@ -484,8 +500,6 @@ else
   kernel_cycles=$(awk -F, '$3 ~ /^cycles:k/ { print $1 }' "$tmp/perf.out")
   breaks=$(awk -F, '$3 ~ /^mem:/ { print $1 }' "$tmp/perf.out")
 fi
-req_s=$(awk '/^Requests\/sec:/ { printf "%.0f", $2 }' "$tmp/wrk.out")
-
 requests=$(delta requests)
 [ "$requests" -gt 0 ] || {
   echo "cost.sh: no request in the window" >&2
@@ -512,8 +526,6 @@ awk -v server="$server" -v timeouts="$timeouts" -v path="$path" \
     printf "\n"
   }'
 
-# wrk errors and anything else the server wrote to stderr.
-grep -E 'Socket errors|Non-2xx' "$tmp/wrk.out" >&2
 # Valgrind's own lines start with ==PID==.
 grep -Ev '^(vs-counters |==[0-9]+==)' "$tmp/server.err" >&2
 exit 0
