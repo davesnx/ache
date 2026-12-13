@@ -76,6 +76,60 @@ let rec has_member values token =
   | value :: values ->
     has_member_from value token 0 || (has_member [@tailcall]) values token
 
+module Transfer_encoding = struct
+  type t =
+    | Absent
+    | Empty
+    | Not_chunked
+    | Chunked
+    | Other_then_chunked
+    | Repeated_chunked
+
+  (* Headers arrive here in reverse wire order. The last nonempty coding
+     determines framing; a server also checks what precedes "chunked". *)
+  let rec member_start value stop =
+    if stop = 0 || value.[stop - 1] = ','
+    then stop
+    else (member_start [@tailcall]) value (stop - 1)
+
+  let rec scan value stop result =
+    match result with
+    | Not_chunked | Repeated_chunked -> result
+    | Absent | Empty | Chunked | Other_then_chunked ->
+      let start = member_start value stop in
+      let first = skip_forward value start stop in
+      let last = skip_backward value first stop in
+      let result =
+        if first = last
+        then result
+        else
+          let chunked =
+            last - first = 7 && ci_equal_at value first "chunked" 0
+          in
+          if result = Empty
+          then if chunked then Chunked else Not_chunked
+          else if chunked
+          then Repeated_chunked
+          else Other_then_chunked
+      in
+      if start = 0 then result else (scan [@tailcall]) value (start - 1) result
+
+  let prepend value result =
+    scan value (String.length value) (if result = Absent then Empty else result)
+
+  let rec of_fields result = function
+    | [] -> result
+    | (name, value) :: rest ->
+      let result =
+        if Headers.ci_equal name "transfer-encoding"
+        then prepend value result
+        else result
+      in
+      (of_fields [@tailcall]) result rest
+
+  let of_headers headers = of_fields Absent (Headers.to_rev_list headers)
+end
+
 (* Go's net/http badTrailer list. *)
 let forbidden_trailers =
   [ "authorization"
@@ -171,7 +225,7 @@ let content_length_of_span s first last =
 
 (* RFC 9110 §8.6, RFC 9112 §6.3: Content-Length = 1*DIGIT; a list of identical
    values is one value. [-1L] marks an invalid value. *)
-let content_length value values =
+let content_length_members value values =
   let stop = member_end value 0 in
   let first = skip_forward value 0 stop in
   let last = skip_backward value first stop in
@@ -181,3 +235,11 @@ let content_length value values =
     && values_equal values value first last
   then content_length_of_span value first last
   else -1L
+
+let content_length value values =
+  let len = String.length value in
+  if values = [] && len > 0 && len <= max_int_digits
+  then
+    let n = digits_value value 0 len 0 in
+    if n >= 0 then Int64.of_int n else content_length_members value values
+  else content_length_members value values

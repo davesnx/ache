@@ -40,12 +40,14 @@ module Ache_private = struct
     type t = Response_descriptor.t
 
     let awaiting request response_handler =
+      let fields_length = Serialize.checked_request_fields_length request in
       let writer = Serialize.Writer.create () in
       let respd =
         Response_descriptor.create
           ~error_handler:ignore
           ~writer
           ~response_handler
+          ~fields_length
           request
           (Body.Writer.create_empty ~writer)
       in

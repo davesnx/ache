@@ -37,8 +37,6 @@ type 'a iovec =
   ; len : int
   }
 
-exception Dequeue_empty
-
 module Deque (T : sig
     type t
 
@@ -50,9 +48,9 @@ module Deque (T : sig
   val create : int -> t
   val is_empty : t -> bool
   val enqueue : elem -> t -> unit
-  val dequeue_exn : t -> elem
+  val dequeue_nonempty : t -> elem
   val enqueue_front : elem -> t -> unit
-  val map_to_list : t -> f:(elem -> 'b) -> 'b list
+  val to_list : t -> elem list
 end = struct
   type elem = T.t
 
@@ -66,45 +64,38 @@ end = struct
   let create size = { elements = Array.make size sentinel; front = 0; back = 0 }
   let is_empty t = t.front = t.back
 
-  let ensure_space t =
-    if t.front = t.back && t.front > 0
+  let compact_or_grow t =
+    let len = t.back - t.front in
+    if t.front = 0
+    then begin
+      let new_ = Array.make (2 * len) sentinel in
+      Array.blit t.elements 0 new_ 0 len;
+      t.elements <- new_
+    end
+    else begin
+      Array.blit t.elements t.front t.elements 0 len;
+      Array.fill t.elements len t.front sentinel
+    end;
+    t.front <- 0;
+    t.back <- len
+
+  let enqueue e t =
+    if is_empty t
     then begin
       t.front <- 0;
       t.back <- 0
     end
-    else if t.back = Array.length t.elements - 1
-    then begin
-      let len = t.back - t.front in
-      if t.front > 0
-      then begin
-        (* Shift everything to the front of the array and then clear out
-         * dangling pointers to elements from their previous locations. *)
-        Array.blit t.elements t.front t.elements 0 len;
-        Array.fill t.elements len t.front sentinel
-      end
-      else begin
-        let old = t.elements in
-        let new_ = Array.(make (2 * length old) sentinel) in
-        Array.blit old t.front new_ 0 len;
-        t.elements <- new_
-      end;
-      t.front <- 0;
-      t.back <- len
-    end
-
-  let enqueue e t =
-    ensure_space t;
+    else if t.back = Array.length t.elements
+    then compact_or_grow t;
     t.elements.(t.back) <- e;
     t.back <- t.back + 1
 
-  let dequeue_exn t =
-    if is_empty t
-    then raise_notrace Dequeue_empty
-    else
-      let result = Array.unsafe_get t.elements t.front in
-      Array.unsafe_set t.elements t.front sentinel;
-      t.front <- t.front + 1;
-      result
+  let dequeue_nonempty t =
+    assert (not (is_empty t));
+    let result = Array.unsafe_get t.elements t.front in
+    Array.unsafe_set t.elements t.front sentinel;
+    t.front <- t.front + 1;
+    result
 
   let enqueue_front e t =
     (* This is in general not true for Deque data structures, but the usage
@@ -115,10 +106,10 @@ end = struct
     t.front <- t.front - 1;
     t.elements.(t.front) <- e
 
-  let map_to_list t ~f =
+  let to_list t =
     let result = ref [] in
     for i = t.back - 1 downto t.front do
-      result := f t.elements.(i) :: !result
+      result := t.elements.(i) :: !result
     done;
     !result
 end
@@ -197,16 +188,16 @@ let of_bigstring buffer =
 let create size = of_bigstring (Bigstring.create size)
 let writable_exn t = if t.closed then failwith "cannot write to closed writer"
 
-let schedule_iovec t ?(off = 0) ~len buffer =
-  t.bytes_received <- t.bytes_received + len;
-  Buffers.enqueue (Iovec.create buffer ~off ~len) t.scheduled
+let enqueue_iovec t iovec =
+  t.bytes_received <- t.bytes_received + iovec.len;
+  Buffers.enqueue iovec t.scheduled
 
 let flush_buffer t =
   let len = t.write_pos - t.scheduled_pos in
   if len > 0
   then begin
     let off = t.scheduled_pos in
-    schedule_iovec t ~off ~len t.buffer;
+    enqueue_iovec t (Iovec.create t.buffer ~off ~len);
     t.scheduled_pos <- t.write_pos
   end
 
@@ -234,13 +225,17 @@ let[@inline] check_range op ~off ~len ~size =
   if off < 0 || len < 0 || size - off < len
   then invalid_range op ~off ~len ~size
 
-let schedule_bigstring t ?(off = 0) ?len a =
+let schedule_iovec t ({ buffer; off; len } as iovec) =
   writable_exn t;
-  let size = Bigstring.length a in
-  let len = match len with None -> size - off | Some len -> len in
-  check_range "schedule_bigstring" ~off ~len ~size;
+  check_range "schedule_bigstring" ~off ~len ~size:(Bigstring.length buffer);
   flush_buffer t;
-  if len > 0 then schedule_iovec t ~off ~len a
+  if len > 0 then enqueue_iovec t iovec
+
+let schedule_bigstring t ?(off = 0) ?len buffer =
+  let len =
+    match len with None -> Bigstring.length buffer - off | Some len -> len
+  in
+  schedule_iovec t (Iovec.create buffer ~off ~len)
 
 (* The size up to which a full buffer is replaced by a larger one. The
    replacement becomes the serializer's buffer for good: once all its output is
@@ -287,7 +282,7 @@ let advance t len = t.write_pos <- t.write_pos + len
 
 let schedule_copy t buffer ~len =
   flush_buffer t;
-  schedule_iovec t ~len buffer
+  enqueue_iovec t (Iovec.create buffer ~off:0 ~len)
 
 let write_string t ?(off = 0) ?len a =
   writable_exn t;
@@ -334,6 +329,26 @@ let write_char t c =
   Bigstring.unsafe_set t.buffer t.write_pos c;
   t.write_pos <- t.write_pos + 1
 
+let rec hex_width n width =
+  let rest = n lsr 4 in
+  if rest = 0 then width else (hex_width [@tailcall]) rest (width + 1)
+
+let rec put_hex buffer pos n =
+  Bigstring.unsafe_set
+    buffer
+    pos
+    (String.unsafe_get "0123456789abcdef" (n land 15));
+  let rest = n lsr 4 in
+  if rest <> 0 then (put_hex [@tailcall]) buffer (pos - 1) rest
+
+let write_hex t n =
+  writable_exn t;
+  let width = hex_width n 1 in
+  ensure_space t width;
+  let stop = t.write_pos + width in
+  put_hex t.buffer (stop - 1) n;
+  t.write_pos <- stop
+
 module LE = struct
   external bswap16 : int -> int = "%bswap16"
   external bswap_int64 : int64 -> int64 = "%bswap_int64"
@@ -371,15 +386,18 @@ let yield t = t.yield <- true
 let unyield t = t.yield <- false
 
 let rec shift_buffers t written =
-  match Buffers.dequeue_exn t.scheduled with
-  | exception Dequeue_empty ->
+  if Buffers.is_empty t.scheduled
+  then begin
     assert (written = 0);
     if t.scheduled_pos = t.write_pos
     then begin
       t.scheduled_pos <- 0;
       t.write_pos <- 0
     end
-  | { len; _ } as iovec ->
+  end
+  else
+    let iovec = Buffers.dequeue_nonempty t.scheduled in
+    let len = iovec.len in
     if len <= written
     then begin
       (shift_buffers [@tailcall]) t (written - len)
@@ -387,9 +405,9 @@ let rec shift_buffers t written =
     else Buffers.enqueue_front (Iovec.shift iovec written) t.scheduled
 
 let rec shift_flushes t ~reason =
-  match Flushes.dequeue_exn t.flushed with
-  | exception Dequeue_empty -> ()
-  | (threshold, f) as flush ->
+  if not (Flushes.is_empty t.flushed)
+  then
+    let ((threshold, f) as flush) = Flushes.dequeue_nonempty t.flushed in
     (* Edited notes from @dinosaure:
      *
      * The quantities [t.bytes_written] and [threshold] are always going to be
@@ -433,10 +451,7 @@ let operation t =
     t.yield <- false;
     `Yield
   end
-  else begin
-    let iovecs = Buffers.map_to_list t.scheduled ~f:(fun x -> x) in
-    `Writev iovecs
-  end
+  else `Writev (Buffers.to_list t.scheduled)
 
 let serialize_to_string t =
   close t;

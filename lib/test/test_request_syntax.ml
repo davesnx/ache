@@ -489,6 +489,13 @@ let framing_rejected () =
          \r\n" )
     ; ( 400
       , "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked;x=1\r\n\r\n" )
+    ; ( 400
+      , "POST / HTTP/1.1\r\n\
+         Host: a\r\n\
+         Transfer-Encoding: ChUnKeD, gzip\r\n\
+         Transfer-Encoding: , chunked, \r\n\
+         \r\n" )
+    ; 400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: , \t,\r\n\r\n"
     ; ( 501
       , "POST / HTTP/1.1\r\n\
          Host: a\r\n\
@@ -526,6 +533,16 @@ let framing_accepted () =
     ; ( "POST / HTTP/1.1\r\n\
          Host: a\r\n\
          Transfer-Encoding: ,chunked\r\n\
+         \r\n\
+         3\r\n\
+         abc\r\n\
+         0\r\n\
+         \r\n"
+      , "abc" )
+    ; ( "POST / HTTP/1.1\r\n\
+         Host: a\r\n\
+         Transfer-Encoding: , cHuNkEd \t, \r\n\
+         Transfer-Encoding: , ,\r\n\
          \r\n\
          3\r\n\
          abc\r\n\
@@ -659,7 +676,13 @@ let content_length_shared () =
        match Response.body_length ~request_method:`GET (response cl) with
        | `Fixed m -> Alcotest.(check int64) cl n m
        | len -> Alcotest.failf "%S: %a" cl Response.Body_length.pp_hum len)
-    [ "5", 5L; "5, 5", 5L; "05", 5L ]
+    [ "5", 5L
+    ; "5, 5", 5L
+    ; "05", 5L
+    ; " 42\t", 42L
+    ; "999999999999999999", 999999999999999999L
+    ; "9223372036854775807", Int64.max_int
+    ]
 
 let connection_close_option () =
   List.iter
