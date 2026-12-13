@@ -85,8 +85,7 @@ let create ?(config = Config.default) () =
   ; reuse_timeout = None
   }
 
-let create_request_body ~request t =
-  match Request.body_length request with
+let create_request_body t = function
   | `Fixed 0L -> Body.Writer.create_empty ~writer:t.writer
   | (`Fixed _ | `Chunked) as encoding ->
     Body.Writer.create
@@ -94,9 +93,6 @@ let create_request_body ~request t =
       (Bigstring.create t.config.request_body_buffer_size)
       ~encoding
       ~writer:t.writer
-  | `Error `Bad_request ->
-    (* [Serialize.check_request] rejected this request before. *)
-    assert false
 
 let request
       t
@@ -105,13 +101,15 @@ let request
       ~error_handler
       ~response_handler
   =
-  Serialize.check_request request;
-  let request_body = create_request_body ~request t in
+  let fields_length = Serialize.checked_request_fields_length request in
+  let encoding = Serialize.checked_request_encoding request in
+  let request_body = create_request_body t encoding in
   let respd =
     Response_descriptor.create
       ~error_handler
       ~writer:t.writer
       ~response_handler
+      ~fields_length
       request
       request_body
   in

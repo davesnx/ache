@@ -96,6 +96,9 @@ val write_bigstring : t -> ?off:int -> ?len:int -> bigstring -> unit
 val write_char : t -> char -> unit
 (** [write_char t char] copies [char] into the serializer's internal buffer. *)
 
+val write_hex : t -> int -> unit
+(** Unsigned hexadecimal, lowercase, with no prefix or padding. *)
+
 (** Little endian serializers *)
 module LE : sig
   val write_uint16 : t -> int -> unit
@@ -220,6 +223,9 @@ type 'a iovec =
   }
 (** A view into {!iovec.buffer} starting at {!iovec.off} and with length
     {!iovec.len}. *)
+
+val schedule_iovec : t -> bigstring iovec -> unit
+(** Same lifetime and range requirements as {!schedule_bigstring}. *)
 
 type operation =
   [ `Writev of bigstring iovec list
