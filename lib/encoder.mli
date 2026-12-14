@@ -227,6 +227,10 @@ type 'a iovec =
 val schedule_iovec : t -> bigstring iovec -> unit
 (** Same lifetime and range requirements as {!schedule_bigstring}. *)
 
+val pending_suffix : t -> len:int -> bigstring iovec list
+(** The last [len] pending bytes, in wire order. [len] must cover whole
+    slices, as when forwarding all bytes added since the previous call. *)
+
 type operation =
   [ `Writev of bigstring iovec list
   | `Yield
@@ -252,6 +256,10 @@ val operation : t -> operation
 (** [operation t] is the next operation that the caller must perform on behalf
     of the serializer [t]. See the documentation for the {!type:operation}
     type for details on how callers should handle these operations. *)
+
+val write_operation : t -> operation
+(** Like {!val:operation}, but offers only a bounded prefix of the queue so
+    retries after short writes cost the same regardless of the backlog. *)
 
 (** {2 Convenience Functions}
 

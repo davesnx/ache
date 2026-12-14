@@ -50,6 +50,8 @@ module Deque (T : sig
   val enqueue : elem -> t -> unit
   val dequeue_nonempty : t -> elem
   val enqueue_front : elem -> t -> unit
+  val length : t -> int
+  val get : t -> int -> elem
   val to_list : t -> elem list
 end = struct
   type elem = T.t
@@ -105,6 +107,12 @@ end = struct
     assert (t.front > 0);
     t.front <- t.front - 1;
     t.elements.(t.front) <- e
+
+  let length t = t.back - t.front
+
+  let get t i =
+    assert (i >= 0 && i < length t);
+    t.elements.(t.front + i)
 
   let to_list t =
     let result = ref [] in
@@ -380,6 +388,18 @@ let buffer t = t.buffer
 let pending_bytes t =
   t.write_pos - t.scheduled_pos + (t.bytes_received - t.bytes_written)
 
+let rec collect_suffix buffers i remaining acc =
+  if remaining = 0
+  then acc
+  else
+    let v = Buffers.get buffers (i - 1) in
+    assert (v.len <= remaining);
+    collect_suffix buffers (i - 1) (remaining - v.len) (v :: acc)
+
+let pending_suffix t ~len =
+  flush_buffer t;
+  collect_suffix t.scheduled (Buffers.length t.scheduled) len []
+
 let has_pending_output t = pending_bytes t <> 0
 let has_pending_flushes t = not (Flushes.is_empty t.flushed)
 let yield t = t.yield <- true
@@ -437,21 +457,42 @@ let shift_internal t written ~reason =
 
 let shift t written = shift_internal t written ~reason:Shift
 
-let operation t =
+(* Aim for five full TLS records even with small slices, up to the vector limit
+   of the socket adapters. *)
+let write_window = 5 * 0x4000
+let max_iovecs = 1024
+
+let[@tail_mod_cons] rec write_prefix buffers i stop remaining =
+  if i = stop || remaining <= 0
+  then []
+  else
+    let v = Buffers.get buffers i in
+    v :: write_prefix buffers (i + 1) stop (remaining - v.len)
+
+let next t ~bounded =
   if t.closed
   then begin
     t.yield <- false
   end;
   flush_buffer t;
-  let nothing_to_do = not (has_pending_output t) in
-  if t.closed && nothing_to_do
+  let pending = pending_bytes t in
+  if t.closed && pending = 0
   then `Close
-  else if t.yield || nothing_to_do
+  else if t.yield || pending = 0
   then begin
     t.yield <- false;
     `Yield
   end
+  else if
+    bounded
+    && (pending > write_window || Buffers.length t.scheduled > max_iovecs)
+  then
+    let stop = Int.min max_iovecs (Buffers.length t.scheduled) in
+    `Writev (write_prefix t.scheduled 0 stop write_window)
   else `Writev (Buffers.to_list t.scheduled)
+
+let operation t = next t ~bounded:false
+let write_operation t = next t ~bounded:true
 
 let serialize_to_string t =
   close t;

@@ -441,7 +441,7 @@ module Writer = struct
 
   let next t =
     (* assert (Optional_thunk.is_none t.wakeup); *)
-    match Encoder.operation t.encoder with
+    match Encoder.write_operation t.encoder with
     | `Close -> `Close (drained_bytes t)
     | `Yield -> `Yield
     | `Writev iovecs -> `Write iovecs

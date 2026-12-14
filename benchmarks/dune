@@ -3,6 +3,11 @@
  (modules parse_bench)
  (libraries ache))
 
+(executable
+ (name partial_write_bench)
+ (modules partial_write_bench)
+ (libraries ache))
+
 (alias
  (name benchmarks)
  (deps
