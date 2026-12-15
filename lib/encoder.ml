@@ -68,10 +68,12 @@ end = struct
 
   let compact_or_grow t =
     let len = t.back - t.front in
-    if t.front = 0
+    (* Reclaim at least a quarter of the array so a rolling queue cannot move
+       the entire backlog on every refill. *)
+    if 4 * t.front < t.back
     then begin
-      let new_ = Array.make (2 * len) sentinel in
-      Array.blit t.elements 0 new_ 0 len;
+      let new_ = Array.make (2 * t.back) sentinel in
+      Array.blit t.elements t.front new_ 0 len;
       t.elements <- new_
     end
     else begin
