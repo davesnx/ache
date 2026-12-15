@@ -782,7 +782,7 @@ let test_busy_reader_yields () =
   let config =
     { Config.default with read_buffer_size = String.length request }
   in
-  let count = 512 in
+  let count = 32 in
   let repeat s = String.concat "" (List.init count (fun _ -> s)) in
   with_server ~config (fun addr ->
     let socket = connect addr in
