@@ -426,9 +426,10 @@ let rec shift_buffers t written =
     end
     else Buffers.enqueue_front (Iovec.shift iovec written) t.scheduled
 
-let rec shift_flushes t ~reason =
-  if not (Flushes.is_empty t.flushed)
-  then
+let rec shift_flushes t ~reason first_error =
+  if Flushes.is_empty t.flushed
+  then first_error
+  else
     let ((threshold, f) as flush) = Flushes.dequeue_nonempty t.flushed in
     (* Edited notes from @dinosaure:
      *
@@ -446,16 +447,28 @@ let rec shift_flushes t ~reason =
      * overflowed as similarly, just shifted down a bit.
      *)
     if t.bytes_written - min_int >= threshold - min_int
-    then begin
-      f reason;
-      (shift_flushes [@tailcall]) t ~reason
-    end
-    else Flushes.enqueue_front flush t.flushed
+    then
+      (* The bytes are already gone. No future shift may reach the other
+         callbacks due at this boundary. *)
+      let first_error =
+        match f reason with
+        | () -> first_error
+        | exception exn ->
+          (match first_error with
+          | Some _ -> first_error
+          | None -> Some (exn, Printexc.get_raw_backtrace ()))
+      in
+      (shift_flushes [@tailcall]) t ~reason first_error
+    else (
+      Flushes.enqueue_front flush t.flushed;
+      first_error)
 
 let shift_internal t written ~reason =
   shift_buffers t written;
   t.bytes_written <- t.bytes_written + written;
-  shift_flushes t ~reason
+  match shift_flushes t ~reason None with
+  | None -> ()
+  | Some (exn, backtrace) -> Printexc.raise_with_backtrace exn backtrace
 
 let shift t written = shift_internal t written ~reason:Shift
 

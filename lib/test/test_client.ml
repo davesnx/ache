@@ -585,6 +585,179 @@ let report_exn_stages ~bytewise =
       , false )
     ]
 
+let check_write_calls_back t label expected =
+  Alcotest.(check bool)
+    label
+    expected
+    (Ache_private.Client_connection.write_calls_back t.c)
+
+let queued_body_flushes ~bytewise =
+  let t = create () in
+  ignore (send t "/first" : ex);
+  let post target =
+    send
+      ~meth:`POST
+      ~headers:[ "host", "a"; "content-length", "1" ]
+      ~body:"x"
+      ~close_body:false
+      t
+      target
+  in
+  let a = post "/a" in
+  let b = post "/b" in
+  check_write_calls_back t "queued bodies without flushes" false;
+  let flushed = ref [] in
+  List.iter
+    (fun ex ->
+       Body.Writer.flush ex.writer (function
+         | `Written -> flushed := ex.target :: !flushed
+         | `Closed -> Alcotest.fail "queued body closed");
+       Body.Writer.close ex.writer)
+    [ a; b ];
+  check_write_calls_back t "queued flushes after body close" true;
+  feed ~bytewise t (ok "");
+  Alcotest.(check (list string)) "first flush" [ "/a" ] !flushed;
+  check_write_calls_back t "second flush still queued" true;
+  feed ~bytewise t (ok "");
+  Alcotest.(check (list string)) "both flushes" [ "/b"; "/a" ] !flushed;
+  check_write_calls_back t "queued flushes complete" false
+
+let reentrant_body_flush () =
+  let t = create () in
+  let { writer; _ } =
+    send
+      ~meth:`POST
+      ~headers:[ "host", "a"; "content-length", "2" ]
+      ~close_body:false
+      t
+      "/"
+  in
+  (match Body.Writer.flush writer (fun _ -> raise Exit) with
+  | () -> Alcotest.fail "empty flush did not raise synchronously"
+  | exception Exit -> ());
+  check_write_calls_back t "empty flush raised" false;
+  let written = ref false in
+  Body.Writer.write_char writer 'a';
+  Body.Writer.flush writer (fun _ ->
+    check_write_calls_back t "first flush dequeued" false;
+    Body.Writer.write_char writer 'b';
+    Body.Writer.flush writer (fun r -> written := r = `Written);
+    Body.Writer.close writer;
+    raise Exit);
+  check_write_calls_back t "before first write" true;
+  (match pump t with
+  | () -> Alcotest.fail "first flush did not raise"
+  | exception Exit -> ());
+  check_write_calls_back t "reentrant flush survived exception" true;
+  pump t;
+  Alcotest.(check bool) "reentrant flush written" true !written;
+  check_write_calls_back t "reentrant flush complete" false
+
+let same_byte_body_flushes ~closed =
+  let t = create () in
+  let post =
+    send
+      ~meth:`POST
+      ~headers:[ "host", "a"; "content-length", "1" ]
+      ~close_body:false
+      t
+      "/post"
+  in
+  Body.Writer.write_char post.writer 'x';
+  let results = ref [] in
+  let record result = results := result :: !results in
+  Body.Writer.flush post.writer (fun result ->
+    record result;
+    raise Exit);
+  Body.Writer.flush post.writer (fun result ->
+    record result;
+    raise Not_found);
+  Body.Writer.flush post.writer record;
+  Body.Writer.close post.writer;
+  let len =
+    match Client_connection.next_write_operation t.c with
+    | `Write iovecs -> Iovec.lengthv iovecs
+    | _ -> Alcotest.fail "expected a body write"
+  in
+  Alcotest.check_raises "first exception" Exit (fun () ->
+    Client_connection.report_write_result
+      t.c
+      (if closed then `Closed else `Ok len));
+  feed ~bytewise:false t (ok "");
+  check_ex "POST" ~statuses:[ 200 ] post;
+  check_write_calls_back t "retired body" false;
+  let expected = if closed then `Closed else `Written in
+  Alcotest.(check bool)
+    "all due flushes"
+    true
+    (!results = [ expected; expected; expected ]);
+  if not closed
+  then (
+    let get = send t "/next" in
+    check_write_calls_back t "reused connection" false;
+    feed ~bytewise:false t (ok "next");
+    check_ex "GET" ~statuses:[ 200 ] ~body:"next" get)
+
+let pending_post t target =
+  let headers = Headers.of_list [ "host", "a"; "content-length", "1" ] in
+  Client_connection.request
+    t.c
+    ~flush_headers_immediately:true
+    (Request.create ~headers `POST target)
+    ~error_handler:ignore
+    ~response_handler:(fun _ body -> Body.Reader.close body)
+
+let start_header_write t =
+  match Client_connection.next_write_operation t.c with
+  | `Write _ -> ()
+  | _ -> Alcotest.fail "expected a header write"
+
+let raising_header_flush_on_close () =
+  let t = create () in
+  let writer = pending_post t "/post" in
+  let results = ref [] in
+  Body.Writer.flush writer (fun r ->
+    results := ("headers", r) :: !results;
+    raise Exit);
+  start_header_write t;
+  Body.Writer.write_char writer 'x';
+  Body.Writer.flush writer (fun r ->
+    results := ("body", r) :: !results;
+    raise Not_found);
+  Body.Writer.close writer;
+  Alcotest.check_raises "header exception" Exit (fun () ->
+    Client_connection.report_write_result t.c `Closed);
+  feed ~bytewise:false t (ok "");
+  check_write_calls_back t "retired body" false;
+  Alcotest.(check bool)
+    "headers and body closed once"
+    true
+    (!results = [ "body", `Closed; "headers", `Closed ])
+
+let raising_queued_body_flushes ~shutdown =
+  let t = create () in
+  let a = pending_post t "/a" in
+  start_header_write t;
+  let b = pending_post t "/b" in
+  let results = ref [] in
+  let queue writer target exn =
+    Body.Writer.write_char writer 'x';
+    Body.Writer.flush writer (fun r ->
+      results := (target, r) :: !results;
+      raise exn);
+    Body.Writer.close writer
+  in
+  queue a "/a" Exit;
+  queue b "/b" Not_found;
+  Alcotest.check_raises "first body exception" Exit (fun () ->
+    if shutdown
+    then Client_connection.shutdown t.c
+    else Client_connection.report_write_result t.c `Closed);
+  Alcotest.(check bool)
+    "both bodies closed once"
+    true
+    (!results = [ "/b", `Closed; "/a", `Closed ])
+
 let request_body_flush_on_close ~bytewise:_ =
   List.iter
     (fun (label, close) ->
@@ -601,6 +774,7 @@ let request_body_flush_on_close ~bytewise:_ =
        let results = ref [] in
        Body.Writer.write_string ex.writer "abc";
        Body.Writer.flush ex.writer (fun r -> results := r :: !results);
+       check_write_calls_back t (label ^ ": before close") true;
        close t;
        pump t;
        Alcotest.(check (list string))
@@ -783,6 +957,21 @@ let tests =
       "no pipelining behind an Upgrade or CONNECT request"
       no_pipelining_behind_switch
   ; both "report_exn at each stage" report_exn_stages
+  ; both "write callback check across queued request bodies" queued_body_flushes
+  ; "write callback check across reentrant flush", `Quick, reentrant_body_flush
+  ; ( "raising flush on the last byte"
+    , `Quick
+    , fun () -> same_byte_body_flushes ~closed:false )
+  ; ( "raising flush on drain"
+    , `Quick
+    , fun () -> same_byte_body_flushes ~closed:true )
+  ; "raising header flush on close", `Quick, raising_header_flush_on_close
+  ; ( "raising queued body flush on close"
+    , `Quick
+    , fun () -> raising_queued_body_flushes ~shutdown:false )
+  ; ( "raising queued body flush on shutdown"
+    , `Quick
+    , fun () -> raising_queued_body_flushes ~shutdown:true )
   ; both
       "request body flush answered when the connection closes"
       request_body_flush_on_close

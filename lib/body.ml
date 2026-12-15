@@ -306,9 +306,7 @@ module Writer = struct
     if Serialize.Writer.is_closed t.writer
     then kontinue `Closed
     else (
-      Encoder.flush_with_reason t.encoder (function
-        | Drain -> kontinue `Closed
-        | Nothing_pending | Shift -> Serialize.Writer.flush t.writer kontinue);
+      Serialize.Writer.flush_body t.writer t.encoder kontinue;
       ready_to_write t)
 
   let is_closed t = Encoder.is_closed t.encoder
