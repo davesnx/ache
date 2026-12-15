@@ -821,7 +821,7 @@ module Reader = struct
 
   type response_position =
     | Start
-    | At_head
+    | Matched
     | Traversing of response_cursor
 
   type ('head, 'error) t =
@@ -995,15 +995,16 @@ module Reader = struct
       match t.response_cursor with
       | Traversing c when c.first == first && c.length = length -> awaiting c
       | _ when first.state = Awaiting_response ->
-        if fifo then t.response_cursor <- At_head;
+        if fifo then t.response_cursor <- Matched;
         `Awaiting first
-      | At_head ->
+      | Matched ->
         let c = { first; length; pending = Queue.to_seq queue () } in
         t.response_cursor <- Traversing c;
         awaiting c
       | _ ->
-        (* A partial head can keep all earlier responses queued across reads.
-           Rebuilding a sequence here would allocate for each skipped entry. *)
+        (* Defer allocating a sequence over the carried prefix until another
+           response arrives in this read. *)
+        if fifo then t.response_cursor <- Matched;
         scan_response queue
 
   let make_response ~fifo ~max_header_size request_queue =

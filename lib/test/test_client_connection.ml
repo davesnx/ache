@@ -2165,6 +2165,26 @@ let test_pipelining_16_gets () =
     exs;
   Alcotest.(check bool) "open" false (is_closed t)
 
+let test_pipeline_after_partial_head () =
+  let targets = List.init 15 (Printf.sprintf "/%d") in
+  let replies = String.concat "" (List.map ok targets) in
+  List.iter
+    (fun interim ->
+       let t = create ~config:pipelining () in
+       let first = send t "/first" in
+       let rest = List.map (send t) targets in
+       ignore (drain_output t : string);
+       let batch = interim ^ replies in
+       respond t ("HTTP/1.1 204 No Content\r\n\r\n" ^ String.sub batch 0 1);
+       check_exchange "first" ~statuses:[ 204 ] first;
+       respond t (String.sub batch 1 (String.length batch - 1));
+       List.iter2
+         (fun target ex ->
+            check_exchange target ~statuses:[ 200 ] ~body:target ex)
+         targets
+         rest)
+    [ ""; "HTTP/1.1 103 Early Hints\r\n\r\n" ]
+
 let test_pipelined_interim_responses () =
   let t = create ~config:pipelining () in
   let a = send t "/a" in
@@ -2535,6 +2555,9 @@ let reuse_tests =
   ; ( "16 GETs pipeline with max_pipelined_requests = 16"
     , `Quick
     , test_pipelining_16_gets )
+  ; ( "a batch resumes one byte into the second response"
+    , `Quick
+    , test_pipeline_after_partial_head )
   ; ( "interim responses do not advance the pipeline"
     , `Quick
     , test_pipelined_interim_responses )
