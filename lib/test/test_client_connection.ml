@@ -2232,7 +2232,18 @@ let test_no_pipelining_of_non_idempotent () =
     (drain_output t);
   respond t (ok "r3" ^ ok "r4");
   check_exchange "next GET" ~statuses:[ 200 ] ~body:"r3" c;
-  check_exchange "last GET" ~statuses:[ 200 ] ~body:"r4" d
+  check_exchange "last GET" ~statuses:[ 200 ] ~body:"r4" d;
+  let post = send ~meth:`POST t "/post" in
+  let after = send t "/after" in
+  Alcotest.(check string)
+    "new batch starts with the POST alone"
+    "POST /post HTTP/1.1\r\nhost: a\r\n\r\n"
+    (drain_output t);
+  respond t (ok "posted");
+  check_exchange "new POST" ~statuses:[ 200 ] ~body:"posted" post;
+  Alcotest.(check string) "GET after POST" (get "/after") (drain_output t);
+  respond t (ok "after");
+  check_exchange "GET after POST" ~statuses:[ 200 ] ~body:"after" after
 
 let test_no_pipelining_of_upgrade () =
   let t = create ~config:pipelining () in
