@@ -141,11 +141,24 @@ let shutdown_reader t =
   fail_unanswered t;
   wakeup_reader t
 
+let close_writer_and_drain_bodies t close =
+  let first_error = ref None in
+  let run f x =
+    try f x with
+    | exn ->
+      if Option.is_none !first_error
+      then first_error := Some (exn, Printexc.get_raw_backtrace ())
+  in
+  run close t.writer;
+  Queue.iter (run Response_descriptor.flush_request_body) t.request_queue;
+  match !first_error with
+  | None -> ()
+  | Some (exn, backtrace) -> Printexc.raise_with_backtrace exn backtrace
+
 let shutdown_writer t =
   if is_active t
   then Response_descriptor.close_request_body (current_respd_exn t);
-  Writer.close t.writer;
-  Queue.iter Response_descriptor.flush_request_body t.request_queue;
+  close_writer_and_drain_bodies t Writer.close;
   wakeup_writer t
 
 let shutdown t =
@@ -412,10 +425,9 @@ and _final_write_operation_for t respd =
 let next_write_operation t = _next_write_operation t
 
 let report_write_result t result =
-  Writer.report_result t.writer result;
   match result with
-  | `Ok _ -> ()
-  | `Closed -> Queue.iter Response_descriptor.flush_request_body t.request_queue
+  | `Ok _ -> Writer.report_result t.writer result
+  | `Closed -> close_writer_and_drain_bodies t Writer.close_and_drain
 
 (* A write step calls the application back when it answers a flush: of the
    connection's writer, or of a request body whose bytes it has not taken yet

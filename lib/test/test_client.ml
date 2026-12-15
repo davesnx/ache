@@ -698,6 +698,66 @@ let same_byte_body_flushes ~closed =
     feed ~bytewise:false t (ok "next");
     check_ex "GET" ~statuses:[ 200 ] ~body:"next" get)
 
+let pending_post t target =
+  let headers = Headers.of_list [ "host", "a"; "content-length", "1" ] in
+  Client_connection.request
+    t.c
+    ~flush_headers_immediately:true
+    (Request.create ~headers `POST target)
+    ~error_handler:ignore
+    ~response_handler:(fun _ body -> Body.Reader.close body)
+
+let start_header_write t =
+  match Client_connection.next_write_operation t.c with
+  | `Write _ -> ()
+  | _ -> Alcotest.fail "expected a header write"
+
+let raising_header_flush_on_close () =
+  let t = create () in
+  let writer = pending_post t "/post" in
+  let results = ref [] in
+  Body.Writer.flush writer (fun r ->
+    results := ("headers", r) :: !results;
+    raise Exit);
+  start_header_write t;
+  Body.Writer.write_char writer 'x';
+  Body.Writer.flush writer (fun r ->
+    results := ("body", r) :: !results;
+    raise Not_found);
+  Body.Writer.close writer;
+  Alcotest.check_raises "header exception" Exit (fun () ->
+    Client_connection.report_write_result t.c `Closed);
+  feed ~bytewise:false t (ok "");
+  check_write_calls_back t "retired body" false;
+  Alcotest.(check bool)
+    "headers and body closed once"
+    true
+    (!results = [ "body", `Closed; "headers", `Closed ])
+
+let raising_queued_body_flushes ~shutdown =
+  let t = create () in
+  let a = pending_post t "/a" in
+  start_header_write t;
+  let b = pending_post t "/b" in
+  let results = ref [] in
+  let queue writer target exn =
+    Body.Writer.write_char writer 'x';
+    Body.Writer.flush writer (fun r ->
+      results := (target, r) :: !results;
+      raise exn);
+    Body.Writer.close writer
+  in
+  queue a "/a" Exit;
+  queue b "/b" Not_found;
+  Alcotest.check_raises "first body exception" Exit (fun () ->
+    if shutdown
+    then Client_connection.shutdown t.c
+    else Client_connection.report_write_result t.c `Closed);
+  Alcotest.(check bool)
+    "both bodies closed once"
+    true
+    (!results = [ "/b", `Closed; "/a", `Closed ])
+
 let request_body_flush_on_close ~bytewise:_ =
   List.iter
     (fun (label, close) ->
@@ -905,6 +965,13 @@ let tests =
   ; ( "raising flush on drain"
     , `Quick
     , fun () -> same_byte_body_flushes ~closed:true )
+  ; "raising header flush on close", `Quick, raising_header_flush_on_close
+  ; ( "raising queued body flush on close"
+    , `Quick
+    , fun () -> raising_queued_body_flushes ~shutdown:false )
+  ; ( "raising queued body flush on shutdown"
+    , `Quick
+    , fun () -> raising_queued_body_flushes ~shutdown:true )
   ; both
       "request body flush answered when the connection closes"
       request_body_flush_on_close
