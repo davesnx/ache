@@ -653,6 +653,51 @@ let reentrant_body_flush () =
   Alcotest.(check bool) "reentrant flush written" true !written;
   check_write_calls_back t "reentrant flush complete" false
 
+let same_byte_body_flushes ~closed =
+  let t = create () in
+  let post =
+    send
+      ~meth:`POST
+      ~headers:[ "host", "a"; "content-length", "1" ]
+      ~close_body:false
+      t
+      "/post"
+  in
+  Body.Writer.write_char post.writer 'x';
+  let results = ref [] in
+  let record result = results := result :: !results in
+  Body.Writer.flush post.writer (fun result ->
+    record result;
+    raise Exit);
+  Body.Writer.flush post.writer (fun result ->
+    record result;
+    raise Not_found);
+  Body.Writer.flush post.writer record;
+  Body.Writer.close post.writer;
+  let len =
+    match Client_connection.next_write_operation t.c with
+    | `Write iovecs -> Iovec.lengthv iovecs
+    | _ -> Alcotest.fail "expected a body write"
+  in
+  Alcotest.check_raises "first exception" Exit (fun () ->
+    Client_connection.report_write_result
+      t.c
+      (if closed then `Closed else `Ok len));
+  feed ~bytewise:false t (ok "");
+  check_ex "POST" ~statuses:[ 200 ] post;
+  check_write_calls_back t "retired body" false;
+  let expected = if closed then `Closed else `Written in
+  Alcotest.(check bool)
+    "all due flushes"
+    true
+    (!results = [ expected; expected; expected ]);
+  if not closed
+  then (
+    let get = send t "/next" in
+    check_write_calls_back t "reused connection" false;
+    feed ~bytewise:false t (ok "next");
+    check_ex "GET" ~statuses:[ 200 ] ~body:"next" get)
+
 let request_body_flush_on_close ~bytewise:_ =
   List.iter
     (fun (label, close) ->
@@ -854,6 +899,12 @@ let tests =
   ; both "report_exn at each stage" report_exn_stages
   ; both "write callback check across queued request bodies" queued_body_flushes
   ; "write callback check across reentrant flush", `Quick, reentrant_body_flush
+  ; ( "raising flush on the last byte"
+    , `Quick
+    , fun () -> same_byte_body_flushes ~closed:false )
+  ; ( "raising flush on drain"
+    , `Quick
+    , fun () -> same_byte_body_flushes ~closed:true )
   ; both
       "request body flush answered when the connection closes"
       request_body_flush_on_close
