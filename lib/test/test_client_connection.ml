@@ -2057,7 +2057,7 @@ let error_name = function
   | `Connection_closed -> "Connection_closed"
   | `Exn _ -> "Exn"
 
-let send ?(meth = `GET) ?(headers = []) ?body t target =
+let send ?(meth = `GET) ?(headers = []) ?body ?(on_response = ignore) t target =
   let ex = { statuses = []; body = ""; errors = [] } in
   let writer =
     request
@@ -2068,6 +2068,7 @@ let send ?(meth = `GET) ?(headers = []) ?body t target =
         ex.errors <- ex.errors @ [ error_name error ])
       ~response_handler:(fun response reader ->
         ex.statuses <- ex.statuses @ [ Status.to_code response.status ];
+        on_response ();
         let rec loop () =
           Body.Reader.schedule_read
             reader
@@ -2165,6 +2166,89 @@ let test_pipelining_16_gets () =
     targets
     exs;
   Alcotest.(check bool) "open" false (is_closed t)
+
+let test_pipeline_after_partial_head () =
+  let targets = List.init 15 (Printf.sprintf "/%d") in
+  let replies = String.concat "" (List.map ok targets) in
+  List.iter
+    (fun interim ->
+       let t = create ~config:pipelining () in
+       let first = send t "/first" in
+       let rest = List.map (send t) targets in
+       ignore (drain_output t : string);
+       let batch = interim ^ replies in
+       respond t ("HTTP/1.1 204 No Content\r\n\r\n" ^ String.sub batch 0 1);
+       check_exchange "first" ~statuses:[ 204 ] first;
+       respond t (String.sub batch 1 (String.length batch - 1));
+       List.iter2
+         (fun target ex ->
+            check_exchange target ~statuses:[ 200 ] ~body:target ex)
+         targets
+         rest)
+    [ ""; "HTTP/1.1 103 Early Hints\r\n\r\n" ]
+
+let test_pipelined_interim_responses () =
+  let t = create ~config:pipelining () in
+  let a = send t "/a" in
+  let b = send t "/b" in
+  let c = send t "/c" in
+  Alcotest.(check string)
+    "requests"
+    (get "/a" ^ get "/b" ^ get "/c")
+    (drain_output t);
+  respond
+    t
+    (ok "a"
+    ^ "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n"
+    ^ ok "b"
+    ^ ok "c");
+  check_exchange "first" ~statuses:[ 200 ] ~body:"a" a;
+  check_exchange "second" ~statuses:[ 200 ] ~body:"b" b;
+  check_exchange "third" ~statuses:[ 200 ] ~body:"c" c
+
+let test_pipeline_changes_during_read () =
+  let t = create ~config:pipelining () in
+  let a = send t "/a" in
+  let c = ref None in
+  let b =
+    send t "/b" ~on_response:(fun () ->
+      c := Some (send t "/c");
+      Alcotest.(check string) "new request" (get "/c") (drain_output t))
+  in
+  Alcotest.(check string)
+    "initial requests"
+    (get "/a" ^ get "/b")
+    (drain_output t);
+  respond t (ok "a" ^ ok "b" ^ ok "c");
+  check_exchange "first" ~statuses:[ 200 ] ~body:"a" a;
+  check_exchange "second" ~statuses:[ 200 ] ~body:"b" b;
+  check_exchange "appended" ~statuses:[ 200 ] ~body:"c" (Option.get !c);
+  Alcotest.(check bool) "open" false (is_closed t)
+
+let test_pipeline_close_during_read () =
+  let t = create ~config:pipelining () in
+  let a = send t "/a" in
+  let b = send t "/b" in
+  let c = send t "/c" in
+  write_string t (get "/a" ^ get "/b" ^ get "/c");
+  respond
+    t
+    (ok "a" ^ "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n" ^ ok "");
+  check_exchange "first" ~statuses:[ 200 ] ~body:"a" a;
+  check_exchange "closing" ~statuses:[ 204 ] b;
+  check_exchange "no reply after close" c;
+  Alcotest.(check int) "EOF" 0 (read_eof t Bigstring.empty ~off:0 ~len:0);
+  check_exchange "cancelled" ~errors:[ "Connection_closed" ] c
+
+let test_pipeline_handler_raises () =
+  let t = create ~config:pipelining () in
+  let a = send t "/a" in
+  let b = send t "/b" ~on_response:(fun () -> raise Exit) in
+  write_string t (get "/a" ^ get "/b");
+  Alcotest.check_raises "second handler" Exit (fun () ->
+    respond t (ok "a" ^ ok ""));
+  check_exchange "first" ~statuses:[ 200 ] ~body:"a" a;
+  check_exchange "second" ~statuses:[ 200 ] b
 
 let test_pipelining_added_one_at_a_time () =
   let t = create ~config:pipelining () in
@@ -2560,6 +2644,17 @@ let reuse_tests =
   ; ( "16 GETs pipeline with max_pipelined_requests = 16"
     , `Quick
     , test_pipelining_16_gets )
+  ; ( "a batch resumes one byte into the second response"
+    , `Quick
+    , test_pipeline_after_partial_head )
+  ; ( "interim responses do not advance the pipeline"
+    , `Quick
+    , test_pipelined_interim_responses )
+  ; ( "a response handler retires and appends in one read"
+    , `Quick
+    , test_pipeline_changes_during_read )
+  ; "close in the middle of a batch", `Quick, test_pipeline_close_during_read
+  ; "a later response handler raises", `Quick, test_pipeline_handler_raises
   ; ( "requests added one at a time pipeline"
     , `Quick
     , test_pipelining_added_one_at_a_time )

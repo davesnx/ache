@@ -60,6 +60,13 @@ module Reader : sig
     -> Response_descriptor.t Queue.t
     -> response
 
+  val client_response :
+     max_header_size:int
+    -> Response_descriptor.t Queue.t
+    -> response
+  (** Only for the client's FIFO: descriptors are appended once and removed
+      only from the front. *)
+
   val fixed_body_exceeds : (_, _) t -> Body.Reader.t -> int -> bool
   (** Whether [body] has a known unread length above the nonnegative limit.
       A chunk size does not give the length of the whole body. *)
