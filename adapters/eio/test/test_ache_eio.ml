@@ -4227,13 +4227,13 @@ let test_large_write_timeout ?idle_timeout ?(start = 0.) () =
          "fired at the write timeout"
          (start +. 0.3)
          (Eio.Time.now clock);
-       (* Late kernel work can still move bytes after the probe: each move
-          restarts the write clock. *)
+       (* Late kernel writes can restart the write clock. Sleeping between polls
+          would hide a stray linger timer removed during shutdown. *)
        Eio.Fiber.first
          (fun () -> Eio.Stream.take connections_done)
          (fun () ->
             while true do
-              advance clock
+              if not (Eio_mock.Clock.try_advance clock) then Eio.Fiber.yield ()
             done);
        if Eio.Time.now clock > start +. 1.5
        then Alcotest.failf "closed at %.3f s" (Eio.Time.now clock);

@@ -954,7 +954,7 @@ module IO_loop = struct
             drop_input ()
           | exception End_of_file -> ()
         in
-        if not !receive_shut then drop_input ();
+        drop_input ();
         entry.d.read <- Float.infinity
       in
       let consume buf ~off ~len = Runtime.read t buf ~off ~len in
@@ -985,7 +985,7 @@ module IO_loop = struct
           | `Close ->
             if not (is_read_closed ())
             then (
-              if lingers () then linger ();
+              if (not !receive_shut) && lingers () then linger ();
               shutdown_once `Receive;
               close_read ())
         in
