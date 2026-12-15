@@ -819,6 +819,11 @@ module Reader = struct
     ; mutable pending : Response_descriptor.t Seq.node
     }
 
+  type response_position =
+    | Start
+    | At_head
+    | Traversing of response_cursor
+
   type ('head, 'error) t =
     { limit : int
     ; max_fields : int
@@ -833,7 +838,7 @@ module Reader = struct
         ]
         -> 'error
     ; mutable state : ('head, 'error) state
-    ; mutable response_cursor : response_cursor option
+    ; mutable response_cursor : response_position
     ; mutable failed_in : Body.Reader.t option
     ; mutable stage : stage
     ; mutable fed : int
@@ -858,7 +863,7 @@ module Reader = struct
     ; on_head
     ; fail
     ; state = Done
-    ; response_cursor = None
+    ; response_cursor = Start
     ; failed_in = None
     ; stage = Ended
     ; fed = 0
@@ -950,35 +955,56 @@ module Reader = struct
 
   (* Recheck the last match: an interim response leaves it awaiting, and a final
      response may have made the connection non-persistent. *)
+  let response_step (respd : Response_descriptor.t) =
+    if respd.state = Awaiting_response
+    then `Awaiting respd
+    else if Response_descriptor.persistent_connection respd
+    then `Skip
+    else `Cancelled
+
+  exception Found of [ `Awaiting of Response_descriptor.t | `Cancelled ]
+
+  let check_response respd =
+    match response_step respd with
+    | `Skip -> ()
+    | (`Awaiting _ | `Cancelled) as result -> raise_notrace (Found result)
+
+  let scan_response queue =
+    match Queue.iter check_response queue with
+    | () -> `Unsolicited
+    | exception Found result ->
+      (result
+        :> [ `Awaiting of Response_descriptor.t | `Cancelled | `Unsolicited ])
+
   let rec awaiting cursor =
     match cursor.pending with
     | Seq.Nil -> `Unsolicited
     | Seq.Cons (respd, rest) ->
-      if respd.state = Awaiting_response
-      then `Awaiting respd
-      else if not (Response_descriptor.persistent_connection respd)
-      then `Cancelled
-      else (
+      (match response_step respd with
+      | `Skip ->
         cursor.pending <- rest ();
-        awaiting cursor)
+        awaiting cursor
+      | (`Awaiting _ | `Cancelled) as result -> result)
 
   let next_response t ~fifo queue =
     if Queue.is_empty queue
     then `Unsolicited
     else
       let first = Queue.peek queue in
-      if first.Response_descriptor.state = Awaiting_response
-      then `Awaiting first
-      else
-        let length = Queue.length queue in
-        (* Callbacks can append fresh requests or remove a prefix, even if the
-           two operations leave the length unchanged. *)
-        match t.response_cursor with
-        | Some c when c.first == first && c.length = length -> awaiting c
-        | _ ->
-          let c = { first; length; pending = Queue.to_seq queue () } in
-          if fifo then t.response_cursor <- Some c;
-          awaiting c
+      let length = Queue.length queue in
+      match t.response_cursor with
+      | Traversing c when c.first == first && c.length = length -> awaiting c
+      | _ when first.state = Awaiting_response ->
+        if fifo then t.response_cursor <- At_head;
+        `Awaiting first
+      | At_head ->
+        let c = { first; length; pending = Queue.to_seq queue () } in
+        t.response_cursor <- Traversing c;
+        awaiting c
+      | _ ->
+        (* A partial head can keep all earlier responses queued across reads.
+           Rebuilding a sequence here would allocate for each skipped entry. *)
+        scan_response queue
 
   let make_response ~fifo ~max_header_size request_queue =
     let on_head t =
@@ -1328,10 +1354,10 @@ module Reader = struct
     let consumed =
       try read_loop t bs ~off ~len more 0 with
       | exn ->
-        t.response_cursor <- None;
+        t.response_cursor <- Start;
         raise exn
     in
-    t.response_cursor <- None;
+    t.response_cursor <- Start;
     (match more with Complete -> t.closed <- true | Incomplete -> ());
     consumed
 
