@@ -424,13 +424,7 @@ let report_write_result t result =
 let write_calls_back t =
   Encoder.has_pending_flushes (Writer.encoder t.writer)
   || (is_active t && Writer.is_closed t.writer)
-  || Queue.fold
-       (fun found respd ->
-          found
-          || Body.Writer.has_pending_flushes
-               respd.Response_descriptor.request_body)
-       false
-       t.request_queue
+  || Writer.has_pending_body_flushes t.writer
 
 let reuse_timeout t =
   if is_active t
