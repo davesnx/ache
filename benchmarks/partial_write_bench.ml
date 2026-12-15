@@ -5,6 +5,22 @@ let bigstring s = Bigstring.of_string s ~off:0 ~len:(String.length s)
 let request = bigstring "GET / HTTP/1.1\r\nHost: local\r\n\r\n"
 let slice = 4096
 
+let measure ~iterations once =
+  let sample _ =
+    Gc.full_major ();
+    let bytes = Gc.allocated_bytes () in
+    let start = Sys.time () in
+    for _ = 1 to iterations do
+      once ()
+    done;
+    let elapsed = Sys.time () -. start in
+    let allocated = Gc.allocated_bytes () -. bytes in
+    elapsed *. 1e6 /. float iterations, allocated /. float iterations
+  in
+  let samples = Array.init 7 sample in
+  Array.sort compare samples;
+  samples.(3)
+
 let run pieces =
   let size = pieces * slice in
   let payload =
@@ -55,25 +71,35 @@ let run pieces =
     drain verify 0
   in
   once true;
-  let iterations = 131072 / pieces in
-  let sample _ =
-    Gc.full_major ();
-    let bytes = Gc.allocated_bytes () in
-    let start = Sys.time () in
-    for _ = 1 to iterations do
-      once false
-    done;
-    let elapsed = Sys.time () -. start in
-    let allocated = Gc.allocated_bytes () -. bytes in
-    elapsed *. 1e6 /. float iterations, allocated /. float iterations
+  let us, bytes =
+    measure ~iterations:(131072 / pieces) (fun () -> once false)
   in
-  let samples = Array.init 7 sample in
-  Array.sort compare samples;
-  let us, bytes = samples.(3) in
   Printf.printf
     "%4d KiB %8.2f us/response %10.0f allocated bytes/response\n%!"
     (size / 1024)
     us
     bytes
 
-let () = List.iter run [ 16; 64; 128; 256; 512; 1024 ]
+let rolling_refill depth =
+  let module Encoder = Ache_private.Encoder in
+  let len = 80 * 1024 in
+  let piece = { Encoder.buffer = Bigstring.create len; off = 0; len } in
+  let encoder = Encoder.create 16 in
+  for _ = 1 to depth do
+    Encoder.schedule_iovec encoder piece
+  done;
+  let refill () =
+    Encoder.shift encoder len;
+    Encoder.schedule_iovec encoder piece
+  in
+  let us, bytes = measure ~iterations:4096 refill in
+  if Encoder.drain encoder <> depth * len then failwith "wrong refill depth";
+  Printf.printf
+    "%4d queued slices %8.2f ns/refill %6.2f allocated bytes/refill\n%!"
+    depth
+    (us *. 1000.)
+    bytes
+
+let () =
+  List.iter run [ 16; 64; 128; 256; 512; 1024 ];
+  List.iter rolling_refill [ 64; 1024; 4096 ]
