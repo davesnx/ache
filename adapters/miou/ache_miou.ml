@@ -558,7 +558,7 @@ struct
 
     (* A ready socket and inline responses can keep the read task running
        without a single suspension. *)
-    let reads_per_turn = 8
+    let reads_per_turn = 2
 
     (* While no timeout applies to a read that waits, the timer looks again this
        often, so that one that applies again later starts counting. *)
