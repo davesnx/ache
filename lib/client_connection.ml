@@ -77,7 +77,9 @@ let create ?(config = Config.default) () =
   let request_queue = Queue.create () in
   { config
   ; reader =
-      Reader.response ~max_header_size:config.max_header_size request_queue
+      Reader.client_response
+        ~max_header_size:config.max_header_size
+        request_queue
   ; writer = Writer.create ()
   ; request_queue
   ; last_headers = Headers.empty

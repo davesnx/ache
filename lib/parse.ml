@@ -813,6 +813,12 @@ module Reader = struct
     | Chunk_size
     | Ended
 
+  type response_cursor =
+    { first : Response_descriptor.t
+    ; length : int
+    ; mutable pending : Response_descriptor.t Seq.node
+    }
+
   type ('head, 'error) t =
     { limit : int
     ; max_fields : int
@@ -827,6 +833,7 @@ module Reader = struct
         ]
         -> 'error
     ; mutable state : ('head, 'error) state
+    ; mutable response_cursor : response_cursor option
     ; mutable failed_in : Body.Reader.t option
     ; mutable stage : stage
     ; mutable fed : int
@@ -851,6 +858,7 @@ module Reader = struct
     ; on_head
     ; fail
     ; state = Done
+    ; response_cursor = None
     ; failed_in = None
     ; stage = Ended
     ; fed = 0
@@ -940,23 +948,46 @@ module Reader = struct
       ~on_head
       ~fail:(fun e -> (e :> request_error))
 
-  let response ~max_header_size request_queue =
+  (* Recheck the last match: an interim response leaves it awaiting, and a final
+     response may have made the connection non-persistent. *)
+  let rec awaiting cursor =
+    match cursor.pending with
+    | Seq.Nil -> `Unsolicited
+    | Seq.Cons (respd, rest) ->
+      if respd.state = Awaiting_response
+      then `Awaiting respd
+      else if not (Response_descriptor.persistent_connection respd)
+      then `Cancelled
+      else (
+        cursor.pending <- rest ();
+        awaiting cursor)
+
+  let next_response t ~fifo queue =
+    if Queue.is_empty queue
+    then `Unsolicited
+    else
+      let first = Queue.peek queue in
+      if first.Response_descriptor.state = Awaiting_response
+      then `Awaiting first
+      else
+        let length = Queue.length queue in
+        (* Callbacks can append fresh requests or remove a prefix, even if the
+           two operations leave the length unchanged. *)
+        match t.response_cursor with
+        | Some c when c.first == first && c.length = length -> awaiting c
+        | _ ->
+          let c = { first; length; pending = Queue.to_seq queue () } in
+          if fifo then t.response_cursor <- Some c;
+          awaiting c
+
+  let make_response ~fifo ~max_header_size request_queue =
     let on_head t =
       let response = response_of t.out in
       t.out.fields <- [];
-      let exception Local of Response_descriptor.t option in
-      match
-        Queue.iter
-          (fun respd ->
-             if respd.Response_descriptor.state = Awaiting_response
-             then raise (Local (Some respd))
-             else if not (Response_descriptor.persistent_connection respd)
-             then raise (Local None))
-          request_queue
-      with
-      | () -> t.state <- Fail `Unsolicited_response
-      | exception Local None -> t.state <- Cancelled_parse
-      | exception Local (Some respd) ->
+      match next_response t ~fifo request_queue with
+      | `Unsolicited -> t.state <- Fail `Unsolicited_response
+      | `Cancelled -> t.state <- Cancelled_parse
+      | `Awaiting respd ->
         let request = Response_descriptor.request respd in
         if response.Response.status = `Switching_protocols
         then
@@ -1008,6 +1039,10 @@ module Reader = struct
       | (`Parse _ | `Header_too_large) as e -> e
       | `Method_too_long | `Target_too_long -> `Header_too_large)
 
+  (* Only the client owns its queue exclusively. A caller of the standalone
+     reader can replace the tail while preserving the head and length. *)
+  let response = make_response ~fifo:false
+  let client_response = make_response ~fifo:true
   let too_many_fields = -3
 
   let error t q =
@@ -1290,7 +1325,13 @@ module Reader = struct
     else consumed
 
   let read_with_more t bs ~off ~len more =
-    let consumed = read_loop t bs ~off ~len more 0 in
+    let consumed =
+      try read_loop t bs ~off ~len more 0 with
+      | exn ->
+        t.response_cursor <- None;
+        raise exn
+    in
+    t.response_cursor <- None;
     (match more with Complete -> t.closed <- true | Incomplete -> ());
     consumed
 

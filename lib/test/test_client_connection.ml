@@ -2164,6 +2164,25 @@ let test_pipelining_16_gets () =
     exs;
   Alcotest.(check bool) "open" false (is_closed t)
 
+let test_pipelined_interim_responses () =
+  let t = create ~config:pipelining () in
+  let a = send t "/a" in
+  let b = send t "/b" in
+  let c = send t "/c" in
+  Alcotest.(check string)
+    "requests"
+    (get "/a" ^ get "/b" ^ get "/c")
+    (drain_output t);
+  respond
+    t
+    (ok "a"
+    ^ "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n"
+    ^ ok "b"
+    ^ ok "c");
+  check_exchange "first" ~statuses:[ 200 ] ~body:"a" a;
+  check_exchange "second" ~statuses:[ 200 ] ~body:"b" b;
+  check_exchange "third" ~statuses:[ 200 ] ~body:"c" c
+
 let test_pipelining_added_one_at_a_time () =
   let t = create ~config:pipelining () in
   let targets = [ "/1"; "/2"; "/3" ] in
@@ -2471,6 +2490,9 @@ let reuse_tests =
   ; ( "16 GETs pipeline with max_pipelined_requests = 16"
     , `Quick
     , test_pipelining_16_gets )
+  ; ( "interim responses do not advance the pipeline"
+    , `Quick
+    , test_pipelined_interim_responses )
   ; ( "requests added one at a time pipeline"
     , `Quick
     , test_pipelining_added_one_at_a_time )
