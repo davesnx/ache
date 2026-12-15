@@ -50,6 +50,8 @@ module Deque (T : sig
   val enqueue : elem -> t -> unit
   val dequeue_nonempty : t -> elem
   val enqueue_front : elem -> t -> unit
+  val length : t -> int
+  val get : t -> int -> elem
   val to_list : t -> elem list
 end = struct
   type elem = T.t
@@ -66,10 +68,12 @@ end = struct
 
   let compact_or_grow t =
     let len = t.back - t.front in
-    if t.front = 0
+    (* Reclaim at least a quarter of the array so a rolling queue cannot move
+       the entire backlog on every refill. *)
+    if 4 * t.front < t.back
     then begin
-      let new_ = Array.make (2 * len) sentinel in
-      Array.blit t.elements 0 new_ 0 len;
+      let new_ = Array.make (2 * t.back) sentinel in
+      Array.blit t.elements t.front new_ 0 len;
       t.elements <- new_
     end
     else begin
@@ -105,6 +109,12 @@ end = struct
     assert (t.front > 0);
     t.front <- t.front - 1;
     t.elements.(t.front) <- e
+
+  let length t = t.back - t.front
+
+  let get t i =
+    assert (i >= 0 && i < length t);
+    t.elements.(t.front + i)
 
   let to_list t =
     let result = ref [] in
@@ -207,6 +217,30 @@ let flush_with_reason t f =
   if Buffers.is_empty t.scheduled
   then f Flushed_reason.Nothing_pending
   else Flushes.enqueue (t.bytes_received, f) t.flushed
+
+let rec inner_flushes flushes start i stop acc =
+  if i = 0
+  then acc
+  else
+    let pos = fst (Flushes.get flushes (i - 1)) - start in
+    if pos <= 0
+    then acc
+    else
+      let acc = if pos = stop then acc else pos :: acc in
+      inner_flushes flushes start (i - 1) pos acc
+
+let rec register_spans dst len f previous = function
+  | [] -> flush_with_reason dst (f (len - previous))
+  | pos :: rest ->
+    Flushes.enqueue
+      (dst.bytes_received - len + pos, f (pos - previous))
+      dst.flushed;
+    register_spans dst len f pos rest
+
+let flush_forwarded ~src ~dst ~len f =
+  let start = src.bytes_received - len in
+  let count = Flushes.length src.flushed in
+  register_spans dst len f 0 (inner_flushes src.flushed start count len [])
 
 let free_bytes_in_buffer t =
   let buf_len = Bigstring.length t.buffer in
@@ -380,6 +414,18 @@ let buffer t = t.buffer
 let pending_bytes t =
   t.write_pos - t.scheduled_pos + (t.bytes_received - t.bytes_written)
 
+let rec collect_suffix buffers i remaining acc =
+  if remaining = 0
+  then acc
+  else
+    let v = Buffers.get buffers (i - 1) in
+    assert (v.len <= remaining);
+    collect_suffix buffers (i - 1) (remaining - v.len) (v :: acc)
+
+let pending_suffix t ~len =
+  flush_buffer t;
+  collect_suffix t.scheduled (Buffers.length t.scheduled) len []
+
 let has_pending_output t = pending_bytes t <> 0
 let has_pending_flushes t = not (Flushes.is_empty t.flushed)
 let yield t = t.yield <- true
@@ -404,54 +450,74 @@ let rec shift_buffers t written =
     end
     else Buffers.enqueue_front (Iovec.shift iovec written) t.scheduled
 
-let rec shift_flushes t ~reason =
-  if not (Flushes.is_empty t.flushed)
-  then
+let rec shift_flushes t ~reason first_error =
+  if Flushes.is_empty t.flushed
+  then first_error
+  else
     let ((threshold, f) as flush) = Flushes.dequeue_nonempty t.flushed in
-    (* Edited notes from @dinosaure:
-     *
-     * The quantities [t.bytes_written] and [threshold] are always going to be
-     * positive integers. Therefore, we can treat them as unsinged integers for
-     * the purposes of comparision. Doing so allows us to handle overflows in
-     * either quantity as long as they're both within one overflow of each other.
-     * We can accomplish this by subracting [min_int] from both quantities before
-     * comparision. This shift a quantity that has not overflowed into the
-     * negative integer range while shifting a quantity that has overflow into
-     * the positive integer range.
-     *
-     * This effectively restablishes the relative difference when an overflow
-     * has occurred, and otherwise just compares numbers that haven't
-     * overflowed as similarly, just shifted down a bit.
-     *)
+    (* Compare the byte counters as unsigned values across signed overflow. *)
     if t.bytes_written - min_int >= threshold - min_int
-    then begin
-      f reason;
-      (shift_flushes [@tailcall]) t ~reason
-    end
-    else Flushes.enqueue_front flush t.flushed
+    then
+      (* The bytes are already gone. No future shift may reach the other
+         callbacks due at this boundary. *)
+      let first_error =
+        match f reason with
+        | () -> first_error
+        | exception exn ->
+          (match first_error with
+          | Some _ -> first_error
+          | None -> Some (exn, Printexc.get_raw_backtrace ()))
+      in
+      (shift_flushes [@tailcall]) t ~reason first_error
+    else (
+      Flushes.enqueue_front flush t.flushed;
+      first_error)
 
 let shift_internal t written ~reason =
   shift_buffers t written;
   t.bytes_written <- t.bytes_written + written;
-  shift_flushes t ~reason
+  match shift_flushes t ~reason None with
+  | None -> ()
+  | Some (exn, backtrace) -> Printexc.raise_with_backtrace exn backtrace
 
 let shift t written = shift_internal t written ~reason:Shift
 
-let operation t =
+(* Aim for five full TLS records even with small slices, up to the vector limit
+   of the socket adapters. *)
+let write_window = 5 * 0x4000
+let max_iovecs = 1024
+
+let[@tail_mod_cons] rec write_prefix buffers i stop remaining =
+  if i = stop || remaining <= 0
+  then []
+  else
+    let v = Buffers.get buffers i in
+    v :: write_prefix buffers (i + 1) stop (remaining - v.len)
+
+let next t ~bounded =
   if t.closed
   then begin
     t.yield <- false
   end;
   flush_buffer t;
-  let nothing_to_do = not (has_pending_output t) in
-  if t.closed && nothing_to_do
+  let pending = pending_bytes t in
+  if t.closed && pending = 0
   then `Close
-  else if t.yield || nothing_to_do
+  else if t.yield || pending = 0
   then begin
     t.yield <- false;
     `Yield
   end
+  else if
+    bounded
+    && (pending > write_window || Buffers.length t.scheduled > max_iovecs)
+  then
+    let stop = Int.min max_iovecs (Buffers.length t.scheduled) in
+    `Writev (write_prefix t.scheduled 0 stop write_window)
   else `Writev (Buffers.to_list t.scheduled)
+
+let operation t = next t ~bounded:false
+let write_operation t = next t ~bounded:true
 
 let serialize_to_string t =
   close t;

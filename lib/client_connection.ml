@@ -43,6 +43,13 @@ type error =
 type response_handler = Response.t -> Body.Reader.t -> unit
 type error_handler = error -> unit
 
+(* [unsent] is the suffix of [request_queue] immediately after [previous]. Its
+   length excludes requests already waiting for a response. *)
+type pipeline =
+  { mutable previous : Response_descriptor.t
+  ; unsent : Response_descriptor.t Queue.t
+  }
+
 type t =
   { config : Config.t
   ; reader : Reader.response
@@ -50,6 +57,7 @@ type t =
   ; request_queue : Response_descriptor.t Queue.t
     (* invariant: If [request_queue] is not empty, then the head of the queue
        has already written the request headers to the wire. *)
+  ; mutable pipeline : pipeline option
   ; mutable last_headers : Headers.t
     (* The head of the last complete response that kept the connection open,
        parsed for its Keep-Alive hint only when asked. *)
@@ -77,9 +85,12 @@ let create ?(config = Config.default) () =
   let request_queue = Queue.create () in
   { config
   ; reader =
-      Reader.response ~max_header_size:config.max_header_size request_queue
+      Reader.client_response
+        ~max_header_size:config.max_header_size
+        request_queue
   ; writer = Writer.create ()
   ; request_queue
+  ; pipeline = None
   ; last_headers = Headers.empty
   ; reuse_parsed = true
   ; reuse_timeout = None
@@ -93,6 +104,19 @@ let create_request_body t = function
       (Bigstring.create t.config.request_body_buffer_size)
       ~encoding
       ~writer:t.writer
+
+let queue_for_pipeline t respd =
+  let pipeline =
+    match t.pipeline with
+    | Some pipeline -> pipeline
+    | None ->
+      let pipeline =
+        { previous = current_respd_exn t; unsent = Queue.create () }
+      in
+      t.pipeline <- Some pipeline;
+      pipeline
+  in
+  Queue.push respd pipeline.unsent
 
 let request
       t
@@ -115,13 +139,12 @@ let request
   in
   let handle_now = Queue.is_empty t.request_queue in
   Queue.push respd t.request_queue;
-  if handle_now then Response_descriptor.write_request respd;
+  if handle_now
+  then Response_descriptor.write_request respd
+  else if t.config.max_pipelined_requests > 1
+  then queue_for_pipeline t respd;
 
   if not flush_headers_immediately then Writer.yield t.writer;
-
-  (* Not handling the request now means it may be pipelined. *
-     `advance_request_queue_if_necessary` will take care of it, but we still *
-     wanna wake up the writer so that the function gets called. *)
   wakeup_writer t;
   request_body
 
@@ -141,11 +164,24 @@ let shutdown_reader t =
   fail_unanswered t;
   wakeup_reader t
 
+let close_writer_and_drain_bodies t close =
+  let first_error = ref None in
+  let run f x =
+    try f x with
+    | exn ->
+      if Option.is_none !first_error
+      then first_error := Some (exn, Printexc.get_raw_backtrace ())
+  in
+  run close t.writer;
+  Queue.iter (run Response_descriptor.flush_request_body) t.request_queue;
+  match !first_error with
+  | None -> ()
+  | Some (exn, backtrace) -> Printexc.raise_with_backtrace exn backtrace
+
 let shutdown_writer t =
   if is_active t
   then Response_descriptor.close_request_body (current_respd_exn t);
-  Writer.close t.writer;
-  Queue.iter Response_descriptor.flush_request_body t.request_queue;
+  close_writer_and_drain_bodies t Writer.close;
   wakeup_writer t
 
 let shutdown t =
@@ -193,8 +229,6 @@ let set_error_and_handle t error =
 
 let report_exn t exn = set_error_and_handle t (`Exn exn)
 
-exception Local
-
 let pipelinable respd =
   let request = Response_descriptor.request respd in
   (not (Reader.may_switch_protocols request))
@@ -207,41 +241,28 @@ let pipelinable respd =
    only when it and every request before it are idempotent and cannot switch
    protocols, and fewer than [max_pipelined_requests] responses are pending. A
    request that cannot be written stops the ones behind it. *)
-let maybe_pipeline_queued_requests t =
-  let limit = t.config.max_pipelined_requests in
-  if Queue.length t.request_queue > 1 && limit > 1
-  then
-    try
-      let (_ : int * Response_descriptor.t option) =
-        Queue.fold
-          (fun (pending, prev) respd ->
-             (match prev with
-             | None -> ()
-             | Some prev ->
-               (match respd.Response_descriptor.state with
-               | Uninitialized ->
-                 if
-                   pending < limit
-                   && pipelinable prev
-                   && pipelinable respd
-                   &&
-                   match Response_descriptor.output_state prev with
-                   | Complete -> true
-                   | Wait | Ready -> false
-                 then (
-                   Response_descriptor.write_request respd;
-                   Response_descriptor.flush_request_body respd)
-                 else raise Local
-               | Awaiting_response | Received_response _ | Upgraded _ | Closed
-                 ->
-                 ()));
-             pending + 1, Some respd)
-          (0, None)
-          t.request_queue
-      in
-      ()
-    with
-    | Local -> ()
+let rec maybe_pipeline_queued_requests t =
+  match t.pipeline with
+  | Some pipeline when not (Queue.is_empty pipeline.unsent) ->
+    let pending = Queue.length t.request_queue - Queue.length pipeline.unsent in
+    let respd = Queue.peek pipeline.unsent in
+    let write = respd.state = Uninitialized in
+    if
+      (not write)
+      || (pending < t.config.max_pipelined_requests
+         && pipelinable pipeline.previous
+         && pipelinable respd
+         && Response_descriptor.output_state pipeline.previous = Complete)
+    then (
+      (* A closed writer can call the error handler, which can poll again. *)
+      pipeline.previous <- Queue.take pipeline.unsent;
+      let more = not (Queue.is_empty pipeline.unsent) in
+      if write
+      then (
+        Response_descriptor.write_request respd;
+        Response_descriptor.flush_request_body respd);
+      if more then (maybe_pipeline_queued_requests [@tailcall]) t)
+  | _ -> ()
 
 let max_keep_alive_timeout = 600
 let keep_alive_margin = 2.
@@ -275,8 +296,14 @@ let remember_response t respd =
   t.reuse_parsed <- false
 
 let advance_request_queue t =
-  remember_response t (Queue.peek t.request_queue);
-  ignore (Queue.take t.request_queue);
+  let finished = Queue.take t.request_queue in
+  remember_response t finished;
+  (match t.pipeline with
+  | Some pipeline when pipeline.previous == finished ->
+    if Queue.is_empty pipeline.unsent
+    then t.pipeline <- None
+    else pipeline.previous <- Queue.take pipeline.unsent
+  | _ -> ());
   if not (Queue.is_empty t.request_queue)
   then
     (* write request to the wire *)
@@ -412,10 +439,9 @@ and _final_write_operation_for t respd =
 let next_write_operation t = _next_write_operation t
 
 let report_write_result t result =
-  Writer.report_result t.writer result;
   match result with
-  | `Ok _ -> ()
-  | `Closed -> Queue.iter Response_descriptor.flush_request_body t.request_queue
+  | `Ok _ -> Writer.report_result t.writer result
+  | `Closed -> close_writer_and_drain_bodies t Writer.close_and_drain
 
 (* A write step calls the application back when it answers a flush: of the
    connection's writer, or of a request body whose bytes it has not taken yet
@@ -424,13 +450,7 @@ let report_write_result t result =
 let write_calls_back t =
   Encoder.has_pending_flushes (Writer.encoder t.writer)
   || (is_active t && Writer.is_closed t.writer)
-  || Queue.fold
-       (fun found respd ->
-          found
-          || Body.Writer.has_pending_flushes
-               respd.Response_descriptor.request_body)
-       false
-       t.request_queue
+  || Writer.has_pending_body_flushes t.writer
 
 let reuse_timeout t =
   if is_active t

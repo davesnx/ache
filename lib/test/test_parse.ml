@@ -850,6 +850,126 @@ let next r =
 
 let read_all r chunks = List.fold_left (fun n c -> n + read r c) 0 chunks
 
+let response_queue () =
+  let queue = Queue.create () in
+  let seen = ref [] in
+  let add ?(after = ignore) id request =
+    Queue.push
+      (Ache_private.Response_descriptor.awaiting request (fun response _ ->
+         seen := (id, Status.to_code response.status) :: !seen;
+         after ()))
+      queue
+  in
+  Reader.response ~max_header_size:0x4000 queue, queue, add, seen
+
+let no_content = "HTTP/1.1 204 No Content\r\n\r\n"
+
+let test_reader_pipelined_responses () =
+  let input =
+    no_content
+    ^ "HTTP/1.1 103 Early Hints\r\n\
+       \r\n\
+       HTTP/1.1 100 Continue\r\n\
+       \r\n\
+       HTTP/1.1 200 OK\r\n\
+       Content-Length: 42\r\n\
+       \r\n\
+       HTTP/1.1 200 OK\r\n\
+       Content-Length: 2\r\n\
+       \r\n\
+       ok"
+    ^ no_content
+  in
+  List.iter
+    (fun chunks ->
+       let r, _, add, seen = response_queue () in
+       List.iteri
+         (fun i meth -> add i (Request.create meth "/"))
+         [ `GET; `HEAD; `GET; `GET ];
+       Alcotest.(check int) "consumed" (String.length input) (read_all r chunks);
+       Alcotest.(check (list (pair int int)))
+         "one final response per request"
+         [ 0, 204; 1, 200; 2, 200; 3, 204 ]
+         (List.rev !seen);
+       Alcotest.(check string) "between responses" "start" (next r))
+    (all_splits input)
+
+let test_reader_response_queue_changes () =
+  let r, queue, add, seen = response_queue () in
+  let request = Request.create `GET "/" in
+  add 1 request;
+  add 2 request ~after:(fun () ->
+    Queue.clear queue;
+    add 3 request;
+    add 4 request;
+    add 5 request ~after:(fun () -> add 6 request));
+  add 99 request;
+  let input = String.concat "" (List.init 6 (fun _ -> no_content)) in
+  Alcotest.(check int) "consumed" (String.length input) (read r input);
+  Alcotest.(check (list int))
+    "replacement of equal length, then append at the tail"
+    [ 1; 2; 3; 4; 5; 6 ]
+    (List.rev_map fst !seen);
+  Alcotest.(check string) "between responses" "start" (next r)
+
+let test_reader_replaced_tail () =
+  let r, queue, add, seen = response_queue () in
+  let request = Request.create `GET "/" in
+  add 1 request;
+  add 2 request ~after:(fun () ->
+    let first = Queue.take queue in
+    let second = Queue.take queue in
+    Queue.clear queue;
+    Queue.push first queue;
+    Queue.push second queue;
+    add 3 request);
+  add 99 request;
+  let input = no_content ^ no_content ^ no_content in
+  Alcotest.(check int) "consumed" (String.length input) (read r input);
+  Alcotest.(check (list int)) "new tail" [ 1; 2; 3 ] (List.rev_map fst !seen)
+
+let test_reader_terminal_responses () =
+  let get = Request.create `GET "/" in
+  let upgrade =
+    Request.create
+      ~headers:(Headers.of_list [ "Connection", "upgrade"; "Upgrade", "x" ])
+      `GET
+      "/"
+  in
+  let check request head ~consumed ~unsolicited =
+    let r, _, add, seen = response_queue () in
+    add 1 get;
+    add 2 request;
+    if not unsolicited then add 3 get;
+    let input = no_content ^ head ^ no_content in
+    Alcotest.(check int)
+      "consumed"
+      (String.length no_content + String.length head + consumed)
+      (read r input);
+    Alcotest.(check (list int)) "handlers" [ 1; 2 ] (List.rev_map fst !seen);
+    Alcotest.(check bool)
+      "unsolicited response"
+      unsolicited
+      (Reader.next r = `Error `Unsolicited_response)
+  in
+  let consumed = String.length no_content in
+  check get no_content ~consumed ~unsolicited:true;
+  check
+    get
+    "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+    ~consumed
+    ~unsolicited:false;
+  check
+    upgrade
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n"
+    ~consumed:0
+    ~unsolicited:false;
+  check
+    (Request.create `CONNECT "a:443")
+    "HTTP/1.1 200 OK\r\n\r\n"
+    ~consumed:0
+    ~unsolicited:false
+
 let test_reader_every_split () =
   let len = String.length get in
   let r, heads, _ = reader () in
@@ -1673,6 +1793,18 @@ let tests =
   ; ( "reader: 100 Continue then 200 at every split"
     , `Quick
     , test_reader_continue_then_ok )
+  ; ( "reader: pipelined responses at every split"
+    , `Quick
+    , test_reader_pipelined_responses )
+  ; ( "reader: response callbacks change the queue"
+    , `Quick
+    , test_reader_response_queue_changes )
+  ; ( "reader: a callback replaces the queue tail"
+    , `Quick
+    , test_reader_replaced_tail )
+  ; ( "reader: unsolicited, close, Upgrade and CONNECT after a response"
+    , `Quick
+    , test_reader_terminal_responses )
   ; ( "reader: 8,000 empty lines then a response, one byte per read"
     , `Quick
     , test_reader_many_empty_lines )

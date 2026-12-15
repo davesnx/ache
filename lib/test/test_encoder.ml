@@ -212,6 +212,44 @@ let test_partial_flushes () =
     "abcdefghij"
     (Buffer.contents flushed)
 
+let test_rolling_refill () =
+  let t = Encoder.create 16 in
+  let depth = 8 in
+  let turns = 24 in
+  let bytes = String.init (2 * (depth + turns)) (fun i -> Char.chr (33 + i)) in
+  let payload = bigstring_of_string bytes in
+  let flushed = ref [] in
+  let enqueue i =
+    Encoder.schedule_bigstring t payload ~off:(2 * i) ~len:2;
+    Encoder.flush_with_reason t (fun reason ->
+      let expected =
+        if i < turns then Encoder.Flushed_reason.Shift else Drain
+      in
+      if reason <> expected then Alcotest.failf "wrong flush reason for %d" i;
+      flushed := i :: !flushed)
+  in
+  for i = 0 to depth - 1 do
+    enqueue i
+  done;
+  Encoder.shift t 1;
+  for i = 0 to turns - 1 do
+    Encoder.shift t 2;
+    enqueue (depth + i);
+    Alcotest.(check string)
+      "partially shifted head and appended slices"
+      (String.sub bytes ((2 * i) + 3) ((2 * depth) - 1))
+      (string_of_iovecs (pending t))
+  done;
+  Alcotest.(check int) "drained bytes" ((2 * depth) - 1) (Encoder.drain t);
+  Alcotest.(check (list int))
+    "flush order"
+    (List.init (depth + turns) Fun.id)
+    (List.rev !flushed);
+  Alcotest.(check bool)
+    "no pending flushes"
+    false
+    (Encoder.has_pending_flushes t)
+
 let test_drain_open () =
   let t = Encoder.create 16 in
   Alcotest.(check int) "empty" 0 (Encoder.drain t);
@@ -261,6 +299,7 @@ let tests =
   ; "output bytes are the written bytes", `Quick, test_bytes
   ; "hexadecimal widths and growth", `Quick, test_write_hex
   ; "flushes across partial writes and growth", `Quick, test_partial_flushes
+  ; "rolling refill with partial shifts and drain", `Quick, test_rolling_refill
   ; "drain returns on an open encoder", `Quick, test_drain_open
   ; "a range outside the source raises", `Quick, test_range
   ]

@@ -2,6 +2,13 @@
 
 `parse_bench.exe` measures the ache request parser alone.
 
+`dune exec --profile release benchmarks/partial_write_bench.exe` measures
+short writes in the HTTP core, without sockets. The handler queues the
+whole response in 4 KiB slices. Each write accepts 16 KiB of body, plus
+the head on the first write. The benchmark checks the bytes before timing
+and reports median CPU time over seven samples and OCaml heap allocation
+per response.
+
 `vs/` compares ache with httpaf 0.7.1, httpun 0.2.0 and httpcats 0.3.4. It
 has two layers.
 
