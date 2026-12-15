@@ -13,7 +13,7 @@ fail() {
 }
 
 sample() {
-  "$here/cost.sh" lwt "$1" keep-alive >"$tmp/out" 2>"$tmp/err"
+  "$here/cost.sh" lwt "$@" keep-alive >"$tmp/out" 2>"$tmp/err"
 }
 
 sample /fixed/5 || fail "valid workload failed"
@@ -24,3 +24,16 @@ if sample /missing; then
 fi
 grep -q 'Non-2xx' "$tmp/err" || fail "missing HTTP error diagnostic"
 [ ! -s "$tmp/out" ] || fail "emitted a sample for a failed workload"
+
+sample --ws 65536 /ws || fail "valid WebSocket workload failed"
+[ "$(grep -c '^server=' "$tmp/out")" = 1 ] || fail "expected one WebSocket sample"
+
+# cost.sh raises the server's limit, but only some of the 64 clients can open sockets.
+if (ulimit -Sn 48 && NO_BUILD=1 sample --ws 65536 /ws); then
+  fail "accepted a partial WebSocket workload"
+fi
+grep -q 'ws_load: worker failed' "$tmp/err" || fail "missing WebSocket worker diagnostic"
+if grep -q '^Requests/sec:' "$tmp/err"; then
+  fail "reported a rate for a partial WebSocket workload"
+fi
+[ ! -s "$tmp/out" ] || fail "emitted a sample for a partial WebSocket workload"
