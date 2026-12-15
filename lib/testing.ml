@@ -3,7 +3,7 @@ type side =
   ; mutable eof : bool
   ; mutable eof_given : bool
   ; mutable reading : bool
-  ; mutable writing : bool
+  ; mutable write_state : [ `Open | `Closed | `Failed ]
   ; out : Buffer.t
   }
 
@@ -12,7 +12,7 @@ let side () =
   ; eof = false
   ; eof_given = false
   ; reading = true
-  ; writing = true
+  ; write_state = `Open
   ; out = Buffer.create 256
   }
 
@@ -51,7 +51,10 @@ let run (type c) (module E : Runtime.ENGINE with type t = c) (conn : c) side =
       in
       E.report_write_result conn (`Ok n);
       n > 0
-    | `Yield | `Close _ -> false
+    | `Yield -> false
+    | `Close _ ->
+      side.write_state <- `Closed;
+      false
   in
   let read () =
     side.reading
@@ -64,13 +67,13 @@ let run (type c) (module E : Runtime.ENGINE with type t = c) (conn : c) side =
       true
   in
   let write () =
-    side.writing
+    side.write_state = `Open
     &&
     match write () with
     | progress -> progress
     | exception exn ->
       side.reading <- false;
-      side.writing <- false;
+      side.write_state <- `Failed;
       E.report_exn conn exn;
       false
   in
@@ -113,11 +116,14 @@ let output t =
 
 let is_closed t = Server_connection.is_closed t.conn
 
-let serve ?config ?error_handler handler input =
+let run_server ?config ?error_handler handler input =
   let t = create ?config ?error_handler handler in
   feed t input;
   feed_eof t;
-  output t
+  t
+
+let serve ?config ?error_handler handler input =
+  output (run_server ?config ?error_handler handler input)
 
 let describe = function
   | `Malformed_response message -> "malformed response: " ^ message
@@ -171,9 +177,11 @@ let serve_request ?config ?error_handler ?body handler (request : Request.t) =
   Body.Writer.close writer;
   let client_side = side () in
   run (module Client_connection) client client_side;
-  client_side.pending <-
-    serve ?config ?error_handler handler (Buffer.contents client_side.out);
-  client_side.eof <- true;
+  let server =
+    run_server ?config ?error_handler handler (Buffer.contents client_side.out)
+  in
+  client_side.pending <- output server;
+  client_side.eof <- server.side.write_state = `Closed;
   run (module Client_connection) client client_side;
   match !response, !complete, !error with
   | Some response, true, _ -> response, Buffer.contents response_body

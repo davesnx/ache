@@ -43,7 +43,7 @@ type out =
   ; mutable status : Status.t
   ; mutable fields : (string * string) list
   ; mutable folds : string list
-  ; mutable size : int
+  ; mutable remaining : int
   ; mutable error : string
   ; mutable run : int
   ; mutable resume : int
@@ -56,7 +56,7 @@ let out () =
   ; status = `OK
   ; fields = []
   ; folds = []
-  ; size = 0
+  ; remaining = 0
   ; error = ""
   ; run = 0
   ; resume = 0
@@ -710,7 +710,7 @@ let chunk_size_line ~eof o bs off stop =
   else
     let p = chunk_ext ~eof o bs stop digits_end where in
     let p = if p < 0 then p else end_line ~eof o bs stop p where in
-    if p >= 0 then o.size <- hex_number bs 0 digits digits_end;
+    if p >= 0 then o.remaining <- hex_number bs 0 digits digits_end;
     p
 
 module Grammar = struct
@@ -759,7 +759,7 @@ module Grammar = struct
   let chunk_size =
     run
       (fun o bs stop -> chunk_size_line ~eof:true o bs 0 stop)
-      (fun o -> Int64.of_int o.size)
+      (fun o -> Int64.of_int o.remaining)
       "chunk-size line"
 
   let trailers =
@@ -787,10 +787,11 @@ module Reader = struct
     ]
 
   type framing =
-    | Fixed of int64
+    | Fixed
     | Chunk_line
-    | Chunk_data of int64
-    | Chunk_crlf of int
+    | Chunk_data
+    | Chunk_cr
+    | Chunk_lf
     | Trailers
     | Close_delimited
 
@@ -798,7 +799,10 @@ module Reader = struct
     | Done
     | Head
     | Head_done
-    | Body of Body.Reader.t * framing
+    | Body of
+        { reader : Body.Reader.t
+        ; mutable framing : framing
+        }
     | Fail of 'error
     | Cancelled_parse
 
@@ -887,9 +891,17 @@ module Reader = struct
       ~release:(fun buffer -> t.spare_body_buffer <- buffer)
       ~when_ready_to_read:(Optional_thunk.some (fun () -> wakeup t))
 
-  let chunk_line t body =
+  let chunk_line t =
     t.stage <- Chunk_size;
-    Body (body, Chunk_line)
+    Chunk_line
+
+  (* On 64-bit OCaml a nonnegative int64 fits exactly in an unsigned int. A
+     negative representation exceeds any buffer size or discard limit. *)
+  let exceeds remaining limit = remaining < 0 || remaining > limit
+
+  let fixed t n =
+    t.out.remaining <- Int64.to_int n;
+    Fixed
 
   (* RFC 9110 §7.8, §9.3.6: the connection may stop carrying HTTP/1.1 after the
      response to this request. *)
@@ -915,10 +927,10 @@ module Reader = struct
         t.state <- Done
       | Ok ((`Fixed _ | `Chunked) as encoding) ->
         let body = create_body t in
-        t.state <-
-          (match encoding with
-          | `Fixed n -> Body (body, Fixed n)
-          | `Chunked -> chunk_line t body);
+        let framing =
+          match encoding with `Fixed n -> fixed t n | `Chunked -> chunk_line t
+        in
+        t.state <- Body { reader = body; framing };
         handler request body
     in
     create
@@ -978,11 +990,13 @@ module Reader = struct
             t.state <- Done
           | (`Fixed _ | `Chunked | `Close_delimited) as encoding ->
             let body = create_body t in
-            t.state <-
-              (match encoding with
-              | `Fixed n -> Body (body, Fixed n)
-              | `Chunked -> chunk_line t body
-              | `Close_delimited -> Body (body, Close_delimited));
+            let framing =
+              match encoding with
+              | `Fixed n -> fixed t n
+              | `Chunked -> chunk_line t
+              | `Close_delimited -> Close_delimited
+            in
+            t.state <- Body { reader = body; framing };
             Response_descriptor.handle_response respd response body)
     in
     create
@@ -1075,7 +1089,7 @@ module Reader = struct
 
   let failed t error =
     t.buffer <- Bigstring.empty;
-    (match t.state with Body (body, _) -> t.failed_in <- Some body | _ -> ());
+    (match t.state with Body b -> t.failed_in <- Some b.reader | _ -> ());
     t.state <- Fail (t.fail error)
 
   (* Go's budget (net/http/internal/chunked.go): each chunk line adds its bytes,
@@ -1088,16 +1102,17 @@ module Reader = struct
     | Head ->
       t.state <- Head_done;
       t.on_head t
-    | Body (body, Chunk_line) ->
-      t.excess <- Int.max 0 (t.excess + line - 16 - (2 * t.out.size));
+    | Body ({ framing = Chunk_line; _ } as b) ->
+      let size = t.out.remaining in
+      t.excess <- Int.max 0 (t.excess + line - 16 - (2 * size));
       if t.excess > max_chunk_overhead
       then failed t (`Parse "chunked encoding contains too much non-data")
-      else if t.out.size = 0
+      else if size = 0
       then (
         t.stage <- Trailer;
-        t.state <- Body (body, Trailers))
-      else t.state <- Body (body, Chunk_data (Int64.of_int t.out.size))
-    | Body (body, Trailers) ->
+        b.framing <- Trailers)
+      else b.framing <- Chunk_data
+    | Body { reader = body; framing = Trailers } ->
       (match t.out.fields with
       | [] -> ()
       | fields ->
@@ -1215,15 +1230,6 @@ module Reader = struct
           t.buffered <- 0;
           parse_lines t bs ~off ~take more (nl + 1)))
 
-  let deliver body bs ~off ~len remaining =
-    let n =
-      if Int64.compare remaining (Int64.of_int len) < 0
-      then Int64.to_int remaining
-      else len
-    in
-    Body.Reader.write body bs ~off ~len:n;
-    n
-
   let step t bs ~off ~len more =
     match t.state with
     | Fail _ | Head_done -> 0
@@ -1234,42 +1240,39 @@ module Reader = struct
       t.stage <- Leading;
       t.excess <- 0;
       section t bs ~off ~len more
-    | Head
-    | Body (_, (Chunk_line | Chunk_data _ | Chunk_crlf _ | Trailers | Fixed _))
-      when len = 0 && more = Incomplete ->
-      0
-    | Head | Body (_, (Chunk_line | Trailers)) -> section t bs ~off ~len more
-    | Body (_, ((Fixed _ | Chunk_data _ | Chunk_crlf _) as framing))
-      when len = 0 ->
+    | (Head | Body _) when len = 0 && more = Incomplete -> 0
+    | Head | Body { framing = Chunk_line | Trailers; _ } ->
+      section t bs ~off ~len more
+    | Body { reader; framing = Close_delimited } ->
+      if len > 0 then Body.Reader.write reader bs ~off ~len;
+      (match more with Complete -> finish t reader | Incomplete -> ());
+      len
+    | Body { framing; _ } when len = 0 ->
       failed
         t
         (`Parse
             (match framing with
-            | Fixed _ -> "expected more from fixed body"
+            | Fixed -> "expected more from fixed body"
             | _ -> "expected more from body chunk"));
       0
-    | Body (body, ((Fixed remaining | Chunk_data remaining) as framing)) ->
-      let n = deliver body bs ~off ~len remaining in
-      let remaining = Int64.sub remaining (Int64.of_int n) in
-      (match framing with
-      | Fixed _ when remaining = 0L -> finish t body
-      | Fixed _ -> t.state <- Body (body, Fixed remaining)
-      | _ when remaining = 0L -> t.state <- Body (body, Chunk_crlf 0)
-      | _ -> t.state <- Body (body, Chunk_data remaining));
+    | Body ({ framing = Fixed | Chunk_data; _ } as b) ->
+      let remaining = t.out.remaining in
+      let n = if exceeds remaining len then len else remaining in
+      Body.Reader.write b.reader bs ~off ~len:n;
+      t.out.remaining <- remaining - n;
+      if t.out.remaining = 0
+      then
+        if b.framing = Fixed then finish t b.reader else b.framing <- Chunk_cr;
       n
-    | Body (body, Chunk_crlf seen) ->
-      if Bigstring.get bs off <> if seen = 0 then '\r' else '\n'
+    | Body ({ framing = Chunk_cr | Chunk_lf; _ } as b) ->
+      let cr = b.framing = Chunk_cr in
+      if Bigstring.get bs off <> if cr then '\r' else '\n'
       then (
         failed t (`Parse "expected CRLF after chunk data");
         0)
       else (
-        t.state <-
-          (if seen = 0 then Body (body, Chunk_crlf 1) else chunk_line t body);
+        b.framing <- (if cr then Chunk_lf else chunk_line t);
         1)
-    | Body (body, Close_delimited) ->
-      if len > 0 then ignore (deliver body bs ~off ~len Int64.max_int : int);
-      (match more with Complete -> finish t body | Incomplete -> ());
-      len
 
   let in_message = function
     | Head | Body _ -> true
@@ -1294,20 +1297,20 @@ module Reader = struct
   let force_close t =
     t.closed <- true;
     match t.state with
-    | (Head | Body (_, (Chunk_line | Trailers))) when t.fed > 0 ->
+    | (Head | Body { framing = Chunk_line | Trailers; _ }) when t.fed > 0 ->
       t.state <- Cancelled_parse;
       t.buffer <- Bigstring.empty
     | Done | Head | Head_done | Body _ | Fail _ | Cancelled_parse -> ()
 
-  let body_remaining t body =
+  let fixed_body_exceeds t body limit =
     match t.state with
-    | Body (b, Fixed n) when b == body -> Some n
-    | Body (b, _) when b == body -> None
-    | Done | Head | Head_done | Body _ | Fail _ | Cancelled_parse -> Some 0L
+    | Body { reader; framing = Fixed } when reader == body ->
+      exceeds t.out.remaining limit
+    | Done | Head | Head_done | Body _ | Fail _ | Cancelled_parse -> false
 
   let in_body t body =
     match t.state with
-    | Body (b, _) -> b == body
+    | Body b -> b.reader == body
     | Fail _ -> (match t.failed_in with Some b -> b == body | None -> false)
     | Done | Head | Head_done | Cancelled_parse -> false
 

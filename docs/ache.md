@@ -41,14 +41,20 @@ Status: experimental. The API may change before 1.0.
 
 ## Installation
 
-ache requires OCaml 5.3 or later on Linux or macOS. Windows is not supported.
-`ache-lwt` and `ache-tls` require a 64-bit platform.
+ache requires OCaml 5.3 or later on 64-bit Linux or macOS. Windows is not
+supported.
 
 ache is not published to opam yet. Pin the packages you need from GitHub:
 
 ```sh
 opam pin add ache https://github.com/davesnx/ache.git
 opam pin add ache-eio https://github.com/davesnx/ache.git      # or ache-lwt, ache-miou
+```
+
+For Eio programs that use `Eio_main.run`, install the backend too:
+
+```sh
+opam install eio_main
 ```
 
 Add TLS support by also pinning `ache-tls` and the matching runtime TLS package:

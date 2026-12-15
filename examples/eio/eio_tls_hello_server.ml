@@ -53,5 +53,6 @@ let () =
     ~on_error:(Eio.traceln "connection error: %a" Fmt.exn)
     (Ache_eio_tls.Server.create_connection_handler
        ~tls
+       ~on_handshake_error:(fun _ _ -> Eio.traceln "TLS handshake failed")
        ~request_handler
        ~error_handler)

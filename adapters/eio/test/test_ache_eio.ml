@@ -589,15 +589,21 @@ let test_connect_tunnel_bytes_after_head () =
     Eio.Flow.close socket;
     Eio.Stream.take connections_done)
 
+let pooled () =
+  ( Ache.Ache_private.Buffer_pool.pooled Config.default.read_buffer_size
+  , Ache.Ache_private.Buffer_pool.pooled Config.default.response_buffer_size )
+
+let check_given_back (read, write) =
+  Alcotest.(check (pair int int))
+    "read and write buffers given back"
+    (Int.max read 1, Int.max write 1)
+    (pooled ())
+
 (* A closed connection gives its read and write buffers to the pool of the
    domain, and the next connection, which takes them, answers from its own bytes
    only. A CONNECT tunnel's protocol received slices of the read buffer: that
    buffer stays out of the pool. *)
 let test_buffer_pool () =
-  let pooled () =
-    ( Ache.Ache_private.Buffer_pool.pooled Config.default.read_buffer_size
-    , Ache.Ache_private.Buffer_pool.pooled Config.default.response_buffer_size )
-  in
   with_server (fun ~sw ~net addr ->
     let exchange request =
       let socket = Eio.Net.connect ~sw net addr in
@@ -944,6 +950,7 @@ let test_close_sends_before_yield () =
 let test_eof_mid_body () =
   partial_body_cut := false;
   with_server (fun ~sw ~net addr ->
+    let before = pooled () in
     let socket = Eio.Net.connect ~sw net addr in
     Eio.Flow.copy_string
       "POST /partial HTTP/1.1\r\n\
@@ -956,7 +963,9 @@ let test_eof_mid_body () =
     let (_ : string) =
       Eio.Buf_read.parse_exn Eio.Buf_read.take_all ~max_size:65536 socket
     in
-    Eio.Flow.close socket);
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done;
+    check_given_back before);
   Alcotest.(check bool) "request body cut" true !partial_body_cut;
   match !server_errors with
   | [ `Bad_request _ ] -> ()
@@ -969,6 +978,7 @@ let test_websocket_peer_reset () =
   let closed, resolve_closed = Eio.Promise.create () in
   on_ws_closed := Eio.Promise.resolve resolve_closed;
   with_server (fun ~sw ~net addr ->
+    let before = pooled () in
     let socket = Eio.Net.connect ~sw net addr in
     Eio.Flow.copy_string ws_flood_request socket;
     let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
@@ -997,7 +1007,8 @@ let test_websocket_peer_reset () =
     Alcotest.(check bool)
       (Printf.sprintf "ended within 1 s (%.3f s)" elapsed)
       true
-      (elapsed < 1.0));
+      (elapsed < 1.0);
+    check_given_back before);
   on_ws_closed := ignore
 
 let test_flush_after_peer_closed () =
@@ -1892,6 +1903,7 @@ let test_close_with_trailing_bytes () =
 let test_handler_exception () =
   Failing_flow.shutdowns := [];
   with_server ~flow:counting_flow (fun ~sw ~net addr ->
+    let before = pooled () in
     let socket = Eio.Net.connect ~sw net addr in
     Eio.Flow.copy_string "GET /raise HTTP/1.1\r\nhost: localhost\r\n\r\n" socket;
     Alcotest.(check string)
@@ -1899,8 +1911,40 @@ let test_handler_exception () =
       "HTTP/1.1 500 Internal Server Error"
       (status_line (read_all socket));
     Eio.Flow.close socket;
-    Eio.Stream.take connections_done);
+    Eio.Stream.take connections_done;
+    check_given_back before);
   check_shutdowns ()
+
+(* A connection that ends on a malformed request, or on a peer reset in the
+   middle of a request body, gives its read and write buffers to the pool. *)
+let test_buffer_pool_failures () =
+  with_server (fun ~sw ~net addr ->
+    let before = pooled () in
+    let socket = Eio.Net.connect ~sw net addr in
+    Eio.Flow.copy_string "GET / HTTP/1.1\r\nhost localhost\r\n\r\n" socket;
+    Alcotest.(check string)
+      "status line"
+      "HTTP/1.1 400 Bad Request"
+      (status_line (read_all socket));
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done;
+    check_given_back before;
+    let before = pooled () in
+    let socket = Eio.Net.connect ~sw net addr in
+    Eio.Flow.copy_string
+      "POST /partial HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 100\r\n\
+       \r\n\
+       only ten b"
+      socket;
+    while !requests_seen < 1 do
+      !real_sleep 0.001
+    done;
+    Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_LINGER (Some 0);
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done;
+    check_given_back before)
 
 let rec respond_late () =
   match !late_error_response with
@@ -2880,6 +2924,7 @@ let ws_connect ~sw ~net addr target =
 
 let test_websocket_echo () =
   with_server (fun ~sw ~net addr ->
+    let before = pooled () in
     let socket, reader = ws_connect ~sw ~net addr "/ws-echo" in
     Eio.Flow.copy_string (ws_frame 0x1 "hello") socket;
     let first = read_ws_frame reader in
@@ -2911,7 +2956,8 @@ let test_websocket_echo () =
       "receive None, client close 1000 \"bye\""
       (Eio.Stream.take ws_reports);
     Eio.Flow.close socket;
-    Eio.Stream.take connections_done)
+    Eio.Stream.take connections_done;
+    check_given_back before)
 
 let test_websocket_server_close () =
   with_server (fun ~sw ~net addr ->
@@ -3217,7 +3263,7 @@ let test_websocket_send_loop_peer_reset () =
       true
       (elapsed < 1.0))
 
-let with_ws_session ?(on_upgrade = ignore) ?idle_timeout session client =
+let with_ws_session ?config ?(on_upgrade = ignore) ?idle_timeout session client =
   Eio_main.run (fun env ->
     let clock = Eio.Stdenv.clock env in
     Eio.Time.with_timeout_exn clock 10.0 (fun () ->
@@ -3229,6 +3275,7 @@ let with_ws_session ?(on_upgrade = ignore) ?idle_timeout session client =
             resolve_handled
             (match
                Ache_eio.Server.create_connection_handler
+                 ?config
                  ~date:false
                  ?idle_timeout
                  ~request_handler:(fun _ reqd ->
@@ -3325,7 +3372,57 @@ let readable socket =
     Eio_unix.Fd.use_exn "select" fd (fun fd ->
       match Unix.select [ fd ] [] [] 0. with [], _, _ -> false | _ -> true)
 
+let check_websocket_receive_threshold () =
+  let first, take_first = Eio.Promise.create () in
+  let rest, take_rest = Eio.Promise.create () in
+  let session _ ws =
+    let check i =
+      Alcotest.(check (option string))
+        "message"
+        (Some (string_of_int i))
+        (receive_text ws)
+    in
+    Eio.Promise.await first;
+    check 0;
+    Eio.Promise.await rest;
+    for i = 1 to 7 do
+      check i
+    done;
+    Alcotest.(check (option string)) "closed" None (receive_text ws)
+  in
+  let eighth = ws_frame 0x1 "7" in
+  let config =
+    { Config.default with read_buffer_size = String.length eighth }
+  in
+  check_handled
+    (with_ws_session ~config session (fun clock socket reader ->
+       let send opcode payload =
+         Eio.Flow.copy_string (ws_frame opcode payload) socket
+       in
+       for i = 0 to 6 do
+         send 0x1 (string_of_int i)
+       done;
+       send 0x9 "seven";
+       Alcotest.check
+         frame
+         "reading at 7"
+         (0x8a, "seven")
+         (read_ws_frame reader);
+       Eio.Flow.copy_string eighth socket;
+       send 0x9 "eight";
+       Eio.Time.sleep clock 0.1;
+       Alcotest.(check bool) "paused at 8" false (readable socket);
+       Eio.Promise.resolve take_first ();
+       Alcotest.check
+         frame
+         "one receive resumes reading"
+         (0x8a, "eight")
+         (read_ws_frame reader);
+       Eio.Promise.resolve take_rest ();
+       client_closes socket reader))
+
 let test_websocket_receive_backpressure () =
+  check_websocket_receive_threshold ();
   let go, resolve_go = Eio.Promise.create () in
   let received = ref [] in
   let session _ ws =
@@ -4680,6 +4777,9 @@ let () =
         ; ( "a cancelled connection gives its read buffer back"
           , `Quick
           , test_buffer_pool_cancelled )
+        ; ( "a malformed request or a reset mid-body gives the buffers back"
+          , `Quick
+          , test_buffer_pool_failures )
         ; ( "CONNECT tunnel through respond_with_upgrade and Client.upgrade"
           , `Quick
           , test_connect_tunnel )

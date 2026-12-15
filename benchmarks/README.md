@@ -41,6 +41,9 @@ has two layers.
   sizes in `H1.Config`. ache has more `Config` fields; they keep their
   defaults.
 - `OCAMLRUNPARAM`: unset, unless the cell sets it.
+- The open file limit: 65536, or the hard limit if it is lower (`prlimit`). Node raises its own limit to the
+  hard limit, and a child inherits it; Miou 0.10.2 allocates bytes in
+  proportion to that limit when it starts (4 GiB for a limit of 2^31).
 - The compiler, the opam switch and the dune profile (release).
 
 ## Routes
@@ -67,9 +70,20 @@ cells.
   request).
 - Response size: 0, 1 KiB, 16 KiB, 256 KiB, 4 MiB.
 - Streaming: 1 KiB x 16, 16 KiB x 16, 64 KiB x 64 chunked; 16 KiB x 16 with
-  `content-length`.
+  `content-length`; `stream-1g`, a 1 GiB chunked response (64 KiB x 16384)
+  on 1 connection, for at least 20 s with a wrk timeout of at least 60 s.
+  The gate checks the 1 GiB body as it arrives, without keeping it in
+  memory.
 - Request body: 1 KiB, 64 KiB and 4 MiB to `/sink` with `content-length`;
-  64 KiB chunked; 64 KiB to `/echo`.
+  64 KiB chunked; `sink-1g-chunked`, a 1 GiB chunked body to `/sink` in
+  64 KiB chunks, on 1 connection for at least 20 s; 64 KiB to `/echo`. wrk
+  keeps the whole request in memory, so the driver sends the 1 GiB bodies
+  itself, as the socket accepts them, and checks that each answer is
+  1073741824.
+- The two 1 GiB cells check that a server streams a body without keeping it
+  in memory: a run fails when the server's peak RSS is more than 64 MiB
+  above its RSS after start. The detail tables show the server's RSS after
+  start, its peak RSS and its largest major heap for every cell.
 - Request head: 8, 32 and 96 header fields; a 4 KiB target, with the default
   read buffer and with a 16 KiB read buffer.
 - Buffers: read, response and response-body buffers at 1 KiB, 64 KiB and
@@ -167,13 +181,22 @@ source file.
 
 ## CI
 
-`.github/workflows/bench.yml` runs on each push to `main` and by hand
-(`workflow_dispatch`), never on pull requests. A new run cancels the one in
-progress. It installs the baselines and wrk, builds, runs
-`make bench-check`, then the full profile with fixed CPUs: server on CPU 1,
-wrk on CPUs 2 and 3 with 2 threads, no repeated runs. A failed quick check
-does not stop the full run and does not fail the job: it shows a warning,
-because the bounds were set on another CPU than the runner's.
+**Cost history.** `.github/workflows/bench-history.yml` runs on pushes to
+`main`, on pull requests and by hand. It measures instructions, minor words
+and promoted words per request for five workloads on each ache runtime.
+Pull requests show the results in the job summary. Only pushes to `main` and
+manual runs on `main` publish them to GitHub Pages.
+
+**Full comparison.** `.github/workflows/bench.yml` runs only by hand
+(`workflow_dispatch`). A new run cancels the one in progress. It installs
+the baselines and wrk, builds, runs `make bench-check`, then runs the full
+profile with five repetitions and no retries: server on CPU 1, wrk on CPUs
+2 and 3 with 2 threads. A failed quick check shows a warning without
+stopping the full run or failing the job, because the bounds were set on
+a different CPU.
+
+The 1 GiB upload and download (`sink-1g-chunked` and `stream-1g`) run in
+the full comparison, not in the automatic cost history.
 
 The runner is a shared virtual machine with 4 vCPUs: other tenants, no
 stable CPU topology, and a CPU other than the one that set the bounds. Read

@@ -95,8 +95,10 @@ for server in lwt eio miou; do
     line=
     for attempt in 1 2; do
       echo "history.sh: $name (attempt $attempt)" >&2
-      line=$(COUNTER=callgrind NO_BUILD=1 "$here/cost.sh" "$server" \
-        "${args[@]}" | grep '^server=') && break
+      if line=$(COUNTER=callgrind NO_BUILD=1 "$here/cost.sh" "$server" "${args[@]}") &&
+          [[ $line == server=* && $line != *$'\n'* ]]; then
+        break
+      fi
       line=
     done
     if [ -z "$line" ]; then

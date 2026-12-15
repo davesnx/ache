@@ -54,6 +54,54 @@ let test_parse_get () =
   Alcotest.(check int) "whole request read" len !consumed;
   Alcotest.(check int) "every request parsed" (10 + runs) !heads
 
+let framing_words ~window header payload =
+  let head = "POST / HTTP/1.1\r\nHost: a\r\n" ^ header ^ "\r\n\r\n" in
+  let input = head ^ payload in
+  let len = String.length input in
+  let bs = Bigstring.of_string input ~off:0 ~len in
+  let received = ref 0 in
+  let reader =
+    Parse.Reader.request
+      ~max_header_size:4096
+      ~max_header_fields:10
+      (fun _ body ->
+         Body.Reader.schedule_read
+           body
+           ~on_eof:ignore
+           ~on_error:(fun () -> Alcotest.fail "incomplete request")
+           ~on_read:(fun _ ~off:_ ~len -> received := !received + len))
+  in
+  let rec read off size =
+    let n =
+      Parse.Reader.read_with_more reader bs ~off ~len:size Parse.Incomplete
+    in
+    if n <> size then Alcotest.fail "short read";
+    let off = off + n in
+    if off < len then read off (min window (len - off))
+  in
+  let count = words (fun () -> read 0 (String.length head)) in
+  Alcotest.(check int) "all bytes delivered" (32 * (runs + 10)) !received;
+  count
+
+let test_chunk_framing () =
+  let measure chunks =
+    framing_words
+      ~window:max_int
+      "Transfer-Encoding: chunked"
+      (chunks ^ "0\r\n\r\n")
+  in
+  let single = measure ("20\r\n" ^ String.make 32 'x' ^ "\r\n") in
+  let many =
+    measure (String.concat "" (List.init 32 (fun _ -> "1\r\nx\r\n")))
+  in
+  Alcotest.(check int) "no extra words per chunk" single many
+
+let test_fixed_framing () =
+  let measure window =
+    framing_words ~window "Content-Length: 32" (String.make 32 'x')
+  in
+  Alcotest.(check int) "no extra words per read" (measure 32) (measure 1)
+
 let headers =
   Headers.of_list
     [ "Host", "example.com"
@@ -78,11 +126,66 @@ let test_mem_miss () =
   check "words of Headers.mem on an absent field" 0 (fun () ->
     Headers.mem headers "transfer-encoding")
 
+let test_transfer_codings () =
+  let headers =
+    Headers.of_list
+      [ "Transfer-Encoding", "gzip, deflate"
+      ; "transfer-encoding", " , ChUnKeD\t,"
+      ]
+  in
+  let request = Request.create ~headers `POST "/" in
+  Alcotest.(check bool)
+    "final coding"
+    true
+    (Request.body_length request = `Chunked);
+  check "words to scan transfer codings" 0 (fun () ->
+    Request.body_length request)
+
 let second = 1_700_000_000
 
 let test_date_hit () =
   check "words of a Date cache hit" 0 (fun () ->
     Ache_private.Http_date.cached second)
+
+let test_schedule_iovec () =
+  let encoder = Encoder.create 16 in
+  let buffer = Bigstring.of_string "abcd" ~off:0 ~len:4 in
+  let slice = { Encoder.buffer; off = 1; len = 2 } in
+  let reset () = ignore (Encoder.drain encoder : int) in
+  check ~reset "words to forward a slice" 0 (fun () ->
+    Encoder.schedule_iovec encoder slice);
+  Encoder.write_char encoder 'a';
+  Encoder.schedule_iovec encoder slice;
+  Encoder.write_char encoder 'd';
+  Alcotest.(check string)
+    "slice order"
+    "abcd"
+    (Encoder.serialize_to_string encoder)
+
+let test_write_request () =
+  let request = Request.create ~headers `GET "/index.html" in
+  let write encoder = Ache_private.Serialize.write_request encoder request in
+  let expected =
+    "GET /index.html HTTP/1.1\r\n\
+     Host: example.com\r\n\
+     User-Agent: curl/8.5.0\r\n\
+     Accept: */*\r\n\
+     Content-Length: 0\r\n\
+     \r\n"
+  in
+  let encoder = Encoder.create (String.length expected) in
+  let reset () = ignore (Encoder.drain encoder : int) in
+  check ~reset "words to write a request head" 0 (fun () -> write encoder);
+  List.iter
+    (fun size ->
+       let encoder = Encoder.create size in
+       Encoder.write_char encoder '!';
+       write encoder;
+       Alcotest.(check string)
+         "request at nonzero offset"
+         ("!" ^ expected)
+         (Encoder.serialize_to_string encoder))
+    [ String.length expected; String.length expected + 1 ]
 
 let test_write_response () =
   let encoder = Encoder.create 0x400 in
@@ -104,10 +207,15 @@ let test_write_response () =
 
 let tests =
   [ "parse a GET", `Quick, test_parse_get
+  ; "chunk framing", `Quick, test_chunk_framing
+  ; "fixed framing", `Quick, test_fixed_framing
   ; "Headers.get hit", `Quick, test_get_hit
   ; "Headers.get miss", `Quick, test_get_miss
   ; "Headers.mem hit", `Quick, test_mem_hit
   ; "Headers.mem miss", `Quick, test_mem_miss
+  ; "transfer codings", `Quick, test_transfer_codings
   ; "Date cache hit", `Quick, test_date_hit
+  ; "forward a slice", `Quick, test_schedule_iovec
+  ; "write a request head", `Quick, test_write_request
   ; "write a response head", `Quick, test_write_response
   ]

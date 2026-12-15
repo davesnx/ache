@@ -44,7 +44,34 @@ let string_response () =
   Alcotest.(check string)
     "bytes"
     "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello"
-    (Testing.serve hello get)
+    (Testing.serve hello get);
+  let _, body = Testing.serve_request hello (request `GET "/") in
+  Alcotest.(check string) "fixed body" "hello" body
+
+let prefix ~close reqd =
+  let writer =
+    Request_descriptor.respond_with_streaming reqd (Response.create `OK)
+  in
+  Body.Writer.write_string writer "prefix";
+  if close then Body.Writer.close writer
+
+let http_1_0 =
+  Request.create
+    ~version:(Version.of_string "HTTP/1.0")
+    ~headers:(Headers.singleton ("host", "a"))
+    `GET
+    "/"
+
+let open_writer request () =
+  Alcotest.check_raises
+    "unfinished body"
+    (Failure "Ache.Testing.serve_request: the response body is not complete")
+    (fun () -> ignore (Testing.serve_request (prefix ~close:false) request))
+
+let closed_writer () =
+  let response, body = Testing.serve_request (prefix ~close:true) http_1_0 in
+  Alcotest.(check int) "status" 200 (Status.to_code response.status);
+  Alcotest.(check string) "body" "prefix" body
 
 let streaming_response () =
   Alcotest.(check string)
@@ -213,6 +240,9 @@ let upgrade_that_never_reads () =
 let tests =
   [ "string response", `Quick, string_response
   ; "streaming response", `Quick, streaming_response
+  ; "close-delimited open writer", `Quick, open_writer http_1_0
+  ; "close-delimited closed writer", `Quick, closed_writer
+  ; "chunked open writer", `Quick, open_writer (request `GET "/")
   ; "chunked response", `Quick, chunked_response
   ; "chunks given later", `Quick, chunks_given_later
   ; "pipelined requests", `Quick, pipelined
