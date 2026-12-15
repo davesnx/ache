@@ -556,6 +556,10 @@ struct
        many writes in a row. *)
     let writes_per_turn = 16
 
+    (* A ready socket and inline responses can keep the read task running
+       without a single suspension. *)
+    let reads_per_turn = 64
+
     (* While no timeout applies to a read that waits, the timer looks again this
        often, so that one that applies again later starts counting. *)
     let phase_recheck = 1.0
@@ -923,7 +927,7 @@ struct
           if !write_ready then Signal.wake main;
           raise exn
       in
-      let rec read_loop () =
+      let rec read_loop remaining =
         match Runtime.next_read_operation t with
         | `Read ->
           (match if Buffer.unread read_buffer then Ok 0 else timed_read () with
@@ -938,10 +942,14 @@ struct
                 if !pending_read then 0 else n)
             in
             ());
-          read_loop ()
+          if remaining = 1
+          then (
+            Miou.yield ();
+            read_loop reads_per_turn)
+          else read_loop (remaining - 1)
         | `Yield ->
           yield Runtime.yield_reader;
-          read_loop ()
+          read_loop reads_per_turn
         | `Close ->
           if not read_closed.closed
           then (
@@ -988,7 +996,7 @@ struct
           shutdown_once SHUTDOWN_SEND
       in
       let read_task () =
-        (match read_loop () with
+        (match read_loop reads_per_turn with
         | () -> ()
         | exception (Miou.Cancelled as exn) -> raise exn
         | exception exn ->
