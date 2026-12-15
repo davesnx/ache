@@ -2139,6 +2139,8 @@ let test_pipelining_limit () =
     "two requests wait for a response"
     (get "/a" ^ get "/b")
     (drain_output t);
+  respond t "HTTP/1.1 103 Early Hints\r\n\r\n";
+  writer_yielded t;
   respond t (ok "r1");
   check_exchange "first" ~statuses:[ 200 ] ~body:"r1" a;
   Alcotest.(check string)
@@ -2181,6 +2183,29 @@ let test_pipelining_added_one_at_a_time () =
     targets
     exs
 
+let test_pipelining_partial_body_write () =
+  let t = create ~config:pipelining () in
+  let a = send t "/a" in
+  let b =
+    send ~meth:`PUT ~headers:[ "content-length", "3" ] ~body:"abc" t "/b"
+  in
+  let c = send t "/c" in
+  let first =
+    get "/a" ^ "PUT /b HTTP/1.1\r\nhost: a\r\ncontent-length: 3\r\n\r\nabc"
+  in
+  Alcotest.(check (option string))
+    "the GET after the body waits"
+    (Some first)
+    (Write_operation.to_write_as_string (next_write_operation t));
+  report_write_result t (`Ok (String.length first - 1));
+  write_string t "c";
+  write_string t (get "/c");
+  writer_yielded t;
+  respond t (ok "a" ^ ok "b" ^ ok "c");
+  check_exchange "first" ~statuses:[ 200 ] ~body:"a" a;
+  check_exchange "upload" ~statuses:[ 200 ] ~body:"b" b;
+  check_exchange "last" ~statuses:[ 200 ] ~body:"c" c
+
 let test_no_pipelining_of_non_idempotent () =
   let t = create ~config:pipelining () in
   let a = send t "/a" in
@@ -2188,6 +2213,7 @@ let test_no_pipelining_of_non_idempotent () =
     send ~meth:`POST ~headers:[ "content-length", "3" ] ~body:"abc" t "/b"
   in
   let c = send t "/c" in
+  let d = send t "/d" in
   Alcotest.(check string)
     "the POST waits for the pending response"
     (get "/a")
@@ -2200,9 +2226,24 @@ let test_no_pipelining_of_non_idempotent () =
     (drain_output t);
   respond t (ok "r2");
   check_exchange "POST" ~statuses:[ 200 ] ~body:"r2" b;
-  Alcotest.(check string) "then the GET" (get "/c") (drain_output t);
-  respond t (ok "r3");
-  check_exchange "last GET" ~statuses:[ 200 ] ~body:"r3" c
+  Alcotest.(check string)
+    "GETs pipeline again"
+    (get "/c" ^ get "/d")
+    (drain_output t);
+  respond t (ok "r3" ^ ok "r4");
+  check_exchange "next GET" ~statuses:[ 200 ] ~body:"r3" c;
+  check_exchange "last GET" ~statuses:[ 200 ] ~body:"r4" d;
+  let post = send ~meth:`POST t "/post" in
+  let after = send t "/after" in
+  Alcotest.(check string)
+    "new batch starts with the POST alone"
+    "POST /post HTTP/1.1\r\nhost: a\r\n\r\n"
+    (drain_output t);
+  respond t (ok "posted");
+  check_exchange "new POST" ~statuses:[ 200 ] ~body:"posted" post;
+  Alcotest.(check string) "GET after POST" (get "/after") (drain_output t);
+  respond t (ok "after");
+  check_exchange "GET after POST" ~statuses:[ 200 ] ~body:"after" after
 
 let test_no_pipelining_of_upgrade () =
   let t = create ~config:pipelining () in
@@ -2463,6 +2504,54 @@ let test_pipelined_error_handler_raises () =
           : [ `Write of Bigstring.t Iovec.t list | `Yield | `Close of int ]));
   Alcotest.(check (list string)) "a has no error" [] a.errors
 
+let test_pipelined_error_handler_reenters_writer ~poll () =
+  let t = create ~config:pipelining () in
+  let a = send t "/a" in
+  write_string t (get "/a");
+  let failed = send t "/failed" in
+  let bytes = get "/failed" in
+  Alcotest.(check (option string))
+    "second request"
+    (Some bytes)
+    (Write_operation.to_write_as_string (next_write_operation t));
+  report_write_result t `Closed;
+  let check_closed () =
+    Alcotest.check
+      write_operation
+      "writer drained the second request"
+      (`Close (String.length bytes))
+      (next_write_operation t)
+  in
+  let errors = ref [] in
+  let nested = ref None in
+  let b =
+    request
+      t
+      ~flush_headers_immediately:true
+      (Request.create `GET "/b")
+      ~response_handler:(fun _ _ -> assert false)
+      ~error_handler:(fun error ->
+        errors := error_name error :: !errors;
+        let c = send t "/c" in
+        nested := Some c;
+        if poll then check_closed ())
+  in
+  Body.Writer.close b;
+  check_closed ();
+  let c = Option.get !nested in
+  check_exchange
+    "first poll"
+    ~errors:(if poll then [ "Connection_closed" ] else [])
+    c;
+  check_closed ();
+  check_exchange "second poll" ~errors:[ "Connection_closed" ] c;
+  Alcotest.(check (list string)) "one error" [ "Connection_closed" ] !errors;
+  respond t (ok "a");
+  check_exchange "first" ~statuses:[ 200 ] ~body:"a" a;
+  check_exchange "before shutdown" failed;
+  shutdown t;
+  check_exchange "on shutdown" ~errors:[ "Connection_closed" ] failed
+
 let reuse_tests =
   [ "no pipelining by default", `Quick, test_no_pipelining_by_default
   ; ( "max_pipelined_requests limits pending responses"
@@ -2474,6 +2563,9 @@ let reuse_tests =
   ; ( "requests added one at a time pipeline"
     , `Quick
     , test_pipelining_added_one_at_a_time )
+  ; ( "a partial pipelined body write holds the next request"
+    , `Quick
+    , test_pipelining_partial_body_write )
   ; ( "a POST is never written while a response is pending"
     , `Quick
     , test_no_pipelining_of_non_idempotent )
@@ -2483,6 +2575,12 @@ let reuse_tests =
   ; ( "a pipelined request's error handler exception reaches the caller"
     , `Quick
     , test_pipelined_error_handler_raises )
+  ; ( "a pipelined error handler can enqueue and poll again"
+    , `Quick
+    , test_pipelined_error_handler_reenters_writer ~poll:true )
+  ; ( "a request added by the last error handler waits for the next poll"
+    , `Quick
+    , test_pipelined_error_handler_reenters_writer ~poll:false )
   ; ( "204 or 304 with a length or a coding closes the connection"
     , `Quick
     , test_no_content_with_framing_closes )
