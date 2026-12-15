@@ -13,6 +13,12 @@ opam pin add ache https://github.com/davesnx/ache.git
 opam pin add ache-eio https://github.com/davesnx/ache.git
 ```
 
+The examples use `Eio_main.run`. Install its backend separately:
+
+```sh
+opam install eio_main
+```
+
 For TLS, also pin `ache-tls` and `ache-eio-tls`:
 
 ```sh
@@ -340,6 +346,8 @@ On the server, `Ache_eio_tls.Server.create_connection_handler` runs the TLS
 handshake inside each connection fiber within the smaller of `idle_timeout` and
 `head_timeout` (30 s by default), reports handshake failures to
 `?on_handshake_error`, and rejects configs with non-zero `zero_rtt`.
+By default, `on_handshake_error` does nothing. Handshake failures and timeouts
+do not reach `Eio.Net.run_server`'s `on_error`.
 
 <!-- example: examples/eio/eio_tls_hello_server.ml -->
 ```ocaml
@@ -398,6 +406,7 @@ let () =
     ~on_error:(Eio.traceln "connection error: %a" Fmt.exn)
     (Ache_eio_tls.Server.create_connection_handler
        ~tls
+       ~on_handshake_error:(fun _ _ -> Eio.traceln "TLS handshake failed")
        ~request_handler
        ~error_handler)
 ```

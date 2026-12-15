@@ -3263,7 +3263,7 @@ let test_websocket_send_loop_peer_reset () =
       true
       (elapsed < 1.0))
 
-let with_ws_session ?(on_upgrade = ignore) ?idle_timeout session client =
+let with_ws_session ?config ?(on_upgrade = ignore) ?idle_timeout session client =
   Eio_main.run (fun env ->
     let clock = Eio.Stdenv.clock env in
     Eio.Time.with_timeout_exn clock 10.0 (fun () ->
@@ -3275,6 +3275,7 @@ let with_ws_session ?(on_upgrade = ignore) ?idle_timeout session client =
             resolve_handled
             (match
                Ache_eio.Server.create_connection_handler
+                 ?config
                  ~date:false
                  ?idle_timeout
                  ~request_handler:(fun _ reqd ->
@@ -3371,7 +3372,57 @@ let readable socket =
     Eio_unix.Fd.use_exn "select" fd (fun fd ->
       match Unix.select [ fd ] [] [] 0. with [], _, _ -> false | _ -> true)
 
+let check_websocket_receive_threshold () =
+  let first, take_first = Eio.Promise.create () in
+  let rest, take_rest = Eio.Promise.create () in
+  let session _ ws =
+    let check i =
+      Alcotest.(check (option string))
+        "message"
+        (Some (string_of_int i))
+        (receive_text ws)
+    in
+    Eio.Promise.await first;
+    check 0;
+    Eio.Promise.await rest;
+    for i = 1 to 7 do
+      check i
+    done;
+    Alcotest.(check (option string)) "closed" None (receive_text ws)
+  in
+  let eighth = ws_frame 0x1 "7" in
+  let config =
+    { Config.default with read_buffer_size = String.length eighth }
+  in
+  check_handled
+    (with_ws_session ~config session (fun clock socket reader ->
+       let send opcode payload =
+         Eio.Flow.copy_string (ws_frame opcode payload) socket
+       in
+       for i = 0 to 6 do
+         send 0x1 (string_of_int i)
+       done;
+       send 0x9 "seven";
+       Alcotest.check
+         frame
+         "reading at 7"
+         (0x8a, "seven")
+         (read_ws_frame reader);
+       Eio.Flow.copy_string eighth socket;
+       send 0x9 "eight";
+       Eio.Time.sleep clock 0.1;
+       Alcotest.(check bool) "paused at 8" false (readable socket);
+       Eio.Promise.resolve take_first ();
+       Alcotest.check
+         frame
+         "one receive resumes reading"
+         (0x8a, "eight")
+         (read_ws_frame reader);
+       Eio.Promise.resolve take_rest ();
+       client_closes socket reader))
+
 let test_websocket_receive_backpressure () =
+  check_websocket_receive_threshold ();
   let go, resolve_go = Eio.Promise.create () in
   let received = ref [] in
   let session _ ws =

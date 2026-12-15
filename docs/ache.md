@@ -51,6 +51,12 @@ opam pin add ache https://github.com/davesnx/ache.git
 opam pin add ache-eio https://github.com/davesnx/ache.git      # or ache-lwt, ache-miou
 ```
 
+For Eio programs that use `Eio_main.run`, install the backend too:
+
+```sh
+opam install eio_main
+```
+
 Add TLS support by also pinning `ache-tls` and the matching runtime TLS package:
 
 ```sh

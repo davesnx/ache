@@ -3,9 +3,8 @@
    [duration] seconds have passed. It prints wrk's "Requests/sec:" line, where a
    request is one echoed message.
 
-   The client frames are masked with the key 0, so the payload is sent as is
-   (RFC 6455 §5.3 allows any key); the server still unmasks it. Each domain runs
-   its share of the connections in blocking threads. *)
+   This loopback benchmark uses a zero mask so the server still unmasks each
+   frame. Each domain runs its connections in blocking threads. *)
 
 let port = ref 8080
 let path = ref "/ws"
@@ -82,8 +81,9 @@ let read_frame ic buf =
   skip ic buf n
 
 let stop = Atomic.make false
+let failed = Atomic.make false
 
-let connection batch count () =
+let connection batch count =
   let socket = Unix.socket PF_INET SOCK_STREAM 0 in
   Unix.setsockopt socket TCP_NODELAY true;
   Unix.connect socket (ADDR_INET (Unix.inet_addr_loopback, !port));
@@ -104,10 +104,15 @@ let connection batch count () =
   Unix.close socket
 
 let domain_run share batch () =
-  let counts = List.init share (fun _ -> ref 0) in
-  let threads =
-    List.map (fun count -> Thread.create (connection batch count) ()) counts
+  let run count =
+    try connection batch count with
+    | exn ->
+      if Atomic.compare_and_set failed false true
+      then
+        Printf.eprintf "ws_load: worker failed: %s\n%!" (Printexc.to_string exn)
   in
+  let counts = List.init share (fun _ -> ref 0) in
+  let threads = List.map (Thread.create run) counts in
   List.iter Thread.join threads;
   List.fold_left (fun acc c -> acc + !c) 0 counts
 
@@ -139,6 +144,7 @@ let () =
   Unix.sleepf !duration;
   Atomic.set stop true;
   let total = List.fold_left (fun acc d -> acc + Domain.join d) 0 workers in
+  if Atomic.get failed then exit 1;
   let elapsed = Unix.gettimeofday () -. start in
   Printf.printf
     "%d messages in %.2fs\nRequests/sec: %.2f\n"

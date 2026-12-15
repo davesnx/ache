@@ -188,13 +188,22 @@ source file.
 
 ## CI
 
-`.github/workflows/bench.yml` runs on each push to `main` and by hand
-(`workflow_dispatch`), never on pull requests. A new run cancels the one in
-progress. It installs the baselines and wrk, builds, runs
-`make bench-check`, then the full profile with fixed CPUs: server on CPU 1,
-wrk on CPUs 2 and 3 with 2 threads, no repeated runs. A failed quick check
-does not stop the full run and does not fail the job: it shows a warning,
-because the bounds were set on another CPU than the runner's.
+**Cost history.** `.github/workflows/bench-history.yml` runs on pushes to
+`main`, on pull requests and by hand. It measures instructions, minor words
+and promoted words per request for five workloads on each ache runtime.
+Pull requests show the results in the job summary. Only pushes to `main` and
+manual runs on `main` publish them to GitHub Pages.
+
+**Full comparison.** `.github/workflows/bench.yml` runs only by hand
+(`workflow_dispatch`). A new run cancels the one in progress. It installs
+the baselines and wrk, builds, runs `make bench-check`, then runs the full
+profile with five repetitions and no retries: server on CPU 1, wrk on CPUs
+2 and 3 with 2 threads. A failed quick check shows a warning without
+stopping the full run or failing the job, because the bounds were set on
+a different CPU.
+
+The 1 GiB upload and download (`sink-1g-chunked` and `stream-1g`) run in
+the full comparison, not in the automatic cost history.
 
 The runner is a shared virtual machine with 4 vCPUs: other tenants, no
 stable CPU topology, and a CPU other than the one that set the bounds. Read

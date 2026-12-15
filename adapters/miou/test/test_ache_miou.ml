@@ -776,6 +776,26 @@ let test_pipelined () =
        /b"
       output)
 
+let test_busy_reader_yields () =
+  let request = "GET /a HTTP/1.1\r\nhost: localhost\r\n\r\n" in
+  let response = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n/a" in
+  let config =
+    { Config.default with read_buffer_size = String.length request }
+  in
+  let count = 8 in
+  let repeat s = String.concat "" (List.init count (fun _ -> s)) in
+  with_server ~config (fun addr ->
+    let socket = connect addr in
+    send socket (repeat request);
+    while !requests_seen = 0 do
+      Miou.yield ()
+    done;
+    let first_turn = !requests_seen in
+    let replies = take socket (count * String.length response) in
+    Miou_unix.close socket;
+    Alcotest.(check bool) "peer ran before all reads" true (first_turn < count);
+    Alcotest.(check string) "all replies" (repeat response) replies)
+
 let test_many_requests_bounded_stack () =
   let requests = 2_000 in
   let response = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n/a" in
@@ -4708,6 +4728,7 @@ let () =
           , test_auto_continue_upload )
         ; "POST echo larger than the read buffer", `Quick, test_post_echo
         ; "two pipelined requests", `Quick, test_pipelined
+        ; "busy reader yields to another task", `Quick, test_busy_reader_yields
         ; ( "client: a flush in the response handler is written"
           , `Quick
           , test_client_flush_in_response_handler )
