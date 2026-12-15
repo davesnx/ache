@@ -297,6 +297,7 @@ let remember_response t respd =
 
 let advance_request_queue t =
   let finished = Queue.take t.request_queue in
+  Reader.reset_response_cursor t.reader;
   remember_response t finished;
   (match t.pipeline with
   | Some pipeline when pipeline.previous == finished ->

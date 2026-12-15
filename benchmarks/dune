@@ -8,6 +8,11 @@
  (modules partial_write_bench)
  (libraries ache))
 
+(executable
+ (name core_speedups)
+ (modules core_speedups)
+ (libraries ache vs_ache))
+
 (alias
  (name benchmarks)
  (deps

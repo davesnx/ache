@@ -22,6 +22,7 @@ module Http = struct
     Reqd.respond_with_streaming reqd response
 
   let write_bigstring = Body.Writer.write_bigstring
+  let schedule_bigstring = Body.Writer.schedule_bigstring
   let flush = Body.Writer.flush
   let close_writer = Body.Writer.close
   let writer_is_closed = Body.Writer.is_closed

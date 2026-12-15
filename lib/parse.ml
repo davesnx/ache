@@ -1002,8 +1002,8 @@ module Reader = struct
         t.response_cursor <- Traversing c;
         awaiting c
       | _ ->
-        (* Defer allocating a sequence over the carried prefix until another
-           response arrives in this read. *)
+        (* A caller-owned queue can change even when its length and first
+           element stay the same. Only the client can reuse a traversal. *)
         if fifo then t.response_cursor <- Matched;
         scan_response queue
 
@@ -1351,19 +1351,26 @@ module Reader = struct
     then (read_loop [@tailcall]) t bs ~off:(off + n) ~len more consumed
     else consumed
 
+  let reset_response_cursor t = t.response_cursor <- Start
+
   let read_with_more t bs ~off ~len more =
     let consumed =
       try read_loop t bs ~off ~len more 0 with
       | exn ->
-        t.response_cursor <- Start;
+        reset_response_cursor t;
         raise exn
     in
-    t.response_cursor <- Start;
+    (* A partial response keeps the completed prefix in the client's FIFO.
+       Resume at the last match until the client removes that prefix. *)
+    (match t.state with
+    | (Head | Body _) when more = Incomplete -> ()
+    | _ -> reset_response_cursor t);
     (match more with Complete -> t.closed <- true | Incomplete -> ());
     consumed
 
   let force_close t =
     t.closed <- true;
+    reset_response_cursor t;
     match t.state with
     | (Head | Body { framing = Chunk_line | Trailers; _ }) when t.fed > 0 ->
       t.state <- Cancelled_parse;

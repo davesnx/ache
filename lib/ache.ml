@@ -5,7 +5,15 @@ module Runtime = Runtime
 module Method = Method
 module Request_descriptor = Request_descriptor
 module Request = Request
-module Response = Response
+
+module Response = struct
+  include Response
+
+  type prepared = Serialize.prepared
+
+  let prepare = Serialize.prepare
+end
+
 module Status = Status
 module Version = Version
 module Body = Body

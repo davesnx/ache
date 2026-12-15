@@ -95,13 +95,16 @@ let rec check_fields len = function
 let check_headers headers =
   ignore (check_fields 0 (Headers.to_rev_list headers) : int)
 
+let write_field t (name, value) =
+  write_string t name;
+  LE.write_uint16 t 0x203a;
+  write_string t value;
+  write_crlf t
+
 let rec write_fields t = function
   | [] -> ()
-  | (name, value) :: rest ->
-    write_string t name;
-    LE.write_uint16 t 0x203a;
-    write_string t value;
-    write_crlf t;
+  | field :: rest ->
+    write_field t field;
     (write_fields [@tailcall]) t rest
 
 let write_headers t headers =
@@ -260,22 +263,50 @@ let version_and_space : Version.t -> string = function
   | { major = 1; minor = 0 } -> "HTTP/1.0 "
   | _ -> ""
 
-let write_head_slowly
-      t
-      { Response.version; status; reason; headers }
-      ~date
-      ~keep_alive
-  =
+let write_head_prefix t { Response.version; status; reason; headers } =
   write_version t version;
   write_space t;
   write_status t status;
   write_space t;
   write_string t reason;
   write_crlf t;
-  write_fields t (Headers.to_list headers);
+  write_fields t (Headers.to_list headers)
+
+let finish_head t ~date ~keep_alive =
   write_string t date;
   write_string t keep_alive;
   write_crlf t
+
+type prepared =
+  { response : Response.t
+  ; prefix : string
+  }
+
+let prepare response =
+  let fields_length = checked_fields_length response in
+  let t = create (64 + fields_length + String.length response.reason) in
+  write_head_prefix t response;
+  { response; prefix = serialize_to_string t }
+
+(* Fixed-length framing only appends Content-Length and Connection. The original
+   reversed list is the shared tail of the framed fields. *)
+let rec write_framed_prefix t prepared original fields =
+  if fields == original
+  then write_string t prepared.prefix
+  else
+    match fields with
+    | [] -> assert false
+    | field :: rest ->
+      write_framed_prefix t prepared original rest;
+      write_field t field
+
+let write_prepared t prepared headers ~date ~keep_alive =
+  write_framed_prefix
+    t
+    prepared
+    (Headers.to_rev_list prepared.response.headers)
+    (Headers.to_rev_list headers);
+  finish_head t ~date ~keep_alive
 
 let write_response_with
       t
@@ -310,7 +341,9 @@ let write_response_with
     let stop = put_crlf buf (put_line buf (put_line buf p date) keep_alive) in
     assert (stop - pos = len);
     advance t len)
-  else write_head_slowly t response ~date ~keep_alive
+  else (
+    write_head_prefix t response;
+    finish_head t ~date ~keep_alive)
 
 let write_response t response =
   write_response_with t response ~date:"" ~keep_alive:""

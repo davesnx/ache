@@ -67,6 +67,9 @@ module Reader : sig
   (** Only for the client's FIFO: descriptors are appended once and removed
       only from the front. *)
 
+  val reset_response_cursor : response -> unit
+  (** Release the traversal when the client removes the front descriptor. *)
+
   val fixed_body_exceeds : (_, _) t -> Body.Reader.t -> int -> bool
   (** Whether [body] has a known unread length above the nonnegative limit.
       A chunk size does not give the length of the whole body. *)

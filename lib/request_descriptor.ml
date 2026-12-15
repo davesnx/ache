@@ -181,25 +181,28 @@ let needs_keep_alive t (response : Response.t) ~persists =
   && (not (Status.is_informational response.status))
   && not (Headers.mem response.headers "keep-alive")
 
-let write_response t response =
+let write_response ?prepared t response =
   let persists = persists_after t response in
   (if Writer.is_closed t.writer
-   then Serialize.check_response response
+   then (if Option.is_none prepared then Serialize.check_response response)
    else
-     match t.date, t.keep_alive with
-     | None, "" -> Writer.write_response t.writer response
-     | _ ->
-       let date =
-         match t.date with
-         | Some date when needs_date response -> Serialize.date_line (date ())
-         | _ -> ""
-       in
-       let keep_alive =
-         if needs_keep_alive t response ~persists then t.keep_alive else ""
-       in
-       if date == "" && keep_alive == ""
-       then Writer.write_response t.writer response
-       else Writer.write_response_with t.writer response ~date ~keep_alive);
+     let date =
+       match t.date with
+       | Some date when needs_date response -> Serialize.date_line (date ())
+       | _ -> ""
+     in
+     let keep_alive =
+       if needs_keep_alive t response ~persists then t.keep_alive else ""
+     in
+     match prepared with
+     | None -> Writer.write_response_with t.writer response ~date ~keep_alive
+     | Some head ->
+       Serialize.write_prepared
+         (Writer.encoder t.writer)
+         head
+         response.headers
+         ~date
+         ~keep_alive);
   persists
 
 let commit_persistence t ~persists =
@@ -243,33 +246,36 @@ let respond_with_string t response str =
     failwith
       "ache.Request_descriptor.respond_with_string: response already complete"
 
-let respond_with_bigstring t response (bstr : Bigstring.t) =
+let respond_with_buffer ~fn ?prepared t response bstr =
   if t.error_code <> `Ok
-  then
-    failwith
-      "ache.Request_descriptor.respond_with_bigstring: invalid state, \
-       currently handling error";
+  then failwith (fn ^ ": invalid state, currently handling error");
   match t.response_state with
   | Waiting ->
     let response, encoding =
-      frame
-        ~fn:"ache.Request_descriptor.respond_with_bigstring"
-        ~length:(Some (Bigstring.length bstr))
-        t
-        response
+      frame ~fn ~length:(Some (Bigstring.length bstr)) t response
     in
-    let persists = write_response t response in
+    let persists = write_response ?prepared t response in
     if has_body t encoding then Writer.schedule_bigstring t.writer bstr;
     commit_persistence t ~persists;
     t.response_state <- Fixed response;
     Writer.wakeup t.writer
-  | Streaming _ | Upgrade _ ->
-    failwith
-      "ache.Request_descriptor.respond_with_bigstring: response already started"
-  | Fixed _ ->
-    failwith
-      "ache.Request_descriptor.respond_with_bigstring: response already \
-       complete"
+  | Streaming _ | Upgrade _ -> failwith (fn ^ ": response already started")
+  | Fixed _ -> failwith (fn ^ ": response already complete")
+
+let respond_with_bigstring t response body =
+  respond_with_buffer
+    ~fn:"ache.Request_descriptor.respond_with_bigstring"
+    t
+    response
+    body
+
+let respond_with_prepared t (prepared : Serialize.prepared) body =
+  respond_with_buffer
+    ~fn:"ache.Request_descriptor.respond_with_prepared"
+    ~prepared
+    t
+    prepared.response
+    body
 
 let respond_with_informational t (response : Response.t) =
   if t.error_code <> `Ok
