@@ -378,10 +378,11 @@ module Writer = struct
       Encoder.schedule_iovec t.encoder iovec;
       (schedule_fixed [@tailcall]) t rest
 
-  let schedule_chunk t ~length iovecs =
-    write_chunk_length t.encoder length;
+  let schedule_body t ~chunked ~src ~len iovecs on_flush =
+    if chunked then write_chunk_length t.encoder len;
     schedule_fixed t iovecs;
-    write_crlf t.encoder
+    Encoder.flush_forwarded ~src ~dst:t.encoder ~len on_flush;
+    if chunked then write_crlf t.encoder
 
   let write_last_chunk t trailers =
     write_chunk_length t.encoder 0;
@@ -424,13 +425,14 @@ module Writer = struct
 
   let has_pending_body_flushes t = t.pending_body_flushes <> 0
 
-  let flush_body t body f =
+  let flush_body t body ~discard f =
     t.pending_body_flushes <- t.pending_body_flushes + 1;
     flush_with_reason body (fun reason ->
       (* Both the body and connection flush can call back synchronously. *)
       t.pending_body_flushes <- t.pending_body_flushes - 1;
       match reason with
       | Drain -> f `Closed
+      | Shift when not discard -> f `Written
       | Nothing_pending | Shift -> flush t f)
 
   let unyield t = Encoder.unyield t.encoder
@@ -453,7 +455,6 @@ module Writer = struct
     | `Ok len -> shift t.encoder len
 
   let next t =
-    (* assert (Optional_thunk.is_none t.wakeup); *)
     match Encoder.write_operation t.encoder with
     | `Close -> `Close (drained_bytes t)
     | `Yield -> `Yield

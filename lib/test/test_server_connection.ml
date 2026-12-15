@@ -3694,6 +3694,65 @@ let test_partial_stream_writes () =
   run ~slice:128 ~append:true ~fail:false;
   run ~slice:128 ~append:true ~fail:true
 
+let test_flush_write_boundaries () =
+  let size = 80 * 1024 in
+  let data = Bigstring.create size in
+  let run ~chunked ~append_late ~fail =
+    let headers =
+      if chunked
+      then Headers.encoding_chunked
+      else Headers.encoding_fixed (size + 1)
+    in
+    let body = ref None in
+    let t =
+      Raw.create (fun reqd ->
+        body :=
+          Some
+            (Request_descriptor.respond_with_streaming
+               reqd
+               (Response.create ~headers `OK)))
+    in
+    Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    let w = Option.get !body in
+    let results = ref [] in
+    let record id result = results := (id, result) :: !results in
+    let check = Alcotest.(check (list (pair int flush_result))) in
+    let append () =
+      Body.Writer.write_char w 'b';
+      Body.Writer.flush w (record 2);
+      Body.Writer.close w
+    in
+    let next () =
+      match Server_connection.next_write_operation t.conn with
+      | `Write vs -> Iovec.lengthv vs
+      | _ -> Alcotest.fail "expected a write"
+    in
+    Body.Writer.schedule_bigstring w data;
+    Body.Writer.flush w (record 1);
+    if not append_late then append ();
+    let n = next () in
+    if append_late then append ();
+    check "no acknowledgment yet" [] !results;
+    Server_connection.report_write_result t.conn (`Ok n);
+    check "first flush at its byte boundary" [ 1, `Written ] !results;
+    let n = next () in
+    Server_connection.report_write_result
+      t.conn
+      (if fail then `Closed else `Ok n);
+    check
+      "later write cannot change the first flush"
+      [ (2, if fail then `Closed else `Written); 1, `Written ]
+      !results
+  in
+  List.iter
+    (fun chunked ->
+       List.iter
+         (fun append_late ->
+            run ~chunked ~append_late ~fail:false;
+            run ~chunked ~append_late ~fail:true)
+         [ false; true ])
+    [ false; true ]
+
 let test_flush_closed_when_write_fails () =
   List.iter
     (fun write_body_first ->
@@ -5785,6 +5844,7 @@ let tests =
     , `Quick
     , test_flush_closed_when_write_fails )
   ; "partial writes of a streaming response", `Quick, test_partial_stream_writes
+  ; "flushes across bounded write offers", `Quick, test_flush_write_boundaries
   ; ( "flush answered `Closed on report_exn"
     , `Quick
     , test_flush_closed_on_report_exn )

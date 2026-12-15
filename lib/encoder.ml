@@ -218,6 +218,30 @@ let flush_with_reason t f =
   then f Flushed_reason.Nothing_pending
   else Flushes.enqueue (t.bytes_received, f) t.flushed
 
+let rec inner_flushes flushes start i stop acc =
+  if i = 0
+  then acc
+  else
+    let pos = fst (Flushes.get flushes (i - 1)) - start in
+    if pos <= 0
+    then acc
+    else
+      let acc = if pos = stop then acc else pos :: acc in
+      inner_flushes flushes start (i - 1) pos acc
+
+let rec register_spans dst len f previous = function
+  | [] -> flush_with_reason dst (f (len - previous))
+  | pos :: rest ->
+    Flushes.enqueue
+      (dst.bytes_received - len + pos, f (pos - previous))
+      dst.flushed;
+    register_spans dst len f pos rest
+
+let flush_forwarded ~src ~dst ~len f =
+  let start = src.bytes_received - len in
+  let count = Flushes.length src.flushed in
+  register_spans dst len f 0 (inner_flushes src.flushed start count len [])
+
 let free_bytes_in_buffer t =
   let buf_len = Bigstring.length t.buffer in
   buf_len - t.write_pos
@@ -431,21 +455,7 @@ let rec shift_flushes t ~reason first_error =
   then first_error
   else
     let ((threshold, f) as flush) = Flushes.dequeue_nonempty t.flushed in
-    (* Edited notes from @dinosaure:
-     *
-     * The quantities [t.bytes_written] and [threshold] are always going to be
-     * positive integers. Therefore, we can treat them as unsinged integers for
-     * the purposes of comparision. Doing so allows us to handle overflows in
-     * either quantity as long as they're both within one overflow of each other.
-     * We can accomplish this by subracting [min_int] from both quantities before
-     * comparision. This shift a quantity that has not overflowed into the
-     * negative integer range while shifting a quantity that has overflow into
-     * the positive integer range.
-     *
-     * This effectively restablishes the relative difference when an overflow
-     * has occurred, and otherwise just compares numbers that haven't
-     * overflowed as similarly, just shifted down a bit.
-     *)
+    (* Compare the byte counters as unsigned values across signed overflow. *)
     if t.bytes_written - min_int >= threshold - min_int
     then
       (* The bytes are already gone. No future shift may reach the other

@@ -129,8 +129,8 @@ val has_pending_output : t -> bool
     of control, but has not yet completed. *)
 
 val pending_bytes : t -> int
-(** [pending_bytes t] is the size of the next write, in bytes, that [t] will
-    surface to the caller as a [`Writev]. *)
+(** Total unshifted bytes, including buffered writes. {!write_operation}
+    may offer fewer bytes. *)
 
 val has_pending_flushes : t -> bool
 (** [has_pending_flushes t] is [true] while a callback given to
@@ -175,6 +175,16 @@ val flush_with_reason : t -> (Flushed_reason.t -> unit) -> unit
     opportunity to write pending output, regardless of how it handles [`Yield]
     operations. [f] is supplied with the reason that the callback was
     triggered. *)
+
+val flush_forwarded :
+   src:t
+  -> dst:t
+  -> len:int
+  -> (int -> Flushed_reason.t -> unit)
+  -> unit
+(** After scheduling the last [len] bytes of [src] on [dst], acknowledge
+    each span ending at a distinct source flush or the end of the suffix.
+    The callback receives the span length, not the cumulative offset. *)
 
 val close : t -> unit
 (** [close t] closes [t]. All subsequent write calls will raise, and any
@@ -258,8 +268,8 @@ val operation : t -> operation
     type for details on how callers should handle these operations. *)
 
 val write_operation : t -> operation
-(** Like {!val:operation}, but offers only a bounded prefix of the queue so
-    retries after short writes cost the same regardless of the backlog. *)
+(** Like {!val:operation}, but stops after 1,024 vectors or the first whole
+    vector that brings the offer to at least 80 KiB, whichever comes first. *)
 
 (** {2 Convenience Functions}
 

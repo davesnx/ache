@@ -306,7 +306,11 @@ module Writer = struct
     if Serialize.Writer.is_closed t.writer
     then kontinue `Closed
     else (
-      Serialize.Writer.flush_body t.writer t.encoder kontinue;
+      Serialize.Writer.flush_body
+        t.writer
+        t.encoder
+        ~discard:(t.encoding = Discard)
+        kontinue;
       ready_to_write t)
 
   let is_closed t = Encoder.is_closed t.encoder
@@ -320,9 +324,8 @@ module Writer = struct
 
   let close_and_drain t =
     Encoder.close t.encoder;
-    (* Resolve all pending flushes *)
-    ignore (Encoder.drain t.encoder : int);
-    t.buffered_bytes <- 0
+    t.buffered_bytes <- 0;
+    ignore (Encoder.drain t.encoder : int)
 
   let close_encoder t =
     Serialize.Writer.unyield t.writer;
@@ -389,15 +392,13 @@ module Writer = struct
         chunked.written_final_chunk <- true;
         Serialize.Writer.write_last_chunk t.writer trailers)
 
-  let track_in_flight t length =
-    t.buffered_bytes <- t.buffered_bytes + length;
-    Encoder.flush_with_reason (Serialize.Writer.encoder t.writer) (function
-      | Drain -> close_and_drain t
-      | Nothing_pending | Shift ->
-        if t.buffered_bytes > 0
-        then (
-          t.buffered_bytes <- t.buffered_bytes - length;
-          Encoder.shift t.encoder length))
+  let acknowledge t length = function
+    | Encoder.Flushed_reason.Drain -> close_and_drain t
+    | Nothing_pending | Shift ->
+      if t.buffered_bytes > 0
+      then (
+        t.buffered_bytes <- t.buffered_bytes - length;
+        Encoder.shift t.encoder length)
 
   let transfer_to_writer t =
     if Serialize.Writer.is_closed t.writer
@@ -409,12 +410,15 @@ module Writer = struct
          let iovecs = Encoder.pending_suffix t.encoder ~len:length in
          match t.encoding with
          | Discard -> Encoder.shift t.encoder length
-         | Identity | Fixed _ ->
-           Serialize.Writer.schedule_fixed t.writer iovecs;
-           track_in_flight t length
-         | Chunked _ ->
-           Serialize.Writer.schedule_chunk t.writer ~length iovecs;
-           track_in_flight t length);
+         | Identity | Fixed _ | Chunked _ ->
+           t.buffered_bytes <- t.buffered_bytes + length;
+           Serialize.Writer.schedule_body
+             t.writer
+             ~chunked:(match t.encoding with Chunked _ -> true | _ -> false)
+             ~src:t.encoder
+             ~len:length
+             iovecs
+             (acknowledge t));
       (* A closed encoder takes no more bytes: the final chunk can follow its
          last ones in the same write. *)
       if is_closed t then write_final_chunk t
