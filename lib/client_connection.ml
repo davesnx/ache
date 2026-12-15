@@ -143,10 +143,6 @@ let request
   then queue_for_pipeline t respd;
 
   if not flush_headers_immediately then Writer.yield t.writer;
-
-  (* Not handling the request now means it may be pipelined. *
-     `advance_request_queue_if_necessary` will take care of it, but we still *
-     wanna wake up the writer so that the function gets called. *)
   wakeup_writer t;
   request_body
 

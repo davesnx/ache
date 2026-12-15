@@ -2508,7 +2508,20 @@ let test_pipelined_error_handler_reenters_writer ~poll () =
   let t = create ~config:pipelining () in
   let a = send t "/a" in
   write_string t (get "/a");
+  let failed = send t "/failed" in
+  let bytes = get "/failed" in
+  Alcotest.(check (option string))
+    "second request"
+    (Some bytes)
+    (Write_operation.to_write_as_string (next_write_operation t));
   report_write_result t `Closed;
+  let check_closed () =
+    Alcotest.check
+      write_operation
+      "writer drained the second request"
+      (`Close (String.length bytes))
+      (next_write_operation t)
+  in
   let errors = ref [] in
   let nested = ref None in
   let b =
@@ -2521,20 +2534,23 @@ let test_pipelined_error_handler_reenters_writer ~poll () =
         errors := error_name error :: !errors;
         let c = send t "/c" in
         nested := Some c;
-        if poll then writer_closed t)
+        if poll then check_closed ())
   in
   Body.Writer.close b;
-  writer_closed t;
+  check_closed ();
   let c = Option.get !nested in
   check_exchange
     "first poll"
     ~errors:(if poll then [ "Connection_closed" ] else [])
     c;
-  writer_closed t;
+  check_closed ();
   check_exchange "second poll" ~errors:[ "Connection_closed" ] c;
   Alcotest.(check (list string)) "one error" [ "Connection_closed" ] !errors;
   respond t (ok "a");
-  check_exchange "first" ~statuses:[ 200 ] ~body:"a" a
+  check_exchange "first" ~statuses:[ 200 ] ~body:"a" a;
+  check_exchange "before shutdown" failed;
+  shutdown t;
+  check_exchange "on shutdown" ~errors:[ "Connection_closed" ] failed
 
 let reuse_tests =
   [ "no pipelining by default", `Quick, test_no_pipelining_by_default
