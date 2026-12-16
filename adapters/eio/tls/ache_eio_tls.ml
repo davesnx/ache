@@ -3,6 +3,36 @@ exception Tls_failure = Tls_session.Tls_failure
 
 type flow = [ Eio.Flow.two_way_ty | Eio.Resource.close_ty ] Eio.Resource.t
 
+(* [0] at the end of the TCP input. *)
+let read_tcp tcp session buffer =
+  match Eio.Flow.single_read tcp buffer with
+  | n -> n
+  | exception (End_of_file | Eio.Io (Eio.Net.E (Connection_reset _), _)) ->
+    Tls_session.set_tcp_eof session;
+    0
+
+let pull tcp input session ~feed =
+  match
+    read_tcp tcp session (Cstruct.of_bigarray (Tls_input.read_buffer input))
+  with
+  | 0 -> ()
+  | n -> feed (Tls_input.received input session n)
+
+(* The session needs input: reads the TCP flow once, and returns the length of
+   the data that went to [buf]. *)
+let read_input tcp input session ~feed (buf : Cstruct.t) =
+  match Tls_input.in_place input ~len:buf.len with
+  | None ->
+    pull tcp input session ~feed;
+    0
+  | Some skip ->
+    let n = read_tcp tcp session (Cstruct.shift buf skip) in
+    let length, result =
+      Tls_input.decrypt input session buf.buffer ~off:buf.off ~skip n
+    in
+    feed result;
+    length
+
 (* The client side: a TLS session driven by [Tls.Engine] on the TCP flow, so
    that an idle connection can read the records that wait without blocking (see
    [input_waiting]). *)
@@ -11,7 +41,6 @@ module Client_flow = struct
     { tcp : flow
     ; fd : Eio_unix.Fd.t option (* non-blocking *)
     ; session : Tls_session.t
-    ; read : Cstruct.t
     ; input : Tls_input.t
     ; records : Tls_output.t
     ; output : string Queue.t
@@ -55,22 +84,14 @@ module Client_flow = struct
       send_ignoring_errors t response;
       raise (Tls_failure failure)
 
-  let pull t =
-    match Eio.Flow.single_read t.tcp t.read with
-    | n -> feed t (Tls_input.received t.input t.session n)
-    | exception (End_of_file | Eio.Io (Eio.Net.E (Connection_reset _), _)) ->
-      Tls_session.set_tcp_eof t.session
-
   let ended t = Tls_session.ended t.session
 
   let handshake ~fd tcp state ~init =
-    let input = Tls_input.create () in
     let t =
       { tcp
       ; fd
       ; session = Tls_session.create state
-      ; read = Cstruct.of_bigarray (Tls_input.read_buffer input)
-      ; input
+      ; input = Tls_input.create ()
       ; records = Tls_output.create ()
       ; output = Queue.create ()
       ; writing = false
@@ -81,7 +102,7 @@ module Client_flow = struct
     send t init;
     while Tls.Engine.handshake_in_progress (Tls_session.state t.session) do
       if ended t then raise End_of_file;
-      pull t
+      pull t.tcp t.input t.session ~feed:(feed t)
     done;
     t
 
@@ -112,8 +133,9 @@ module Client_flow = struct
     | `Eof -> raise End_of_file
     | `Truncated -> raise Truncated
     | `Need_input ->
-      pull t;
-      (single_read [@tailcall]) t buf
+      (match read_input t.tcp t.input t.session ~feed:(feed t) buf with
+      | 0 -> (single_read [@tailcall]) t buf
+      | n -> n)
 
   let single_write t bufs =
     exclusive t (fun () ->
@@ -153,22 +175,13 @@ end
 
 (* The server side: a TLS session driven by [Tls.Engine] on the TCP flow. *)
 module Server_flow = struct
-  (* The largest TLS 1.2 record: a 5-byte header and up to 2^14 + 2048 bytes
-     (RFC 5246 §6.2.3). *)
-  let input_size = 5 + 0x4000 + 0x800
-
-  (* A TLS 1.3 record: a 5-byte header and up to 2^14 + 256 bytes (RFC 8446
-     §5.2). *)
-  let buffer_size = 5 + 0x4000 + 0x100
+  let buffer_size = Tls_input.read_size
 
   type t =
     { tcp : flow
     ; mutable bound : (unit -> unit) -> unit
     ; session : Tls_session.t
-    ; input : Cstruct.t
-    ; window : Cstruct.t
-    ; mutable filled : int
-    ; mutable spare : Bytes.t
+    ; input : Tls_input.t
     ; mutable output : Cstruct.t
     ; records : string Queue.t
     ; mutable writing : bool
@@ -262,102 +275,26 @@ module Server_flow = struct
       mark_broken t;
       Tls_session.abort t.session
 
-  let concat rev = String.concat "" (List.rev rev)
-
-  let respond t = function
-    | [] -> ()
-    | rev ->
-      ignoring_errors (fun () -> bounded t (fun () -> send t (concat rev)))
-
-  let fail t responses (failure, alert) =
-    if not t.broken
-    then (
-      Queue.push (concat (alert :: responses)) t.records;
-      t.broken <- true;
-      ignoring_errors (fun () -> bounded t (fun () -> flush t)));
-    raise (Tls_failure failure)
-
-  let feed t responses raw =
-    match Tls_session.feed t.session raw with
-    | Ok None -> responses
-    | Ok (Some data) -> data :: responses
-    | Error e -> fail t responses e
-
-  (* Decision 0030: [Tls.Engine.handle_record] keeps no reference to the record
-     and decrypts its data into the session's buffer, so one buffer serves all
-     records. While that data is not read, a further record of the same read
-     goes through [Tls_session.feed] as a fresh string. *)
-  let feed_record t responses off len =
-    if Tls_session.buffered t.session
-    then feed t responses (Cstruct.to_string t.input ~off ~len)
-    else (
-      if Bytes.length t.spare < len
-      then t.spare <- Bytes.create (if len > 0x800 then input_size else len);
-      Cstruct.blit_to_bytes t.input off t.spare 0 len;
-      match
-        Tls_session.feed_record
-          t.session
-          (Bytes.unsafe_to_string t.spare)
-          ~off:0
-          ~len
-      with
-      | Ok None -> responses
-      | Ok (Some data) -> data :: responses
-      | Error e -> fail t responses e)
-
-  let rec feed_records t responses off =
-    let left = t.filled - off in
-    if left < 5
-    then (
-      respond t responses;
-      off)
-    else
-      let len = 5 + Cstruct.BE.get_uint16 t.input (off + 3) in
-      if len > Cstruct.length t.input
+  let feed t = function
+    | Ok response ->
+      Option.iter
+        (fun data ->
+           ignoring_errors (fun () -> bounded t (fun () -> send t data)))
+        response
+    | Error (failure, alert) ->
+      if not t.broken
       then (
-        respond t (feed t responses (Cstruct.to_string t.input ~off ~len:left));
-        t.filled)
-      else if left < len
-      then (
-        respond t responses;
-        off)
-      else
-        (feed_records [@tailcall])
-          t
-          (feed_record t responses off len)
-          (off + len)
-
-  (* At most [buffer_size] bytes per read (decision 0030); the rest of [input]
-     holds a TLS 1.2 record larger than that. *)
-  let pull t =
-    match
-      Eio.Flow.single_read
-        t.tcp
-        (if t.filled = 0
-         then t.window
-         else if t.filled < buffer_size
-         then Cstruct.sub t.input t.filled (buffer_size - t.filled)
-         else Cstruct.sub t.input t.filled (Cstruct.length t.input - t.filled))
-    with
-    | n ->
-      t.filled <- t.filled + n;
-      let off = feed_records t [] 0 in
-      let rest = t.filled - off in
-      if rest > 0 && off > 0 then Cstruct.blit t.input off t.input 0 rest;
-      t.filled <- rest
-    | exception (End_of_file | Eio.Io (Eio.Net.E (Connection_reset _), _)) ->
-      Tls_session.set_tcp_eof t.session
+        Queue.push alert t.records;
+        t.broken <- true;
+        ignoring_errors (fun () -> bounded t (fun () -> flush t)));
+      raise (Tls_failure failure)
 
   let handshake ~bound tcp config =
-    let input = Cstruct.create input_size in
     let t =
       { tcp
       ; bound = (fun f -> f ())
       ; session = Tls_session.create (Tls.Engine.server config)
-      ; input
-      ; window = Cstruct.sub input 0 buffer_size
-      ; filled = 0
-      ; spare = Bytes.empty
+      ; input = Tls_input.create ()
       ; output = Cstruct.create buffer_size
       ; records = Queue.create ()
       ; writing = false
@@ -367,7 +304,7 @@ module Server_flow = struct
     in
     while Tls.Engine.handshake_in_progress (Tls_session.state t.session) do
       if Tls_session.ended t.session then raise End_of_file;
-      pull t
+      pull t.tcp t.input t.session ~feed:(feed t)
     done;
     t.bound <- bound;
     t
@@ -379,8 +316,9 @@ module Server_flow = struct
     | `Data -> Tls_session.read t.session buf.buffer ~off:buf.off ~len:buf.len
     | `Eof | `Truncated -> raise End_of_file
     | `Need_input ->
-      pull t;
-      (single_read [@tailcall]) t buf
+      (match read_input t.tcp t.input t.session ~feed:(feed t) buf with
+      | 0 -> (single_read [@tailcall]) t buf
+      | n -> n)
 
   (* Records are encrypted while this fiber holds the writer slot, so the
      records the engine made before go out first. One TCP write per record cost

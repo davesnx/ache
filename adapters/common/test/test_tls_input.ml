@@ -68,6 +68,132 @@ let test_every_split () =
     done
   done
 
+(* Reads of a caller's large buffer: the data of each read is at its start, and
+   the bytes around the buffer stay. *)
+let check_in_place name ~off chunks =
+  let session = Tls_session.create server
+  and input = Tls_input.create ()
+  and len = 0x8000 in
+  let buffer =
+    Ache.Bigstring.of_string
+      ~off:0
+      ~len:(off + len + 1)
+      (String.make (off + len + 1) '#')
+  in
+  let got = Buffer.create (String.length expected) in
+  List.iter
+    (fun chunk ->
+       match Tls_input.in_place input ~len with
+       | None -> Alcotest.failf "%s: no room" name
+       | Some skip ->
+         let n = String.length chunk in
+         Ache.Bigstring.blit_from_string
+           chunk
+           ~src_off:0
+           buffer
+           ~dst_off:(off + skip)
+           ~len:n;
+         (match Tls_input.decrypt input session buffer ~off ~skip n with
+         | length, Ok None ->
+           Buffer.add_string
+             got
+             (Ache.Bigstring.substring buffer ~off ~len:length)
+         | _, Ok (Some _) -> Alcotest.failf "%s: a response" name
+         | _, Error (failure, _) ->
+           Alcotest.failf "%s: %s" name (Tls.Engine.string_of_failure failure)))
+    chunks;
+  if Buffer.contents got <> expected then Alcotest.failf "%s: plaintext" name;
+  if Tls_session.buffered session then Alcotest.failf "%s: unread data" name;
+  if
+    Ache.Bigstring.substring buffer ~off:0 ~len:off <> String.make off '#'
+    || Ache.Bigstring.substring buffer ~off:(off + len) ~len:1 <> "#"
+  then Alcotest.failf "%s: bytes outside the buffer" name
+
+let test_in_place () =
+  let n = String.length wire in
+  check_in_place "one read" ~off:7 [ wire ];
+  for p = 1 to n - 1 do
+    check_in_place
+      (Printf.sprintf "split at %d" p)
+      ~off:7
+      [ String.sub wire 0 p; String.sub wire p (n - p) ]
+  done
+
+let test_in_place_failure () =
+  let session = Tls_session.create server
+  and input = Tls_input.create () in
+  let first = List.hd records in
+  let bad = Bytes.of_string (List.nth records 1) in
+  Bytes.set_uint8 bad 10 (Bytes.get_uint8 bad 10 lxor 1);
+  let wire = first ^ Bytes.to_string bad in
+  let buffer =
+    Ache.Bigstring.of_string ~off:0 ~len:0x8000 (wire ^ String.make 0x8000 '#')
+  in
+  match
+    Tls_input.decrypt input session buffer ~off:0 ~skip:0 (String.length wire)
+  with
+  | length, Error _ ->
+    Alcotest.(check int) "only the authentic record" 3000 length
+  | _, Ok _ -> Alcotest.fail "a forged record was accepted"
+
+(* A client's idle check takes [polled] bytes of the wire while a read of the
+   caller's buffer waits, after [before] bytes came. *)
+let check_polled ~before ~polled =
+  let name = Printf.sprintf "%d bytes, then %d polled" before polled in
+  let session = Tls_session.create server
+  and input = Tls_input.create ()
+  and len = 0x8000 in
+  let buffer = Ache.Bigstring.create len in
+  let got = Buffer.create (String.length expected) in
+  let decrypt ~skip chunk =
+    let n = String.length chunk in
+    Ache.Bigstring.blit_from_string chunk ~src_off:0 buffer ~dst_off:skip ~len:n;
+    match Tls_input.decrypt input session buffer ~off:0 ~skip n with
+    | length, Ok _ ->
+      Buffer.add_string got (Ache.Bigstring.substring buffer ~off:0 ~len:length)
+    | _, Error (failure, _) ->
+      Alcotest.failf "%s: %s" name (Tls.Engine.string_of_failure failure)
+  in
+  decrypt ~skip:0 (String.sub wire 0 before);
+  let skip = Option.get (Tls_input.in_place input ~len) in
+  let ours, theirs = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  Fun.protect
+    ~finally:(fun () ->
+      Unix.close ours;
+      Unix.close theirs)
+    (fun () ->
+       Unix.set_nonblock ours;
+       ignore (Unix.write_substring theirs wire before polled : int);
+       try
+         Tls_input.poll
+           input
+           session
+           ~ready:(fun () -> true)
+           ~feed:(fun result ->
+             if Result.is_error result then Alcotest.failf "%s: poll" name)
+           ours
+       with
+       | Unix.Unix_error ((EAGAIN | EWOULDBLOCK), _, _) -> ());
+  let from = before + polled in
+  decrypt ~skip (String.sub wire from (String.length wire - from));
+  Buffer.add_string got (plaintext session);
+  if Buffer.contents got <> expected then Alcotest.failf "%s: plaintext" name
+
+let test_polled () =
+  let record = String.length (List.hd records) in
+  List.iter
+    (fun (before, polled) -> check_polled ~before ~polled)
+    [ 0, 3
+    ; 0, 5
+    ; 0, record - 1
+    ; 0, record
+    ; 3, 1
+    ; 100, record - 100
+    ; record - 1, 1
+    ; record, 2000
+    ; record + 2000, 1000
+    ]
+
 let header ?(content_type = '\023') length =
   let b = Bytes.create 5 in
   Bytes.set b 0 content_type;
@@ -153,6 +279,18 @@ let () =
             "records split at every position"
             `Quick
             test_every_split
+        ; Alcotest.test_case
+            "in place, split at every position"
+            `Quick
+            test_in_place
+        ; Alcotest.test_case
+            "in place, a forged record"
+            `Quick
+            test_in_place_failure
+        ; Alcotest.test_case
+            "in place, after the idle check took bytes"
+            `Quick
+            test_polled
         ; Alcotest.test_case
             "a record over read_size"
             `Quick

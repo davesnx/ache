@@ -98,16 +98,18 @@ let feed t = function
     send_bounded t response;
     raise (Tls_failure failure)
 
+let read_tcp t buffer ~off ~len =
+  match Miou_unix.read_bigstring t.fd buffer ~off ~len with
+  | 0 | (exception Unix.Unix_error ((ECONNRESET | ENOTCONN), _, _)) ->
+    Tls_session.set_tcp_eof t.session;
+    0
+  | n -> n
+
 let pull t =
   match
-    Miou_unix.read_bigstring
-      t.fd
-      (Tls_input.read_buffer t.input)
-      ~off:0
-      ~len:Tls_input.read_size
+    read_tcp t (Tls_input.read_buffer t.input) ~off:0 ~len:Tls_input.read_size
   with
-  | 0 | (exception Unix.Unix_error ((ECONNRESET | ENOTCONN), _, _)) ->
-    Tls_session.set_tcp_eof t.session
+  | 0 -> ()
   | n -> feed t (Tls_input.received t.input t.session n)
 
 let ended t = Tls_session.ended t.session
@@ -160,8 +162,17 @@ module Io = struct
     | `Eof -> raise End_of_file
     | `Truncated -> raise Truncated
     | `Need_input ->
-      pull t;
-      (read [@tailcall]) t buffer ~off ~len
+      (match Tls_input.in_place t.input ~len with
+      | None ->
+        pull t;
+        (read [@tailcall]) t buffer ~off ~len
+      | Some skip ->
+        let n = read_tcp t buffer ~off:(off + skip) ~len:(len - skip) in
+        let length, result =
+          Tls_input.decrypt t.input t.session buffer ~off ~skip n
+        in
+        feed t result;
+        if length > 0 then length else (read [@tailcall]) t buffer ~off ~len)
 
   (* [flush] returns with [output] empty and no write in progress, so the
      records are encrypted after the engine's answers are written, in the same
