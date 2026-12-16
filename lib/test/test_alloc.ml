@@ -194,7 +194,7 @@ let test_short_writes () =
     (measure 128)
     (measure 1024)
 
-let test_fragmented_responses () =
+let test_fragmented_responses ~refill () =
   let module Client = Client_connection in
   let reply = "HTTP/1.1 204 No Content\r\n\r\n" in
   let size = String.length reply in
@@ -203,13 +203,18 @@ let test_fragmented_responses () =
     let t = Client.create ~config () in
     let request = Request.create ~headers `GET "/" in
     let received = ref 0 in
-    for _ = 1 to depth do
+    let send i =
       Body.Writer.close
         (Client.request
            t
            request
-           ~response_handler:(fun _ _ -> incr received)
+           ~response_handler:(fun _ _ ->
+             if i <> !received then Alcotest.fail "response out of order";
+             incr received)
            ~error_handler:(fun _ -> Alcotest.fail "client error"))
+    in
+    for i = 0 to depth - 1 do
+      send i
     done;
     let rec write () =
       match Client.next_write_operation t with
@@ -231,13 +236,19 @@ let test_fragmented_responses () =
     let before = Gc.allocated_bytes () in
     (* Keep the completed prefix queued by starting the next head in each
        read. *)
-    read 0 (size + 1);
-    for i = 1 to depth - 2 do
-      read ((i * size) + 1) size
+    let split i = if i = 0 || i = depth then i * size else (i * size) + 1 in
+    for i = 0 to depth - 1 do
+      let off = split i in
+      read off (split (i + 1) - off);
+      if refill then send (depth + i)
     done;
-    read (((depth - 1) * size) + 1) (size - 1);
     let allocated = Gc.allocated_bytes () -. before in
     Alcotest.(check int) "all responses" depth !received;
+    if refill
+    then (
+      write ();
+      read 0 (Bigstring.length buf);
+      Alcotest.(check int) "all replacements" (2 * depth) !received);
     allocated
   in
   let small = measure 128 in
@@ -306,7 +317,10 @@ let tests =
   ; "short writes on a long queue", `Quick, test_short_writes
   ; ( "fragmented pipeline reads allocate linearly"
     , `Quick
-    , test_fragmented_responses )
+    , test_fragmented_responses ~refill:false )
+  ; ( "refilling a fragmented pipeline allocates linearly"
+    , `Quick
+    , test_fragmented_responses ~refill:true )
   ; "write a request head", `Quick, test_write_request
   ; "write a response head", `Quick, test_write_response
   ]

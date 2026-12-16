@@ -167,9 +167,10 @@ let frame ~fn ~request_method ~request_version ~persistent ~length t =
       "content-length or transfer-encoding in a 1xx, a 204, or a 2xx to CONNECT";
   let close t = t, `Close_delimited in
   let body_length =
-    match length_without_fields ~request_method t.status with
-    | Some length -> length
-    | None -> length_of_fields ~proxy:false f
+    match length_of_fields ~proxy:false f with
+    | `Error _ as error -> error
+    | default ->
+      Option.value (length_without_fields ~request_method t.status) ~default
   in
   let ((t, encoding) as framed) =
     match body_length with

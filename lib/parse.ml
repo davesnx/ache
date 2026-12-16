@@ -1002,9 +1002,9 @@ module Reader = struct
         t.response_cursor <- Traversing c;
         awaiting c
       | _ ->
-        (* A caller-owned queue can change even when its length and first
-           element stay the same. Only the client can reuse a traversal. *)
-        if fifo then t.response_cursor <- Matched;
+        (* Only a match at the front starts a traversal. Rebuilding one after
+           each append would allocate the completed prefix again. *)
+        t.response_cursor <- Start;
         scan_response queue
 
   let make_response ~fifo ~max_header_size request_queue =

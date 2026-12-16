@@ -1257,6 +1257,7 @@ let test_prepared_response () =
     [ "date", "custom"; "Keep-Alive", "timeout=1"; "Content-Length", "1" ]
     (req "GET");
   compare `No_content [] (req "GET");
+  compare `OK [ "content-length", "42" ] (req "HEAD");
   compare `Not_modified [ "content-length", "42" ] (req "GET");
   compare `OK [] (req "CONNECT")
 
@@ -1305,21 +1306,31 @@ let test_prepared_rejection () =
   rejects (fun () ->
     Response.prepare (response ~headers:[ "x", "bad\r\n" ] `OK));
   rejects (fun () -> Response.prepare (Response.create ~reason:"bad\n" `OK));
-  let bad =
-    Response.prepare (response ~headers:[ "content-length", "2" ] `OK)
+  let check meth status value =
+    let bad =
+      Response.prepare (response ~headers:[ "content-length", value ] status)
+    in
+    let t =
+      serve
+        (fun reqd ->
+           rejects (fun () ->
+             Request_descriptor.respond_with_prepared reqd bad Bigstring.empty);
+           ok_after reqd)
+        (req meth)
+    in
+    Alcotest.(check string)
+      "only fallback response"
+      (if meth = "HEAD"
+       then "HTTP/1.1 200 OK\r\n\r\n"
+       else "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+      (Testing.output t)
   in
-  let t =
-    serve
-      (fun reqd ->
-         rejects (fun () ->
-           Request_descriptor.respond_with_prepared reqd bad Bigstring.empty);
-         ok_after reqd)
-      (req "GET")
-  in
-  Alcotest.(check string)
-    "only fallback response"
-    "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
-    (Testing.output t)
+  check "GET" `OK "2";
+  List.iter
+    (fun value ->
+       check "HEAD" `OK value;
+       check "GET" `Not_modified value)
+    [ "abc"; "2, 3" ]
 
 let test_streaming_short () =
   let t =
