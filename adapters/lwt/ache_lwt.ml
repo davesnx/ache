@@ -1865,15 +1865,28 @@ module Io = struct
 
   let written n = Lwt.return (`Ok n)
 
-  let writev socket iovecs =
+  external send_dontwait :
+     Unix.file_descr
+    -> Ache.Bigstring.t Ache.Iovec.t list
+    -> int
+    = "ache_lwt_send_dontwait"
+
+  let write_with_lwt socket iovecs =
     let lwt_iovecs = Lwt_unix.IO_vectors.create () in
     append_iovecs lwt_iovecs iovecs;
-    match Lwt_unix.writev socket lwt_iovecs with
-    | writing ->
-      (match Lwt.state writing with
-      | Lwt.Return n -> written n
-      | Lwt.Fail exn -> write_failed exn
-      | Lwt.Sleep -> Lwt.try_bind (fun () -> writing) written write_failed)
+    Lwt.try_bind
+      (fun () -> Lwt_unix.writev socket lwt_iovecs)
+      written
+      write_failed
+
+  (* Build Lwt's vector list only for a write that must wait or a non-socket. *)
+  let writev socket iovecs =
+    match
+      Lwt_unix.check_descriptor socket;
+      send_dontwait (Lwt_unix.unix_file_descr socket) iovecs
+    with
+    | -1 -> write_with_lwt socket iovecs
+    | n -> written n
     | exception exn when Lwt.Exception_filter.run exn -> write_failed exn
 
   let shutdown_receive socket =

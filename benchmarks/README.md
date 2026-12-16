@@ -279,7 +279,10 @@ SERVER_CPU=386 WRK_CPUS=404,407,431,496 \
 - It prints one line: `req_s`, `user_instr` and `kernel_instr` per request,
   `minor_words` and `promoted_words` per request, and the requests and
   collections in the window.
-- `PORT` (18300), `NO_BUILD=1` and `DUNE` are optional.
+- `PORT` (18300), `NO_BUILD=1`, `DUNE` and `DUNE_BUILD_DIR` are optional.
+  To compare two release builds on the same cores, alternate their
+  `DUNE_BUILD_DIR` values with `NO_BUILD=1`. Use `vs/pipeline.sh` to count
+  socket sends: `write_calls` excludes `sendmsg` and io_uring.
   `benchmarks/vs/cost.sh idle 384-511 5` prints the 5 idlest CPUs of a
   range, sampled over 5 s.
 - `COUNTER=callgrind` counts instructions with Valgrind instead of perf (see

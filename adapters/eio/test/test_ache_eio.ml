@@ -109,6 +109,7 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
   let request = Request_descriptor.request reqd in
   let body = Request_descriptor.request_body reqd in
   match request.meth, request.target with
+  | `GET, "/short-write" -> Short_write.respond reqd
   | `GET, "/hello" ->
     Body.Reader.close body;
     Request_descriptor.respond_with_string
@@ -117,6 +118,27 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
          ~headers:(Headers.of_list [ "content-length", "11" ])
          `OK)
       "hello world"
+  | `POST, "/wait-for-body" ->
+    let received, resolve = Eio.Promise.create () in
+    Body.Reader.schedule_read
+      body
+      ~on_read:(fun _ ~off:_ ~len:_ -> Eio.Promise.resolve resolve ())
+      ~on_eof:ignore
+      ~on_error:ignore;
+    let writer =
+      Request_descriptor.respond_with_streaming
+        reqd
+        (Response.create
+           ~headers:(Headers.of_list [ "content-length", "2" ])
+           `OK)
+    in
+    Body.Writer.write_string writer "a";
+    Body.Writer.flush writer (function
+      | `Closed -> ()
+      | `Written ->
+        Eio.Promise.await received;
+        Body.Writer.write_string writer "b";
+        Body.Writer.close writer)
   | `POST, "/echo" ->
     let headers =
       Headers.of_list
@@ -509,6 +531,27 @@ let test_pipelined () =
        \r\n\
        /b"
       output)
+
+let test_short_write_handoff () =
+  let flow socket =
+    Eio.Net.setsockopt socket Eio.Net.Sockopt.SO_SNDBUF 4096;
+    (socket :> Eio.Flow.two_way_ty Eio.Resource.t)
+  in
+  with_server ~flow ~write_timeout:5. (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    let reader = Eio.Buf_read.of_flow socket ~max_size:1048576 in
+    let exchange request length =
+      Eio.Flow.copy_string request socket;
+      Eio.Buf_read.take length reader
+    in
+    let hello () = exchange get_hello (String.length hello_response) in
+    Alcotest.(check string) "before" hello_response (hello ());
+    Short_write.check
+      (exchange
+         Short_write.request
+         (String.length Short_write.head + Short_write.length));
+    Alcotest.(check string) "after" hello_response (hello ());
+    Eio.Flow.close socket)
 
 let test_many_requests_bounded_stack () =
   let requests = 2_000 in
@@ -4085,6 +4128,24 @@ let post_head target length =
     target
     length
 
+let test_flush_waits_for_reader () =
+  with_server (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
+    let expect s =
+      Alcotest.(check string)
+        "response"
+        s
+        (Eio.Buf_read.take (String.length s) reader)
+    in
+    Eio.Flow.copy_string get_hello socket;
+    expect hello_response;
+    Eio.Flow.copy_string (post_head "/wait-for-body" 1) socket;
+    expect "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\na";
+    Eio.Flow.copy_string "x" socket;
+    expect "b";
+    Eio.Flow.close socket)
+
 (* Writes [chunk] every [every] seconds until the server stops reading. *)
 let send_every ~clock socket ~every ~times chunk =
   let rec loop n =
@@ -4767,6 +4828,8 @@ let () =
           , test_auto_continue_upload )
         ; "POST echo larger than the read buffer", `Quick, test_post_echo
         ; "two pipelined requests", `Quick, test_pipelined
+        ; "short socket write and reuse", `Quick, test_short_write_handoff
+        ; "flush waits for the reader", `Quick, test_flush_waits_for_reader
         ; ( "many keep-alive requests on one connection keep the stack bounded"
           , `Quick
           , test_many_requests_bounded_stack )
