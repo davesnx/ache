@@ -15,6 +15,10 @@ compares reads ending one byte into the next response with aligned reads.
 The batch case reads two responses and one byte of the third, then reads
 the rest in one call. It queues one replacement request either before or
 after that second read and checks response order in both cases.
+The repeated refill case queues a replacement for each reply, reading
+one or two replies at a time plus one byte of the next. It waits until
+the original pipeline is drained before polling the writer. Timing and
+order checks include both the original requests and their replacements.
 
 The server compares ordinary and prepared heads with the same body, and
 copied and scheduled payloads. These cases check identical output before
