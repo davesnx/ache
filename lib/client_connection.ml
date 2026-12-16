@@ -478,3 +478,5 @@ let reuse_timeout t =
           (keep_alive_timeout t.last_headers);
       t.last_headers <- Headers.empty);
     t.reuse_timeout)
+
+let expected_body_bytes t = Reader.expected_body_bytes t.reader

@@ -16,9 +16,9 @@
 (* Bounds of what a domain keeps: [max_classes] sizes, each up to [max_size]
    bytes, and per size at most [max_buffers] buffers and [max_bytes] bytes. *)
 let max_size = 0x10000
-let max_bytes = 0x40000
+let max_bytes = 0x400000
 let max_buffers = 64
-let max_classes = 4
+let max_classes = 5
 
 type pool =
   { size : int

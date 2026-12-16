@@ -92,6 +92,10 @@ module Reader : sig
       response decides. A bad byte is rejected in the read that brings it, also
       in a line split across reads. *)
 
+  val expected_body_bytes : _ t -> int
+  (** The bytes left of the body or chunk being read: [max_int] when only the
+      end of input ends it, [0] outside of one. *)
+
   val in_body : (_, _) t -> Body.Reader.t -> bool
   (** [in_body t body] is [true] while [t] reads [body], and after [t] failed
       inside [body]. *)

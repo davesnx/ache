@@ -1549,7 +1549,12 @@ struct
           io
           hooks
           c
-          ~read_buffer:(Buffer.create settings.config.read_buffer_size)
+          ~read_buffer:
+            (Buffer.create
+               ~expected:(fun () ->
+                 Ache.Ache_private.Server_connection.expected_body_bytes
+                   connection)
+               settings.config.read_buffer_size)
           socket;
         (match stop with
         | None -> ()
@@ -1777,7 +1782,12 @@ struct
         (module Io)
         (module Observed)
         runtime
-        ~read_buffer:(Buffer.create config.read_buffer_size)
+        ~read_buffer:
+          (Buffer.create
+             ~expected:(fun () ->
+               Ache.Ache_private.Client_connection.expected_body_bytes
+                 connection)
+             config.read_buffer_size)
         socket;
       Lwt.return { connection; runtime; close; socket; unread; reuse }
 

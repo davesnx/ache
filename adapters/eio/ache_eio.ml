@@ -1521,7 +1521,12 @@ module Server = struct
         | `Other -> ());
         Ache.Ache_private.Server_connection.release connection
       in
-      let read_buffer = Buffer.acquire config.read_buffer_size in
+      let read_buffer =
+        Buffer.acquire
+          ~expected:(fun () ->
+            Ache.Ache_private.Server_connection.expected_body_bytes connection)
+          config.read_buffer_size
+      in
       (match serve read_buffer with
       | () | (exception Grace_over) -> release read_buffer
       | exception exn ->
@@ -1779,7 +1784,12 @@ module Client = struct
           Switch.run (fun sw ->
             IO_loop.start
               (module Observed)
-              ~read_buffer:(Buffer.create config.read_buffer_size)
+              ~read_buffer:
+                (Buffer.create
+                   ~expected:(fun () ->
+                     Ache.Ache_private.Client_connection.expected_body_bytes
+                       connection)
+                   config.read_buffer_size)
               ~sw
               ~read_closed
               ~timeout:IO_loop.no_timeout

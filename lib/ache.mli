@@ -542,7 +542,8 @@ module Config : sig
   type t =
     { read_buffer_size : int
       (** The size of the buffer that a runtime reads into, one per
-          connection. Default is [4096]. *)
+          connection. While a connection reads a body, a runtime may use a
+          buffer of up to 64 KiB instead. Default is [4096]. *)
     ; request_body_buffer_size : int
       (** Client: the size of the buffer of each request body writer.
           Default is [4096]. *)
@@ -1367,9 +1368,17 @@ module Ache_private : sig
     module Buffer : sig
       type t
 
-      val create : int -> t
+      val create : expected:(unit -> int) -> int -> t
+      (** [create ~expected size] is an empty buffer of [size] bytes.
+          [expected ()] is the number of body bytes that the connection is sure
+          to read next, such as [Server_connection.expected_body_bytes]. While
+          it is more than [size] and reads bring [size] bytes or more, {!put}
+          gets a buffer of up to 64 KiB from the domain's pool, with no room
+          past the expected bytes. That buffer goes back to the pool unless
+          [expected ()] is negative: a protocol that took over the connection
+          may hold its bytes. *)
 
-      val acquire : int -> t
+      val acquire : expected:(unit -> int) -> int -> t
       (** [acquire size] is [create size], with a buffer of the domain's pool
           when it has one. The buffer may hold bytes of an earlier
           connection: {!get} passes on only the bytes that {!put} read. *)
@@ -1403,6 +1412,11 @@ module Ache_private : sig
         its writer is closed (every later write raises). Call it after the
         runtime stopped reading and writing [t]; it does nothing after the
         first time, or when the writer is open. *)
+
+    val expected_body_bytes : Server_connection.t -> int
+    (** The bytes left of the body, or of the chunk, that the connection is
+        reading: [max_int] when only the end of input ends it, [0] when it
+        reads no body, and [-1] once a protocol took over the connection. *)
 
     val write_calls_back : Server_connection.t -> bool
     (** [write_calls_back t] is [false] when the next
@@ -1467,6 +1481,11 @@ module Ache_private : sig
     val is_waiting : Client_connection.t -> bool
     (** [is_waiting t] is [true] when [t] is open and no request waits for a
         response. *)
+
+    val expected_body_bytes : Client_connection.t -> int
+    (** The bytes left of the body, or of the chunk, that the connection is
+        reading: [max_int] when only the end of input ends it, [0] when it
+        reads no body. *)
 
     val write_calls_back : Client_connection.t -> bool
     (** [write_calls_back t] is [false] when the next
