@@ -86,6 +86,8 @@ Your `request_handler` receives a `Request_descriptor.t`. Read the request with
 - `Request_descriptor.respond_with_string` for a `string` body (ache sets
   `Content-Length` automatically)
 - `Request_descriptor.respond_with_bigstring` for a zero-copy `Bigstring.t` body
+- `Request_descriptor.respond_with_prepared` to reuse the same status line and
+  fields with a zero-copy `Bigstring.t` body
 - `Request_descriptor.respond_with_streaming` for a streaming `Body.Writer.t`
   (ache adds `Transfer-Encoding: chunked` on persistent HTTP/1.1 connections
   when you do not set `Content-Length`)
@@ -97,6 +99,32 @@ Your `request_handler` receives a `Request_descriptor.t`. Read the request with
 Your `error_handler` receives errors such as `` `Bad_request reason ``,
 `` `Request_timeout ``, or `` `Exn exn ``. Use
 `Server_connection.error_status error` to map any error to its HTTP status.
+
+### Reusing a response
+
+For a static resource, prepare the head and convert the payload once, outside
+the handler. `Response.prepare` validates and serializes the status line and
+fields. Each send still checks framing against the request and body, and
+adds `Date` and `Keep-Alive` when needed.
+
+```ocaml
+open Ache
+
+let serve_asset contents =
+  let len = String.length contents in
+  let body = Bigstring.of_string contents ~off:0 ~len in
+  let headers =
+    Headers.of_list
+      [ "content-type", "application/octet-stream"
+      ; "content-length", string_of_int len
+      ]
+  in
+  let head = Response.prepare (Response.create ~headers `OK) in
+  fun reqd -> Request_descriptor.respond_with_prepared reqd head body
+```
+
+Treat the shared body as read-only. Converting a fresh string inside the
+handler would copy its bytes on every request.
 
 ### Streaming bodies
 
@@ -122,6 +150,10 @@ are valid only until `on_read` returns, so copy any bytes you keep with
 Write streaming bodies with `Body.Writer.write_string`,
 `Body.Writer.write_bigstring`, `Body.Writer.schedule_bigstring`, and
 `Body.Writer.flush`, then finish with `Body.Writer.close`.
+
+Use `schedule_bigstring` for a chunk you can leave unchanged until a flush
+reports `` `Written ``. Use `write_bigstring` to copy a borrowed `on_read`
+buffer: the reader can overwrite it before the writer flushes.
 
 ### Trailers
 

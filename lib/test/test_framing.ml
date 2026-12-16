@@ -60,9 +60,22 @@ let feed s input =
   s.pending <- s.pending ^ input;
   pump s
 
-let server ?config ?(error_handler = ignore_error) handler input =
+let server
+      ?config
+      ?date
+      ?keep_alive_timeout
+      ?(error_handler = ignore_error)
+      handler
+      input
+  =
   let s =
-    { conn = Server_connection.create ?config ~error_handler handler
+    { conn =
+        Server_connection.create
+          ?config
+          ?date
+          ?keep_alive_timeout
+          ~error_handler
+          handler
     ; out = Buffer.create 256
     ; pending = ""
     ; read_op = `Read
@@ -1196,6 +1209,129 @@ let test_streaming_overflow () =
     (Buffer.contents s.out);
   Alcotest.(check string) "connection" "open" (state s)
 
+let test_prepared_response () =
+  let compare status headers input =
+    let response = response ~headers status in
+    let prepared = Response.prepare response in
+    let send respond =
+      let count = ref 0 in
+      let date () = string_of_int !count in
+      let framed = ref [] in
+      let handler reqd =
+        incr count;
+        let len = !count in
+        let body = Bigstring.of_string (String.make len 'a') ~off:0 ~len in
+        respond reqd body;
+        framed := Request_descriptor.response_exn reqd :: !framed
+      in
+      let s = server ~date ~keep_alive_timeout:7 handler input in
+      Buffer.contents s.out, state s, !framed
+    in
+    let expected, state, heads =
+      send (fun t -> Request_descriptor.respond_with_bigstring t response)
+    and actual, actual_state, actual_heads =
+      send (fun t -> Request_descriptor.respond_with_prepared t prepared)
+    in
+    Alcotest.(check bool) "ordinary response written" true (expected <> "");
+    Alcotest.(check string) "wire" expected actual;
+    Alcotest.(check string) "persistence" state actual_state;
+    Alcotest.(check bool) "framed responses" true (heads = actual_heads)
+  in
+  let fields =
+    [ "Set-Cookie", "a"; "Set-Cookie", "b"; "X-Large", String.make 4096 'x' ]
+  in
+  compare
+    `OK
+    fields
+    (req "GET"
+    ^ req "HEAD"
+    ^ req "GET"
+    ^ req ~headers:[ "Connection", "close" ] "GET");
+  compare `OK fields (req ~version:"HTTP/1.0" "GET");
+  compare
+    `OK
+    fields
+    (req ~version:"HTTP/1.0" ~headers:[ "Connection", "keep-alive" ] "GET");
+  compare
+    `OK
+    [ "date", "custom"; "Keep-Alive", "timeout=1"; "Content-Length", "1" ]
+    (req "GET");
+  compare `No_content [] (req "GET");
+  compare `OK [ "content-length", "42" ] (req "HEAD");
+  compare `Not_modified [ "content-length", "42" ] (req "GET");
+  compare `OK [] (req "CONNECT")
+
+let test_reusable_payload () =
+  let data = Bigstring.of_string "abcdef" ~off:0 ~len:6 in
+  let response = response ~headers:[ "content-length", "6" ] `OK in
+  let prepared = Response.prepare response in
+  let flushed = ref [] in
+  let fixed reqd =
+    Request_descriptor.respond_with_prepared reqd prepared data
+  in
+  let stream reqd =
+    let w = Request_descriptor.respond_with_streaming reqd response in
+    Body.Writer.schedule_bigstring w data;
+    Body.Writer.flush w (fun result -> flushed := result :: !flushed);
+    Body.Writer.close w
+  in
+  let check handler =
+    let module S = Server_connection in
+    let c = S.create handler in
+    let input = req "GET" in
+    let len = String.length input in
+    let buf = Bigstring.of_string input ~off:0 ~len in
+    Alcotest.(check int) "request" len (S.read c buf ~off:0 ~len);
+    (match S.next_write_operation c with
+    | `Write [ head; body ] when body.buffer == data ->
+      S.report_write_result c (`Ok (head.len + 2))
+    | _ -> Alcotest.fail "expected the original payload after the head");
+    Alcotest.(check bool) "not flushed yet" true (!flushed = []);
+    match S.next_write_operation c with
+    | `Write [ body ] when body.buffer == data && body.off = 2 && body.len = 4
+      ->
+      S.report_write_result c (`Ok 4)
+    | _ -> Alcotest.fail "retry did not reuse the payload suffix"
+  in
+  check fixed;
+  check stream;
+  Alcotest.(check bool) "flushed exactly once" true (!flushed = [ `Written ])
+
+let test_prepared_rejection () =
+  let rejects f =
+    match f () with
+    | _ -> Alcotest.fail "expected invalid response"
+    | exception Invalid_argument _ -> ()
+  in
+  rejects (fun () ->
+    Response.prepare (response ~headers:[ "x", "bad\r\n" ] `OK));
+  rejects (fun () -> Response.prepare (Response.create ~reason:"bad\n" `OK));
+  let check meth status value =
+    let bad =
+      Response.prepare (response ~headers:[ "content-length", value ] status)
+    in
+    let t =
+      serve
+        (fun reqd ->
+           rejects (fun () ->
+             Request_descriptor.respond_with_prepared reqd bad Bigstring.empty);
+           ok_after reqd)
+        (req meth)
+    in
+    Alcotest.(check string)
+      "only fallback response"
+      (if meth = "HEAD"
+       then "HTTP/1.1 200 OK\r\n\r\n"
+       else "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+      (Testing.output t)
+  in
+  check "GET" `OK "2";
+  List.iter
+    (fun value ->
+       check "HEAD" `OK value;
+       check "GET" `Not_modified value)
+    [ "abc"; "2, 3" ]
+
 let test_streaming_short () =
   let t =
     serve
@@ -1220,4 +1356,9 @@ let tests =
       , test_invalid_content_length_message )
     ; "streaming write over Content-Length", `Quick, test_streaming_overflow
     ; "streaming body short of Content-Length", `Quick, test_streaming_short
+    ; "prepared response framing", `Quick, test_prepared_response
+    ; "scheduled payload survives short writes", `Quick, test_reusable_payload
+    ; ( "invalid prepared response commits nothing"
+      , `Quick
+      , test_prepared_rejection )
     ]

@@ -23,6 +23,7 @@ module type HTTP = sig
   val respond_with_bigstring : reqd -> response -> bigstring -> unit
   val respond_with_streaming : reqd -> response -> writer
   val write_bigstring : writer -> ?off:int -> ?len:int -> bigstring -> unit
+  val schedule_bigstring : writer -> ?off:int -> ?len:int -> bigstring -> unit
   val flush : writer -> (flushed -> unit) -> unit
   val close_writer : writer -> unit
   val writer_is_closed : writer -> bool
@@ -126,8 +127,8 @@ let settings () =
     (fun arg -> raise (Arg.Bad arg))
     "Benchmark server. Routes: GET /fixed/<bytes>, GET /string/<bytes>, GET \
      /close/<bytes>, GET /stream/<chunk>/<count>, GET \
-     /streamcl/<chunk>/<count>, POST /sink, POST /echo, GET /gc, GET /ws \
-     (WebSocket echo).";
+     /schedule/<chunk>/<count>, GET /streamcl/<chunk>/<count>, POST /sink, \
+     POST /echo, GET /gc, GET /ws (WebSocket echo).";
   Option.iter (fun n -> domains := n) !domains_flag;
   { port = !port
   ; read_buffer_size = !read_buffer_size
@@ -186,7 +187,7 @@ module Make (Http : HTTP) = struct
     | Fixed of Http.response * bigstring
     | Read3 of Http.response * bigstring
     | Copied of Http.response * string
-    | Stream of Http.response * bigstring * int
+    | Stream of Http.response * (Http.writer -> unit) * int
     | Sink
     | Echo
     | Gc_stat
@@ -229,13 +230,19 @@ module Make (Http : HTTP) = struct
               [ "content-length", string_of_int n; "connection", "close" ]
           , bigstring n )
       | _ -> Missing)
-    | [ ""; "stream"; c; k ] ->
+    | [ ""; (("stream" | "schedule" | "streamcl") as route); c; k ] ->
       (match positive c, positive k with
-      | Some c, Some k -> Stream (chunked, bigstring c, k)
-      | _ -> Missing)
-    | [ ""; "streamcl"; c; k ] ->
-      (match positive c, positive k with
-      | Some c, Some k -> Stream (with_length (c * k), bigstring c, k)
+      | Some c, Some k ->
+        let response =
+          if route = "streamcl" then with_length (c * k) else chunked
+        in
+        let chunk = bigstring c in
+        let write =
+          if route = "schedule"
+          then Http.schedule_bigstring
+          else Http.write_bigstring
+        in
+        Stream (response, (fun writer -> write writer chunk), k)
       | _ -> Missing)
     | [ ""; "sink" ] -> Sink
     | [ ""; "echo" ] -> Echo
@@ -262,12 +269,12 @@ module Make (Http : HTTP) = struct
       String_table.add actions target a;
       a
 
-  let stream writer chunk count =
+  let stream writer write_chunk count =
     let rec go i =
       if i = count || Http.writer_is_closed writer
       then Http.close_writer writer
       else (
-        Http.write_bigstring writer chunk;
+        write_chunk writer;
         Http.flush writer (fun _ -> go (i + 1)))
     in
     go 0
@@ -307,8 +314,8 @@ module Make (Http : HTTP) = struct
            (length "host" + length "user-agent" + length "accept"));
       Http.respond_with_bigstring reqd response body
     | Copied (response, body) -> Http.respond_with_string reqd response body
-    | Stream (response, chunk, count) ->
-      stream (Http.respond_with_streaming reqd response) chunk count
+    | Stream (response, write_chunk, count) ->
+      stream (Http.respond_with_streaming reqd response) write_chunk count
     | Sink -> sink reqd
     | Echo -> echo reqd
     | Gc_stat ->

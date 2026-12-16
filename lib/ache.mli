@@ -309,6 +309,14 @@ module Response : sig
       the given parameters. For typical use cases, it's sufficient to provide
       values for [headers] and [status]. *)
 
+  type prepared
+
+  val prepare : t -> prepared
+  (** [prepare response] checks and serializes its status line and fields once
+      for reuse with {!Request_descriptor.respond_with_prepared}. Raises
+      [Invalid_argument] for an invalid status code, reason or field. Framing
+      is checked when sending, with the request and body length available. *)
+
   module Body_length : sig
     type t =
       [ `No_body
@@ -458,6 +466,11 @@ module Request_descriptor : sig
   (** [respond_with_bigstring t response body] sends [response] with [body]
       without a copy: do not change [body] until the connection has written
       it. *)
+
+  val respond_with_prepared : t -> Response.prepared -> Bigstring.t -> unit
+  (** Like {!respond_with_bigstring}, including the lifetime of the body,
+      with a reusable head from {!Response.prepare}. Framing, Date and
+      Keep-Alive are still determined separately for each request. *)
 
   val respond_with_streaming :
      ?flush_headers_immediately:bool

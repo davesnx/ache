@@ -9,6 +9,18 @@ the head on the first write. The benchmark checks the bytes before timing
 and reports median CPU time over seven samples and OCaml heap allocation
 per response.
 
+`dune exec --profile release benchmarks/core_speedups.exe` reports median
+CPU nanoseconds per exchange over seven alternating samples. The client
+compares reads ending one byte into the next response with aligned reads.
+The batch case reads two responses and one byte of the third, then reads
+the rest in one call. It queues one replacement request either before or
+after that second read and checks response order in both cases.
+
+The server compares ordinary and prepared heads with the same body, and
+copied and scheduled payloads. These cases check identical output before
+timing. They reuse payloads, accept every write in full and exclude socket
+I/O.
+
 `vs/` compares ache with httpaf 0.7.1, httpun 0.2.0 and httpcats 0.3.4. It
 has two layers.
 
@@ -58,8 +70,10 @@ has two layers.
 | Route | Response |
 |---|---|
 | `GET /fixed/<bytes>` | body with `content-length`, one `respond_with_bigstring` |
+| `GET /string/<bytes>` | same bytes copied with `respond_with_string` |
 | `GET /close/<bytes>` | same, and the handler sets `connection: close` |
 | `GET /stream/<chunk>/<count>` | `transfer-encoding: chunked`, one write and one flush per chunk |
+| `GET /schedule/<chunk>/<count>` | same as `/stream`, scheduling the reusable chunk without copying |
 | `GET /streamcl/<chunk>/<count>` | same, with `content-length` |
 | `POST /sink` | reads the whole body, answers the byte count |
 | `POST /echo` | sends the request body back, chunked |
