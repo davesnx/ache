@@ -194,6 +194,7 @@ let request_handler (_ : Unix.sockaddr) reqd =
               ])
          `OK)
       (String.make big_close_size 'x')
+  | `GET, "/short-write" -> Short_write.respond reqd
   | `GET, "/hello" ->
     Body.Reader.close body;
     Request_descriptor.respond_with_string
@@ -775,6 +776,24 @@ let test_pipelined () =
        \r\n\
        /b"
       output)
+
+let test_short_write_handoff () =
+  with_server ~write_timeout:5. (fun addr ->
+    let socket = connect addr in
+    let hello () =
+      send socket get_hello;
+      take socket (String.length hello_response)
+    in
+    Alcotest.(check string) "before" hello_response (hello ());
+    Unix.setsockopt_int
+      (Miou_unix.to_file_descr (List.hd !server_sockets))
+      Unix.SO_SNDBUF
+      4096;
+    send socket Short_write.request;
+    Short_write.check
+      (take socket (String.length Short_write.head + Short_write.length));
+    Alcotest.(check string) "after" hello_response (hello ());
+    Miou_unix.close socket)
 
 let test_busy_reader_yields () =
   let request = "GET /a HTTP/1.1\r\nhost: localhost\r\n\r\n" in
@@ -4728,6 +4747,7 @@ let () =
           , test_auto_continue_upload )
         ; "POST echo larger than the read buffer", `Quick, test_post_echo
         ; "two pipelined requests", `Quick, test_pipelined
+        ; "short socket write and reuse", `Quick, test_short_write_handoff
         ; "busy reader yields to another task", `Quick, test_busy_reader_yields
         ; ( "client: a flush in the response handler is written"
           , `Quick

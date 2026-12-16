@@ -480,6 +480,15 @@ module IO_loop = struct
     -> int
     = "ache_eio_send_dontwait"
 
+  external send_iovecs :
+     Unix.file_descr
+    -> Ache.Bigstring.t Ache.Iovec.t list
+    -> int
+    = "ache_eio_send_dontwait"
+
+  let try_send send fd bufs =
+    Eio_unix.Fd.use fd ~if_closed:(fun () -> -1) (fun fd -> send fd bufs)
+
   (* A socket write of eio_linux runs again only after its io_uring completion,
      and one of eio_posix yields first: a client that gets a closing response
      before its FIN closes first and keeps its port in TIME_WAIT. MSG_DONTWAIT,
@@ -489,12 +498,7 @@ module IO_loop = struct
     match fd with
     | None -> Sink.single_write flow bufs
     | Some fd ->
-      (match
-         Eio_unix.Fd.use
-           fd
-           ~if_closed:(fun () -> -1)
-           (fun fd -> send_dontwait fd bufs)
-       with
+      (match try_send send_dontwait fd bufs with
       | -1 -> Sink.single_write flow bufs
       | n -> n)
 
@@ -513,6 +517,7 @@ module IO_loop = struct
     -> timeout:timeouts
     -> linger:(unit -> bool)
     -> ?write_timeout:float
+    -> ?write_calls_back:(t -> bool)
     -> ?interrupt:(unit -> unit) ref
     -> ?on_read:(Ache.Bigstring.t -> off:int -> len:int -> unit)
     -> t
@@ -528,6 +533,7 @@ module IO_loop = struct
      ~timeout
      ~linger:lingers
      ?write_timeout
+     ?write_calls_back
      ?interrupt
      ?(on_read = fun _ ~off:_ ~len:_ -> ())
      t
@@ -846,6 +852,68 @@ module IO_loop = struct
                    timeout.ended 0;
                    set_read timers entry (timeout.deadline now `Read)))
       interrupt;
+    (* The core holds the HTTP writer until the end of a read. Only take over a
+       wake from that read, never an asynchronous or upgraded write. *)
+    let waiter = Eio.Private.Single_waiter.create ()
+    and woken = ref false
+    and pending = ref None in
+    let wake_writer () =
+      woken := true;
+      Eio.Private.Single_waiter.wake_if_sleeping waiter
+    in
+    let consume, wake =
+      match fd, write_calls_back with
+      | Some fd, Some calls_back ->
+        let in_read = ref false
+        and ready = ref false in
+        let wake () =
+          if !in_read && !turn < max_turn && not (calls_back t)
+          then ready := true
+          else wake_writer ()
+        in
+        let hand_off operation =
+          pending := Some operation;
+          wake_writer ()
+        in
+        let finish = function
+          | `Yield -> Runtime.yield_writer t wake
+          | `Close _ as operation ->
+            shutdown_once `Send;
+            hand_off operation
+          | `Write _ as operation -> hand_off operation
+        in
+        (* One nonblocking send. Pass any outstanding offer to the writer
+           without polling the core for it again. *)
+        let write_ready () =
+          ready := false;
+          match Runtime.next_write_operation t with
+          | `Write vs as operation ->
+            let n = try_send send_iovecs fd vs in
+            if n <= 0
+            then hand_off operation
+            else (
+              turn := !turn + Int.max n min_turn_write;
+              Runtime.report_write_result t (`Ok n);
+              if calls_back t
+              then wake_writer ()
+              else finish (Runtime.next_write_operation t))
+          | operation -> finish operation
+        in
+        let consume buf ~off ~len =
+          in_read := true;
+          match Runtime.read t buf ~off ~len with
+          | n ->
+            in_read := false;
+            (if !ready then try write_ready () with exn -> fail exn);
+            n
+          | exception exn ->
+            in_read := false;
+            if !ready then wake_writer ();
+            raise exn
+        in
+        consume, wake
+      | _ -> Runtime.read t, wake_writer
+    in
     let read_loop =
       (* Waits for the reader fiber's result. *)
       let await_read (request_read, read_ready) =
@@ -957,7 +1025,6 @@ module IO_loop = struct
         drop_input ();
         entry.d.read <- Float.infinity
       in
-      let consume buf ~off ~len = Runtime.read t buf ~off ~len in
       fun () ->
         let rec read_loop_step () =
           match Runtime.next_read_operation t with
@@ -1003,15 +1070,16 @@ module IO_loop = struct
       (* One waiter for all the yields of the connection: a promise each time
          costs a broadcast, a trace id and their write barriers. The core wakes
          the writer from this domain. *)
-      let waiter = Eio.Private.Single_waiter.create ()
-      and woken = ref false
-      and trace_id = Eio.Private.Trace.mint_id () in
-      let wake () =
-        woken := true;
-        Eio.Private.Single_waiter.wake_if_sleeping waiter
+      let trace_id = Eio.Private.Trace.mint_id () in
+      let next () =
+        match !pending with
+        | None -> Runtime.next_write_operation t
+        | Some operation ->
+          pending := None;
+          operation
       in
       let rec write_loop_step () =
-        match Runtime.next_write_operation t with
+        match next () with
         | `Write io_vectors ->
           (match writev io_vectors with
           | (`Ok _ | `Closed) as result -> Runtime.report_write_result t result);
@@ -1434,6 +1502,8 @@ module Server = struct
                 }
               ~linger:(fun () -> Ache.Server_connection.lingers connection)
               ?write_timeout
+              ~write_calls_back:
+                Ache.Ache_private.Server_connection.write_calls_back
               ~interrupt
               connection
               socket))

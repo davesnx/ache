@@ -7,15 +7,15 @@
 # Runs cost.sh --pipeline DEPTH for every server and depth, ROUNDS times,
 # interleaved (a round runs every cell once), and writes each output line to
 # OUT/raw/SERVER-DEPTH-ROUND.txt. Then a count round runs the servers whose
-# writes are not write system calls (Eio: io_uring SQEs; Miou: sendmsg)
+# writes bypass write/writev (ache: sendmsg; httpun_eio: io_uring)
 # once more with BREAK_AT on their write function, into
 # OUT/raw/SERVER-DEPTH-count.txt: the debug exceptions of the breakpoint add
 # kernel instructions, so these runs count writes only. At the end it prints a
 # table of medians, with the range of the rounds in parentheses, to stdout and
 # OUT/table.md.
 #
-# writes/req is cost.sh's write_calls (lwt) or the median break_count of the
-# count round (eio, miou). The request is wrk's GET with only Host, sent DEPTH
+# writes/req is cost.sh's write_calls (httpun_lwt, httpaf_lwt) or the
+# break_count of the count round. The request is wrk's GET with only Host, sent DEPTH
 # times in one write by wrk.lua.
 #
 # Environment: as for cost.sh (SERVER_CPU, WRK_CPUS, PORT, NO_BUILD, DURATION,
@@ -38,8 +38,10 @@ mkdir -p "$out/raw" || exit 1
 
 write_function() {
   case $1 in
-    eio | httpun_eio) echo ocaml_uring_submit_writev_native ;;
+    eio) echo ache_eio_send_dontwait ;;
+    lwt) echo ache_lwt_send_dontwait ;;
     miou) echo ache_miou_sendmsg ;;
+    httpun_eio) echo ocaml_uring_submit_writev_native ;;
   esac
 }
 

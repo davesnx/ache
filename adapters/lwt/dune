@@ -1,6 +1,11 @@
 (copy_files ../common/common.ml)
 
+(copy_files ../common/ache_sendmsg.h)
+
 (library
  (name ache_lwt)
  (public_name ache-lwt)
+ (foreign_stubs
+  (language c)
+  (names ache_lwt_stubs))
  (libraries ache lwt lwt.unix unix))

@@ -46,7 +46,7 @@
 #   promoted_words  words promoted to the major heap per request
 #   requests        requests the server started in the window
 #   write_calls     write system calls per request (syscw of /proc/PID/io:
-#                   write and writev; 0 for io_uring writes, as on Eio)
+#                   write and writev; excludes sendmsg and io_uring)
 #   break_count     with BREAK_AT, calls per request of that function
 #
 # req/s is noisy on a shared host; compare instructions and words.
@@ -61,7 +61,8 @@
 #   NOFILE      open file limit of the server (65536)
 #   DURATION    seconds of the measured wrk run (10); the window is 2 s less
 #   DUNE        dune command (dune); run under `opam exec --` or an opam env
-#   NO_BUILD=1  use the server already built in _build/default
+#   DUNE_BUILD_DIR  release build directory, relative to the repo or absolute
+#   NO_BUILD=1  use the server already built in that directory
 #   COUNTER     perf (the default) or callgrind: run the server under
 #               valgrind --tool=callgrind and count its instructions there
 #               instead of with perf, for hosts without hardware counters.
@@ -226,7 +227,9 @@ if [ -n "${CALLGRIND_OUT:-}" ]; then
 fi
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-vs=$root/_build/default/benchmarks/vs
+build_dir=${DUNE_BUILD_DIR:-_build}
+[[ $build_dir = /* ]] || build_dir=$root/$build_dir
+vs=$build_dir/default/benchmarks/vs
 exe=$vs/$exe_name${tls:+_tls}.exe
 targets=("benchmarks/vs/${exe##*/}")
 [ -n "$ws" ] && targets+=(benchmarks/vs/ws_load.exe)

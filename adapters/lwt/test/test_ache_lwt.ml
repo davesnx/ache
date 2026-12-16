@@ -135,6 +135,7 @@ let request_handler (_ : Unix.sockaddr) reqd =
   let request = Request_descriptor.request reqd in
   let body = Request_descriptor.request_body reqd in
   match request.meth, request.target with
+  | `GET, "/short-write" -> Short_write.respond reqd
   | `GET, "/hello" ->
     Body.Reader.close body;
     Request_descriptor.respond_with_string
@@ -605,6 +606,24 @@ let read_exactly socket n =
       | k -> go (off + k)
   in
   go 0
+
+let test_short_write_handoff () =
+  with_server ~write_timeout:5. (fun connect ->
+    connect () >>= fun socket ->
+    let hello () =
+      write_all socket get_hello >>= fun () ->
+      read_exactly socket (String.length hello_response)
+    in
+    hello () >>= fun first ->
+    Alcotest.(check string) "before" hello_response first;
+    Lwt_unix.setsockopt_int (List.hd !server_sockets) Unix.SO_SNDBUF 4096;
+    write_all socket Short_write.request >>= fun () ->
+    read_exactly socket (String.length Short_write.head + Short_write.length)
+    >>= fun response ->
+    Short_write.check response;
+    hello () >>= fun last ->
+    Alcotest.(check string) "after" hello_response last;
+    Lwt_unix.close socket)
 
 let test_many_requests_bounded_stack () =
   let requests = 2_000 in
@@ -4250,6 +4269,7 @@ let () =
           , test_auto_continue_upload )
         ; "POST echo larger than the read buffer", `Quick, test_post_echo
         ; "two pipelined requests", `Quick, test_pipelined
+        ; "short socket write and reuse", `Quick, test_short_write_handoff
         ; ( "many keep-alive requests on one connection keep the stack bounded"
           , `Quick
           , test_many_requests_bounded_stack )

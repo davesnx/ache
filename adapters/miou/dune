@@ -1,5 +1,7 @@
 (copy_files ../common/common.ml)
 
+(copy_files ../common/ache_sendmsg.h)
+
 (library
  (name ache_miou)
  (public_name ache-miou)

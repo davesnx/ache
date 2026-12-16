@@ -1386,10 +1386,10 @@ module Reader = struct
         reset_response_cursor t;
         raise exn
     in
-    (* Rebuild only if another head follows the scan in this read. *)
+    (* A partial read keeps completed requests queued. Preserve Scanned too, so
+       a refill after each head cannot force a fresh scan of that prefix. *)
     (match t.state with
-    | (Head | Body _) when more = Incomplete && t.response_cursor <> Scanned ->
-      ()
+    | (Head | Body _) when more = Incomplete -> ()
     | _ -> reset_response_cursor t);
     (match more with Complete -> t.closed <- true | Incomplete -> ());
     consumed

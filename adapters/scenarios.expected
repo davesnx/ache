@@ -179,6 +179,7 @@ echo through Ache_eio.Websocket	eio
 expires after its deadline	lwt
 failing shutdown_receive and close end the connection	lwt
 flush calls back with `Closed after writing to a closed peer (EPIPE)	lwt
+flush waits for the reader	eio
 grace ends a stream to a fast client	eio,miou
 grace must be positive	lwt
 idle connections close at once	lwt

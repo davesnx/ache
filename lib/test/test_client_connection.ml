@@ -2226,6 +2226,33 @@ let test_pipeline_batch_after_refill () =
   respond t (ok "next");
   check_exchange "replacement" ~statuses:[ 200 ] ~body:"next" replacement
 
+let test_pipeline_split_refills () =
+  let t = create ~config:pipelining () in
+  let a = send t "/a" in
+  let b = send t "/b" in
+  let c = send t "/c" in
+  ignore (drain_output t : string);
+  respond t (ok "a" ^ ok "b" ^ "H");
+  let d = send t "/d" in
+  respond t "TTP/1.1 103 Early Hints\r\n\r\nH";
+  let e = send t "/e" in
+  respond t "TTP/1.1 100 Continue\r\n\r\nH";
+  check_exchange "interim" c;
+  let f = send t "/f" in
+  respond t "TTP/1.1 204 No Content\r\n\r\n";
+  check_exchange "first" ~statuses:[ 200 ] ~body:"a" a;
+  check_exchange "second" ~statuses:[ 200 ] ~body:"b" b;
+  check_exchange "final" ~statuses:[ 204 ] c;
+  Alcotest.(check string)
+    "replacements"
+    (get "/d" ^ get "/e" ^ get "/f")
+    (drain_output t);
+  respond t (ok "d" ^ ok "e" ^ ok "f");
+  List.iter2
+    (fun body ex -> check_exchange body ~statuses:[ 200 ] ~body ex)
+    [ "d"; "e"; "f" ]
+    [ d; e; f ]
+
 let test_pipelined_interim_responses () =
   let t = create ~config:pipelining () in
   let a = send t "/a" in
@@ -2692,6 +2719,9 @@ let reuse_tests =
   ; ( "a batch resumes after a refill and interim response"
     , `Quick
     , test_pipeline_batch_after_refill )
+  ; ( "refills between split interim and final responses"
+    , `Quick
+    , test_pipeline_split_refills )
   ; ( "interim responses do not advance the pipeline"
     , `Quick
     , test_pipelined_interim_responses )

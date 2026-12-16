@@ -157,6 +157,28 @@ let hello_response_close =
    \r\n\
    hello world"
 
+module Short_write = struct
+  let length = 512 * 1024
+  let body = lazy (String.init length (fun i -> Char.chr (i mod 251)))
+  let request = "GET /short-write HTTP/1.1\r\nhost: localhost\r\n\r\n"
+
+  let head =
+    Printf.sprintf "HTTP/1.1 200 OK\r\ncontent-length: %d\r\n\r\n" length
+
+  let respond reqd =
+    Body.Reader.close (Request_descriptor.request_body reqd);
+    Request_descriptor.respond_with_bigstring
+      reqd
+      (Response.create `OK)
+      (Bigstring.of_string (Lazy.force body) ~off:0 ~len:length)
+
+  let check response =
+    Alcotest.(check bool)
+      "complete response without repeated or skipped bytes"
+      true
+      (String.equal (head ^ Lazy.force body) response)
+end
+
 let status_line output =
   match String.index_opt output '\r' with
   | Some i -> String.sub output 0 i

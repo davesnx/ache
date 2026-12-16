@@ -43,8 +43,8 @@ let pipeline depth =
   let run mode =
     let c = C.create ~config () in
     let seen = ref 0 in
-    let expected =
-      match mode with `Batch _ -> depth + 1 | `Fragments _ -> depth
+    let replacements =
+      match mode with `Batch _ -> 1 | `Fragments _ -> 0 | `Refill _ -> depth
     in
     let handler i (r : Response.t) body =
       if
@@ -55,7 +55,7 @@ let pipeline depth =
       incr seen
     in
     let handlers = Array.init depth handler in
-    let replacement = handler depth in
+    let replacements = Array.init replacements (fun i -> handler (depth + i)) in
     let send response_handler =
       Body.Writer.close
         (C.request c request ~response_handler ~error_handler:(fun _ ->
@@ -64,6 +64,11 @@ let pipeline depth =
     let read off len =
       if C.next_read_operation c <> `Read || C.read c replies ~off ~len <> len
       then failwith "short read"
+    in
+    let read_batch ~split first count =
+      let offset i = (i * size) + if i = 0 || i = depth then 0 else split in
+      let off = offset first in
+      read off (offset (first + count) - off)
     in
     let rec write () =
       match C.next_write_operation c with
@@ -80,21 +85,29 @@ let pipeline depth =
       (match mode with
       | `Fragments split ->
         for i = 0 to depth - 1 do
-          let off = (i * size) + if i = 0 then 0 else split in
-          let stop = ((i + 1) * size) + if i = depth - 1 then 0 else split in
-          read off (stop - off)
+          read_batch ~split i 1
         done
+      | `Refill batch ->
+        for i = 0 to (depth / batch) - 1 do
+          let first = i * batch in
+          read_batch ~split:1 first batch;
+          for j = first to first + batch - 1 do
+            send replacements.(j)
+          done
+        done;
+        write ();
+        read 0 (Bigstring.length replies)
       | `Batch refill ->
         let off = (2 * size) + 1 in
         read 0 off;
-        if refill then send replacement;
+        if refill then send replacements.(0);
         read off (Bigstring.length replies - off);
-        if not refill then send replacement;
+        if not refill then send replacements.(0);
         write ();
         read 0 size);
       if
         C.next_read_operation c <> `Read
-        || !seen <> expected
+        || !seen <> depth + Array.length replacements
         || not (Ache_private.Client_connection.is_waiting c)
       then failwith "incomplete pipeline"
   in
@@ -109,7 +122,13 @@ let pipeline depth =
     ~rounds:(65536 / depth)
     ~units:(depth + 1)
     (run (`Batch true))
-    (run (`Batch false))
+    (run (`Batch false));
+  compare_cpu
+    (Printf.sprintf "refill every 1 / 2 replies, %d" depth)
+    ~rounds:(65536 / depth)
+    ~units:(2 * depth)
+    (run (`Refill 1))
+    (run (`Refill 2))
 
 let server handler target =
   let c = S.create handler in
