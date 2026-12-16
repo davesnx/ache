@@ -194,7 +194,7 @@ let test_short_writes () =
     (measure 128)
     (measure 1024)
 
-let test_fragmented_responses ~refill () =
+let test_fragmented_responses ~refill ~batch () =
   let module Client = Client_connection in
   let reply = "HTTP/1.1 204 No Content\r\n\r\n" in
   let size = String.length reply in
@@ -233,14 +233,19 @@ let test_fragmented_responses ~refill () =
         || Client.read t buf ~off ~len <> len
       then Alcotest.fail "short read"
     in
-    let before = Gc.allocated_bytes () in
     (* Keep the completed prefix queued by starting the next head in each
        read. *)
     let split i = if i = 0 || i = depth then i * size else (i * size) + 1 in
-    for i = 0 to depth - 1 do
-      let off = split i in
-      read off (split (i + 1) - off);
-      if refill then send (depth + i)
+    let before = Gc.allocated_bytes () in
+    for i = 0 to (depth / batch) - 1 do
+      let first = i * batch in
+      let off = split first in
+      read off (split (first + batch) - off);
+      if refill
+      then
+        for j = first to first + batch - 1 do
+          send (depth + j)
+        done
     done;
     let allocated = Gc.allocated_bytes () -. before in
     Alcotest.(check int) "all responses" depth !received;
@@ -317,10 +322,13 @@ let tests =
   ; "short writes on a long queue", `Quick, test_short_writes
   ; ( "fragmented pipeline reads allocate linearly"
     , `Quick
-    , test_fragmented_responses ~refill:false )
+    , test_fragmented_responses ~refill:false ~batch:1 )
   ; ( "refilling a fragmented pipeline allocates linearly"
     , `Quick
-    , test_fragmented_responses ~refill:true )
+    , test_fragmented_responses ~refill:true ~batch:1 )
+  ; ( "refilling after pairs of responses allocates linearly"
+    , `Quick
+    , test_fragmented_responses ~refill:true ~batch:2 )
   ; "write a request head", `Quick, test_write_request
   ; "write a response head", `Quick, test_write_response
   ]

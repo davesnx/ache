@@ -823,6 +823,8 @@ module Reader = struct
     | Start
     | Matched
     | Traversing of response_cursor
+    | Scanned
+    | Snapshot of Response_descriptor.t Queue.t
 
   type ('head, 'error) t =
     { limit : int
@@ -986,6 +988,27 @@ module Reader = struct
         awaiting cursor
       | (`Awaiting _ | `Cancelled) as result -> result)
 
+  (* A refill invalidates Queue.to_seq. Save only the written prefix so
+     subsequent appends cannot invalidate the replacement traversal. *)
+  let written_prefix queue =
+    let written = Queue.create () in
+    let save (respd : Response_descriptor.t) =
+      if respd.state = Uninitialized then raise_notrace Exit;
+      Queue.push respd written
+    in
+    (try Queue.iter save queue with Exit -> ());
+    written
+
+  let rec awaiting_snapshot queue written =
+    if Queue.is_empty written
+    then scan_response queue
+    else
+      match response_step (Queue.peek written) with
+      | `Skip ->
+        Queue.drop written;
+        (awaiting_snapshot [@tailcall]) queue written
+      | (`Awaiting _ | `Cancelled) as result -> result
+
   let next_response t ~fifo queue =
     if Queue.is_empty queue
     then `Unsolicited
@@ -994,6 +1017,7 @@ module Reader = struct
       let length = Queue.length queue in
       match t.response_cursor with
       | Traversing c when c.first == first && c.length = length -> awaiting c
+      | Snapshot written -> awaiting_snapshot queue written
       | _ when first.state = Awaiting_response ->
         if fifo then t.response_cursor <- Matched;
         `Awaiting first
@@ -1001,10 +1025,12 @@ module Reader = struct
         let c = { first; length; pending = Queue.to_seq queue () } in
         t.response_cursor <- Traversing c;
         awaiting c
+      | Scanned ->
+        let written = written_prefix queue in
+        t.response_cursor <- Snapshot written;
+        awaiting_snapshot queue written
       | _ ->
-        (* Only a match at the front starts a traversal. Rebuilding one after
-           each append would allocate the completed prefix again. *)
-        t.response_cursor <- Start;
+        if fifo then t.response_cursor <- Scanned;
         scan_response queue
 
   let make_response ~fifo ~max_header_size request_queue =
@@ -1360,10 +1386,10 @@ module Reader = struct
         reset_response_cursor t;
         raise exn
     in
-    (* A partial response keeps the completed prefix in the client's FIFO.
-       Resume at the last match until the client removes that prefix. *)
+    (* Rebuild only if another head follows the scan in this read. *)
     (match t.state with
-    | (Head | Body _) when more = Incomplete -> ()
+    | (Head | Body _) when more = Incomplete && t.response_cursor <> Scanned ->
+      ()
     | _ -> reset_response_cursor t);
     (match more with Complete -> t.closed <- true | Incomplete -> ());
     consumed

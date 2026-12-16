@@ -40,17 +40,30 @@ let pipeline depth =
   let reply = "HTTP/1.1 204 No Content\r\n\r\n" in
   let size = String.length reply in
   let replies = big (String.concat "" (List.init depth (fun _ -> reply))) in
-  let run split =
+  let run mode =
     let c = C.create ~config () in
     let seen = ref 0 in
-    let handlers =
-      Array.init depth (fun i (r : Response.t) body ->
-        if
-          i <> !seen
-          || r.status <> `No_content
-          || not (Body.Reader.is_closed body)
-        then failwith "response order";
-        incr seen)
+    let expected =
+      match mode with `Batch _ -> depth + 1 | `Fragments _ -> depth
+    in
+    let handler i (r : Response.t) body =
+      if
+        i <> !seen
+        || r.status <> `No_content
+        || not (Body.Reader.is_closed body)
+      then failwith "response order";
+      incr seen
+    in
+    let handlers = Array.init depth handler in
+    let replacement = handler depth in
+    let send response_handler =
+      Body.Writer.close
+        (C.request c request ~response_handler ~error_handler:(fun _ ->
+           failwith "request"))
+    in
+    let read off len =
+      if C.next_read_operation c <> `Read || C.read c replies ~off ~len <> len
+      then failwith "short read"
     in
     let rec write () =
       match C.next_write_operation c with
@@ -62,23 +75,26 @@ let pipeline depth =
     in
     fun () ->
       seen := 0;
-      Array.iter
-        (fun response_handler ->
-           Body.Writer.close
-             (C.request c request ~response_handler ~error_handler:(fun _ ->
-                failwith "request")))
-        handlers;
+      Array.iter send handlers;
       write ();
-      for i = 0 to depth - 1 do
-        let off = (i * size) + if i = 0 then 0 else split in
-        let stop = ((i + 1) * size) + if i = depth - 1 then 0 else split in
-        let len = stop - off in
-        if C.next_read_operation c <> `Read || C.read c replies ~off ~len <> len
-        then failwith "short read"
-      done;
+      (match mode with
+      | `Fragments split ->
+        for i = 0 to depth - 1 do
+          let off = (i * size) + if i = 0 then 0 else split in
+          let stop = ((i + 1) * size) + if i = depth - 1 then 0 else split in
+          read off (stop - off)
+        done
+      | `Batch refill ->
+        let off = (2 * size) + 1 in
+        read 0 off;
+        if refill then send replacement;
+        read off (Bigstring.length replies - off);
+        if not refill then send replacement;
+        write ();
+        read 0 size);
       if
         C.next_read_operation c <> `Read
-        || !seen <> depth
+        || !seen <> expected
         || not (Ache_private.Client_connection.is_waiting c)
       then failwith "incomplete pipeline"
   in
@@ -86,8 +102,14 @@ let pipeline depth =
     (Printf.sprintf "split / aligned, depth %d" depth)
     ~rounds:(65536 / depth)
     ~units:depth
-    (run 1)
-    (run 0)
+    (run (`Fragments 1))
+    (run (`Fragments 0));
+  compare_cpu
+    (Printf.sprintf "refill before / after batch, %d" depth)
+    ~rounds:(65536 / depth)
+    ~units:(depth + 1)
+    (run (`Batch true))
+    (run (`Batch false))
 
 let server handler target =
   let c = S.create handler in

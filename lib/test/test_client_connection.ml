@@ -2209,6 +2209,23 @@ let test_fragmented_pipeline_cursor () =
     true
     (Ache_private.Client_connection.is_waiting t)
 
+let test_pipeline_batch_after_refill () =
+  let t = create ~config:pipelining () in
+  let targets = [ "/a"; "/b"; "/c"; "/d"; "/e" ] in
+  let exchanges = List.map (send t) targets in
+  ignore (drain_output t : string);
+  respond t (ok "/a" ^ ok "/b" ^ "H");
+  let replacement = send t "/next" in
+  respond t ("TTP/1.1 103 Early Hints\r\n\r\n" ^ ok "/c" ^ ok "/d" ^ ok "/e");
+  List.iter2
+    (fun target ex -> check_exchange target ~statuses:[ 200 ] ~body:target ex)
+    targets
+    exchanges;
+  check_exchange "not yet written" replacement;
+  Alcotest.(check string) "replacement" (get "/next") (drain_output t);
+  respond t (ok "next");
+  check_exchange "replacement" ~statuses:[ 200 ] ~body:"next" replacement
+
 let test_pipelined_interim_responses () =
   let t = create ~config:pipelining () in
   let a = send t "/a" in
@@ -2672,6 +2689,9 @@ let reuse_tests =
   ; ( "fragmented responses across queue changes"
     , `Quick
     , test_fragmented_pipeline_cursor )
+  ; ( "a batch resumes after a refill and interim response"
+    , `Quick
+    , test_pipeline_batch_after_refill )
   ; ( "interim responses do not advance the pipeline"
     , `Quick
     , test_pipelined_interim_responses )
