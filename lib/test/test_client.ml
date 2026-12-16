@@ -591,6 +591,48 @@ let check_write_calls_back t label expected =
     expected
     (Ache_private.Client_connection.write_calls_back t.c)
 
+let empty_request_flush () =
+  List.iter
+    (fun closed ->
+       let t = create () in
+       let body =
+         Client_connection.request
+           t.c
+           (Request.create ~headers:(Headers.of_list [ "host", "a" ]) `GET "/")
+           ~response_handler:(fun _ _ -> ())
+           ~error_handler:ignore
+       in
+       Alcotest.(check bool) "already closed" true (Body.Writer.is_closed body);
+       Body.Writer.write_string body "ignored";
+       Body.Writer.write_char body '!';
+       Body.Writer.write_bigstring body Bigstring.empty;
+       Body.Writer.schedule_bigstring body Bigstring.empty;
+       let results = ref [] in
+       let flush () =
+         Body.Writer.flush body (fun r -> results := (r = `Written) :: !results)
+       in
+       flush ();
+       Body.Writer.close body;
+       check_write_calls_back t "header flush pending" true;
+       (match Client_connection.next_write_operation t.c with
+       | `Write vs ->
+         let len = Iovec.lengthv vs in
+         Alcotest.(check int)
+           "only headers"
+           (String.length "GET / HTTP/1.1\r\nhost: a\r\n\r\n")
+           len;
+         Client_connection.report_write_result
+           t.c
+           (if closed then `Closed else `Ok len)
+       | _ -> Alcotest.fail "expected request headers");
+       flush ();
+       Alcotest.(check (list bool))
+         "two results"
+         [ not closed; not closed ]
+         !results;
+       check_write_calls_back t "flushes answered" closed)
+    [ false; true ]
+
 let queued_body_flushes ~bytewise =
   let t = create () in
   ignore (send t "/first" : ex);
@@ -957,6 +999,7 @@ let tests =
       "no pipelining behind an Upgrade or CONNECT request"
       no_pipelining_behind_switch
   ; both "report_exn at each stage" report_exn_stages
+  ; "empty request flush follows headers", `Quick, empty_request_flush
   ; both "write callback check across queued request bodies" queued_body_flushes
   ; "write callback check across reentrant flush", `Quick, reentrant_body_flush
   ; ( "raising flush on the last byte"

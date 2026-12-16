@@ -1318,6 +1318,19 @@ module Reader = struct
           t.buffered <- 0;
           parse_lines t bs ~off ~take more (nl + 1)))
 
+  let take_body_input t body ~len =
+    match t.state with
+    | Body { reader; framing }
+      when reader == body && Body.Reader.can_deliver body ->
+      (match framing with
+      | Close_delimited -> true
+      | (Fixed | Chunk_data) when exceeds t.out.remaining len ->
+        t.out.remaining <- t.out.remaining - len;
+        true
+      | Fixed | Chunk_data | Chunk_cr | Chunk_lf | Chunk_line | Trailers ->
+        false)
+    | _ -> false
+
   let step t bs ~off ~len more =
     match t.state with
     | Fail _ | Head_done -> 0
@@ -1346,11 +1359,15 @@ module Reader = struct
     | Body ({ framing = Fixed | Chunk_data; _ } as b) ->
       let remaining = t.out.remaining in
       let n = if exceeds remaining len then len else remaining in
-      Body.Reader.write b.reader bs ~off ~len:n;
-      t.out.remaining <- remaining - n;
-      if t.out.remaining = 0
-      then
-        if b.framing = Fixed then finish t b.reader else b.framing <- Chunk_cr;
+      if b.framing = Fixed && n = remaining
+      then (
+        t.out.remaining <- 0;
+        Body.Reader.close_with_input b.reader bs ~off ~len:n;
+        t.state <- Done)
+      else (
+        Body.Reader.write b.reader bs ~off ~len:n;
+        t.out.remaining <- remaining - n;
+        if t.out.remaining = 0 then b.framing <- Chunk_cr);
       n
     | Body ({ framing = Chunk_cr | Chunk_lf; _ } as b) ->
       let cr = b.framing = Chunk_cr in

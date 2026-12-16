@@ -122,20 +122,42 @@ module Reader = struct
     if t.on_error != default_on_error then t.on_error <- default_on_error;
     if t.on_read != default_on_read then t.on_read <- default_on_read
 
-  let rec do_execute_read t ~on_error on_eof on_read =
+  (* A subrange needs a fresh bigarray view. For small slices a copy into the
+     reusable body buffer is cheaper. *)
+  let[@inline] borrowable bs ~off ~len =
+    (len >= 0x4000 || (len >= 0x1000 && off = 0 && len = Bigstring.length bs))
+    && off >= 0
+    && off <= Bigstring.length bs - len
+
+  let can_deliver t =
+    t.read_scheduled
+    && (not t.closed)
+    && (not t.discarding)
+    && t.len = 0
+    && not t.in_on_read
+
+  let rec deliver t on_read bs ~off ~len =
+    reset_callbacks t;
+    let in_on_read = t.in_on_read in
+    t.in_on_read <- true;
+    (match on_read bs ~off ~len with
+    | () -> ()
+    | exception exn ->
+      t.in_on_read <- in_on_read;
+      release_buffer t;
+      raise exn);
+    t.in_on_read <- in_on_read;
+    release_buffer t;
+    (execute_read [@tailcall]) t
+
+  and do_execute_read t ~on_error on_eof on_read =
     if t.len > 0
     then (
-      reset_callbacks t;
       let off = t.off
       and len = t.len in
       t.off <- off + len;
       t.len <- 0;
-      let in_on_read = t.in_on_read in
-      t.in_on_read <- true;
-      on_read t.buffer ~off ~len;
-      t.in_on_read <- in_on_read;
-      release_buffer t;
-      (execute_read [@tailcall]) t)
+      (deliver [@tailcall]) t on_read t.buffer ~off ~len)
     else if t.closed
     then (
       reset_callbacks t;
@@ -148,6 +170,15 @@ module Reader = struct
   and execute_read t =
     if t.read_scheduled
     then (do_execute_read [@tailcall]) t ~on_error:t.on_error t.on_eof t.on_read
+
+  let deliver_input t bs ~off ~len =
+    (* A read buffer can also contain the next message. *)
+    let input =
+      if off = 0 && len = Bigstring.length bs
+      then bs
+      else Bigarray.Array1.sub bs off len
+    in
+    deliver t t.on_read input ~off:0 ~len
 
   let schedule_read t ~on_eof ~on_error ~on_read =
     if t.read_scheduled
@@ -170,6 +201,16 @@ module Reader = struct
     t.closed <- true;
     execute_read t;
     ready_to_read t
+
+  let close_with_input t bs ~off ~len =
+    if borrowable bs ~off ~len && can_deliver t
+    then (
+      t.closed <- true;
+      deliver_input t bs ~off ~len;
+      ready_to_read t)
+    else (
+      write t bs ~off ~len;
+      close t)
 
   let discard t =
     t.discarding <- true;
@@ -199,12 +240,16 @@ module Writer = struct
         }
     | Discard
 
-  type t =
+  type stream =
     { encoder : Encoder.t
     ; encoding : encoding
     ; writer : Serialize.Writer.t
     ; mutable buffered_bytes : int
     }
+
+  type t =
+    | Empty of Serialize.Writer.t
+    | Stream of stream
 
   let of_encoder ~send_trailers encoder ~encoding ~writer =
     let encoding =
@@ -219,7 +264,7 @@ module Writer = struct
           }
       | `No_body -> Discard
     in
-    { encoder; encoding; writer; buffered_bytes = 0 }
+    Stream { encoder; encoding; writer; buffered_bytes = 0 }
 
   let create ~send_trailers buffer ~encoding ~writer =
     of_encoder ~send_trailers (Encoder.of_bigstring buffer) ~encoding ~writer
@@ -237,16 +282,12 @@ module Writer = struct
       | Some encoder -> Encoder.buffer encoder
       | None -> Bigstring.create b.size
     in
-    let t = create ~send_trailers bigstring ~encoding ~writer in
-    b.last <- Some t.encoder;
-    t
+    let encoder = Encoder.of_bigstring bigstring in
+    b.last <- Some encoder;
+    of_encoder ~send_trailers encoder ~encoding ~writer
 
-  let create_empty ~writer =
-    let t =
-      create ~send_trailers:false Bigstring.empty ~encoding:(`Fixed 0L) ~writer
-    in
-    Encoder.close t.encoder;
-    t
+  let create_empty ~writer = Empty writer
+  let writer = function Empty w -> w | Stream t -> t.writer
 
   let reserve t len =
     match t.encoding with
@@ -277,60 +318,69 @@ module Writer = struct
     len
 
   let write_char t c =
-    if not (Encoder.is_closed t.encoder)
-    then (
+    match t with
+    | Stream t when not (Encoder.is_closed t.encoder) ->
       reserve t 1;
-      Encoder.write_char t.encoder c)
+      Encoder.write_char t.encoder c
+    | Empty _ | Stream _ -> ()
 
   let write_string t ?off ?len s =
-    if not (Encoder.is_closed t.encoder)
-    then (
+    match t with
+    | Stream t when not (Encoder.is_closed t.encoder) ->
       reserve t (length "write_string" ?off ?len (String.length s));
-      Encoder.write_string ?off ?len t.encoder s)
+      Encoder.write_string ?off ?len t.encoder s
+    | Empty _ | Stream _ -> ()
 
   let write_bigstring t ?off ?len b =
-    if not (Encoder.is_closed t.encoder)
-    then (
+    match t with
+    | Stream t when not (Encoder.is_closed t.encoder) ->
       reserve t (length "write_bigstring" ?off ?len (Bigstring.length b));
-      Encoder.write_bigstring ?off ?len t.encoder b)
+      Encoder.write_bigstring ?off ?len t.encoder b
+    | Empty _ | Stream _ -> ()
 
   let schedule_bigstring t ?off ?len (b : Bigstring.t) =
-    if not (Encoder.is_closed t.encoder)
-    then (
+    match t with
+    | Stream t when not (Encoder.is_closed t.encoder) ->
       reserve t (length "schedule_bigstring" ?off ?len (Bigstring.length b));
-      Encoder.schedule_bigstring ?off ?len t.encoder b)
-
-  let ready_to_write t = Serialize.Writer.wakeup t.writer
+      Encoder.schedule_bigstring ?off ?len t.encoder b
+    | Empty _ | Stream _ -> ()
 
   let flush t kontinue =
-    if Serialize.Writer.is_closed t.writer
+    let w = writer t in
+    if Serialize.Writer.is_closed w
     then kontinue `Closed
     else (
-      Serialize.Writer.flush_body
-        t.writer
-        t.encoder
-        ~discard:(t.encoding = Discard)
-        kontinue;
-      ready_to_write t)
+      (match t with
+      | Empty _ -> Serialize.Writer.flush w kontinue
+      | Stream t ->
+        Serialize.Writer.flush_body
+          w
+          t.encoder
+          ~discard:(t.encoding = Discard)
+          kontinue);
+      Serialize.Writer.wakeup w)
 
-  let is_closed t = Encoder.is_closed t.encoder
+  let is_closed = function
+    | Empty _ -> true
+    | Stream t -> Encoder.is_closed t.encoder
 
-  let is_incomplete t =
-    is_closed t
-    &&
-    match t.encoding with
-    | Fixed { remaining } -> Int64.compare remaining 0L > 0
-    | Identity | Chunked _ | Discard -> false
+  let is_incomplete = function
+    | Stream { encoding = Fixed { remaining }; encoder; _ } ->
+      Encoder.is_closed encoder && Int64.compare remaining 0L > 0
+    | Empty _ | Stream _ -> false
 
-  let close_and_drain t =
+  let drain_stream t =
     Encoder.close t.encoder;
     t.buffered_bytes <- 0;
     ignore (Encoder.drain t.encoder : int)
 
+  let close_and_drain = function Empty _ -> () | Stream t -> drain_stream t
+
   let close_encoder t =
-    Serialize.Writer.unyield t.writer;
-    Encoder.close t.encoder;
-    ready_to_write t
+    let w = writer t in
+    Serialize.Writer.unyield w;
+    (match t with Empty _ -> () | Stream t -> Encoder.close t.encoder);
+    Serialize.Writer.wakeup w
 
   let check_trailers t trailers =
     Serialize.check_headers trailers;
@@ -350,25 +400,26 @@ module Writer = struct
     | Identity | Chunked _ | Discard -> ()
 
   let close ?(trailers = Headers.empty) t =
-    (match Headers.to_rev_list trailers with
-    | [] -> ()
-    | _ :: _ ->
-      if not (is_closed t)
-      then (
-        check_trailers t trailers;
-        match t.encoding with
-        | Chunked chunked when chunked.send_trailers ->
-          chunked.trailers <- trailers
-        | Identity | Fixed _ | Chunked _ | Discard -> ()));
+    (match t with
+    | Stream t
+      when Headers.to_rev_list trailers <> []
+           && not (Encoder.is_closed t.encoder) ->
+      check_trailers t trailers;
+      (match t.encoding with
+      | Chunked chunked when chunked.send_trailers ->
+        chunked.trailers <- trailers
+      | Identity | Fixed _ | Chunked _ | Discard -> ())
+    | Empty _ | Stream _ -> ());
     close_encoder t
 
   let force_close t =
-    (match t.encoding with
-    | Chunked t -> t.written_final_chunk <- true
-    | Identity | Fixed _ | Discard -> ());
+    (match t with
+    | Stream { encoding = Chunked chunked; _ } ->
+      chunked.written_final_chunk <- true
+    | Empty _ | Stream _ -> ());
     close_encoder t
 
-  let has_pending_output t =
+  let stream_pending t =
     (* Force another write poll to make sure that the final chunk is emitted for
        chunk-encoded bodies. *)
     let encoder_has_output = Encoder.has_pending_output t.encoder in
@@ -380,8 +431,17 @@ module Writer = struct
     in
     encoder_has_output || additional_encoding_output
 
-  let requires_output t = (not (is_closed t)) || has_pending_output t
-  let has_pending_flushes t = Encoder.has_pending_flushes t.encoder
+  let has_pending_output = function
+    | Empty _ -> false
+    | Stream t -> stream_pending t
+
+  let requires_output = function
+    | Empty _ -> false
+    | Stream t -> (not (Encoder.is_closed t.encoder)) || stream_pending t
+
+  let has_pending_flushes = function
+    | Empty _ -> false
+    | Stream t -> Encoder.has_pending_flushes t.encoder
 
   let write_final_chunk t =
     match t.encoding with
@@ -393,23 +453,22 @@ module Writer = struct
         Serialize.Writer.write_last_chunk t.writer trailers)
 
   let acknowledge t length = function
-    | Encoder.Flushed_reason.Drain -> close_and_drain t
+    | Encoder.Flushed_reason.Drain -> drain_stream t
     | Nothing_pending | Shift ->
       if t.buffered_bytes > 0
       then (
         t.buffered_bytes <- t.buffered_bytes - length;
         Encoder.shift t.encoder length)
 
-  let transfer_to_writer t =
+  let transfer_stream t =
     if Serialize.Writer.is_closed t.writer
-    then close_and_drain t
+    then drain_stream t
     else
       let length = Encoder.pending_bytes t.encoder - t.buffered_bytes in
       (if length > 0
        then
-         let iovecs = Encoder.pending_suffix t.encoder ~len:length in
          match t.encoding with
-         | Discard -> Encoder.shift t.encoder length
+         | Discard -> Encoder.discard t.encoder
          | Identity | Fixed _ | Chunked _ ->
            t.buffered_bytes <- t.buffered_bytes + length;
            Serialize.Writer.schedule_body
@@ -417,9 +476,12 @@ module Writer = struct
              ~chunked:(match t.encoding with Chunked _ -> true | _ -> false)
              ~src:t.encoder
              ~len:length
-             iovecs
              (acknowledge t));
       (* A closed encoder takes no more bytes: the final chunk can follow its
          last ones in the same write. *)
-      if is_closed t then write_final_chunk t
+      if Encoder.is_closed t.encoder then write_final_chunk t
+
+  let transfer_to_writer = function
+    | Empty _ -> ()
+    | Stream t -> transfer_stream t
 end

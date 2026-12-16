@@ -170,6 +170,9 @@ type t =
   ; mutable scheduled_pos : int
   ; mutable write_pos : int
   ; scheduled : Buffers.t
+  ; mutable retry : bigstring iovec list
+  ; mutable retry_bytes : int
+  ; mutable retry_slices : int
   ; flushed : Flushes.t
   ; mutable bytes_received : int
   ; mutable bytes_written : int
@@ -188,6 +191,9 @@ let of_bigstring buffer =
   ; write_pos = 0
   ; scheduled_pos = 0
   ; scheduled = Buffers.create 4
+  ; retry = []
+  ; retry_bytes = 0
+  ; retry_slices = 0
   ; flushed = Flushes.create 1
   ; bytes_received = 0
   ; bytes_written = 0
@@ -414,17 +420,26 @@ let buffer t = t.buffer
 let pending_bytes t =
   t.write_pos - t.scheduled_pos + (t.bytes_received - t.bytes_written)
 
-let rec collect_suffix buffers i remaining acc =
+let rec suffix_start buffers i remaining =
   if remaining = 0
-  then acc
+  then i
   else
     let v = Buffers.get buffers (i - 1) in
     assert (v.len <= remaining);
-    collect_suffix buffers (i - 1) (remaining - v.len) (v :: acc)
+    suffix_start buffers (i - 1) (remaining - v.len)
 
-let pending_suffix t ~len =
-  flush_buffer t;
-  collect_suffix t.scheduled (Buffers.length t.scheduled) len []
+let forward ~src ~dst ~len on_flush =
+  writable_exn dst;
+  flush_buffer src;
+  flush_buffer dst;
+  let stop = Buffers.length src.scheduled in
+  let start =
+    if len = pending_bytes src then 0 else suffix_start src.scheduled stop len
+  in
+  for i = start to stop - 1 do
+    enqueue_iovec dst (Buffers.get src.scheduled i)
+  done;
+  flush_forwarded ~src ~dst ~len on_flush
 
 let has_pending_output t = pending_bytes t <> 0
 let has_pending_flushes t = not (Flushes.is_empty t.flushed)
@@ -441,7 +456,8 @@ let rec shift_buffers t written =
       t.write_pos <- 0
     end
   end
-  else
+  else if written > 0
+  then
     let iovec = Buffers.dequeue_nonempty t.scheduled in
     let len = iovec.len in
     if len <= written
@@ -449,6 +465,22 @@ let rec shift_buffers t written =
       (shift_buffers [@tailcall]) t (written - len)
     end
     else Buffers.enqueue_front (Iovec.shift iovec written) t.scheduled
+
+let shift_retry t written =
+  let before = Buffers.length t.scheduled in
+  shift_buffers t written;
+  let removed = before - Buffers.length t.scheduled in
+  t.retry_bytes <- t.retry_bytes - written;
+  t.retry_slices <- t.retry_slices - removed;
+  t.retry <-
+    (if
+       t.retry_bytes <= 0 || t.retry_slices <= 0 || Buffers.is_empty t.scheduled
+     then []
+     else
+       let first = Buffers.get t.scheduled 0 in
+       match List.drop removed t.retry with
+       | v :: rest when v != first -> first :: rest
+       | remaining -> remaining)
 
 let rec shift_flushes t ~reason first_error =
   if Flushes.is_empty t.flushed
@@ -474,13 +506,17 @@ let rec shift_flushes t ~reason first_error =
       first_error)
 
 let shift_internal t written ~reason =
-  shift_buffers t written;
+  if t.retry = [] then shift_buffers t written else shift_retry t written;
   t.bytes_written <- t.bytes_written + written;
   match shift_flushes t ~reason None with
   | None -> ()
   | Some (exn, backtrace) -> Printexc.raise_with_backtrace exn backtrace
 
 let shift t written = shift_internal t written ~reason:Shift
+
+let discard t =
+  flush_buffer t;
+  shift t (pending_bytes t)
 
 (* Aim for five full TLS records even with small slices, up to the vector limit
    of the socket adapters. *)
@@ -508,13 +544,25 @@ let next t ~bounded =
     t.yield <- false;
     `Yield
   end
-  else if
-    bounded
-    && (pending > write_window || Buffers.length t.scheduled > max_iovecs)
-  then
-    let stop = Int.min max_iovecs (Buffers.length t.scheduled) in
-    `Writev (write_prefix t.scheduled 0 stop write_window)
-  else `Writev (Buffers.to_list t.scheduled)
+  else if not bounded
+  then `Writev (Buffers.to_list t.scheduled)
+  else if t.retry <> []
+  then `Writev t.retry
+  else
+    let count = Buffers.length t.scheduled in
+    let vs =
+      if pending > write_window || count > max_iovecs
+      then write_prefix t.scheduled 0 (Int.min max_iovecs count) write_window
+      else Buffers.to_list t.scheduled
+    in
+    (* Keep small replies coalesced with later writes. For long lists, refill
+       before either window runs down to a tiny tail. *)
+    if count >= 8
+    then (
+      t.retry <- vs;
+      t.retry_bytes <- write_window - 0x4000;
+      t.retry_slices <- max_iovecs / 2);
+    `Writev vs
 
 let operation t = next t ~bounded:false
 let write_operation t = next t ~bounded:true
