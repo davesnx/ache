@@ -70,6 +70,8 @@ let fail t failure alert =
   t.filled <- 0;
   Error (failure, concat rev)
 
+let record_length t = 5 + Bytes.get_uint16_be t.input 3
+
 (* The engine refuses a length over [size] as soon as it has the 5-byte header;
    it checks the content type and the version only on a complete record
    (tls/engine/reader.ml, [parse_record_off]). *)
@@ -137,6 +139,44 @@ let received t session n =
     match append t session 0 n with
     | Ok () -> responses t
     | Error error -> Error error
+
+(* Where a TCP read goes in a buffer of [len] bytes that is larger than a
+   record, for [decrypt]: after room for the part of a record in [input]. *)
+let in_place t ~len = if len - t.filled > read_size then Some t.filled else None
+
+(* [n] bytes were read into [buffer] at [off + skip], where [skip] is what
+   [in_place] gave before the read. Their records are decrypted into [buffer]
+   from [off], never over bytes that are not decrypted yet. Returns the length
+   of the data there. The session keeps the rest: [poll] can take bytes while
+   the read waits, and then a record can hold more data than there is room
+   for. *)
+let decrypt t session buffer ~off ~skip n =
+  let src_end = off + skip + n in
+  let rec loop src dst =
+    if src = src_end
+    then dst - off, responses t
+    else
+      let wanted = if t.filled < 5 then 5 else record_length t in
+      let k = Int.min (wanted - t.filled) (src_end - src) in
+      Ache.Bigstring.unsafe_blit_to_bytes
+        buffer
+        ~src_off:src
+        t.input
+        ~dst_off:t.filled
+        ~len:k;
+      t.filled <- t.filled + k;
+      match records t session 0 with
+      | Error error -> dst - off, Error error
+      | Ok () ->
+        let src = src + k in
+        let n =
+          if Tls_session.buffered session
+          then Tls_session.read session buffer ~off:dst ~len:(src - dst)
+          else 0
+        in
+        (loop [@tailcall]) src (dst + n)
+  in
+  loop (off + skip) off
 
 (* An idle client: read the bytes that wait, without blocking, as long as
    [ready] and the session is not [Tls_session.waiting]. *)

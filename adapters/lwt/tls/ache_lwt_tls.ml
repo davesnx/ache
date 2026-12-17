@@ -154,16 +154,17 @@ let feed t = function
     send_ignoring_errors t response;
     raise (Tls_failure failure)
 
-let pull t =
+let read_tcp t buffer off len =
   t.answering >>= fun () ->
   Lwt.catch
-    (fun () ->
-       Lwt_bytes.read t.fd (Tls_input.read_buffer t.input) 0 Tls_input.read_size)
+    (fun () -> Lwt_bytes.read t.fd buffer off len)
     (function
       | Unix.Unix_error ((EBADF | ECONNRESET | ENOTCONN | EPIPE), _, _) ->
         Lwt.return 0
       | exn -> Lwt.fail exn)
-  >|= function
+
+let pull t =
+  read_tcp t (Tls_input.read_buffer t.input) 0 Tls_input.read_size >|= function
   | 0 -> Tls_session.set_tcp_eof t.session
   | n -> feed t (Tls_input.received t.input t.session n)
 
@@ -230,7 +231,17 @@ module Io = struct
     | `Data -> Lwt.return (Tls_session.read t.session buffer ~off ~len)
     | `Eof -> Lwt.fail End_of_file
     | `Truncated -> Lwt.fail Truncated
-    | `Need_input -> pull t >>= fun () -> read t buffer ~off ~len
+    | `Need_input ->
+      (match Tls_input.in_place t.input ~len with
+      | None -> pull t >>= fun () -> read t buffer ~off ~len
+      | Some skip ->
+        read_tcp t buffer (off + skip) (len - skip) >>= fun n ->
+        if n = 0 then Tls_session.set_tcp_eof t.session;
+        let length, result =
+          Tls_input.decrypt t.input t.session buffer ~off ~skip n
+        in
+        feed t result;
+        if length > 0 then Lwt.return length else read t buffer ~off ~len)
 
   let writev t iovecs =
     Lwt.catch
