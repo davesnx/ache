@@ -63,7 +63,22 @@ val create : int -> t
 val of_bigstring : bigstring -> t
 (** [of_bigstring buf] creates a serializer, using [buf] as its internal
     buffer. The serializer takes ownership of [buf] until the serializer has
-    been closed and flushed of all output. *)
+    been closed and flushed of all output. The serializer never gives [buf]
+    to the buffer pool. *)
+
+val reuse : t -> t
+(** [reuse t] is a new serializer whose internal buffer is [t]'s, as
+    {!buffer} returns it. Writes to it start at the buffer's beginning, so
+    [t] must have no unshifted output in that buffer and take no more writes.
+    When [t] took that buffer from the pool, the new serializer takes over
+    the duty to give it back and [t] drops it. *)
+
+val release : t -> unit
+(** [release t] gives [t]'s internal buffer back to the pool when [t] took it
+    from the pool, is closed, and has had all of its output {!shift}ed out.
+    [t] then has an empty buffer. Otherwise it does nothing: after a {!drain}
+    the buffer is left to the GC. Call it only once nothing reads [t]'s
+    output any more. *)
 
 (** {2 Buffered Writes}
 
@@ -74,8 +89,13 @@ val of_bigstring : bigstring -> t
     with room for the old buffer's contents plus the write, up to 64 KiB, and
     uses it for the current and subsequent writes. Once all of its output has
     been {!shift}ed out, writes start again at its beginning, so later output
-    of the same size needs no new buffer. The old buffer will be garbage
-    collected once all of its contents have been {!shift}ed out.
+    of the same size needs no new buffer. A 64 KiB replacement comes from the
+    domain's buffer pool. When such a buffer is replaced in turn, it goes
+    back to the pool once all of its contents have been {!shift}ed out. A
+    {!drain} leaves it, and the current buffer, to the GC instead, as a
+    write may still read them. Any
+    other old buffer will be garbage collected once all of its contents have
+    been {!shift}ed out.
 
     A write that does not fit and is larger than both 64 KiB and the current
     buffer is copied into a buffer of its own, scheduled like

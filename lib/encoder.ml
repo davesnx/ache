@@ -165,8 +165,18 @@ module Flushes = Deque (struct
     let sentinel = 0, fun _ -> ()
   end)
 
+module Retired = Deque (struct
+    type t = int * bigstring
+
+    let sentinel = 0, Bigstring.empty
+  end)
+
+let no_retired = Retired.create 1
+
 type t =
   { mutable buffer : bigstring
+  ; mutable owned : bool
+  ; mutable retired : Retired.t
   ; mutable scheduled_pos : int
   ; mutable write_pos : int
   ; scheduled : Buffers.t
@@ -188,6 +198,8 @@ type operation =
 
 let of_bigstring buffer =
   { buffer
+  ; owned = false
+  ; retired = no_retired
   ; write_pos = 0
   ; scheduled_pos = 0
   ; scheduled = Buffers.create 4
@@ -202,6 +214,13 @@ let of_bigstring buffer =
   }
 
 let create size = of_bigstring (Bigstring.create size)
+
+let reuse t =
+  let next = of_bigstring t.buffer in
+  next.owned <- t.owned;
+  t.owned <- false;
+  next
+
 let writable_exn t = if t.closed then failwith "cannot write to closed writer"
 
 let enqueue_iovec t iovec =
@@ -300,13 +319,19 @@ let oversized t len = len > Int.max max_buffer_size (Bigstring.length t.buffer)
    [not (oversized t len)]. *)
 let grow t len =
   flush_buffer t;
+  if t.owned
+  then begin
+    if t.retired == no_retired then t.retired <- Retired.create 4;
+    Retired.enqueue (t.bytes_received, t.buffer) t.retired
+  end;
   let size = Bigstring.length t.buffer in
   let size =
     if size >= max_buffer_size
     then size
     else Int.min max_buffer_size (Int.max (2 * size) (size + len))
   in
-  t.buffer <- Bigstring.create size;
+  t.owned <- size = max_buffer_size;
+  t.buffer <- (if t.owned then Buffer_pool.take size else Bigstring.create size);
   t.write_pos <- 0;
   t.scheduled_pos <- 0
 
@@ -442,6 +467,17 @@ let forward ~src ~dst ~len on_flush =
   flush_forwarded ~src ~dst ~len on_flush
 
 let has_pending_output t = pending_bytes t <> 0
+
+let release t =
+  if t.owned && t.closed && not (has_pending_output t)
+  then begin
+    Buffer_pool.give t.buffer;
+    t.owned <- false;
+    t.buffer <- Bigstring.empty;
+    t.write_pos <- 0;
+    t.scheduled_pos <- 0
+  end
+
 let has_pending_flushes t = not (Flushes.is_empty t.flushed)
 let yield t = t.yield <- true
 let unyield t = t.yield <- false
@@ -505,9 +541,23 @@ let rec shift_flushes t ~reason first_error =
       Flushes.enqueue_front flush t.flushed;
       first_error)
 
+let rec release_retired t ~give =
+  if not (Retired.is_empty t.retired)
+  then
+    let ((threshold, buffer) as retired) = Retired.dequeue_nonempty t.retired in
+    if t.bytes_written - min_int >= threshold - min_int
+    then begin
+      if give then Buffer_pool.give buffer;
+      (release_retired [@tailcall]) t ~give
+    end
+    else Retired.enqueue_front retired t.retired
+
 let shift_internal t written ~reason =
   if t.retry = [] then shift_buffers t written else shift_retry t written;
   t.bytes_written <- t.bytes_written + written;
+  let give = reason = Flushed_reason.Shift in
+  if not give then t.owned <- false;
+  release_retired t ~give;
   match shift_flushes t ~reason None with
   | None -> ()
   | Some (exn, backtrace) -> Printexc.raise_with_backtrace exn backtrace

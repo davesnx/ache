@@ -764,7 +764,9 @@ let release t =
   if (not t.released) && Writer.is_closed t.writer
   then (
     t.released <- true;
-    Buffer_pool.give (Writer.buffer t.writer))
+    Buffer_pool.give (Writer.buffer t.writer);
+    Encoder.release (Writer.encoder t.writer);
+    Body.Writer.release_buffer t.response_body_buffer)
 
 let expected_body_bytes t =
   match t.upgraded with
