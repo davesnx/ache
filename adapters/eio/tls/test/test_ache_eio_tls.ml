@@ -1539,6 +1539,8 @@ let () =
             `Quick
             test_record_in_two_reads
         ; Alcotest.test_case "POST echo of 200 kB" `Quick test_post_echo
+        ; Alcotest.test_case "forward: echo" `Quick test_forward
+        ; Alcotest.test_case "forward: pipelined" `Quick test_forward_pipelined
         ; Alcotest.test_case
             "a 200 kB response in one write, with a write timeout"
             `Quick

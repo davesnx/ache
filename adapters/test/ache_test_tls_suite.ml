@@ -60,6 +60,7 @@ let request_handler _ reqd =
   let request = Request_descriptor.request reqd in
   let body = Request_descriptor.request_body reqd in
   match request.meth, request.target with
+  | `POST, ("/forward" | "/forward-chunked") -> Forward.respond reqd
   | `POST, "/echo" ->
     let headers =
       Headers.of_list
@@ -929,6 +930,34 @@ module Make (R : RUNTIME) = struct
       Alcotest.check body_result "body" (Ok payload) body;
       return ())
 
+  let test_forward () =
+    List.iter
+      (fun target ->
+         List.iter
+           (fun n ->
+              with_client (fun client ->
+                let payload = Forward.payload n in
+                let* response, body =
+                  request
+                    client
+                    ~body:payload
+                    (Request.create ~headers:(Forward.headers n) `POST target)
+                in
+                Alcotest.(check int)
+                  "status"
+                  200
+                  (Status.to_code response.status);
+                Alcotest.check
+                  body_result
+                  (Printf.sprintf "%s: %d bytes" target n)
+                  (Ok payload)
+                  body;
+                Forward.check `Ok;
+                return ()))
+           Forward.sizes)
+      [ "/forward"; "/forward-chunked" ];
+    check_no_handler_error ()
+
   let test_client_pipelined () =
     with_client (fun client ->
       let* (_, a), (_, b) =
@@ -952,6 +981,17 @@ module Make (R : RUNTIME) = struct
       let* socket = connect () in
       let* raw = raw_client socket in
       f socket raw)
+
+  let test_forward_pipelined () =
+    with_raw (fun _ raw ->
+      let* () = raw_write raw Forward.pipelined in
+      let* output, _ = raw_read_until_eof raw in
+      Alcotest.(check bool)
+        "responses"
+        true
+        (String.equal Forward.pipelined_response output);
+      raw_close raw);
+    check_no_handler_error ()
 
   let test_pipelined_connection_close () =
     with_raw (fun _ raw ->

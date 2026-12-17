@@ -139,6 +139,7 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
         Eio.Promise.await received;
         Body.Writer.write_string writer "b";
         Body.Writer.close writer)
+  | `POST, ("/forward" | "/forward-chunked") -> Forward.respond reqd
   | `POST, "/echo" ->
     let headers =
       Headers.of_list
@@ -531,6 +532,112 @@ let test_pipelined () =
        \r\n\
        /b"
       output)
+
+let test_forward () =
+  with_server (fun ~sw ~net addr ->
+    List.iter
+      (fun target ->
+         List.iter
+           (fun n ->
+              let client =
+                Ache_eio.Client.create_connection
+                  ~sw
+                  (Eio.Net.connect ~sw net addr)
+              in
+              let payload = Forward.payload n in
+              let response, body =
+                request
+                  client
+                  ~body:payload
+                  (Request.create ~headers:(Forward.headers n) `POST target)
+              in
+              Alcotest.(check int) "status" 200 (Status.to_code response.status);
+              Alcotest.(check bool)
+                (Printf.sprintf "%s: %d bytes" target n)
+                true
+                (String.equal payload body);
+              Forward.check `Ok;
+              Eio.Promise.await (Ache_eio.Client.shutdown client))
+           Forward.sizes)
+      [ "/forward"; "/forward-chunked" ])
+
+let test_forward_pipelined () =
+  with_server (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    Eio.Flow.copy_string Forward.pipelined socket;
+    let output =
+      Eio.Buf_read.parse_exn Eio.Buf_read.take_all ~max_size:0x100000 socket
+    in
+    Eio.Flow.close socket;
+    Alcotest.(check bool)
+      "responses"
+      true
+      (String.equal Forward.pipelined_response output))
+
+let test_forward_large () =
+  with_server (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    let output =
+      Eio.Fiber.pair
+        (fun () ->
+           Eio.Flow.copy_string (Forward.post ~close:true Forward.large) socket)
+        (fun () ->
+           Eio.Buf_read.parse_exn
+             Eio.Buf_read.take_all
+             ~max_size:(2 * Forward.large)
+             socket)
+      |> snd
+    in
+    Eio.Flow.close socket;
+    Alcotest.(check bool)
+      "echo"
+      true
+      (String.equal (Forward.response ~close:true Forward.large) output);
+    Forward.check `Ok)
+
+let test_forward_reader_failed () =
+  with_server (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    Eio.Flow.copy_string Forward.cut socket;
+    Eio.Flow.shutdown socket `Send;
+    let (_ : string) =
+      Eio.Buf_read.parse_exn Eio.Buf_read.take_all ~max_size:0x100000 socket
+    in
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done);
+  Forward.check `Reader_failed
+
+let test_forward_reset () =
+  with_server (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    let body = Forward.payload 0x40000 in
+    Eio.Flow.copy_string
+      "POST /forward HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 8388608\r\n\
+       \r\n"
+      socket;
+    Eio.Flow.copy_string body socket;
+    let (_ : string) =
+      Eio.Buf_read.(take 100 (of_flow socket ~max_size:0x1000))
+    in
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done;
+    (match !Forward.result with
+    | Some (`Writer_closed | `Reader_failed) -> ()
+    | r -> Alcotest.failf "forward result %s" (Forward.name r));
+    let client =
+      Ache_eio.Client.create_connection ~sw (Eio.Net.connect ~sw net addr)
+    in
+    let n = 0x100000 in
+    let _, echoed =
+      request
+        client
+        ~body:(Forward.payload n)
+        (Request.create ~headers:(Forward.headers n) `POST "/forward")
+    in
+    Alcotest.(check bool) "echo" true (String.equal (Forward.payload n) echoed);
+    Eio.Promise.await (Ache_eio.Client.shutdown client))
 
 let test_short_write_handoff () =
   let flow socket =
@@ -4828,6 +4935,11 @@ let () =
           , test_auto_continue_upload )
         ; "POST echo larger than the read buffer", `Quick, test_post_echo
         ; "two pipelined requests", `Quick, test_pipelined
+        ; "forward: echo", `Quick, test_forward
+        ; "forward: 3 MB", `Quick, test_forward_large
+        ; "forward: pipelined", `Quick, test_forward_pipelined
+        ; "forward: reader failed", `Quick, test_forward_reader_failed
+        ; "forward: reset", `Quick, test_forward_reset
         ; "short socket write and reuse", `Quick, test_short_write_handoff
         ; "flush waits for the reader", `Quick, test_flush_waits_for_reader
         ; ( "many keep-alive requests on one connection keep the stack bounded"

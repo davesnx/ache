@@ -73,3 +73,51 @@ let give buffer =
       pool.count <- pool.count + 1)
 
 let pooled size = (find !(Domain.DLS.get key) size 0).count
+
+type loan =
+  { lent : Bigstring.t
+  ; mutable holders : int
+  }
+
+type lender =
+  { mutable lendable : Bigstring.t
+  ; mutable loan : loan
+  ; mutable view : Bigstring.t
+  ; mutable input : Bigstring.t
+  }
+
+let no_loan = { lent = Bigstring.empty; holders = 0 }
+
+let lender_key =
+  Domain.DLS.new_key (fun () ->
+    { lendable = Bigstring.empty
+    ; loan = no_loan
+    ; view = Bigstring.empty
+    ; input = Bigstring.empty
+    })
+
+let lender () = Domain.DLS.get lender_key
+
+let lend view =
+  let lender = lender () in
+  let buffer = lender.input in
+  if
+    view == lender.view
+    && lender.loan == no_loan
+    && buffer == lender.lendable
+    && Bigstring.length buffer > 0
+  then (
+    let loan = { lent = buffer; holders = 2 } in
+    lender.view <- Bigstring.empty;
+    lender.lendable <- Bigstring.empty;
+    lender.loan <- loan;
+    Some loan)
+  else None
+
+let return loan =
+  if loan.holders > 0
+  then (
+    loan.holders <- loan.holders - 1;
+    if loan.holders = 0 then give loan.lent)
+
+let forfeit loan = loan.holders <- 0

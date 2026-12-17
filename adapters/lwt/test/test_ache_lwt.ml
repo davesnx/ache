@@ -177,6 +177,7 @@ let request_handler (_ : Unix.sockaddr) reqd =
           | `Closed -> ()))
     in
     loop (big_size / String.length chunk)
+  | `POST, ("/forward" | "/forward-chunked") -> Forward.respond reqd
   | `POST, "/echo" ->
     let headers =
       Headers.of_list
@@ -554,6 +555,89 @@ let test_pipelined () =
        /b"
       output;
     Lwt_unix.close socket)
+
+let test_forward () =
+  with_server (fun connect ->
+    Lwt_list.iter_s
+      (fun target ->
+         Lwt_list.iter_s
+           (fun n ->
+              connect () >>= Ache_lwt.Client.create_connection >>= fun client ->
+              let payload = Forward.payload n in
+              request
+                client
+                ~body:payload
+                (Request.create ~headers:(Forward.headers n) `POST target)
+              >>= fun (response, body) ->
+              Alcotest.(check int) "status" 200 (Status.to_code response.status);
+              Alcotest.(check bool)
+                (Printf.sprintf "%s: %d bytes" target n)
+                true
+                (String.equal payload body);
+              Forward.check `Ok;
+              Ache_lwt.Client.shutdown client)
+           Forward.sizes)
+      [ "/forward"; "/forward-chunked" ])
+
+let test_forward_large () =
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    Lwt.both
+      (write_all socket (Forward.post ~close:true Forward.large))
+      (read_all socket)
+    >>= fun ((), output) ->
+    Alcotest.(check bool)
+      "echo"
+      true
+      (String.equal (Forward.response ~close:true Forward.large) output);
+    Forward.check `Ok;
+    Lwt_unix.close socket)
+
+let test_forward_pipelined () =
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket Forward.pipelined >>= fun () ->
+    read_all socket >>= fun output ->
+    Alcotest.(check bool)
+      "responses"
+      true
+      (String.equal Forward.pipelined_response output);
+    Lwt_unix.close socket)
+
+let test_forward_reader_failed () =
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket Forward.cut >>= fun () ->
+    Lwt_unix.shutdown socket Unix.SHUTDOWN_SEND;
+    read_all socket >>= fun (_ : string) -> Lwt_unix.close socket);
+  Forward.check `Reader_failed
+
+let test_forward_reset () =
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all
+      socket
+      ("POST /forward HTTP/1.1\r\n\
+        host: localhost\r\n\
+        content-length: 8388608\r\n\
+        \r\n"
+      ^ Forward.payload 0x40000)
+    >>= fun () ->
+    let head = Bytes.create 100 in
+    Lwt_unix.read socket head 0 100 >>= fun (_ : int) -> Lwt_unix.close socket);
+  (match !Forward.result with
+  | Some (`Writer_closed | `Reader_failed) -> ()
+  | r -> Alcotest.failf "forward result %s" (Forward.name r));
+  with_server (fun connect ->
+    connect () >>= Ache_lwt.Client.create_connection >>= fun client ->
+    let n = 0x100000 in
+    request
+      client
+      ~body:(Forward.payload n)
+      (Request.create ~headers:(Forward.headers n) `POST "/forward")
+    >>= fun (_, echoed) ->
+    Alcotest.(check bool) "echo" true (String.equal (Forward.payload n) echoed);
+    Ache_lwt.Client.shutdown client)
 
 let test_upgrade () =
   with_server (fun connect ->
@@ -4269,6 +4353,11 @@ let () =
           , test_auto_continue_upload )
         ; "POST echo larger than the read buffer", `Quick, test_post_echo
         ; "two pipelined requests", `Quick, test_pipelined
+        ; "forward: echo", `Quick, test_forward
+        ; "forward: 3 MB", `Quick, test_forward_large
+        ; "forward: pipelined", `Quick, test_forward_pipelined
+        ; "forward: reader failed", `Quick, test_forward_reader_failed
+        ; "forward: reset", `Quick, test_forward_reset
         ; "short socket write and reuse", `Quick, test_short_write_handoff
         ; ( "many keep-alive requests on one connection keep the stack bounded"
           , `Quick

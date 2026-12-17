@@ -204,8 +204,38 @@ module Buffer = struct
       Bigstring.blit t.buffer ~src_off:t.off t.buffer ~dst_off:0 ~len:t.len;
       t.off <- 0)
 
+  let detach t loan consumed =
+    let lent = t.buffer in
+    let fresh = Buffer_pool.take (Bigstring.length lent) in
+    let rest = t.len - consumed in
+    if rest > 0
+    then
+      Bigstring.blit lent ~src_off:(t.off + consumed) fresh ~dst_off:0 ~len:rest;
+    t.buffer <- fresh;
+    if lent == t.base then t.base <- fresh;
+    t.off <- -consumed;
+    Buffer_pool.return loan
+
+  let settle (lender : Buffer_pool.lender) t consumed =
+    if lender.lendable == t.buffer then lender.lendable <- Bigstring.empty;
+    let loan = lender.loan in
+    if loan != Buffer_pool.no_loan && loan.lent == t.buffer
+    then (
+      lender.loan <- Buffer_pool.no_loan;
+      detach t loan consumed)
+
   let get t ~f =
-    let n = f t.buffer ~off:t.off ~len:t.len in
+    let lender = Buffer_pool.lender () in
+    if not t.reading then lender.lendable <- t.buffer;
+    let n =
+      match f t.buffer ~off:t.off ~len:t.len with
+      | n -> n
+      | exception exn ->
+        let backtrace = Printexc.get_raw_backtrace () in
+        settle lender t 0;
+        Printexc.raise_with_backtrace exn backtrace
+    in
+    settle lender t n;
     t.off <- t.off + n;
     t.len <- t.len - n;
     if t.len = 0 then t.off <- 0;

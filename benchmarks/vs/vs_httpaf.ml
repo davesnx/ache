@@ -27,6 +27,7 @@ module Http = struct
   let close_writer = Body.close_writer
   let writer_is_closed = Body.is_closed
   let websocket_echo = None
+  let forward = None
 end
 
 module Handler = Vs.Make (Http)

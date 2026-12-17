@@ -220,6 +220,7 @@ let request_handler (_ : Unix.sockaddr) reqd =
       Body.Reader.schedule_read body ~on_eof ~on_error:ignore ~on_read
     and on_eof () = Body.Writer.close response_body in
     Body.Reader.schedule_read body ~on_eof ~on_error:ignore ~on_read
+  | `POST, ("/forward" | "/forward-chunked") -> Forward.respond reqd
   | `POST, "/echo" ->
     let headers =
       Headers.of_list
@@ -700,6 +701,98 @@ let test_post_echo () =
     Alcotest.(check int) "status" 200 (Status.to_code response.status);
     Alcotest.(check int) "length" (String.length payload) (String.length body);
     Alcotest.(check bool) "body" true (String.equal payload body);
+    Ache_miou.Client.shutdown client;
+    Miou_unix.close socket)
+
+let test_forward () =
+  with_server (fun addr ->
+    List.iter
+      (fun target ->
+         List.iter
+           (fun n ->
+              let socket = connect addr in
+              let client = Ache_miou.Client.create_connection socket in
+              let payload = Forward.payload n in
+              let response, body =
+                request
+                  client
+                  ~body:payload
+                  (Request.create ~headers:(Forward.headers n) `POST target)
+              in
+              Alcotest.(check int) "status" 200 (Status.to_code response.status);
+              Alcotest.(check bool)
+                (Printf.sprintf "%s: %d bytes" target n)
+                true
+                (String.equal payload body);
+              Forward.check `Ok;
+              Ache_miou.Client.shutdown client;
+              Miou_unix.close socket)
+           Forward.sizes)
+      [ "/forward"; "/forward-chunked" ])
+
+let test_forward_large () =
+  with_server (fun addr ->
+    let socket = connect addr in
+    let writer =
+      Miou.async (fun () ->
+        send socket (Forward.post ~close:true Forward.large))
+    in
+    let output = read_all socket in
+    Miou.await_exn writer;
+    Miou_unix.close socket;
+    Alcotest.(check bool)
+      "echo"
+      true
+      (String.equal (Forward.response ~close:true Forward.large) output);
+    Forward.check `Ok)
+
+let test_forward_pipelined () =
+  with_server (fun addr ->
+    let socket = connect addr in
+    send socket Forward.pipelined;
+    let output = read_all socket in
+    Miou_unix.close socket;
+    Alcotest.(check bool)
+      "responses"
+      true
+      (String.equal Forward.pipelined_response output))
+
+let test_forward_reader_failed () =
+  with_server (fun addr ->
+    let socket = connect addr in
+    send socket Forward.cut;
+    shutdown_send socket;
+    let (_ : string) = read_all socket in
+    Miou_unix.close socket;
+    wait_connection_done ());
+  Forward.check `Reader_failed
+
+let test_forward_reset () =
+  with_server (fun addr ->
+    let socket = connect addr in
+    send
+      socket
+      ("POST /forward HTTP/1.1\r\n\
+        host: localhost\r\n\
+        content-length: 8388608\r\n\
+        \r\n"
+      ^ Forward.payload 0x40000);
+    let (_ : string) = take socket 100 in
+    Miou_unix.close socket;
+    wait_connection_done ();
+    (match !Forward.result with
+    | Some (`Writer_closed | `Reader_failed) -> ()
+    | r -> Alcotest.failf "forward result %s" (Forward.name r));
+    let socket = connect addr in
+    let client = Ache_miou.Client.create_connection socket in
+    let n = 0x100000 in
+    let _, echoed =
+      request
+        client
+        ~body:(Forward.payload n)
+        (Request.create ~headers:(Forward.headers n) `POST "/forward")
+    in
+    Alcotest.(check bool) "echo" true (String.equal (Forward.payload n) echoed);
     Ache_miou.Client.shutdown client;
     Miou_unix.close socket)
 
@@ -4747,6 +4840,11 @@ let () =
           , test_auto_continue_upload )
         ; "POST echo larger than the read buffer", `Quick, test_post_echo
         ; "two pipelined requests", `Quick, test_pipelined
+        ; "forward: echo", `Quick, test_forward
+        ; "forward: 3 MB", `Quick, test_forward_large
+        ; "forward: pipelined", `Quick, test_forward_pipelined
+        ; "forward: reader failed", `Quick, test_forward_reader_failed
+        ; "forward: reset", `Quick, test_forward_reset
         ; "short socket write and reuse", `Quick, test_short_write_handoff
         ; "busy reader yields to another task", `Quick, test_busy_reader_yields
         ; ( "client: a flush in the response handler is written"

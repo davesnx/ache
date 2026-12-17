@@ -59,6 +59,10 @@ module Http = struct
                ~headers:(Headers.of_list [ "content-length", "0" ])
                `Bad_request)
             "")
+
+  let forward =
+    Some
+      (fun reader writer k -> Body.Reader.forward reader writer (fun _ -> k ()))
 end
 
 module Handler = Vs.Make (Http)
