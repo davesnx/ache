@@ -106,63 +106,6 @@ end
 (** {2 Message Body} *)
 
 module Body : sig
-  module Reader : sig
-    type t
-
-    val schedule_read :
-       t
-      -> on_eof:(unit -> unit)
-      -> on_error:(unit -> unit)
-      -> on_read:(Bigstring.t -> off:int -> len:int -> unit)
-      -> unit
-    (** [schedule_read t ~on_eof ~on_error ~on_read] schedules one read of
-        [t]. Exactly one of the three callbacks is called, once:
-        - [on_read] when bytes are available. It receives every byte
-          available at that time; schedule the next read to get more.
-        - [on_eof] when the body is complete and every byte has been given to
-          [on_read]. A close-delimited response body is complete at end of
-          input.
-        - [on_error] when the body ends before its framing ends: end of input
-          or a shutdown of the connection in the middle of the body, an
-          invalid framing, or an exception reported for the request. Such a
-          body is incomplete (RFC 9112 §8). The cause goes to the connection's
-          error handler, and to {!Request_descriptor.error_code} on a server.
-
-        Exactly one of [on_eof] and [on_error] ends a body. After it, no
-        callback of [t] is called again, also for later [schedule_read]
-        calls. Bytes received before the end are given to [on_read] first.
-
-        [on_read] receives every byte available at the time of the call.
-        The slice may refer directly to the runtime's input buffer. Treat
-        it as read-only and valid only until [on_read] returns. Copy the
-        bytes to keep them ({!Bigstring.substring}, {!Bigstring.blit}).
-
-        With {!Config.auto_continue}, the first call on a server request body
-        may send [100 Continue]. *)
-
-    val close : t -> unit
-    (** [close t] closes [t]: input received after it is discarded. Bytes
-        already received are still given to [on_read], then [on_eof] is
-        called; a later failure of the connection does not call [on_error]. *)
-
-    val is_closed : t -> bool
-    (** [is_closed t] is [true] if {!close} has been called on [t] and [false]
-        otherwise. A closed [t] may still have bytes available for reading. *)
-
-    val trailers : t -> Headers.t
-    (** [trailers t] is the trailer section of a chunked body (RFC 9112
-        §7.1.2), to read in [on_eof]: it is {!Headers.empty} until [on_eof] is
-        called, and always on a body that is not chunked or ends with
-        [on_error]. A [Trailer] header field is ignored. Fields that must
-        not be trailers are dropped: [authorization], [cache-control], [connection], [content-encoding],
-        [content-length], [content-range], [content-type], [expect], [host],
-        [keep-alive], [max-forwards], [pragma], [proxy-authenticate],
-        [proxy-authorization], [proxy-connection], [range], [realm], [te],
-        [trailer], [transfer-encoding] and [www-authenticate]. The trailer
-        section counts against {!Config.max_header_size}; a larger one ends
-        the body with [on_error]. *)
-  end
-
   module Writer : sig
     type t
 
@@ -224,6 +167,97 @@ module Body : sig
         attached output channel is closed (e.g. because
         [report_write_result `Closed] has been called). A closed [t] may still
         have pending output. *)
+  end
+
+  module Reader : sig
+    type t
+
+    val schedule_read :
+       t
+      -> on_eof:(unit -> unit)
+      -> on_error:(unit -> unit)
+      -> on_read:(Bigstring.t -> off:int -> len:int -> unit)
+      -> unit
+    (** [schedule_read t ~on_eof ~on_error ~on_read] schedules one read of
+        [t]. Exactly one of the three callbacks is called, once:
+        - [on_read] when bytes are available. It receives every byte
+          available at that time; schedule the next read to get more.
+        - [on_eof] when the body is complete and every byte has been given to
+          [on_read]. A close-delimited response body is complete at end of
+          input.
+        - [on_error] when the body ends before its framing ends: end of input
+          or a shutdown of the connection in the middle of the body, an
+          invalid framing, or an exception reported for the request. Such a
+          body is incomplete (RFC 9112 §8). The cause goes to the connection's
+          error handler, and to {!Request_descriptor.error_code} on a server.
+
+        Exactly one of [on_eof] and [on_error] ends a body. After it, no
+        callback of [t] is called again, also for later [schedule_read]
+        calls. Bytes received before the end are given to [on_read] first.
+
+        [on_read] receives every byte available at the time of the call.
+        The slice may refer directly to the runtime's input buffer. Treat
+        it as read-only and valid only until [on_read] returns. Copy the
+        bytes to keep them ({!Bigstring.substring}, {!Bigstring.blit}).
+
+        With {!Config.auto_continue}, the first call on a server request body
+        may send [100 Continue]. *)
+
+    val close : t -> unit
+    (** [close t] closes [t]: input received after it is discarded. Bytes
+        already received are still given to [on_read], then [on_eof] is
+        called; a later failure of the connection does not call [on_error]. *)
+
+    val is_closed : t -> bool
+    (** [is_closed t] is [true] if {!close} has been called on [t] and [false]
+        otherwise. A closed [t] may still have bytes available for reading. *)
+
+    val trailers : t -> Headers.t
+    (** [trailers t] is the trailer section of a chunked body (RFC 9112
+        §7.1.2), to read in [on_eof]: it is {!Headers.empty} until [on_eof] is
+        called, and always on a body that is not chunked or ends with
+        [on_error]. A [Trailer] header field is ignored. Fields that must
+        not be trailers are dropped: [authorization], [cache-control], [connection], [content-encoding],
+        [content-length], [content-range], [content-type], [expect], [host],
+        [keep-alive], [max-forwards], [pragma], [proxy-authenticate],
+        [proxy-authorization], [proxy-connection], [range], [realm], [te],
+        [trailer], [transfer-encoding] and [www-authenticate]. The trailer
+        section counts against {!Config.max_header_size}; a larger one ends
+        the body with [on_error]. *)
+
+    val forward :
+       t
+      -> Writer.t
+      -> ([ `Ok | `Reader_failed | `Writer_closed ] -> unit)
+      -> unit
+    (** [forward t w k] writes the bytes of [t] to [w] as they arrive, then
+        calls [k] once:
+        - [k `Ok] when [t] is complete ([on_eof] of {!schedule_read}): [w]
+          has every byte of [t]. [w] stays open; close it, with {!trailers}
+          if [w] sends them.
+        - [k `Reader_failed] when [t] ends with [on_error]. [w] stays open.
+        - [k `Writer_closed] when [w] is closed before [t] ends: it was
+          closed already, or a flush of [w] reported [`Closed]. [t] is then
+          closed ({!close}): its other bytes are dropped.
+
+        Large reads are not copied: when [t] gets the runtime's input buffer
+        itself (see {!schedule_read}), [w] sends that buffer and the
+        connection of [t] reads on into another one. The last bytes of a body
+        whose length is known, and other bytes, are copied into [w]. What
+        waits in [w] is bounded: at most 4 input buffers, and about 64 KiB of
+        copied bytes. Past that, the connection of [t] reads no more until
+        [w] has written some, so a slow [w] slows the peer that sends [t].
+
+        Call [forward] instead of {!schedule_read}, not while a read of [t]
+        is scheduled (it raises [Failure] like a second {!schedule_read}),
+        and do not write to [w] before [k] is called. [t] and [w] can belong
+        to different connections of the same domain, as in a proxy.
+
+        When [w] is framed by [Content-Length] and [t] has more bytes than
+        are left of it, the write raises [Invalid_argument] as
+        {!Writer.write_bigstring} does. The connection that delivered the
+        bytes handles it as an exception of [on_read], and [k] is not
+        called. *)
   end
 end
 

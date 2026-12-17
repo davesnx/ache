@@ -31,5 +31,6 @@
   test_trailers
   test_seen_fields
   test_config
-  test_alloc)
+  test_alloc
+  test_forward)
  (name test_ache))

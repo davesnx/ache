@@ -757,6 +757,8 @@ let () =
             test_stream_records
         ; case "one request record in two TCP reads" test_record_in_two_reads
         ; case "POST echo of 200 kB" test_post_echo
+        ; case "forward: echo" test_forward
+        ; case "forward: pipelined" test_forward_pipelined
         ; case "client pipelines" test_client_pipelined
         ; case
             "pipelined requests and connection: close"

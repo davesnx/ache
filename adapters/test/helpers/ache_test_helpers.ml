@@ -445,3 +445,71 @@ let continue_handler _ reqd =
   Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
 
 let auto_continue = { Config.default with auto_continue = true }
+
+module Forward = struct
+  let result : [ `Ok | `Reader_failed | `Writer_closed ] option ref = ref None
+
+  let name = function
+    | None -> "none"
+    | Some `Ok -> "Ok"
+    | Some `Reader_failed -> "Reader_failed"
+    | Some `Writer_closed -> "Writer_closed"
+
+  let check expected =
+    Alcotest.(check string)
+      "forward result"
+      (name (Some expected))
+      (name !result)
+
+  let respond reqd =
+    let request = Request_descriptor.request reqd in
+    let headers =
+      match request.target with
+      | "/forward-chunked" -> [ "transfer-encoding", "chunked" ]
+      | _ ->
+        [ ( "content-length"
+          , Option.get (Headers.get request.headers "content-length") )
+        ]
+    in
+    let writer =
+      Request_descriptor.respond_with_streaming
+        reqd
+        (Response.create ~headers:(Headers.of_list headers) `OK)
+    in
+    result := None;
+    Body.Reader.forward (Request_descriptor.request_body reqd) writer (fun r ->
+      result := Some r;
+      Body.Writer.close writer)
+
+  let payload n = String.init n (fun i -> Char.chr (i mod 251))
+  let sizes = [ 0; 1; 0x10000; 0x100000 ]
+  let large = 3_000_000
+
+  let headers n =
+    Headers.of_list [ "host", "localhost"; "content-length", string_of_int n ]
+
+  let post ?(close = false) n =
+    Printf.sprintf
+      "POST /forward HTTP/1.1\r\n\
+       host: localhost\r\n\
+       %scontent-length: %d\r\n\
+       \r\n\
+       %s"
+      (if close then "connection: close\r\n" else "")
+      n
+      (payload n)
+
+  let response ?(close = false) n =
+    Printf.sprintf
+      "HTTP/1.1 200 OK\r\ncontent-length: %d\r\n%s\r\n%s"
+      n
+      (if close then "connection: close\r\n" else "")
+      (payload n)
+
+  let pipelined = post 0x10000 ^ post 0x4001 ^ post ~close:true 1
+
+  let pipelined_response =
+    response 0x10000 ^ response 0x4001 ^ response ~close:true 1
+
+  let cut = String.sub (post 0x10000) 0 0x8000
+end

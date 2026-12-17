@@ -29,7 +29,7 @@
   EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
   ----------------------------------------------------------------------------*)
 
-module Reader = struct
+module Reader_base = struct
   type t =
     { mutable buffer : Bigstring.t
     ; mutable off : int
@@ -178,7 +178,17 @@ module Reader = struct
       then bs
       else Bigarray.Array1.sub bs off len
     in
-    deliver t t.on_read input ~off:0 ~len
+    let lender = Buffer_pool.lender () in
+    lender.view <- input;
+    lender.input <- bs;
+    match deliver t t.on_read input ~off:0 ~len with
+    | () ->
+      lender.view <- Bigstring.empty;
+      lender.input <- Bigstring.empty
+    | exception exn ->
+      lender.view <- Bigstring.empty;
+      lender.input <- Bigstring.empty;
+      raise exn
 
   let schedule_read t ~on_eof ~on_error ~on_read =
     if t.read_scheduled
@@ -435,6 +445,10 @@ module Writer = struct
     | Empty _ -> false
     | Stream t -> stream_pending t
 
+  let pending_bytes = function
+    | Empty _ -> 0
+    | Stream t -> Encoder.pending_bytes t.encoder
+
   let requires_output = function
     | Empty _ -> false
     | Stream t -> (not (Encoder.is_closed t.encoder)) || stream_pending t
@@ -484,4 +498,69 @@ module Writer = struct
   let transfer_to_writer = function
     | Empty _ -> ()
     | Stream t -> transfer_stream t
+end
+
+module Reader = struct
+  include Reader_base
+
+  let max_in_flight = 4
+  let max_copied = 0x10000
+
+  let forward t writer k =
+    let in_flight = ref 0
+    and parked = ref false
+    and ended = ref false in
+    let finish result =
+      if not !ended
+      then (
+        ended := true;
+        k result)
+    in
+    let writer_closed () =
+      if not !ended
+      then (
+        ended := true;
+        close t;
+        k `Writer_closed)
+    in
+    let on_eof () = finish `Ok
+    and on_error () = finish `Reader_failed in
+    let rec read () = schedule_read t ~on_eof ~on_error ~on_read
+    and on_read bs ~off ~len =
+      if Writer.is_closed writer
+      then writer_closed ()
+      else if not !ended
+      then (
+        let last = is_closed t in
+        (match if last then None else Buffer_pool.lend bs with
+        | Some loan ->
+          (try Writer.schedule_bigstring writer ~off ~len bs with
+          | exn ->
+            Buffer_pool.return loan;
+            raise exn);
+          incr in_flight;
+          Writer.flush writer (flushed (Some loan))
+        | None ->
+          Writer.write_bigstring writer ~off ~len bs;
+          if (not last) && Writer.pending_bytes writer > max_copied
+          then (
+            incr in_flight;
+            Writer.flush writer (flushed None))
+          else Serialize.Writer.wakeup (Writer.writer writer));
+        if not !ended
+        then if !in_flight < max_in_flight then read () else parked := true)
+    and flushed loan result =
+      decr in_flight;
+      match result with
+      | `Written ->
+        Option.iter Buffer_pool.return loan;
+        if !parked && not !ended
+        then (
+          parked := false;
+          read ())
+      | `Closed ->
+        Option.iter Buffer_pool.forfeit loan;
+        writer_closed ()
+    in
+    if Writer.is_closed writer then writer_closed () else read ()
 end
