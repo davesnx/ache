@@ -198,7 +198,6 @@ normal close with trailing bytes	miou
 normal close with trailing bytes shuts each direction once	eio
 ping returns on the pong, close with a reason	eio
 ping timeout, Closed after close	eio
-request after a response that closes the connection	eio,miou
 requests with body and write clocks do not pile up timers	lwt
 requests with split heads do not pile up head timers	lwt,miou
 response while a body read waits, body on_error raises	eio,miou

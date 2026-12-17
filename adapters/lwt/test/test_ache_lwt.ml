@@ -529,6 +529,37 @@ let test_post_echo () =
     Alcotest.(check bool) "body" true (String.equal payload body);
     Ache_lwt.Client.shutdown client)
 
+let test_request_after_close () =
+  with_server (fun connect ->
+    connect () >>= Ache_lwt.Client.create_connection >>= fun client ->
+    let n = 4 * Config.default.max_discard_body in
+    let payload = Forward.payload n in
+    request
+      client
+      ~body:payload
+      (Request.create ~headers:(Forward.headers n) `POST "/echo")
+    >>= fun (response, body) ->
+    Alcotest.(check (option string))
+      "connection"
+      (Some "close")
+      (Headers.get response.headers "connection");
+    Alcotest.(check bool) "echo" true (String.equal payload body);
+    let error, resolve_error = Lwt.wait () in
+    let request_body =
+      Ache_lwt.Client.request
+        client
+        (Request.create
+           ~headers:(Headers.of_list [ "host", "localhost" ])
+           `GET
+           "/hello")
+        ~error_handler:(Lwt.wakeup_later resolve_error)
+        ~response_handler:(fun _ _ -> Alcotest.fail "response to /hello")
+    in
+    Body.Writer.close request_body;
+    error >>= function
+    | `Connection_closed -> Lwt.return_unit
+    | _ -> Alcotest.fail "expected Connection_closed")
+
 let test_pipelined () =
   with_server (fun connect ->
     connect () >>= fun socket ->
@@ -4453,6 +4484,9 @@ let () =
           , `Quick
           , test_auto_continue_upload )
         ; "POST echo larger than the read buffer", `Quick, test_post_echo
+        ; ( "request after a response that closes the connection"
+          , `Quick
+          , test_request_after_close )
         ; "two pipelined requests", `Quick, test_pipelined
         ; "forward: echo", `Quick, test_forward
         ; "forward: 3 MB", `Quick, test_forward_large
