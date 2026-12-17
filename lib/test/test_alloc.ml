@@ -214,6 +214,125 @@ let test_retry_slices () =
   if large > 3. *. small
   then Alcotest.failf "doubling the slices allocated %.0f -> %.0f" small large
 
+let test_streamed_refills () =
+  let module Server = Server_connection in
+  let chunks = 16 in
+  let size = 0x10000 in
+  let chunk i = String.make size (Char.chr (Char.code 'a' + i)) in
+  let headers =
+    Headers.of_list [ "content-length", string_of_int (chunks * size) ]
+  in
+  let conn =
+    Server.create (fun reqd ->
+      let body =
+        Request_descriptor.respond_with_streaming
+          reqd
+          (Response.create ~headers `OK)
+      in
+      for i = 0 to chunks - 1 do
+        Body.Writer.write_string body (chunk i)
+      done;
+      Body.Writer.close body)
+  in
+  let input = Bigstring.of_string get ~off:0 ~len:(String.length get) in
+  let respond () =
+    let len = Bigstring.length input in
+    Alcotest.(check int) "request" len (Server.read conn input ~off:0 ~len);
+    let out = Buffer.create (chunks * size) in
+    let buffers = ref [] in
+    let rec write () =
+      match Server.next_write_operation conn with
+      | `Write vs ->
+        List.iter
+          (fun { Iovec.buffer; off; len } ->
+             if len = size then buffers := buffer :: !buffers;
+             Buffer.add_string out (Bigstring.substring buffer ~off ~len))
+          vs;
+        Server.report_write_result conn (`Ok (Iovec.lengthv vs));
+        write ()
+      | `Yield -> ()
+      | `Close _ -> Alcotest.fail "connection closed"
+    in
+    write ();
+    let s = Buffer.contents out in
+    let body =
+      String.sub s (String.length s - (chunks * size)) (chunks * size)
+    in
+    Alcotest.(check bool)
+      "body"
+      true
+      (String.equal body (String.concat "" (List.init chunks chunk)));
+    !buffers
+  in
+  let first = respond () in
+  for i = 2 to 4 do
+    List.iter
+      (fun buffer ->
+         if not (List.memq buffer first)
+         then Alcotest.failf "response %d took a buffer outside the pool" i)
+      (respond ())
+  done
+
+let test_released_connections () =
+  let module Server = Server_connection in
+  let size = 0x10000 in
+  let pooled () = Ache_private.Buffer_pool.pooled size in
+  let input = Bigstring.of_string get ~off:0 ~len:(String.length get) in
+  let serve ~pad ~abort =
+    let headers =
+      Headers.of_list
+        (("content-length", string_of_int (3 * size))
+        :: (if pad then [ "x-pad", String.make (size - 0x200) 'p' ] else []))
+    in
+    let conn =
+      Server.create (fun reqd ->
+        let body =
+          Request_descriptor.respond_with_streaming
+            reqd
+            (Response.create ~headers `OK)
+        in
+        for _ = 1 to 3 do
+          Body.Writer.write_string body (String.make size 'x')
+        done;
+        Body.Writer.close body)
+    in
+    let len = Bigstring.length input in
+    Alcotest.(check int) "request" len (Server.read conn input ~off:0 ~len);
+    let rec write () =
+      match Server.next_write_operation conn with
+      | `Write vs ->
+        Server.report_write_result
+          conn
+          (if abort then `Closed else `Ok (Iovec.lengthv vs));
+        write ()
+      | `Yield ->
+        Server.shutdown conn;
+        write ()
+      | `Close _ -> ()
+    in
+    write ();
+    Ache_private.Server_connection.release conn
+  in
+  List.iter
+    (fun pad ->
+       serve ~pad ~abort:false;
+       let before = pooled () in
+       for _ = 1 to 5 do
+         serve ~pad ~abort:false
+       done;
+       Alcotest.(check int)
+         (Printf.sprintf
+            "pad=%b: closed connections give every buffer back"
+            pad)
+         before
+         (pooled ());
+       serve ~pad ~abort:true;
+       Alcotest.(check int)
+         (Printf.sprintf "pad=%b: an interrupted write gives none back" pad)
+         (before - if pad then 4 else 3)
+         (pooled ()))
+    [ false; true ]
+
 let test_empty_request () =
   let client = Client_connection.create () in
   let request = Request.create ~headers `GET "/" in
@@ -353,6 +472,10 @@ let tests =
   ; "forward a slice", `Quick, test_schedule_iovec
   ; "short writes on a long queue", `Quick, test_short_writes
   ; "one slice per write allocates linearly", `Quick, test_retry_slices
+  ; "streamed responses refill from the pool", `Quick, test_streamed_refills
+  ; ( "closed connections give their pooled buffers back"
+    , `Quick
+    , test_released_connections )
   ; "queued GET without a body encoder", `Quick, test_empty_request
   ; ( "fragmented pipeline reads allocate linearly"
     , `Quick

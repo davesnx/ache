@@ -758,13 +758,17 @@ let drain t =
 (* Every write into the encoder of a closed writer raises
    ([Encoder.writable_exn]), so after the runtime's loops end nothing reads or
    writes the write buffer: it goes back to the pool. A grown encoder (decision
-   0022) no longer uses it either. An open writer could still take a response
-   from the application: its buffer stays with it. *)
+   0022) no longer uses it either, and gives back the pooled buffer that
+   replaced it, as does the last response body, when their output was all
+   written. An open writer could still take a response from the application: its
+   buffer stays with it. *)
 let release t =
   if (not t.released) && Writer.is_closed t.writer
   then (
     t.released <- true;
-    Buffer_pool.give (Writer.buffer t.writer))
+    Buffer_pool.give (Writer.buffer t.writer);
+    Encoder.release (Writer.encoder t.writer);
+    Body.Writer.release_buffer t.response_body_buffer)
 
 let expected_body_bytes t =
   match t.upgraded with

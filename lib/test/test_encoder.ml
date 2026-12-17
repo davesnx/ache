@@ -292,6 +292,98 @@ let test_drain_open () =
   Alcotest.(check bool) "open" false (Encoder.is_closed t);
   Alcotest.(check bool) "nothing pending" false (Encoder.has_pending_output t)
 
+let pool_size = 0x10000
+let pooled () = Ache.Ache_private.Buffer_pool.pooled pool_size
+let chunk c = String.make pool_size c
+
+let test_pooled_refill () =
+  let t = Encoder.create pool_size in
+  Encoder.write_string t (chunk 'a');
+  let buffers = ref [] in
+  for i = 1 to 16 do
+    let c = Char.chr (Char.code 'a' + (i mod 26)) in
+    Encoder.write_string t (chunk c);
+    let buffer = Encoder.buffer t in
+    if not (List.memq buffer !buffers) then buffers := buffer :: !buffers;
+    match pending t with
+    | { len; _ } :: _ as iovecs ->
+      Alcotest.(check string)
+        (Printf.sprintf "refill %d: oldest chunk" i)
+        (chunk (Char.chr (Char.code 'a' + ((i - 1) mod 26))))
+        (string_of_iovecs iovecs |> fun s -> String.sub s 0 pool_size);
+      Encoder.shift t len
+    | [] -> Alcotest.fail "nothing pending"
+  done;
+  Alcotest.(check int)
+    "refills alternate between two pooled buffers"
+    2
+    (List.length !buffers)
+
+(* [t] streams three chunks of 64 KiB: the second is in a pooled buffer that the
+   third replaced, and is still scheduled. *)
+let streaming () =
+  let t = Encoder.create pool_size in
+  Encoder.write_string t (chunk 'a');
+  Encoder.write_string t (chunk 'b');
+  Encoder.write_string t (chunk 'c');
+  t
+
+(* Another writer takes whatever the pool holds and overwrites it. *)
+let take_from_pool () =
+  let other = Encoder.create pool_size in
+  Encoder.write_string other (chunk 'z');
+  Encoder.write_string other (chunk 'z');
+  Encoder.write_string other (chunk 'z')
+
+let test_retired_until_shifted () =
+  let t = streaming () in
+  let before = pooled () in
+  Encoder.shift t (pool_size + 100);
+  Alcotest.(check int) "partly shifted: kept" before (pooled ());
+  take_from_pool ();
+  Alcotest.(check string)
+    "scheduled bytes intact"
+    (String.make (pool_size - 100) 'b' ^ chunk 'c')
+    (string_of_iovecs (pending t));
+  let before = pooled () in
+  Encoder.shift t (pool_size - 100);
+  Alcotest.(check int) "fully shifted: given back" (before + 1) (pooled ());
+  Encoder.shift t pool_size;
+  Alcotest.(check int) "current buffer kept" (before + 1) (pooled ())
+
+let test_drain_in_flight () =
+  let t = streaming () in
+  let in_flight = pending t in
+  let before = pooled () in
+  Encoder.close t;
+  Alcotest.(check int) "drained" (3 * pool_size) (Encoder.drain t);
+  Alcotest.(check int) "drain gives nothing back" before (pooled ());
+  take_from_pool ();
+  Alcotest.(check string)
+    "bytes of the interrupted write intact"
+    (chunk 'a' ^ chunk 'b' ^ chunk 'c')
+    (string_of_iovecs in_flight);
+  let before = pooled () in
+  let next = Encoder.reuse t in
+  Encoder.write_string next (chunk 'd');
+  Encoder.write_string next "e";
+  ignore (write_all next : _ * string);
+  Alcotest.(check int) "nor does a reuse after the drain" before (pooled ())
+
+let test_reuse_hands_over () =
+  let t = Encoder.create 0x400 in
+  Encoder.write_string t (chunk 'a');
+  let pooled_buffer = Encoder.buffer t in
+  ignore (write_all t : _ * string);
+  let next = Encoder.reuse t in
+  Alcotest.(check bool) "same buffer" true (Encoder.buffer next == pooled_buffer);
+  Encoder.write_string next (chunk 'b');
+  Encoder.write_string next "c";
+  let before = pooled () in
+  let _, s = write_all next in
+  Alcotest.(check string) "output" (chunk 'b' ^ "c") s;
+  Alcotest.(check int) "given back by the new owner" (before + 1) (pooled ())
+
 let test_range () =
   let raises name f =
     match f () with
@@ -336,4 +428,10 @@ let tests =
   ; "bounded retries, append and drain", `Quick, test_retry_prefix
   ; "drain returns on an open encoder", `Quick, test_drain_open
   ; "a range outside the source raises", `Quick, test_range
+  ; "steady refills reuse pooled buffers", `Quick, test_pooled_refill
+  ; ( "a replaced buffer stays out of the pool until shifted"
+    , `Quick
+    , test_retired_until_shifted )
+  ; "a drain gives no buffer to the pool", `Quick, test_drain_in_flight
+  ; "reuse hands the pooled buffer over", `Quick, test_reuse_hands_over
   ]
