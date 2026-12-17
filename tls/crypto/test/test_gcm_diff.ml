@@ -43,6 +43,53 @@ let nonce_length st =
   | 0 -> List.nth [ 1; 8; 11; 13; 16; 17; 32; 64 ] (Random.State.int st 8)
   | _ -> 12
 
+let check_trailer st ~ours ~theirs ~nonce ~adata msg ctx =
+  let len = String.length msg in
+  let trailer = Random.State.int st 256 in
+  let src_off = Random.State.int st 40 in
+  let src = random_string st src_off ^ msg ^ random_string st 7 in
+  let dst_off = Random.State.int st 40 in
+  let tag_off =
+    if Random.State.bool st
+    then dst_off + len + 1
+    else dst_off + len + 1 + Random.State.int st 20
+  in
+  let fill = random_string st (tag_off + 16 + Random.State.int st 9) in
+  let d_ref = Bytes.of_string fill
+  and d_ours = Bytes.of_string fill in
+  let inner = msg ^ String.make 1 (Char.chr trailer) in
+  Ref.authenticate_encrypt_into
+    ~key:theirs
+    ~nonce
+    ~adata
+    inner
+    ~src_off:0
+    d_ref
+    ~dst_off
+    ~tag_off
+    (len + 1);
+  Ours.authenticate_encrypt_trailer_into
+    ~key:ours
+    ~nonce
+    ~adata
+    src
+    ~src_off
+    ~trailer
+    d_ours
+    ~dst_off
+    ~tag_off
+    len;
+  if not (Bytes.equal d_ref d_ours)
+  then fail "encrypt_trailer_into differs: %s trailer %d" ctx trailer;
+  let sealed =
+    Bytes.sub_string d_ours dst_off (len + 1)
+    ^ Bytes.sub_string d_ours tag_off 16
+  in
+  match Ours.authenticate_decrypt ~key:ours ~nonce ~adata sealed with
+  | Some m when m = inner -> ()
+  | Some _ -> fail "encrypt_trailer_into round trip wrong plaintext: %s" ctx
+  | None -> fail "encrypt_trailer_into round trip rejected: %s" ctx
+
 let check_case st len =
   incr cases;
   let ksize = List.nth [ 16; 24; 32 ] (Random.State.int st 3) in
@@ -64,6 +111,7 @@ let check_case st len =
   let c_ref = Ref.authenticate_encrypt ~key:theirs ~nonce ~adata msg in
   let c_ours = Ours.authenticate_encrypt ~key:ours ~nonce ~adata msg in
   if c_ref <> c_ours then fail "encrypt differs: %s" ctx;
+  check_trailer st ~ours ~theirs ~nonce ~adata msg ctx;
   let c_ref_noad = Ref.authenticate_encrypt ~key:theirs ~nonce msg in
   if c_ref_noad <> Ours.authenticate_encrypt ~key:ours ~nonce msg
   then fail "encrypt without adata differs: %s" ctx;

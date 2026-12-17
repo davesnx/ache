@@ -112,6 +112,7 @@ module Block = struct
       -> bytes
       -> dst_off:int
       -> tag_off:int
+      -> trailer:int
       -> int
       -> unit
 
@@ -382,7 +383,7 @@ module Modes = struct
       Counter.check_blocks (len // block_size)
     [@@inline always]
 
-    let unsafe_authenticate_encrypt_into
+    let unsafe_encrypt_into
           ~key:{ key; hkey; accel }
           ~nonce
           ?adata
@@ -391,9 +392,11 @@ module Modes = struct
           dst
           ~dst_off
           ~tag_off
+          ~trailer
           len
       =
-      check_blocks len;
+      let clen = if trailer < 0 then len else len + 1 in
+      check_blocks clen;
       match accel with
       | Some t ->
         A.enc
@@ -406,18 +409,29 @@ module Modes = struct
           dst
           ~dst_off
           ~tag_off
+          ~trailer
           len
       | None ->
         let ctr = counter ~hkey nonce in
-        CTR.(
-          unsafe_encrypt_into
+        let ctr1 = Counter.add ctr 1L in
+        if trailer < 0
+        then
+          CTR.unsafe_encrypt_into ~key ~ctr:ctr1 src ~src_off dst ~dst_off len
+        else begin
+          let m = len - (len mod block_size) in
+          let b = Bytes.create (len - m + 1) in
+          CTR.unsafe_encrypt_into ~key ~ctr:ctr1 src ~src_off dst ~dst_off m;
+          Bytes.unsafe_blit_string src (src_off + m) b 0 (len - m);
+          Bytes.set_uint8 b (len - m) trailer;
+          CTR.unsafe_encrypt_into
             ~key
-            ~ctr:(Counter.add ctr 1L)
-            src
-            ~src_off
+            ~ctr:(Counter.add ctr1 (Int64.of_int (m / block_size)))
+            (Bytes.unsafe_to_string b)
+            ~src_off:0
             dst
-            ~dst_off
-            len);
+            ~dst_off:(dst_off + m)
+            (len - m + 1)
+        end;
         unsafe_tag_into
           ~key
           ~hkey
@@ -425,9 +439,32 @@ module Modes = struct
           ?adata
           (Bytes.unsafe_to_string dst)
           ~off:dst_off
-          ~len
+          ~len:clen
           dst
           ~tag_off
+
+    let unsafe_authenticate_encrypt_into
+          ~key
+          ~nonce
+          ?adata
+          src
+          ~src_off
+          dst
+          ~dst_off
+          ~tag_off
+          len
+      =
+      unsafe_encrypt_into
+        ~key
+        ~nonce
+        ?adata
+        src
+        ~src_off
+        dst
+        ~dst_off
+        ~tag_off
+        ~trailer:(-1)
+        len
 
     let authenticate_encrypt_into
           ~key
@@ -457,6 +494,45 @@ module Modes = struct
         dst
         ~dst_off
         ~tag_off
+        len
+
+    let authenticate_encrypt_trailer_into
+          ~key
+          ~nonce
+          ?adata
+          src
+          ~src_off
+          ~trailer
+          dst
+          ~dst_off
+          ~tag_off
+          len
+      =
+      check_offset ~tag:"GCM" ~buf:"src" ~off:src_off ~len (String.length src);
+      check_offset
+        ~tag:"GCM"
+        ~buf:"dst"
+        ~off:dst_off
+        ~len:(len + 1)
+        (Bytes.length dst);
+      check_offset
+        ~tag:"GCM"
+        ~buf:"dst tag"
+        ~off:tag_off
+        ~len:tag_size
+        (Bytes.length dst);
+      if trailer < 0 || trailer > 255
+      then invalid_arg "GCM: trailer %d is not a byte" trailer;
+      unsafe_encrypt_into
+        ~key
+        ~nonce
+        ?adata
+        src
+        ~src_off
+        dst
+        ~dst_off
+        ~tag_off
+        ~trailer
         len
 
     let authenticate_encrypt ~key ~nonce ?adata data =
@@ -647,6 +723,46 @@ module Modes = struct
         ~tag_off
         len
 
+    let authenticate_encrypt_trailer_into
+          ~key
+          ~nonce
+          ?(adata = "")
+          src
+          ~src_off
+          ~trailer
+          dst
+          ~dst_off
+          ~tag_off
+          len
+      =
+      check_offset ~tag:"CCM" ~buf:"src" ~off:src_off ~len (String.length src);
+      check_offset
+        ~tag:"CCM"
+        ~buf:"dst"
+        ~off:dst_off
+        ~len:(len + 1)
+        (Bytes.length dst);
+      check_offset
+        ~tag:"CCM"
+        ~buf:"dst tag"
+        ~off:tag_off
+        ~len:tag_size
+        (Bytes.length dst);
+      if trailer < 0 || trailer > 255
+      then invalid_arg "CCM: trailer %d is not a byte" trailer;
+      Ccm.unsafe_generation_encryption_into
+        ~trailer
+        ~cipher
+        ~key
+        ~nonce
+        ~adata
+        src
+        ~src_off
+        dst
+        ~dst_off
+        ~tag_off
+        len
+
     let authenticate_encrypt ~key ~nonce ?adata cs =
       let l = String.length cs in
       let dst = Bytes.create (l + tag_size) in
@@ -790,8 +906,32 @@ module AES = struct
         Native.GCM.init h tab;
         Some (Bytes.unsafe_to_string tab)
 
-    let enc (rk, rounds) tab ~iv ~adata src ~src_off dst ~dst_off ~tag_off len =
-      Native.GCM.enc rk rounds tab iv adata src src_off dst dst_off tag_off len
+    let enc
+          (rk, rounds)
+          tab
+          ~iv
+          ~adata
+          src
+          ~src_off
+          dst
+          ~dst_off
+          ~tag_off
+          ~trailer
+          len
+      =
+      Native.GCM.enc
+        rk
+        rounds
+        tab
+        iv
+        adata
+        src
+        src_off
+        dst
+        dst_off
+        tag_off
+        len
+        trailer
 
     let dec (rk, rounds) tab ~iv ~adata src ~src_off ~tag_off dst ~dst_off len =
       Native.GCM.dec rk rounds tab iv adata src src_off tag_off dst dst_off len

@@ -31,6 +31,19 @@ module type AEAD = sig
     -> int
     -> unit
 
+  val authenticate_encrypt_trailer_into :
+     key:key
+    -> nonce:string
+    -> ?adata:string
+    -> string
+    -> src_off:int
+    -> trailer:int
+    -> bytes
+    -> dst_off:int
+    -> tag_off:int
+    -> int
+    -> unit
+
   val authenticate_decrypt_into :
      key:key
     -> nonce:string
