@@ -1441,22 +1441,28 @@ struct
           t.write_clock <- true;
           t.written <- 0;
           Timeout.set timer);
+        let timed_out = ref false in
         Lwt.pick
           [ ( writing >|= fun result ->
-              (match result with
-              | `Ok n ->
-                t.written <- t.written + n;
-                if t.written >= progress_bytes
-                then (
-                  t.written <- 0;
-                  Timeout.set timer)
-              | `Closed -> ());
-              result )
+              if !timed_out
+              then `Closed
+              else (
+                (match result with
+                | `Ok n ->
+                  t.written <- t.written + n;
+                  if t.written >= progress_bytes
+                  then (
+                    t.written <- 0;
+                    Timeout.set timer)
+                | `Closed -> ());
+                result) )
           ; ( Timeout.expired timer >>= fun () ->
               t.write_clock <- false;
               cancel c;
               if Lwt.is_sleeping writing
-              then fst (Lwt.task ())
+              then (
+                timed_out := true;
+                fst (Lwt.task ()))
               else Lwt.return `Closed )
           ]
 
