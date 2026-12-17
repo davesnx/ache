@@ -315,14 +315,8 @@ let oversized t len = len > Int.max max_buffer_size (Bigstring.length t.buffer)
    response written as a head and then a body fits the new buffer whole, and
    steady streaming writes grow it geometrically. A buffer already larger than
    [max_buffer_size] (given to [of_bigstring]) is replaced by one of the same
-   size. Bytes of the old buffer stay scheduled until they are shifted.
-
-   A buffer of [max_buffer_size] bytes comes from [Buffer_pool] and is owned by
-   the serializer. A replaced owned buffer is retired: [shift_internal] gives it
-   back to the pool once every byte scheduled before the replacement is shifted.
-   A drain leaves it, and the current buffer, to the GC, since a write may still
-   read them. Buffers given to [of_bigstring] or created at other sizes are
-   never pooled. Requires [not (oversized t len)]. *)
+   size. Bytes of the old buffer stay scheduled until they are shifted. Requires
+   [not (oversized t len)]. *)
 let grow t len =
   flush_buffer t;
   if t.owned

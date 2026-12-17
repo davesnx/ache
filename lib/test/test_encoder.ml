@@ -328,7 +328,6 @@ let streaming () =
   Encoder.write_string t (chunk 'c');
   t
 
-(* Another writer takes whatever the pool holds and overwrites it. *)
 let take_from_pool () =
   let other = Encoder.create pool_size in
   Encoder.write_string other (chunk 'z');
