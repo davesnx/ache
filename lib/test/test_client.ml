@@ -852,6 +852,22 @@ let request_after_peer_closed ~bytewise =
     Alcotest.(check (list string)) "second" [ "Connection_closed" ] !errors
   | exception exn -> Alcotest.failf "request raised %s" (Printexc.to_string exn)
 
+let request_after_connection_close ~bytewise =
+  let t = create () in
+  let first = send t "/1" in
+  feed ~bytewise t (ok ~headers:"Connection: close\r\n" "r1");
+  check_ex "first" ~statuses:[ 200 ] ~body:"r1" first;
+  check_closed "closed" t;
+  let errors = ref [] in
+  let (_ : Body.Writer.t) =
+    Client_connection.request
+      t.c
+      (Request.create ~headers:(Headers.of_list [ "host", "a" ]) `GET "/2")
+      ~error_handler:(fun e -> errors := error_to_string e :: !errors)
+      ~response_handler:(fun _ _ -> Alcotest.fail "response handler called")
+  in
+  Alcotest.(check (list string)) "second" [ "Connection_closed" ] !errors
+
 let write_closed_after_101 ~bytewise =
   let t = create () in
   let ex =
@@ -1019,6 +1035,9 @@ let tests =
       "request body flush answered when the connection closes"
       request_body_flush_on_close
   ; both "request after the peer closed" request_after_peer_closed
+  ; both
+      "request after a Connection: close response"
+      request_after_connection_close
   ; both
       "request after the write side closed, earlier response still read"
       request_after_write_closed_while_reading

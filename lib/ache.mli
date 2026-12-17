@@ -1217,8 +1217,8 @@ module Client_connection : sig
       a request body, and the later requests get [`Connection_closed]. A
       request made after the connection stopped writing gets
       [`Connection_closed] once: from inside [request], before it returns,
-      when no earlier request is pending; otherwise once the earlier
-      responses are complete.
+      when no earlier request is pending or the connection also stopped
+      reading; otherwise once the earlier responses are complete.
 
       Response bytes that arrive when no request waits for a response close the
       connection, also before their head is complete. Empty lines before a

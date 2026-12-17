@@ -137,15 +137,18 @@ let request
       request
       request_body
   in
-  let handle_now = Queue.is_empty t.request_queue in
-  Queue.push respd t.request_queue;
-  if handle_now
-  then Response_descriptor.write_request respd
-  else if t.config.max_pipelined_requests > 1
-  then queue_for_pipeline t respd;
+  (if is_closed t
+   then Response_descriptor.report_error respd `Connection_closed
+   else
+     let handle_now = Queue.is_empty t.request_queue in
+     Queue.push respd t.request_queue;
+     if handle_now
+     then Response_descriptor.write_request respd
+     else if t.config.max_pipelined_requests > 1
+     then queue_for_pipeline t respd;
 
-  if not flush_headers_immediately then Writer.yield t.writer;
-  wakeup_writer t;
+     if not flush_headers_immediately then Writer.yield t.writer;
+     wakeup_writer t);
   request_body
 
 let fail_unanswered t =

@@ -704,6 +704,41 @@ let test_post_echo () =
     Ache_miou.Client.shutdown client;
     Miou_unix.close socket)
 
+let test_request_after_close () =
+  with_server (fun addr ->
+    let socket = connect addr in
+    let client = Ache_miou.Client.create_connection socket in
+    let n = 4 * Config.default.max_discard_body in
+    let payload = Forward.payload n in
+    let response, body =
+      request
+        client
+        ~body:payload
+        (Request.create ~headers:(Forward.headers n) `POST "/echo")
+    in
+    Alcotest.(check (option string))
+      "connection"
+      (Some "close")
+      (Headers.get response.headers "connection");
+    Alcotest.(check bool) "echo" true (String.equal payload body);
+    let error = Miou.Computation.create () in
+    let request_body =
+      Ache_miou.Client.request
+        client
+        (Request.create
+           ~headers:(Headers.of_list [ "host", "localhost" ])
+           `GET
+           "/hello")
+        ~error_handler:(resolve error)
+        ~response_handler:(fun _ _ -> Alcotest.fail "response to /hello")
+    in
+    Body.Writer.close request_body;
+    (match await error with
+    | `Connection_closed -> ()
+    | _ -> Alcotest.fail "expected Connection_closed");
+    Ache_miou.Client.shutdown client;
+    Miou_unix.close socket)
+
 let test_forward () =
   with_server (fun addr ->
     List.iter
@@ -4839,6 +4874,9 @@ let () =
           , `Quick
           , test_auto_continue_upload )
         ; "POST echo larger than the read buffer", `Quick, test_post_echo
+        ; ( "request after a response that closes the connection"
+          , `Quick
+          , test_request_after_close )
         ; "two pipelined requests", `Quick, test_pipelined
         ; "forward: echo", `Quick, test_forward
         ; "forward: 3 MB", `Quick, test_forward_large
