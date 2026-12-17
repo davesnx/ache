@@ -87,6 +87,7 @@ type mode =
   | Decrypt
 
 let crypto_core_into
+      ?(trailer = -1)
       ~cipher
       ~mode
       ~key
@@ -98,9 +99,10 @@ let crypto_core_into
       ~dst_off
       len
   =
+  let clen = if trailer < 0 then len else len + 1 in
   valid_nonce nonce;
-  valid_message_length nonce len;
-  let cbcheader = prepare_header nonce adata len block_size in
+  valid_message_length nonce clen;
+  let cbcheader = prepare_header nonce adata clen block_size in
 
   let small_q = 15 - String.length nonce in
   let ctr_flag_val = flags 0 0 (small_q - 1) in
@@ -159,7 +161,22 @@ let crypto_core_into
         (len - block_size)
     end
   in
-  loop 1 src src_off dst dst_off len;
+  if trailer < 0
+  then loop 1 src src_off dst dst_off len
+  else begin
+    let m = len - (len mod block_size) in
+    let b = Bytes.create (len - m + 1) in
+    loop 1 src src_off dst dst_off m;
+    Bytes.unsafe_blit_string src (src_off + m) b 0 (len - m);
+    Bytes.set_uint8 b (len - m) trailer;
+    loop
+      (1 + (m / block_size))
+      (Bytes.unsafe_to_string b)
+      0
+      dst
+      (dst_off + m)
+      (len - m + 1)
+  end;
   iv
 
 let crypto_t t nonce cipher key =
@@ -173,6 +190,7 @@ let crypto_t t nonce cipher key =
     (Bytes.length t)
 
 let unsafe_generation_encryption_into
+      ?trailer
       ~cipher
       ~key
       ~nonce
@@ -186,6 +204,7 @@ let unsafe_generation_encryption_into
   =
   let t =
     crypto_core_into
+      ?trailer
       ~cipher
       ~mode:Encrypt
       ~key

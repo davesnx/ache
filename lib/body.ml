@@ -287,15 +287,15 @@ module Writer = struct
   let buffer size = { size; last = None }
 
   let of_buffer ~send_trailers b ~encoding ~writer =
-    let bigstring =
+    let encoder =
       match b.last with
-      | Some encoder -> Encoder.buffer encoder
-      | None -> Bigstring.create b.size
+      | Some encoder -> Encoder.reuse encoder
+      | None -> Encoder.of_bigstring (Bigstring.create b.size)
     in
-    let encoder = Encoder.of_bigstring bigstring in
     b.last <- Some encoder;
     of_encoder ~send_trailers encoder ~encoding ~writer
 
+  let release_buffer b = Option.iter Encoder.release b.last
   let create_empty ~writer = Empty writer
   let writer = function Empty w -> w | Stream t -> t.writer
 

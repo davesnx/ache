@@ -322,6 +322,46 @@ let inner_types () =
        | f -> Alcotest.failf "%s: %s" name (E.string_of_failure f))
     [ "all zero", String.make 20 '\000'; "unknown", secret 20 ^ "\x63" ]
 
+let sealed_records () =
+  let rnd = Random.State.make [| 13 |] in
+  List.iter
+    (fun (label, v, cipher) ->
+       if v = `TLS_1_3
+       then
+         List.iter
+           (fun n ->
+              let server, _ = handshake ~version:(v, v) ~cipher in
+              let server =
+                List.fold_left
+                  (fun st () -> fst (send st ""))
+                  server
+                  (List.init (Random.State.int rnd 5) (fun _ -> ()))
+              in
+              let data =
+                String.init n (fun _ -> Char.chr (Random.State.int rnd 256))
+              in
+              let off = Random.State.int rnd 8
+              and pos = Random.State.int rnd 8 in
+              let padded = String.make off 'p' ^ data ^ "tail" in
+              let out = Bytes.make (pos + n + 2048) '\000' in
+              let _, len = send_into server padded ~off ~len:n out pos in
+              let rec expected st off acc =
+                let k = Int.min 0x4000 (n - off) in
+                let frag = String.sub data off k in
+                let acc =
+                  frame 23 (E.seal_inner_13 st (frag ^ "\x17")) :: acc
+                in
+                if off + k < n
+                then expected (fst (send st frag)) (off + k) acc
+                else String.concat "" (List.rev acc)
+              in
+              Alcotest.(check string)
+                (Printf.sprintf "%s, %d bytes" label n)
+                (expected server 0 [])
+                (Bytes.sub_string out pos len))
+           [ 0; 1; 15; 16; 17; 0x4000 - 1; 0x4000; 0x4000 + 1; 40000 ])
+    suites
+
 let () =
   Mirage_crypto_rng_unix.use_default ();
   let per f =
@@ -347,5 +387,6 @@ let () =
             before_handshake
         ; Alcotest.test_case "replayed record" `Quick replay
         ; Alcotest.test_case "inner content types" `Quick inner_types
+        ; Alcotest.test_case "records equal sealed inner" `Quick sealed_records
         ] )
     ]

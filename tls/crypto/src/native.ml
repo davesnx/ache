@@ -73,6 +73,7 @@ module Chacha = struct
     -> int
     -> int
     -> int
+    -> int
     -> unit
     = "ache_mc_chacha20_poly1305_enc_bc" "ache_mc_chacha20_poly1305_enc"
   [@@noalloc]
@@ -125,6 +126,7 @@ module GCM = struct
     -> string
     -> int
     -> bytes
+    -> int
     -> int
     -> int
     -> int

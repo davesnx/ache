@@ -848,6 +848,51 @@ let invalid_arg_messages =
       ignore (Chacha20.authenticate_decrypt ~key ~nonce s))
   ]
 
+let aead_trailer =
+  let check (type k) (module C : AEAD with type key = k) ksize () =
+    let st = Random.State.make [| ksize |] in
+    let rnd n = String.init n (fun _ -> Char.chr (Random.State.int st 256)) in
+    List.iter
+      (fun len ->
+         let key = C.of_secret (rnd ksize) in
+         let nonce = rnd 12
+         and adata = rnd 5
+         and msg = rnd len
+         and trailer = Random.State.int st 256
+         and src_off = Random.State.int st 17
+         and dst_off = Random.State.int st 17 in
+         let src = rnd src_off ^ msg ^ rnd 3 in
+         let dst = Bytes.of_string (rnd (dst_off + len + 1 + C.tag_size + 3)) in
+         let tail = Bytes.sub_string dst (dst_off + len + 1 + C.tag_size) 3 in
+         C.authenticate_encrypt_trailer_into
+           ~key
+           ~nonce
+           ~adata
+           src
+           ~src_off
+           ~trailer
+           dst
+           ~dst_off
+           ~tag_off:(dst_off + len + 1)
+           len;
+         let inner = msg ^ String.make 1 (Char.chr trailer) in
+         let msg = Printf.sprintf "len %d" len in
+         assert_oct_equal
+           ~msg
+           (C.authenticate_encrypt ~key ~nonce ~adata inner)
+           (Bytes.sub_string dst dst_off (len + 1 + C.tag_size));
+         assert_oct_equal
+           ~msg:(msg ^ " untouched")
+           tail
+           (Bytes.sub_string dst (dst_off + len + 1 + C.tag_size) 3))
+      [ 0; 1; 15; 16; 17; 63; 64; 65; 255; 256; 257; 1023; 16383; 16384 ]
+  in
+  [ check (module AES.GCM) 16
+  ; check (module AES.GCM) 32
+  ; check (module AES.CCM16) 16
+  ; check (module Chacha20) 32
+  ]
+
 let suite =
   [ "3DES-CBC", numbered des_cbc_cases
   ; "AES-CBC SP 300-38A", numbered aes_cbc_cases
@@ -858,6 +903,7 @@ let suite =
   ; "Chacha20", numbered chacha20_cases
   ; "empty", [ Alcotest.test_case "empty" `Quick empty_cases ]
   ; "AEAD-forged-tag", numbered aead_forged_tag
+  ; "AEAD trailer", numbered aead_trailer
   ; "unaligned dst", numbered unaligned_dst
   ; "invalid_arg messages", numbered invalid_arg_messages
   ]
