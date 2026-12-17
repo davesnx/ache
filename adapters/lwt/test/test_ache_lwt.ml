@@ -1031,8 +1031,104 @@ let wait_ws_end () =
   ws_ended := Some u;
   ended
 
+let pooled () =
+  ( Ache_private.Buffer_pool.pooled Config.default.read_buffer_size
+  , Ache_private.Buffer_pool.pooled Config.default.response_buffer_size
+  , Ache_private.Buffer_pool.pooled 0x10000 )
+
+let pooled_triple = Alcotest.(triple int int int)
+
+(* A closed connection gives its read and write buffers, and the 64 KiB buffers
+   of its encoder and of its large reads, to the pool of the domain, and the
+   next connections take them from there. A CONNECT tunnel's protocol received
+   slices of the read buffer: that buffer stays out of the pool. *)
+let test_buffer_pool () =
+  let exchange request =
+    let received = ref 0 in
+    with_server (fun connect ->
+      connect () >>= fun socket ->
+      Lwt.both (write_all socket request) (read_all socket)
+      >>= fun ((), response) ->
+      received := String.length response;
+      Lwt_unix.close socket);
+    !received
+  in
+  let big =
+    "GET /big HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+  in
+  let body = String.make (1024 * 1024) 'e' in
+  let echo =
+    Printf.sprintf
+      "POST /echo HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: %d\r\n\
+       connection: close\r\n\
+       \r\n\
+       %s"
+      (String.length body)
+      body
+  in
+  let exchanges () =
+    Alcotest.(check bool) "a 16 MiB response" true (exchange big > big_size);
+    Alcotest.(check bool)
+      "a 1 MiB echo"
+      true
+      (exchange echo > String.length body)
+  in
+  exchanges ();
+  let ((read, write, large) as before) = pooled () in
+  Alcotest.(check bool) "read buffer given back" true (read >= 1);
+  Alcotest.(check bool) "write buffer given back" true (write >= 1);
+  Alcotest.(check bool) "64 KiB buffers given back" true (large >= 1);
+  for _ = 1 to 3 do
+    exchanges ()
+  done;
+  Alcotest.check
+    pooled_triple
+    "the next connections give them back"
+    before
+    (pooled ());
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all
+      socket
+      "CONNECT localhost:443 HTTP/1.1\r\nhost: localhost:443\r\n\r\nping"
+    >>= fun () ->
+    let expected = "HTTP/1.1 200 OK\r\n\r\nping" in
+    read_exactly socket (String.length expected) >>= fun tunneled ->
+    Alcotest.(check string) "tunnel" expected tunneled;
+    Lwt_unix.close socket);
+  Alcotest.check
+    pooled_triple
+    "a tunnel keeps its read buffer"
+    (read - 1, write, large)
+    (pooled ())
+
+(* A connection whose peer resets it in the middle of a response gives its read
+   and write buffers back, but not the 64 KiB buffers that a write may still
+   read. *)
+let test_buffer_pool_reset_mid_write () =
+  let flushed, resolve_flushed = Lwt.wait () in
+  stream_flush_closed := Some resolve_flushed;
+  let read, write, large = pooled () in
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket "GET /stream HTTP/1.1\r\nhost: localhost\r\n\r\n"
+    >>= fun () ->
+    read_head socket >>= fun (_ : string) ->
+    Lwt_unix.setsockopt_optint socket Unix.SO_LINGER (Some 0);
+    Lwt_unix.close socket >>= fun () -> flushed);
+  stream_flush_closed := None;
+  let read', write', large' = pooled () in
+  Alcotest.(check (pair int int))
+    "read and write buffers given back"
+    (Int.max read 1, Int.max write 1)
+    (read', write');
+  Alcotest.(check bool) "no 64 KiB buffer given back" true (large' <= large)
+
 let test_websocket_echo () =
   let ended = wait_ws_end () in
+  let read, write, (_ : int) = pooled () in
   with_server (fun connect ->
     connect () >>= fun socket ->
     write_all socket (ws_handshake "/ws-echo") >>= fun () ->
@@ -1065,7 +1161,12 @@ let test_websocket_echo () =
       (Ok "receive None, client close 1000 \"bye\"")
       result;
     Lwt_unix.close socket);
-  check_server_sockets_closed ()
+  check_server_sockets_closed ();
+  let read', write', (_ : int) = pooled () in
+  Alcotest.(check (pair int int))
+    "read and write buffers given back"
+    (Int.max read 1, Int.max write 1)
+    (read', write')
 
 let test_websocket_server_close () =
   let ended = wait_ws_end () in
@@ -4376,6 +4477,12 @@ let () =
              protocol"
           , `Quick
           , test_upgrade_incomplete_token_reaches_new_protocol )
+        ; ( "a closed connection gives its buffers to the pool"
+          , `Quick
+          , test_buffer_pool )
+        ; ( "a reset mid-write gives back only the buffers no write reads"
+          , `Quick
+          , test_buffer_pool_reset_mid_write )
         ; "WebSocket echo and close", `Quick, test_websocket_echo
         ; "WebSocket server close", `Quick, test_websocket_server_close
         ; ( "WebSocket close timeout for a client that does not answer"
