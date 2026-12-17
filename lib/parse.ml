@@ -1426,6 +1426,16 @@ module Reader = struct
       exceeds t.out.remaining limit
     | Done | Head | Head_done | Body _ | Fail _ | Cancelled_parse -> false
 
+  let expected_body_bytes t =
+    match t.state with
+    | Body { framing = Fixed | Chunk_data; _ } ->
+      let remaining = t.out.remaining in
+      if remaining < 0 then max_int else remaining
+    | Body { framing = Close_delimited; _ } -> max_int
+    | Body { framing = Chunk_line | Chunk_cr | Chunk_lf | Trailers; _ }
+    | Done | Head | Head_done | Fail _ | Cancelled_parse ->
+      0
+
   let in_body t body =
     match t.state with
     | Body b -> b.reader == body

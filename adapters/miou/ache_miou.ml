@@ -1438,7 +1438,12 @@ struct
             true
           | Some _ | None -> false
         in
-        let read_buffer = Buffer.acquire config.read_buffer_size in
+        let read_buffer =
+          Buffer.acquire
+            ~expected:(fun () ->
+              Ache.Ache_private.Server_connection.expected_body_bytes connection)
+            config.read_buffer_size
+        in
         (* [IO_loop.start] returns or raises once its tasks ended or were
            cancelled (a cancelled task does not run again): no read or write
            runs, and none starts. The application keeps no bytes of the read
@@ -1567,7 +1572,12 @@ struct
         Miou.async (fun () ->
           IO_loop.start
             (module Upgradable)
-            ~read_buffer:(Buffer.create config.read_buffer_size)
+            ~read_buffer:
+              (Buffer.create
+                 ~expected:(fun () ->
+                   Ache.Ache_private.Client_connection.expected_body_bytes
+                     connection)
+                 config.read_buffer_size)
             ~read_closed
             ~clock:Clock.monotonic
             ~interruptible:true

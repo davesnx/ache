@@ -5474,7 +5474,7 @@ let test_release_write_buffer () =
 let test_buffer_acquire_after_release () =
   let module Buffer = Ache.Ache_private.Runtime.Buffer in
   let size = 0x500 in
-  let b = Buffer.acquire size in
+  let b = Buffer.acquire ~expected:(fun () -> 0) size in
   Buffer.put
     b
     ~f:(fun bs ~off ~len k ->
@@ -5494,7 +5494,7 @@ let test_buffer_acquire_after_release () =
       len)
   in
   Alcotest.(check int) "a released buffer has nothing" 0 (get b);
-  let b = Buffer.acquire size in
+  let b = Buffer.acquire ~expected:(fun () -> 0) size in
   Alcotest.(check int) "a pooled buffer starts empty" 0 (get b);
   Buffer.put
     b
@@ -5509,7 +5509,7 @@ let test_buffer_acquire_after_release () =
    its own continuation. *)
 let test_buffer_put_continuations () =
   let module Buffer = Ache.Ache_private.Runtime.Buffer in
-  let b = Buffer.create 16 in
+  let b = Buffer.create ~expected:(fun () -> 0) 16 in
   let fill s bs ~off ~len:_ k =
     Ache.Bigstring.blit_from_string
       s
@@ -5542,8 +5542,111 @@ let test_buffer_put_continuations () =
   in
   Alcotest.(check string) "the bytes in order" "abcdef" !seen
 
+let test_buffer_resize () =
+  let module Buffer = Ache.Ache_private.Runtime.Buffer in
+  let large = 0x10000 in
+  let pooled () = Ache.Ache_private.Buffer_pool.pooled large in
+  let expected = ref 0 in
+  let b = Buffer.create ~expected:(fun () -> !expected) 16 in
+  let consume () = ignore (Buffer.get b ~f:(fun _ ~off:_ ~len -> len)) in
+  let check_read label ~room ?(left = 0) n =
+    expected := left;
+    Buffer.put
+      b
+      ~f:(fun _ ~off:_ ~len k ->
+        Alcotest.(check int) label room len;
+        k n)
+      ignore;
+    consume ()
+  in
+  check_read "starts small" ~room:16 16;
+  check_read "still small without a body" ~room:16 ~left:100_000 15;
+  check_read "and after a short read of a body" ~room:16 ~left:100_000 16;
+  check_read "large after a full one" ~room:large ~left:100 16;
+  check_read "no room past the body" ~room:100 ~left:60 40;
+  check_read "nor past its end" ~room:60 ~left:40 15;
+  let before = pooled () in
+  check_read "small after a read below the base size" ~room:16 ~left:100 16;
+  let finish = ref ignore in
+  Buffer.put b ~f:(fun _ ~off:_ ~len:_ k -> finish := fun () -> k 100) ignore;
+  expected := 0;
+  consume ();
+  Alcotest.(check int) "kept while a read runs" (before - 1) (pooled ());
+  !finish ();
+  consume ();
+  Alcotest.(check int) "given back after the body" before (pooled ());
+  check_read "small for the next message" ~room:16 16;
+  check_read "large again" ~room:16 ~left:100 16;
+  let before = pooled () in
+  check_read "taken over" ~room:100 ~left:(-1) 16;
+  Alcotest.(check int) "not given to the pool" before (pooled ());
+  check_read "small after it" ~room:16 ~left:(-1) 16
+
+let test_expected_body_bytes () =
+  let expected framing input =
+    let t =
+      create (fun reqd ->
+        let body = Request_descriptor.request_body reqd in
+        let rec read () =
+          Body.Reader.schedule_read
+            body
+            ~on_eof:ignore
+            ~on_error:ignore
+            ~on_read:(fun _ ~off:_ ~len:_ -> read ())
+        in
+        read ())
+    in
+    let read s = read_string t s in
+    read ("POST / HTTP/1.1\r\nhost: x\r\n" ^ framing ^ "\r\n\r\n");
+    read input;
+    with_server_connection
+      t
+      Ache.Ache_private.Server_connection.expected_body_bytes
+  in
+  Alcotest.(check int)
+    "the rest of a fixed body"
+    97
+    (expected "content-length: 100" "abc");
+  Alcotest.(check int)
+    "the rest of a chunk"
+    13
+    (expected "transfer-encoding: chunked" "10\r\nabc");
+  Alcotest.(check int)
+    "nothing between chunks"
+    0
+    (expected "transfer-encoding: chunked" "3\r\nabc\r\n");
+  Alcotest.(check int)
+    "nothing after the body"
+    0
+    (expected "content-length: 3" "abc");
+  let recorder = { Recorder.got = ""; eof = false } in
+  let t =
+    Raw.create (fun reqd ->
+      Request_descriptor.respond_with_upgrade
+        reqd
+        (Headers.of_list [ "connection", "upgrade"; "upgrade", "x" ])
+        (Ache.Runtime.make (module Recorder) recorder))
+  in
+  Raw.feed
+    ~chunk:1000
+    t
+    "POST / HTTP/1.1\r\n\
+     host: a\r\n\
+     connection: upgrade\r\n\
+     upgrade: x\r\n\
+     content-length: 100\r\n\
+     \r\n\
+     abc";
+  ignore (Raw.write_all t);
+  Alcotest.(check int)
+    "negative after an upgrade inside a body"
+    (-1)
+    (Ache.Ache_private.Server_connection.expected_body_bytes t.Raw.conn)
+
 let tests =
   [ "release gives the write buffer back", `Quick, test_release_write_buffer
+  ; "read buffer resize", `Quick, test_buffer_resize
+  ; "expected body bytes", `Quick, test_expected_body_bytes
   ; ( "a grown response body buffer serves the next responses"
     , `Quick
     , test_grown_response_body_buffer_kept )

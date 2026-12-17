@@ -34,6 +34,7 @@ module Ache_private = struct
   module Server_connection = struct
     let release = Server_connection.release
     let write_calls_back = Server_connection.write_calls_back
+    let expected_body_bytes = Server_connection.expected_body_bytes
   end
 
   module Buffer_pool = struct
@@ -66,6 +67,7 @@ module Ache_private = struct
   module Client_connection = struct
     let is_waiting = Client_connection.is_waiting
     let write_calls_back = Client_connection.write_calls_back
+    let expected_body_bytes = Client_connection.expected_body_bytes
   end
 
   module Parse = Parse

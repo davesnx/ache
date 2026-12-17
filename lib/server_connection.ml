@@ -765,3 +765,8 @@ let release t =
   then (
     t.released <- true;
     Buffer_pool.give (Writer.buffer t.writer))
+
+let expected_body_bytes t =
+  match t.upgraded with
+  | None -> Reader.expected_body_bytes t.reader
+  | Some _ -> -1

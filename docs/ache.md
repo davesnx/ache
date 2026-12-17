@@ -237,7 +237,7 @@ Pass `?config` to any server or client to adjust limits from `Config.default`:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `read_buffer_size` | `4096` | Per-connection read buffer size in bytes |
+| `read_buffer_size` | `4096` | Per-connection read buffer size in bytes; up to 64 KiB while it reads a large body |
 | `request_body_buffer_size` | `4096` | Client request body writer buffer size |
 | `response_buffer_size` | `1024` | Initial server response head buffer size |
 | `response_body_buffer_size` | `4096` | Server response body writer buffer size |
