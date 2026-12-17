@@ -91,7 +91,6 @@ a client that stops reading 1 MiB writes is closed after write_timeout	eio
 a client that stops reading 1 MiB writes is closed after write_timeout, idle_timeout longer	eio
 a client that stops reading is closed after write_timeout	eio,miou
 a client that stops reading is closed at write_timeout	lwt
-a closed connection gives its buffers to the pool	eio,miou
 a closing response is on the wire before the writer yields	eio
 a connection after stop is not served	miou
 a connection handled after stop is closed unread	lwt
@@ -127,6 +126,7 @@ a request read whole closes at once with idle_timeout	miou
 a request still running after grace is cancelled	eio,miou
 a request still running at the grace is cancelled	lwt
 a reset before a read is the end of input	lwt
+a reset mid-write gives back only the buffers no write reads	lwt
 a reset while a read waits is the end of input	lwt
 a reset while a write waits is not an exception	lwt
 a send loop to a reset peer ends	eio

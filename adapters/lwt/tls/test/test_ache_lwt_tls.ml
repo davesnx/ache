@@ -532,9 +532,14 @@ let test_stop_drains () =
     Lwt_unix.close stalled >>= fun () -> raw_close raw);
   check_handshake_errors 0
 
+let pooled () =
+  ( Ache_private.Buffer_pool.pooled Config.default.read_buffer_size
+  , Ache_private.Buffer_pool.pooled Config.default.response_buffer_size )
+
 let test_write_timeout () =
   let closed, notify_closed = Lwt.wait () in
   stream_closed := Some notify_closed;
+  let read, write = pooled () in
   with_server ~write_timeout:0.3 (fun connect ->
     connect () >>= fun fd ->
     Lwt_unix.setsockopt_int fd Unix.SO_RCVBUF 4096;
@@ -546,7 +551,11 @@ let test_write_timeout () =
     let elapsed = Unix.gettimeofday () -. since in
     if elapsed < 0.3 || elapsed > 1.5
     then Alcotest.failf "flush got `Closed after %.3f s" elapsed;
-    Lwt_unix.close fd)
+    Lwt_unix.close fd);
+  Alcotest.(check (pair int int))
+    "read and write buffers given back"
+    (Int.max read 1, Int.max write 1)
+    (pooled ())
 
 let rec write_all fd data off =
   if off = String.length data

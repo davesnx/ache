@@ -121,6 +121,7 @@ module IO_loop = struct
        the send side. *)
     val linger : (t -> ((unit -> unit) -> unit) option) option
     val failed : t -> exn -> unit
+    val release : t -> Buffer.t -> unit
 
     val writev :
        t
@@ -200,12 +201,17 @@ module IO_loop = struct
     ; mutable running : int
     ; mutable read_loop_exited : bool
     ; mutable write_loop_exited : bool
+    ; mutable in_flight : int
+    ; mutable released : bool
     ; (* The last write completed without a wait, and the write loop has not
          yielded since. *)
       mutable wrote_at_once : bool
     ; read_loop : unit -> unit
     ; read_into :
         Ache.Bigstring.t -> off:int -> len:int -> (int -> unit) -> unit
+    ; mutable read_k : int -> unit
+    ; on_read : int -> unit
+    ; on_read_failed : exn -> unit
     ; on_input : int -> unit
     ; on_input_failed : exn -> unit
     ; write_loop : unit -> unit
@@ -222,23 +228,46 @@ module IO_loop = struct
       let (_ : unit Lwt.t) = H.close l.t in
       ())
 
+  let release : type t fd. (t, fd) loop -> unit =
+   fun l ->
+    if l.running = 0 && l.in_flight = 0 && not l.released
+    then (
+      l.released <- true;
+      let (module H) = l.hooks in
+      H.release l.t l.read_buffer)
+
+  let read_ended l =
+    l.in_flight <- l.in_flight - 1;
+    release l
+
   (* Called once by each loop. *)
   let loop_exited l =
     l.running <- l.running - 1;
-    if l.running = 0 then close_socket l
+    if l.running = 0 then close_socket l;
+    release l
+
+  let read_loop_exits l =
+    if not l.read_loop_exited
+    then (
+      l.read_loop_exited <- true;
+      loop_exited l)
+
+  let write_loop_exits l =
+    if not l.write_loop_exited
+    then (
+      l.write_loop_exited <- true;
+      loop_exited l)
 
   let write_failed : type t fd. (t, fd) loop -> exn -> unit =
    fun l exn ->
     let (module H) = l.hooks in
     (try H.report_exn l.t exn with exn -> H.failed l.t exn);
-    close_socket l
+    close_socket l;
+    write_loop_exits l
 
   let read_loop_done : type t fd. (t, fd) loop -> unit =
    fun l ->
-    if not l.read_loop_exited
-    then (
-      l.read_loop_exited <- true;
-      loop_exited l);
+    read_loop_exits l;
     let (module Io) = l.io in
     try Io.shutdown_receive l.socket with _ -> ()
 
@@ -249,7 +278,8 @@ module IO_loop = struct
     | () -> read_loop_done l
     | exception exn ->
       H.failed l.t exn;
-      close_socket l
+      close_socket l;
+      read_loop_exits l
 
   (* A read that [interrupt] can end. *)
   let read_interruptible : type t fd. (t, fd) loop -> reader -> int Lwt.t =
@@ -269,13 +299,16 @@ module IO_loop = struct
     -> unit
     =
    fun l buf ~off ~len k ->
-    let (module H) = l.hooks in
-    let r = H.reader l.t in
     if len = 0
-    then r.fail (Failure "ache-lwt: read buffer full")
+    then
+      let (module H) = l.hooks in
+      (H.reader l.t).fail (Failure "ache-lwt: read buffer full")
     else
       let (module Io) = l.io in
-      Lwt.on_any (Io.read l.socket buf ~off ~len) k r.fail
+      let reading = Io.read l.socket buf ~off ~len in
+      l.read_k <- k;
+      l.in_flight <- l.in_flight + 1;
+      Lwt.on_any reading l.on_read l.on_read_failed
 
   (* The bytes of the next read: those left in the read buffer, an interrupted
      socket read (its bytes are the next input), or a new socket read. *)
@@ -323,7 +356,12 @@ module IO_loop = struct
     in
     let read () =
       match read l.io l.socket read_buffer with
-      | reading -> reading
+      | reading ->
+        if Lwt.is_sleeping reading
+        then (
+          l.in_flight <- l.in_flight + 1;
+          Lwt.on_termination reading (fun () -> read_ended l));
+        reading
       | exception exn -> Lwt.fail exn
     in
     let ended = ref false in
@@ -441,7 +479,9 @@ module IO_loop = struct
             l.wrote_at_once <- true;
             written l result
           | Lwt.Fail exn -> write_failed l exn
-          | Lwt.Sleep -> Lwt.on_any writing l.on_written l.on_write_failed))
+          | Lwt.Sleep ->
+            l.in_flight <- l.in_flight + 1;
+            Lwt.on_any writing l.on_written l.on_write_failed))
     | `Yield ->
       l.wrote_at_once <- false;
       (match
@@ -462,11 +502,7 @@ module IO_loop = struct
            l.on_send_shut <- ignore;
            on_send_shut ())
        with
-      | () ->
-        if not l.write_loop_exited
-        then (
-          l.write_loop_exited <- true;
-          loop_exited l)
+      | () -> write_loop_exits l
       | exception exn when Lwt.Exception_filter.run exn -> write_failed l exn)
 
   and written : type t fd. (t, fd) loop -> [ `Closed | `Ok of int ] -> unit =
@@ -503,14 +539,32 @@ module IO_loop = struct
       ; running = 2
       ; read_loop_exited = false
       ; write_loop_exited = false
+      ; in_flight = 0
+      ; released = false
       ; wrote_at_once = false
       ; read_loop = (fun () -> run read_step l)
       ; read_into = (fun buf ~off ~len k -> read_into l buf ~off ~len k)
+      ; read_k = ignore
+      ; on_read =
+          (fun n ->
+            l.read_k n;
+            read_ended l)
+      ; on_read_failed =
+          (fun exn ->
+            let (module H) = hooks in
+            (H.reader t).fail exn;
+            read_ended l)
       ; on_input = (fun n -> input l n)
       ; on_input_failed = (fun exn -> input_failed l exn)
       ; write_loop = (fun () -> run write_step l)
-      ; on_written = (fun result -> written l result)
-      ; on_write_failed = (fun exn -> write_failed l exn)
+      ; on_written =
+          (fun result ->
+            l.in_flight <- l.in_flight - 1;
+            written l result)
+      ; on_write_failed =
+          (fun exn ->
+            l.in_flight <- l.in_flight - 1;
+            write_failed l exn)
       }
     in
     l.read_loop ();
@@ -1387,21 +1441,29 @@ struct
           t.write_clock <- true;
           t.written <- 0;
           Timeout.set timer);
+        let timed_out = ref false in
         Lwt.pick
           [ ( writing >|= fun result ->
-              (match result with
-              | `Ok n ->
-                t.written <- t.written + n;
-                if t.written >= progress_bytes
-                then (
-                  t.written <- 0;
-                  Timeout.set timer)
-              | `Closed -> ());
-              result )
-          ; ( Timeout.expired timer >|= fun () ->
+              if !timed_out
+              then `Closed
+              else (
+                (match result with
+                | `Ok n ->
+                  t.written <- t.written + n;
+                  if t.written >= progress_bytes
+                  then (
+                    t.written <- 0;
+                    Timeout.set timer)
+                | `Closed -> ());
+                result) )
+          ; ( Timeout.expired timer >>= fun () ->
               t.write_clock <- false;
               cancel c;
-              `Closed )
+              if Lwt.is_sleeping writing
+              then (
+                timed_out := true;
+                fst (Lwt.task ()))
+              else Lwt.return `Closed )
           ]
 
     module Observed = struct
@@ -1453,6 +1515,12 @@ struct
       let writer_waits c = stop_write_clock c.timers
       let linger = Some linger
       let failed c exn = Sessions.fail c.timers.sessions exn
+
+      let release c read_buffer =
+        (match Ache.Server_connection.upgrade_state c.connection with
+        | `None | `Websocket -> Buffer.release read_buffer
+        | `Other -> ());
+        Ache.Ache_private.Server_connection.release c.connection
 
       let writev c iovecs =
         match c.timers.settings.write_timeout with
@@ -1550,7 +1618,7 @@ struct
           hooks
           c
           ~read_buffer:
-            (Buffer.create
+            (Buffer.acquire
                ~expected:(fun () ->
                  Ache.Ache_private.Server_connection.expected_body_bytes
                    connection)
@@ -1775,6 +1843,7 @@ struct
         let writer_waits (_ : t) = ()
         let linger = None
         let failed (_ : t) (_ : exn) = ()
+        let release (_ : t) (_ : Buffer.t) = ()
         let writev (_ : t) iovecs = Io.writev socket iovecs
       end
       in
