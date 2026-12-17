@@ -161,6 +161,32 @@ let encrypt_aead_into
     ~tag_off:(dst_off + len)
     len
 
+let encrypt_aead_trailer_into
+      (type a)
+      ~cipher
+      ~key
+      ~nonce
+      ?adata
+      ~src_off
+      ~trailer
+      src
+      len
+      dst
+      dst_off
+  =
+  let module C = (val cipher : AEAD with type key = a) in
+  C.authenticate_encrypt_trailer_into
+    ~key
+    ~nonce
+    ?adata
+    src
+    ~src_off
+    ~trailer
+    dst
+    ~dst_off
+    ~tag_off:(dst_off + len + 1)
+    len
+
 let decrypt_aead_into (type a) ~cipher ~key ~nonce ?adata src off len dst =
   let module C = (val cipher : AEAD with type key = a) in
   let plen = len - C.tag_size in

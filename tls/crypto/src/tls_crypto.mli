@@ -123,6 +123,31 @@ module type AEAD = sig
       @raise Invalid_argument if [Bytes.length dst - tag_off < tag_size].
   *)
 
+  val authenticate_encrypt_trailer_into :
+     key:key
+    -> nonce:string
+    -> ?adata:string
+    -> string
+    -> src_off:int
+    -> trailer:int
+    -> bytes
+    -> dst_off:int
+    -> tag_off:int
+    -> int
+    -> unit
+  (** [authenticate_encrypt_trailer_into ~key ~nonce ~adata msg ~src_off ~trailer dst ~dst_off ~tag_off len]
+      is {!authenticate_encrypt_into} of the [len] bytes of [msg] at [src_off]
+      followed by the byte [trailer], without copying [msg]. The [len + 1]
+      encrypted bytes are put into [dst] at [dst_off], the tag into [dst] at
+      [tag_off].
+
+      @raise Invalid_argument if [nonce] is not of the right size.
+      @raise Invalid_argument if [trailer] is not in [0, 255].
+      @raise Invalid_argument if [String.length msg - src_off < len].
+      @raise Invalid_argument if [Bytes.length dst - dst_off < len + 1].
+      @raise Invalid_argument if [Bytes.length dst - tag_off < tag_size].
+  *)
+
   val authenticate_decrypt_into :
      key:key
     -> nonce:string

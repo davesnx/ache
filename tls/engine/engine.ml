@@ -946,22 +946,21 @@ let max_fragment = 1 lsl 14
 let[@inline] records_13 len =
   if len = 0 then 1 else (len + max_fragment - 1) / max_fragment
 
-let rec encrypt_13_into (c : _ aead_state) scratch seq ty buf off left out pos =
+let rec encrypt_13_into (c : _ aead_state) seq ty buf off left out pos =
   let len = Int.min max_fragment left in
-  Bytes.blit_string buf off scratch 0 len;
-  Bytes.set_uint8 scratch len (Packet.content_type_to_int ty);
   let clen = len + 1 + Crypto.tag_len c.cipher in
   Writer.assemble_hdr_into out pos `TLS_1_2 Packet.APPLICATION_DATA clen;
   let nonce = Crypto.aead_nonce c.nonce seq in
   let adata = Crypto.adata_1_3 clen in
-  Crypto.encrypt_aead_into
+  Crypto.encrypt_aead_trailer_into
     ~cipher:c.cipher
     ~key:c.cipher_secret
     ~nonce
     ~adata
-    ~src_off:0
-    (Bytes.unsafe_to_string scratch)
-    (len + 1)
+    ~src_off:off
+    ~trailer:(Packet.content_type_to_int ty)
+    buf
+    len
     out
     (pos + Packet.record_header_size);
   let pos = pos + Packet.record_header_size + clen in
@@ -969,7 +968,6 @@ let rec encrypt_13_into (c : _ aead_state) scratch seq ty buf off left out pos =
   then
     (encrypt_13_into [@tailcall])
       c
-      scratch
       (Int64.succ seq)
       ty
       buf
@@ -990,16 +988,14 @@ let encrypt_records_13 (type k) ctx (c : k aead_state) records =
         rest
   in
   let out = Bytes.create (length 0 records) in
-  let scratch = Scratch.take (max_fragment + 1) in
   let rec go seq pos = function
     | [] -> seq
     | (ty, buf) :: rest ->
       let len = String.length buf in
-      let pos = encrypt_13_into c scratch seq ty buf 0 len out pos in
+      let pos = encrypt_13_into c seq ty buf 0 len out pos in
       (go [@tailcall]) (Int64.add seq (Int64.of_int (records_13 len))) pos rest
   in
   let sequence = go ctx.sequence 0 records in
-  Scratch.give scratch;
   Some { ctx with sequence }, Bytes.unsafe_to_string out
 
 let send_records (st : state) records =
@@ -1118,11 +1114,9 @@ let send_application_data_into st buf ~off ~len dst dst_off =
           + (records * (Packet.record_header_size + 1 + Crypto.tag_len c.cipher))
         in
         if n > room then too_small ();
-        let scratch = Scratch.take (max_fragment + 1) in
         let (_ : int) =
           encrypt_13_into
             c
-            scratch
             ctx.sequence
             Packet.APPLICATION_DATA
             buf
@@ -1131,7 +1125,6 @@ let send_application_data_into st buf ~off ~len dst dst_off =
             dst
             dst_off
         in
-        Scratch.give scratch;
         let sequence = Int64.add ctx.sequence (Int64.of_int records) in
         Some { ctx with sequence }, n
       | ( ((`TLS_1_0 | `TLS_1_1 | `TLS_1_2) as v)

@@ -210,16 +210,29 @@ static inline int tag_differs (__m128i a, __m128i b) {
 
 static inline void __attribute__ ((always_inline))
 gcm_enc128_r (const uint8_t *rk, int rounds, const uint8_t *tab8, const uint8_t *iv, size_t ivlen,
-              const uint8_t *ad, size_t alen, const uint8_t *src, uint8_t *dst, uint8_t *tag, size_t n) {
+              const uint8_t *ad, size_t alen, const uint8_t *src, uint8_t *dst, uint8_t *tag, size_t n,
+              int trailer) {
   const __m128i *tab = (const __m128i *) tab8;
   aes_keys ks;
   uint8_t j0b[16];
   load_keys (&ks, rk, rounds);
   load_j0 (j0b, iv, ivlen);
   __m128i j0 = _mm_loadu_si128 ((const __m128i *) j0b);
+  __m128i ctr = ctr_add (bswap128 (j0), 1);
   __m128i x = _mm_setzero_si128 ();
   ghash128 (tab, &x, ad, alen);
-  x = ctr_ghash128 (&ks, rounds, tab, x, ctr_add (bswap128 (j0), 1), src, dst, n);
+  if (trailer < 0)
+    x = ctr_ghash128 (&ks, rounds, tab, x, ctr, src, dst, n);
+  else {
+    size_t m = n & ~(size_t) 15, t = n - m;
+    uint8_t b[16];
+    x = ctr_ghash128 (&ks, rounds, tab, x, ctr, src, dst, m);
+    memcpy (b, src + m, t);
+    b[t] = (uint8_t) trailer;
+    x = ctr_ghash128 (&ks, rounds, tab, x, ctr_add (ctr, (int) (m / 16)), b, dst + m, t + 1);
+    wipe (b, sizeof b);
+    n++;
+  }
   x = ghash_lengths (tab, x, alen, n);
   _mm_storeu_si128 ((__m128i *) tag, xor (aes1 (&ks, rounds, j0), bswap128 (x)));
   wipe (&ks, sizeof ks);
@@ -252,14 +265,15 @@ gcm_dec128_r (const uint8_t *rk, int rounds, const uint8_t *tab8, const uint8_t 
     default: f (__VA_ARGS__, 14); break;  \
   }
 
-#define ENC128(rk, tab, iv, ivlen, ad, alen, src, dst, tag, n, rounds) \
-  gcm_enc128_r (rk, rounds, tab, iv, ivlen, ad, alen, src, dst, tag, n)
+#define ENC128(rk, tab, iv, ivlen, ad, alen, src, dst, tag, n, trailer, rounds) \
+  gcm_enc128_r (rk, rounds, tab, iv, ivlen, ad, alen, src, dst, tag, n, trailer)
 #define DEC128(r, rk, tab, iv, ivlen, ad, alen, src, tag, dst, n, rounds) \
   r = gcm_dec128_r (rk, rounds, tab, iv, ivlen, ad, alen, src, tag, dst, n)
 
 static void gcm_enc128 (const uint8_t *rk, int rounds, const uint8_t *tab, const uint8_t *iv, size_t ivlen,
-                        const uint8_t *ad, size_t alen, const uint8_t *src, uint8_t *dst, uint8_t *tag, size_t n) {
-  GCM_ROUNDS_SWITCH (ENC128, rounds, rk, tab, iv, ivlen, ad, alen, src, dst, tag, n)
+                        const uint8_t *ad, size_t alen, const uint8_t *src, uint8_t *dst, uint8_t *tag, size_t n,
+                        int trailer) {
+  GCM_ROUNDS_SWITCH (ENC128, rounds, rk, tab, iv, ivlen, ad, alen, src, dst, tag, n, trailer)
 }
 
 static int gcm_dec128 (const uint8_t *rk, int rounds, const uint8_t *tab, const uint8_t *iv, size_t ivlen,
@@ -461,15 +475,29 @@ static inline AVX512 __m128i aes1_512 (const aes_keys512 *ks, int rounds, __m128
 
 static inline AVX512 __attribute__ ((always_inline)) void
 gcm_enc512_r (const uint8_t *rk, int rounds, const uint8_t *tab8, const uint8_t *iv, size_t ivlen,
-              const uint8_t *ad, size_t alen, const uint8_t *src, uint8_t *dst, uint8_t *tag, size_t n) {
+              const uint8_t *ad, size_t alen, const uint8_t *src, uint8_t *dst, uint8_t *tag, size_t n,
+              int trailer) {
   const __m128i *tab = (const __m128i *) tab8;
   aes_keys512 ks;
   uint8_t j0b[16];
   load_keys512 (&ks, rk, rounds);
   load_j0 (j0b, iv, ivlen);
   __m128i j0 = _mm_loadu_si128 ((const __m128i *) j0b);
+  __m128i ctr = ctr_add (bswap128 (j0), 1);
   __m128i x = ghash512 (tab, _mm_setzero_si128 (), ad, alen);
-  x = ctr_ghash512 (&ks, rounds, tab, x, ctr_init512 (ctr_add (bswap128 (j0), 1)), src, dst, n);
+  if (trailer < 0)
+    x = ctr_ghash512 (&ks, rounds, tab, x, ctr_init512 (ctr), src, dst, n);
+  else {
+    size_t m = n & ~(size_t) 15, t = n - m;
+    uint8_t b[16];
+    x = ctr_ghash512 (&ks, rounds, tab, x, ctr_init512 (ctr), src, dst, m);
+    memcpy (b, src + m, t);
+    b[t] = (uint8_t) trailer;
+    ctr_upto16 (&ks, rounds, ctr_init512 (ctr_add (ctr, (int) (m / 16))), b, dst + m, t + 1);
+    x = ghash_upto16 (tab, x, dst + m, t + 1);
+    wipe (b, sizeof b);
+    n++;
+  }
   x = ghash_lengths (tab, x, alen, n);
   _mm_storeu_si128 ((__m128i *) tag, xor (aes1_512 (&ks, rounds, j0), bswap128 (x)));
   wipe (&ks, sizeof ks);
@@ -494,14 +522,15 @@ gcm_dec512_r (const uint8_t *rk, int rounds, const uint8_t *tab8, const uint8_t 
   return ok;
 }
 
-#define ENC512(rk, tab, iv, ivlen, ad, alen, src, dst, tag, n, rounds) \
-  gcm_enc512_r (rk, rounds, tab, iv, ivlen, ad, alen, src, dst, tag, n)
+#define ENC512(rk, tab, iv, ivlen, ad, alen, src, dst, tag, n, trailer, rounds) \
+  gcm_enc512_r (rk, rounds, tab, iv, ivlen, ad, alen, src, dst, tag, n, trailer)
 #define DEC512(r, rk, tab, iv, ivlen, ad, alen, src, tag, dst, n, rounds) \
   r = gcm_dec512_r (rk, rounds, tab, iv, ivlen, ad, alen, src, tag, dst, n)
 
 static AVX512 void gcm_enc512 (const uint8_t *rk, int rounds, const uint8_t *tab, const uint8_t *iv, size_t ivlen,
-                               const uint8_t *ad, size_t alen, const uint8_t *src, uint8_t *dst, uint8_t *tag, size_t n) {
-  GCM_ROUNDS_SWITCH (ENC512, rounds, rk, tab, iv, ivlen, ad, alen, src, dst, tag, n)
+                               const uint8_t *ad, size_t alen, const uint8_t *src, uint8_t *dst, uint8_t *tag, size_t n,
+                               int trailer) {
+  GCM_ROUNDS_SWITCH (ENC512, rounds, rk, tab, iv, ivlen, ad, alen, src, dst, tag, n, trailer)
 }
 
 static AVX512 int gcm_dec512 (const uint8_t *rk, int rounds, const uint8_t *tab, const uint8_t *iv, size_t ivlen,
@@ -545,7 +574,8 @@ CAMLprim value ache_mc_gcm_init (value h, value tab) {
 
 CAMLprim value
 ache_mc_gcm_enc (value rk, value rounds, value tab, value iv, value ad,
-                 value src, value src_off, value dst, value dst_off, value tag_off, value len) {
+                 value src, value src_off, value dst, value dst_off, value tag_off, value len,
+                 value trailer) {
 #if defined (__mc_ACCELERATE__) && defined (__x86_64__)
 #if defined (GCM_AVX512_ENABLED)
   if (gcm_impl () == 2) {
@@ -553,7 +583,7 @@ ache_mc_gcm_enc (value rk, value rounds, value tab, value iv, value ad,
                 _st_uint8 (iv), caml_string_length (iv),
                 _st_uint8 (ad), caml_string_length (ad),
                 _st_uint8_off (src, src_off), _bp_uint8_off (dst, dst_off),
-                _bp_uint8_off (dst, tag_off), Long_val (len));
+                _bp_uint8_off (dst, tag_off), Long_val (len), Int_val (trailer));
     return Val_unit;
   }
 #endif
@@ -561,10 +591,10 @@ ache_mc_gcm_enc (value rk, value rounds, value tab, value iv, value ad,
               _st_uint8 (iv), caml_string_length (iv),
               _st_uint8 (ad), caml_string_length (ad),
               _st_uint8_off (src, src_off), _bp_uint8_off (dst, dst_off),
-              _bp_uint8_off (dst, tag_off), Long_val (len));
+              _bp_uint8_off (dst, tag_off), Long_val (len), Int_val (trailer));
 #else
   (void) rk; (void) rounds; (void) tab; (void) iv; (void) ad; (void) src;
-  (void) src_off; (void) dst; (void) dst_off; (void) tag_off; (void) len;
+  (void) src_off; (void) dst; (void) dst_off; (void) tag_off; (void) len; (void) trailer;
 #endif
   return Val_unit;
 }
@@ -597,7 +627,7 @@ ache_mc_gcm_dec (value rk, value rounds, value tab, value iv, value ad,
 }
 
 CAMLprim value ache_mc_gcm_enc_bc (value *v, int __unused (c)) {
-  return ache_mc_gcm_enc (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]);
+  return ache_mc_gcm_enc (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]);
 }
 
 CAMLprim value ache_mc_gcm_dec_bc (value *v, int __unused (c)) {

@@ -425,13 +425,25 @@ static void burn_stack (void) {
 
 CAMLprim value
 ache_mc_chacha20_poly1305_enc (value key, value nonce, value ad, value src, value src_off,
-                               value dst, value dst_off, value tag_off, value len) {
+                               value dst, value dst_off, value tag_off, value len, value trailer) {
   int level = chacha_impl ();
   size_t n = Long_val (len);
   chacha_state s;
+  const uint8_t *in = _st_uint8_off (src, src_off);
   uint8_t *out = _bp_uint8_off (dst, dst_off);
   chacha_init (&s, _st_uint8 (key), _st_uint8 (nonce));
-  chacha_xor (level, &s, 1, _st_uint8_off (src, src_off), out, n);
+  if (Int_val (trailer) < 0)
+    chacha_xor (level, &s, 1, in, out, n);
+  else {
+    size_t m = n & ~(size_t) 63, t = n - m;
+    uint8_t b[64];
+    chacha_xor (level, &s, 1, in, out, m);
+    memcpy (b, in + m, t);
+    b[t] = (uint8_t) Int_val (trailer);
+    chacha_xor (level, &s, 1 + (uint32_t) (m / 64), b, out + m, t + 1);
+    wipe (b, sizeof b);
+    n++;
+  }
   aead_tag (level, &s, _st_uint8 (ad), caml_string_length (ad), out, n, _bp_uint8_off (dst, tag_off));
   wipe (&s, sizeof s);
   burn_stack ();
@@ -460,7 +472,7 @@ ache_mc_chacha20_poly1305_dec (value key, value nonce, value ad, value src, valu
 }
 
 CAMLprim value ache_mc_chacha20_poly1305_enc_bc (value *v, int __unused (c)) {
-  return ache_mc_chacha20_poly1305_enc (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
+  return ache_mc_chacha20_poly1305_enc (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]);
 }
 
 CAMLprim value ache_mc_chacha20_poly1305_dec_bc (value *v, int __unused (c)) {
