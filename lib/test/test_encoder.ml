@@ -250,6 +250,39 @@ let test_rolling_refill () =
     false
     (Encoder.has_pending_flushes t)
 
+let test_retry_prefix () =
+  let t = Encoder.create 16 in
+  let offer () =
+    match Encoder.write_operation t with
+    | `Writev vs -> string_of_iovecs vs
+    | _ -> Alcotest.fail "missing write"
+  in
+  let s = String.init 2052 (fun i -> Char.chr (i mod 251)) in
+  let payload = bigstring_of_string s in
+  let enqueue i = Encoder.schedule_bigstring t payload ~off:(2 * i) ~len:2 in
+  for i = 0 to 1024 do
+    enqueue i
+  done;
+  Alcotest.(check string) "first window" (String.sub s 0 2048) (offer ());
+  Encoder.shift t 0;
+  Alcotest.(check string) "zero shift" (String.sub s 0 2048) (offer ());
+  Encoder.shift t 3;
+  enqueue 1025;
+  Encoder.yield t;
+  Alcotest.(check bool) "yield" true (Encoder.write_operation t = `Yield);
+  let retry = offer () in
+  Alcotest.(check string)
+    "partially consumed slice"
+    (String.sub s 3 (String.length retry))
+    retry;
+  Alcotest.(check string)
+    "full operation includes appended bytes"
+    (String.sub s 3 2049)
+    (string_of_iovecs (pending t));
+  Alcotest.(check int) "drain past window" 2049 (Encoder.drain t);
+  Encoder.write_string t "new";
+  Alcotest.(check string) "no stale retry" "new" (offer ())
+
 let test_drain_open () =
   let t = Encoder.create 16 in
   Alcotest.(check int) "empty" 0 (Encoder.drain t);
@@ -300,6 +333,7 @@ let tests =
   ; "hexadecimal widths and growth", `Quick, test_write_hex
   ; "flushes across partial writes and growth", `Quick, test_partial_flushes
   ; "rolling refill with partial shifts and drain", `Quick, test_rolling_refill
+  ; "bounded retries, append and drain", `Quick, test_retry_prefix
   ; "drain returns on an open encoder", `Quick, test_drain_open
   ; "a range outside the source raises", `Quick, test_range
   ]

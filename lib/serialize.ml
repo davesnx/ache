@@ -405,16 +405,9 @@ module Writer = struct
   let schedule_bigstring t ?off ?len bigstring =
     schedule_bigstring t.encoder ?off ?len bigstring
 
-  let rec schedule_fixed t = function
-    | [] -> ()
-    | iovec :: rest ->
-      Encoder.schedule_iovec t.encoder iovec;
-      (schedule_fixed [@tailcall]) t rest
-
-  let schedule_body t ~chunked ~src ~len iovecs on_flush =
+  let schedule_body t ~chunked ~src ~len on_flush =
     if chunked then write_chunk_length t.encoder len;
-    schedule_fixed t iovecs;
-    Encoder.flush_forwarded ~src ~dst:t.encoder ~len on_flush;
+    Encoder.forward ~src ~dst:t.encoder ~len on_flush;
     if chunked then write_crlf t.encoder
 
   let write_last_chunk t trailers =

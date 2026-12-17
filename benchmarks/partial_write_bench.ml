@@ -3,7 +3,6 @@ module Server = Server_connection
 
 let bigstring s = Bigstring.of_string s ~off:0 ~len:(String.length s)
 let request = bigstring "GET / HTTP/1.1\r\nHost: local\r\n\r\n"
-let slice = 4096
 
 let measure ~iterations once =
   let sample _ =
@@ -21,7 +20,7 @@ let measure ~iterations once =
   Array.sort compare samples;
   samples.(3)
 
-let run pieces =
+let run ~slice ~write_size pieces =
   let size = pieces * slice in
   let payload =
     String.init size (fun i -> Char.chr ((i + (i / slice)) mod 251))
@@ -55,7 +54,7 @@ let run pieces =
   let rec drain verify pos =
     match Server.next_write_operation conn with
     | `Write vs ->
-      let len = (4 * slice) + if pos = 0 then String.length head else 0 in
+      let len = write_size + if pos = 0 then String.length head else 0 in
       consume verify pos len vs;
       Server.report_write_result conn (`Ok len);
       drain verify (pos + len)
@@ -75,8 +74,12 @@ let run pieces =
     measure ~iterations:(131072 / pieces) (fun () -> once false)
   in
   Printf.printf
-    "%4d KiB %8.2f us/response %10.0f allocated bytes/response\n%!"
+    "%4d KiB, %4d B slices, %5d B writes %8.2f us/response %10.0f allocated \
+     bytes/response\n\
+     %!"
     (size / 1024)
+    slice
+    write_size
     us
     bytes
 
@@ -101,5 +104,8 @@ let rolling_refill depth =
     bytes
 
 let () =
-  List.iter run [ 16; 64; 128; 256; 512; 1024 ];
+  List.iter (run ~slice:4096 ~write_size:16384) [ 16; 64; 128; 256; 512; 1024 ];
+  List.iter
+    (fun write_size -> run ~slice:64 ~write_size 1024)
+    [ 4096; 1024; 64 ];
   List.iter rolling_refill [ 64; 1024; 4096 ]

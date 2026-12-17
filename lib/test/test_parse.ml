@@ -648,6 +648,122 @@ let test_large_body_every_split () =
     ; chunked_summary, chunked_head ^ chunked_of_sizes body [ 1; 2; 3; 50 ]
     ]
 
+let test_ready_body_input () =
+  let size = 0x4000 in
+  let a = body_bytes size
+  and b = String.make size 'b' in
+  let block = Bigstring.of_string a ~off:0 ~len:size in
+  let seen = ref 0
+  and eof = ref false in
+  let conn =
+    Server_connection.create (fun reqd ->
+      let body = Request_descriptor.request_body reqd in
+      let rec schedule () =
+        Body.Reader.schedule_read
+          body
+          ~on_read
+          ~on_eof
+          ~on_error:(Helpers.body_must_complete __LOC__)
+      and on_read bs ~off ~len =
+        incr seen;
+        Alcotest.(check bool) "borrowed input" true (bs == block);
+        Alcotest.(check string)
+          "payload"
+          (if !seen = 1 then a else b)
+          (Bigstring.substring bs ~off ~len);
+        Alcotest.(check bool)
+          "closed at final bytes"
+          (!seen = 2)
+          (Body.Reader.is_closed body);
+        schedule ()
+      and on_eof () = eof := true in
+      schedule ())
+  in
+  let feed bs =
+    let len = Bigstring.length bs in
+    Alcotest.(check int)
+      "consumed"
+      len
+      (Server_connection.read conn bs ~off:0 ~len)
+  in
+  let head =
+    Printf.sprintf
+      "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n\r\n"
+      (2 * size)
+  in
+  feed (Bigstring.of_string head ~off:0 ~len:(String.length head));
+  feed block;
+  Bigstring.blit_from_string b ~src_off:0 block ~dst_off:0 ~len:size;
+  feed block;
+  Alcotest.(check int) "two reads" 2 !seen;
+  Alcotest.(check bool) "body complete" true !eof
+
+let test_response_body_input () =
+  let block = body_bytes 0x4000 in
+  List.iter
+    (fun (head, tail, eof) ->
+       let c = run_client ~eof [ "HTTP/1.1 200 OK\r\n" ^ head; block; tail ] in
+       Alcotest.(check (list string)) "no errors" [] c.cerrors;
+       Alcotest.(check (list string))
+         "complete response"
+         [ block ^ "!" ]
+         (List.map snd c.responses))
+    [ "Content-Length: 16385\r\n\r\n", "!", false
+    ; "Transfer-Encoding: chunked\r\n\r\n4001\r\n", "!\r\n0\r\n\r\n", false
+    ; "Connection: close\r\n\r\n", "!", true
+    ]
+
+let test_body_input_view () =
+  let payload = body_bytes 0x4000 in
+  let head = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 16384\r\n\r\n" in
+  let input = "prefix" ^ head ^ payload ^ get in
+  let bs = Bigstring.of_string input ~off:0 ~len:(String.length input) in
+  let len = String.length input - 6 in
+  let view = ref None in
+  let conn =
+    Server_connection.create (fun reqd ->
+      Body.Reader.schedule_read
+        (Request_descriptor.request_body reqd)
+        ~on_eof:ignore
+        ~on_error:(Helpers.body_must_complete __LOC__)
+        ~on_read:(fun data ~off ~len ->
+          view :=
+            Some (Bigstring.length data, Bigstring.substring data ~off ~len)))
+  in
+  Alcotest.(check int)
+    "consumed pipeline"
+    len
+    (Server_connection.read conn bs ~off:6 ~len);
+  Alcotest.(check (option (pair int string)))
+    "only the body is visible"
+    (Some (String.length payload, payload))
+    !view
+
+let test_late_body_input () =
+  let size = 0x4000 in
+  let payload = body_bytes size in
+  let body = ref None in
+  let conn =
+    Server_connection.create (fun reqd ->
+      body := Some (Request_descriptor.request_body reqd))
+  in
+  let input =
+    Printf.sprintf
+      "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n\r\n%s"
+      size
+      payload
+  in
+  let len = String.length input in
+  let bs = Bigstring.of_string input ~off:0 ~len in
+  Alcotest.(check int)
+    "consumed"
+    len
+    (Server_connection.read conn bs ~off:0 ~len);
+  Bigarray.Array1.fill bs 'z';
+  let received = ref None in
+  read_body (Option.get !body) ~on_done:(fun s -> received := Some s);
+  Alcotest.(check (option string)) "owned bytes" (Some payload) !received
+
 let test_many_small_chunks () =
   let n = 100_000 in
   let input =
@@ -1721,6 +1837,10 @@ let test_field_value_bytes () =
 let tests =
   [ "GET at every split", `Quick, test_get
   ; "POST fixed body at every split", `Quick, test_post_fixed
+  ; "ready reader borrows body input", `Quick, test_ready_body_input
+  ; "response input across framing boundaries", `Quick, test_response_body_input
+  ; "body view excludes pipelined input", `Quick, test_body_input_view
+  ; "late reader owns body input", `Quick, test_late_body_input
   ; "POST chunked with extensions and trailers", `Quick, test_post_chunked
   ; "pipelined requests at every split", `Quick, test_pipelined
   ; ( "incomplete head after a message is consumed"

@@ -392,7 +392,18 @@ let read_with_more t bs ~off ~len more =
     shutdown t;
   consumed
 
-let read t bs ~off ~len = read_with_more t bs ~off ~len Incomplete
+let read t bs ~off ~len =
+  if Body.Reader.borrowable bs ~off ~len && is_active t
+  then
+    let respd = current_respd_exn t in
+    match respd.state with
+    | Received_response (_, body) when Reader.take_body_input t.reader body ~len
+      ->
+      (try Body.Reader.deliver_input body bs ~off ~len with
+      | exn -> Response_descriptor.report_error respd (`Exn exn));
+      len
+    | _ -> read_with_more t bs ~off ~len Incomplete
+  else read_with_more t bs ~off ~len Incomplete
 
 let read_eof t bs ~off ~len =
   let bytes_read = read_with_more t bs ~off ~len Complete in

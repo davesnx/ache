@@ -176,15 +176,15 @@ val flush_with_reason : t -> (Flushed_reason.t -> unit) -> unit
     operations. [f] is supplied with the reason that the callback was
     triggered. *)
 
-val flush_forwarded :
+val forward :
    src:t
   -> dst:t
   -> len:int
   -> (int -> Flushed_reason.t -> unit)
   -> unit
-(** After scheduling the last [len] bytes of [src] on [dst], acknowledge
-    each span ending at a distinct source flush or the end of the suffix.
-    The callback receives the span length, not the cumulative offset. *)
+(** Schedule the last [len] pending bytes of [src] on [dst], in wire order.
+    [len] must cover whole slices. Acknowledge each span ending at a distinct
+    source flush or the end of the suffix with its length, not its offset. *)
 
 val close : t -> unit
 (** [close t] closes [t]. All subsequent write calls will raise, and any
@@ -237,9 +237,8 @@ type 'a iovec =
 val schedule_iovec : t -> bigstring iovec -> unit
 (** Same lifetime and range requirements as {!schedule_bigstring}. *)
 
-val pending_suffix : t -> len:int -> bigstring iovec list
-(** The last [len] pending bytes, in wire order. [len] must cover whole
-    slices, as when forwarding all bytes added since the previous call. *)
+val discard : t -> unit
+(** Shift all pending bytes, including buffered writes, without sending them. *)
 
 type operation =
   [ `Writev of bigstring iovec list
@@ -269,7 +268,8 @@ val operation : t -> operation
 
 val write_operation : t -> operation
 (** Like {!val:operation}, but stops after 1,024 vectors or the first whole
-    vector that brings the offer to at least 80 KiB, whichever comes first. *)
+    vector that brings the offer to at least 80 KiB, whichever comes first.
+    A short write may be followed by just the unwritten part of that offer. *)
 
 (** {2 Convenience Functions}
 

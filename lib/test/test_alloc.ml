@@ -194,6 +194,38 @@ let test_short_writes () =
     (measure 128)
     (measure 1024)
 
+let test_retry_slices () =
+  let measure count =
+    let encoder = Encoder.create 16 in
+    let slice = Bigstring.create 64 in
+    for _ = 1 to count do
+      Encoder.schedule_bigstring encoder slice
+    done;
+    let before = Gc.allocated_bytes () in
+    for _ = 1 to count do
+      match Encoder.write_operation encoder with
+      | `Writev (v :: _) -> Encoder.shift encoder v.len
+      | _ -> Alcotest.fail "missing slice"
+    done;
+    Gc.allocated_bytes () -. before
+  in
+  let small = measure 512 in
+  let large = measure 1024 in
+  if large > 3. *. small
+  then Alcotest.failf "doubling the slices allocated %.0f -> %.0f" small large
+
+let test_empty_request () =
+  let client = Client_connection.create () in
+  let request = Request.create ~headers `GET "/" in
+  let queue () =
+    Client_connection.request
+      client
+      request
+      ~response_handler:(fun _ _ -> ())
+      ~error_handler:ignore
+  in
+  check "words to queue a GET with Content-Length: 0" 33 queue
+
 let test_fragmented_responses ~refill ~batch () =
   let module Client = Client_connection in
   let reply = "HTTP/1.1 204 No Content\r\n\r\n" in
@@ -320,6 +352,8 @@ let tests =
   ; "Date cache hit", `Quick, test_date_hit
   ; "forward a slice", `Quick, test_schedule_iovec
   ; "short writes on a long queue", `Quick, test_short_writes
+  ; "one slice per write allocates linearly", `Quick, test_retry_slices
+  ; "queued GET without a body encoder", `Quick, test_empty_request
   ; ( "fragmented pipeline reads allocate linearly"
     , `Quick
     , test_fragmented_responses ~refill:false ~batch:1 )

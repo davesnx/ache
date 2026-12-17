@@ -74,6 +74,11 @@ module Reader : sig
   (** Whether [body] has a known unread length above the nonnegative limit.
       A chunk size does not give the length of the whole body. *)
 
+  val take_body_input : (_, _) t -> Body.Reader.t -> len:int -> bool
+  (** For a borrowable non-EOF read inside the active body, advance framing if
+      the scheduled callback can consume the input directly. On [true] the
+      caller must immediately pass the slice to [Body.Reader.deliver_input]. *)
+
   val read_with_more :
      (_, _) t
     -> Bigstring.t

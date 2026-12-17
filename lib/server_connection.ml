@@ -451,9 +451,21 @@ let next_read_operation t =
   | `Start | `Read -> `Read
   | (`Yield | `Close) as operation -> operation
 
-let read_with_more t bs ~off ~len more =
-  Writer.hold t.writer;
-  match
+let read_input t bs ~off ~len more =
+  match t.current with
+  | Some reqd
+    when Body.Reader.borrowable bs ~off ~len
+         && more = Parse.Incomplete
+         && Reader.take_body_input
+              t.reader
+              (Request_descriptor.request_body reqd)
+              ~len ->
+    t.unread_input <- false;
+    let body = Request_descriptor.request_body reqd in
+    (try Body.Reader.deliver_input body bs ~off ~len with
+    | exn -> Request_descriptor.report_exn reqd exn);
+    len
+  | _ ->
     let discarding =
       if is_active t
       then
@@ -482,7 +494,10 @@ let read_with_more t bs ~off ~len more =
        let reqd = current_reqd_exn t in
        Request_descriptor.flush_request_body reqd);
     consumed
-  with
+
+let read_with_more t bs ~off ~len more =
+  Writer.hold t.writer;
+  match read_input t bs ~off ~len more with
   | consumed ->
     Writer.release t.writer;
     consumed
