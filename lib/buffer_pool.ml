@@ -50,8 +50,11 @@ let take size =
     buffer)
   else Bigstring.create size
 
+let poison = Sys.getenv_opt "ACHE_POOL_POISON" = Some "1"
+
 let give buffer =
   let size = Bigstring.length buffer in
+  if poison then Bigarray.Array1.fill buffer '\xa5';
   if size > 0 && size <= max_size
   then
     let pools = Domain.DLS.get key in
