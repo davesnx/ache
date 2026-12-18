@@ -11,10 +11,10 @@ type server =
   ; output : Stdlib.Buffer.t
   }
 
-let server ?(max_pending_output = 0x1000000) handler =
+let server ?(max_pending_output = 0x1000000) ?(input_size = size) handler =
   let config = { Config.default with max_pending_output } in
   { conn = Server_connection.create ~config handler
-  ; input = Buffer.create ~expected:(fun () -> 0) size
+  ; input = Buffer.create ~expected:(fun () -> 0) input_size
   ; output = Stdlib.Buffer.create 0x10000
   }
 
@@ -159,6 +159,35 @@ let test_lent_buffers_kept () =
   write_all t;
   check_bytes "echo" (echo_head (String.length body) ^ body) (output t);
   Alcotest.(check int) "lent buffers given back" (before + 3) (pooled ())
+
+let test_large_input_copied () =
+  let body = piece 'a' ^ piece 'b' in
+  let result = ref None in
+  let t = server ~input_size:0x20000 (forward result) in
+  feed_all t (head (String.length body));
+  let read_piece c =
+    let seen = ref Bigstring.empty in
+    Buffer.put
+      t.input
+      ~f:(fun buf ~off ~len:_ k ->
+        seen := buf;
+        Bigstring.blit_from_string
+          (piece c)
+          ~src_off:0
+          buf
+          ~dst_off:off
+          ~len:size;
+        k size)
+      ignore;
+    let (_ : int) = Buffer.get t.input ~f:(Server_connection.read t.conn) in
+    !seen
+  in
+  let first = read_piece 'a' in
+  let second = read_piece 'b' in
+  Alcotest.(check bool) "input buffer kept" true (first == second);
+  write_all t;
+  Alcotest.check result_t "forward ended" (Some `Ok) !result;
+  check_bytes "echo" (echo_head (String.length body) ^ body) (output t)
 
 let test_backpressure () =
   let body =
@@ -424,6 +453,9 @@ let test_written_during_read () =
 
 let tests =
   [ "lent buffers are kept until written", `Quick, test_lent_buffers_kept
+  ; ( "input buffers over the pool size are copied"
+    , `Quick
+    , test_large_input_copied )
   ; "at most 4 writes wait", `Quick, test_backpressure
   ; "pipelined request after a lent body", `Quick, test_pipelined
   ; "unread bytes after a lent slice", `Quick, test_unread_after_lent

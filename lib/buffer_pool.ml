@@ -106,6 +106,7 @@ let lend view =
     && lender.loan == no_loan
     && buffer == lender.lendable
     && Bigstring.length buffer > 0
+    && Bigstring.length buffer <= max_size
   then (
     let loan = { lent = buffer; holders = 2 } in
     lender.view <- Bigstring.empty;
