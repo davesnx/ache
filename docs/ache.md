@@ -19,7 +19,8 @@ Status: experimental. The API may change before 1.0.
   requests before they reach your handler, validates outgoing headers, and
   manages `Content-Length`, `Transfer-Encoding`, `Connection`, and `Date`
   framing automatically.
-- **Zero core dependencies.** The `ache` package depends only on OCaml 5.3+.
+- **Batched request parsing.** The core uses [Parseff](https://github.com/davesnx/parseff)
+  to scan request headers. It requires OCaml 5.3+ and no I/O runtime.
 - **Three OCaml 5 runtimes with TLS.** Eio, Lwt, and Miou adapters each include
   default server timeouts, graceful shutdown with connection draining,
   multicore recipes, and pure-OCaml TLS through `ache-tls`.

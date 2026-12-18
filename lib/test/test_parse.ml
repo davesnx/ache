@@ -915,13 +915,14 @@ let test_unread_body_backpressure () =
 
 module Reader = Ache_private.Parse.Reader
 
-let reader ?(limit = 0x4000) () =
+let reader ?(limit = 0x4000) ?(max_fields = Config.default.max_header_fields) ()
+  =
   let heads = ref [] in
   let bodies = ref [] in
   let r =
     Reader.request
       ~max_header_size:limit
-      ~max_header_fields:Config.default.max_header_fields
+      ~max_header_fields:max_fields
       (fun request body ->
          heads := request_summary request :: !heads;
          bodies := body :: !bodies)
@@ -1188,6 +1189,55 @@ let test_reader_split_head_methods () =
             done)
          targets)
     methods
+
+let test_reader_batches () =
+  let head n =
+    "PATCH /path?q=1 HTTP/1.1\r\nHost: example.org\r\nX-Pad: "
+    ^ String.make n 'a'
+    ^ "\r\n\
+       X: \t\255~\tfoo \t\r\n\
+       X: b\r\n\
+       Empty:\r\n\
+       Connection: keep-alive\r\n\
+       \r\n"
+  in
+  let run chunks =
+    let r, heads, _ = reader () in
+    let consumed = read_all r chunks in
+    consumed, next r, !heads
+  in
+  let check = Alcotest.(check (triple int string (list string))) in
+  let request = head 300 in
+  let expected = run (every_byte request) in
+  List.iter
+    (fun chunks -> check "batch split" expected (run chunks))
+    (all_splits request);
+  let pipeline = head 8200 ^ request ^ head 129 in
+  check
+    "window boundary, nonzero offsets and reuse"
+    (run (every_byte pipeline))
+    (run [ pipeline ]);
+  let limit = String.length request in
+  let r, heads, _ = reader ~limit ~max_fields:6 () in
+  Alcotest.(check int) "exact head limit" limit (read r request);
+  Alcotest.(check int) "exact field limit" 1 (List.length !heads);
+  let r, heads, _ = reader ~max_fields:5 () in
+  let _ = read r request in
+  Alcotest.(check string) "field limit" "header too large" (next r);
+  Alcotest.(check (list string)) "no callback" [] !heads;
+  let prefix = "GET / HTTP/1.1\r\nHost: a\r\nX: " ^ String.make 180 'b' in
+  List.iter
+    (fun input ->
+       let _, native_error, _ = run (every_byte input) in
+       let r, heads, _ = reader () in
+       let _ = read r input in
+       Alcotest.(check string) "same error on this read" native_error (next r);
+       Alcotest.(check (list string)) "no malformed head" [] !heads)
+    [ prefix ^ "\000"
+    ; prefix ^ "\r\nBad Name: x"
+    ; prefix ^ "\r!\r\n\r\n"
+    ; "GET /# HTTP/1.1\r\nHost: a\r\nX: " ^ String.make 180 'c' ^ "\r\n\r\n"
+    ]
 
 let test_reader_limit_per_stage () =
   let limit = 64 in
@@ -1891,6 +1941,7 @@ let tests =
   ; "pipelined bodies read late", `Quick, test_pipelined_body_read_late
   ; "unread body: backpressure", `Quick, test_unread_body_backpressure
   ; "reader: head at every split and byte", `Quick, test_reader_every_split
+  ; "reader: request batches, reuse and limits", `Quick, test_reader_batches
   ; ( "reader: method and target cut at every byte"
     , `Quick
     , test_reader_split_head_methods )

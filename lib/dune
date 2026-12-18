@@ -1,6 +1,7 @@
 (library
  (name ache)
  (public_name ache)
+ (libraries parseff)
  (ocamlopt_flags
   (:standard -inline 10))
  (foreign_stubs
