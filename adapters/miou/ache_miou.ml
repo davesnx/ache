@@ -1570,14 +1570,24 @@ struct
       in
       let task =
         Miou.async (fun () ->
+          let read_buffer =
+            Buffer.acquire
+              ~expected:(fun () ->
+                if reuse.upgraded
+                then -1
+                else
+                  Ache.Ache_private.Client_connection.expected_body_bytes
+                    connection)
+              config.read_buffer_size
+          in
+          let release () =
+            if not reuse.upgraded then Buffer.release read_buffer;
+            Ache.Ache_private.Client_connection.release connection
+          in
+          Fun.protect ~finally:release @@ fun () ->
           IO_loop.start
             (module Upgradable)
-            ~read_buffer:
-              (Buffer.create
-                 ~expected:(fun () ->
-                   Ache.Ache_private.Client_connection.expected_body_bytes
-                     connection)
-                 config.read_buffer_size)
+            ~read_buffer
             ~read_closed
             ~clock:Clock.monotonic
             ~interruptible:true
