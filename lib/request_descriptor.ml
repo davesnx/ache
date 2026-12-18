@@ -65,6 +65,7 @@ type t =
   ; max_discard_body : int
   ; mutable discarded : int
   ; mutable persistent : bool
+  ; mutable awaits_continue : bool
   ; mutable response_state : Response_state.t
   ; mutable error_code : [ `Ok | error ]
   ; date : (unit -> string) option
@@ -83,6 +84,7 @@ let expects_continue (request : Request.t) =
 let send_continue t =
   match t.response_state, t.error_code with
   | Waiting, `Ok when not (Writer.is_closed t.writer) ->
+    t.awaits_continue <- false;
     Writer.write_response t.writer continue_response;
     Writer.wakeup t.writer
   | _ -> ()
@@ -111,6 +113,7 @@ let create
     ; max_discard_body
     ; discarded = 0
     ; persistent = Request.persistent_connection request
+    ; awaits_continue = expects_continue request
     ; response_state = Waiting
     ; error_code = `Ok
     ; date
@@ -143,17 +146,22 @@ let response_exn { response_state; _ } =
   | Streaming (response, _) | Fixed response | Upgrade response -> response
 
 (* Decision 0010: the connection drains at most [max_discard_body] bytes of an
-   unread body after the response, so a longer known remainder closes it. A body
-   the application closed is dropped the same way. *)
-let unread_body_too_large t =
-  Reader.fixed_body_exceeds t.reader t.request_body t.max_discard_body
+   unread body after the response, so a longer known remainder closes it. While
+   a streaming response is incomplete the application may still read the body,
+   so only a body it closed, or one the client holds back for a 100 (Continue)
+   that was not sent, counts. *)
+let unread_body_too_large ~complete t =
+  (complete || t.awaits_continue || Body.Reader.is_closed t.request_body)
+  && Reader.fixed_body_exceeds t.reader t.request_body t.max_discard_body
 
 (* After a CONNECT the next bytes may be tunnel data, so a response that does
    not start the tunnel closes the connection. *)
-let keeps_connection t =
-  t.persistent && t.request.meth <> `CONNECT && not (unread_body_too_large t)
+let keeps_connection ~complete t =
+  t.persistent
+  && t.request.meth <> `CONNECT
+  && not (unread_body_too_large ~complete t)
 
-let frame ~fn ~length t (response : Response.t) =
+let frame ~fn ~length ~complete t (response : Response.t) =
   if Status.is_informational response.status
   then
     invalid_arg
@@ -164,7 +172,7 @@ let frame ~fn ~length t (response : Response.t) =
     ~fn
     ~request_method:t.request.meth
     ~request_version:t.request.version
-    ~persistent:(keeps_connection t)
+    ~persistent:(keeps_connection ~complete t)
     ~length
     response
 
@@ -172,8 +180,8 @@ let needs_date (response : Response.t) =
   (not (Status.is_informational response.status))
   && not (Headers.mem response.headers "date")
 
-let persists_after t (response : Response.t) =
-  keeps_connection t && Response.persistent_connection response
+let persists_after ~complete t (response : Response.t) =
+  keeps_connection ~complete t && Response.persistent_connection response
 
 let needs_keep_alive t (response : Response.t) ~persists =
   persists
@@ -181,8 +189,8 @@ let needs_keep_alive t (response : Response.t) ~persists =
   && (not (Status.is_informational response.status))
   && not (Headers.mem response.headers "keep-alive")
 
-let write_response ?prepared t response =
-  let persists = persists_after t response in
+let write_response ?prepared ~complete t response =
+  let persists = persists_after ~complete t response in
   (if Writer.is_closed t.writer
    then (if Option.is_none prepared then Serialize.check_response response)
    else
@@ -231,10 +239,11 @@ let respond_with_string t response str =
       frame
         ~fn:"ache.Request_descriptor.respond_with_string"
         ~length:(Some (String.length str))
+        ~complete:true
         t
         response
     in
-    let persists = write_response t response in
+    let persists = write_response ~complete:true t response in
     if has_body t encoding then Writer.write_string t.writer str;
     commit_persistence t ~persists;
     t.response_state <- Fixed response;
@@ -252,9 +261,9 @@ let respond_with_buffer ~fn ?prepared t response bstr =
   match t.response_state with
   | Waiting ->
     let response, encoding =
-      frame ~fn ~length:(Some (Bigstring.length bstr)) t response
+      frame ~fn ~length:(Some (Bigstring.length bstr)) ~complete:true t response
     in
-    let persists = write_response ?prepared t response in
+    let persists = write_response ?prepared ~complete:true t response in
     if has_body t encoding then Writer.schedule_bigstring t.writer bstr;
     commit_persistence t ~persists;
     t.response_state <- Fixed response;
@@ -300,10 +309,12 @@ let respond_with_informational t (response : Response.t) =
   match t.response_state with
   | Waiting ->
     if Status.to_code response.status = 100
-    then Body.Reader.set_on_first_read t.request_body Optional_thunk.none;
+    then (
+      t.awaits_continue <- false;
+      Body.Reader.set_on_first_read t.request_body Optional_thunk.none);
     if Message.at_least_v1_1 t.request.version
     then (
-      ignore (write_response t response : bool);
+      ignore (write_response ~complete:false t response : bool);
       Writer.wakeup t.writer)
   | Streaming _ | Upgrade _ ->
     failwith
@@ -321,6 +332,7 @@ let unsafe_respond_with_streaming ~flush_headers_immediately t response =
       frame
         ~fn:"ache.Request_descriptor.respond_with_streaming"
         ~length:None
+        ~complete:false
         t
         response
     in
@@ -336,7 +348,7 @@ let unsafe_respond_with_streaming ~flush_headers_immediately t response =
         ~encoding
         ~writer:t.writer
     in
-    let persists = write_response t response in
+    let persists = write_response ~complete:false t response in
     if Writer.is_closed t.writer then Body.Writer.close_and_drain response_body;
     commit_persistence t ~persists;
     t.response_state <- Streaming (response, response_body);
@@ -370,6 +382,7 @@ let unsafe_respond_with_upgrade ?status t headers impl =
           (frame
              ~fn
              ~length:None
+             ~complete:true
              t
              (Response.create ~headers (status :> Status.t)))
       | _, None ->
@@ -384,7 +397,7 @@ let unsafe_respond_with_upgrade ?status t headers impl =
       | _, Some _ -> invalid_arg (fn ^ ": ~status is for a CONNECT request")
     in
     let closed = Writer.is_closed t.writer in
-    let persists = write_response t response in
+    let persists = write_response ~complete:true t response in
     commit_persistence t ~persists;
     t.response_state <- Upgrade response;
     Writer.flush t.writer (function

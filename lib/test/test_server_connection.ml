@@ -3268,6 +3268,101 @@ let test_closed_body_413_default_limit () =
     ~content_length:10_000_000_000
     ~unread:0x50000
 
+let stream_no reqd =
+  let body =
+    Request_descriptor.respond_with_streaming
+      reqd
+      (Response.create ~headers:(Headers.of_list [ "content-length", "2" ]) `OK)
+  in
+  Body.Writer.write_string body "no";
+  Body.Writer.close body
+
+let test_streaming_response_unread_body () =
+  List.iter
+    (fun (split, chunk) ->
+       let config = { Config.default with max_discard_body = 1000 } in
+       let label = "echo, " ^ split in
+       let t =
+         Raw.create ~config (fun reqd ->
+           match (Request_descriptor.request reqd).meth with
+           | `POST ->
+             echo_handler
+               (Response.create
+                  ~headers:(Headers.of_list [ "content-length", "1001" ])
+                  `OK)
+               reqd
+           | _ -> early_response reqd)
+       in
+       Raw.feed ~chunk t (post_head 1001);
+       ignore (Raw.write_all t);
+       Alcotest.(check string)
+         (label ^ ": head keeps the connection")
+         "HTTP/1.1 200 OK\r\ncontent-length: 1001\r\n\r\n"
+         (Raw.take_output t);
+       let body = String.make 1001 'x' in
+       Raw.feed ~chunk t body;
+       while String.length t.Raw.pending > 0 do
+         ignore (Raw.write_all t);
+         Raw.feed ~chunk t ""
+       done;
+       ignore (Raw.write_all t);
+       Alcotest.(check string) (label ^ ": echo") body (Raw.take_output t);
+       Raw.feed ~chunk t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+       ignore (Raw.write_all t);
+       Alcotest.(check string)
+         (label ^ ": next request served")
+         "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nno"
+         (Raw.take_output t);
+       let label = "unread, " ^ split in
+       let t, response =
+         drain
+           ~config
+           ~handler:stream_no
+           ~chunk
+           ~head:(post_head 1001)
+           ~body_bytes:1001
+           ()
+       in
+       Alcotest.(check string)
+         (label ^ ": full response, no connection: close")
+         "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nno"
+         response;
+       check_drain_closed label t ~unread:1)
+    drain_splits;
+  List.iter
+    (fun (split, chunk) ->
+       check_content_length_drain
+         ~handler:(fun reqd ->
+           Body.Reader.close (Request_descriptor.request_body reqd);
+           stream_no reqd)
+         ~config:{ Config.default with max_discard_body = 1000 }
+         ~chunk
+         ~prefix:"streaming, closed, "
+         ~unread:1001
+         split)
+    drain_splits;
+  List.iter
+    (fun (split, chunk) ->
+       let t =
+         Raw.create
+           ~config:{ Config.default with max_discard_body = 1000 }
+           stream_no
+       in
+       Raw.feed
+         ~chunk
+         t
+         "POST / HTTP/1.1\r\n\
+          Host: a\r\n\
+          expect: 100-continue\r\n\
+          content-length: 1001\r\n\
+          \r\n";
+       ignore (Raw.write_all t);
+       Alcotest.(check string)
+         ("streaming before 100 (Continue), " ^ split ^ ": response closes")
+         "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno"
+         (Raw.take_output t))
+    drain_splits
+
 (* A read that ends the input and holds more than the drain budget: the bytes
    past the budget are offered again, so a pipelined request after a body at the
    limit is served. *)
@@ -5880,6 +5975,10 @@ let tests =
   ; ( "closed body: 413 to a 10 GB upload reads none of it"
     , `Quick
     , test_closed_body_413_default_limit )
+  ; ( "streaming response: echo keeps the connection, unread body closes after \
+       it, closed body closes at its head"
+    , `Quick
+    , test_streaming_response_unread_body )
   ; ( "drain budget: read_eof past it serves a pipelined request"
     , `Quick
     , test_drain_budget_read_eof )
