@@ -265,6 +265,23 @@ let request_handler (_ : Unix.sockaddr) reqd =
     Body.Reader.close body;
     stream
       (Request_descriptor.respond_with_streaming reqd (Response.create `OK))
+  | `GET, "/flush-raises-twice" ->
+    Body.Reader.close body;
+    Lwt.async (fun () ->
+      Lwt.map
+        (fun () ->
+           let w =
+             Request_descriptor.respond_with_streaming
+               reqd
+               (Response.create `OK)
+           in
+           Body.Writer.write_string w "a";
+           Body.Writer.flush w (fun (_ : [ `Written | `Closed ]) ->
+             Body.Writer.write_string w "b";
+             Body.Writer.flush w (fun (_ : [ `Written | `Closed ]) ->
+               failwith "second flush");
+             failwith "first flush"))
+        (Lwt.pause ()))
   | `GET, "/stream-late" ->
     Body.Reader.close body;
     Lwt.async (fun () ->
@@ -1204,6 +1221,21 @@ let test_buffer_pool_reset_mid_write () =
     (Int.max read 1, Int.max write 1)
     (read', write');
   Alcotest.(check bool) "no 64 KiB buffer given back" true (large' <= large)
+
+let test_buffer_pool_report_exn_raises () =
+  let read, write, (_ : int) = pooled () in
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all
+      socket
+      "GET /flush-raises-twice HTTP/1.1\r\nhost: localhost\r\n\r\n"
+    >>= fun () ->
+    read_all socket >>= fun (_ : string) -> Lwt_unix.close socket);
+  let read', write', (_ : int) = pooled () in
+  Alcotest.(check (pair int int))
+    "read and write buffers given back"
+    (Int.max read 1, Int.max write 1)
+    (read', write')
 
 let test_websocket_echo () =
   let ended = wait_ws_end () in
@@ -4568,6 +4600,9 @@ let () =
         ; ( "a reset mid-write gives back only the buffers no write reads"
           , `Quick
           , test_buffer_pool_reset_mid_write )
+        ; ( "a failed write whose report raises gives the buffers back"
+          , `Quick
+          , test_buffer_pool_report_exn_raises )
         ; "WebSocket echo and close", `Quick, test_websocket_echo
         ; "WebSocket server close", `Quick, test_websocket_server_close
         ; ( "WebSocket close timeout for a client that does not answer"

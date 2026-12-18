@@ -258,11 +258,19 @@ module IO_loop = struct
       l.write_loop_exited <- true;
       loop_exited l)
 
+  let fail_loops : type t fd. (t, fd) loop -> exn -> unit =
+   fun l exn ->
+    let (module H) = l.hooks in
+    H.failed l.t exn;
+    close_socket l;
+    try H.shutdown l.t with exn -> H.failed l.t exn
+
   let write_failed : type t fd. (t, fd) loop -> exn -> unit =
    fun l exn ->
     let (module H) = l.hooks in
-    (try H.report_exn l.t exn with exn -> H.failed l.t exn);
-    close_socket l;
+    (match H.report_exn l.t exn with
+    | () -> close_socket l
+    | exception exn -> fail_loops l exn);
     write_loop_exits l
 
   let read_loop_done : type t fd. (t, fd) loop -> unit =
@@ -277,8 +285,7 @@ module IO_loop = struct
     match H.report_exn l.t exn with
     | () -> read_loop_done l
     | exception exn ->
-      H.failed l.t exn;
-      close_socket l;
+      fail_loops l exn;
       read_loop_exits l
 
   (* A read that [interrupt] can end. *)

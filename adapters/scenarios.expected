@@ -95,6 +95,7 @@ a closing response is on the wire before the writer yields	eio
 a connection after stop is not served	miou
 a connection handled after stop is closed unread	lwt
 a drained WebSocket ends without the client's answer	miou
+a failed write whose report raises gives the buffers back	lwt
 a failing All shutdown ends the connection	eio
 a failing Receive shutdown ends the connection	eio
 a failing Send shutdown ends the connection	eio
