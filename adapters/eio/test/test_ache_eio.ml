@@ -907,46 +907,87 @@ let test_buffer_pool_cancelled () =
         (pooled ());
       Eio.Flow.close client))
 
+let upgrade_echo client =
+  let upgraded, resolve_upgraded = Eio.Promise.create () in
+  let request_body =
+    Ache_eio.Client.request
+      client
+      (Request.create
+         ~headers:
+           (Headers.of_list
+              [ "host", "localhost"
+              ; "connection", "upgrade"
+              ; "upgrade", "echo"
+              ; "content-length", "0"
+              ])
+         `GET
+         "/upgrade")
+      ~error_handler:client_error_handler
+      ~response_handler:(fun response _body ->
+        Eio.Promise.resolve resolve_upgraded response)
+  in
+  Body.Writer.close request_body;
+  let response = Eio.Promise.await upgraded in
+  Alcotest.(check int) "status" 101 (Status.to_code response.status);
+  let message = "hello over echo" in
+  let echoed, resolve_echoed = Eio.Promise.create () in
+  let received = Stdlib.Buffer.create 16 in
+  let echo_client =
+    Echo.create ~pending:message (fun t s ->
+      Stdlib.Buffer.add_string received s;
+      if Stdlib.Buffer.length received >= String.length message
+      then (
+        Echo.shutdown t;
+        Eio.Promise.resolve resolve_echoed (Stdlib.Buffer.contents received)))
+  in
+  Ache_eio.Client.upgrade client (Runtime.make (module Echo) echo_client);
+  Alcotest.(check string) "echoed" message (Eio.Promise.await echoed);
+  Eio.Promise.await (Ache_eio.Client.shutdown client)
+
 let test_upgrade () =
   with_server (fun ~sw ~net addr ->
-    let client =
-      Ache_eio.Client.create_connection ~sw (Eio.Net.connect ~sw net addr)
+    upgrade_echo
+      (Ache_eio.Client.create_connection ~sw (Eio.Net.connect ~sw net addr)))
+
+let client_config = { Config.default with read_buffer_size = 0x800 }
+let client_pooled () = Ache.Ache_private.Buffer_pool.pooled 0x800
+
+let test_client_buffer_pool () =
+  with_server (fun ~sw ~net addr ->
+    let connect () =
+      Ache_eio.Client.create_connection
+        ~config:client_config
+        ~sw
+        (Eio.Net.connect ~sw net addr)
     in
-    let upgraded, resolve_upgraded = Eio.Promise.create () in
-    let request_body =
-      Ache_eio.Client.request
-        client
-        (Request.create
-           ~headers:
-             (Headers.of_list
-                [ "host", "localhost"
-                ; "connection", "upgrade"
-                ; "upgrade", "echo"
-                ; "content-length", "0"
-                ])
-           `GET
-           "/upgrade")
-        ~error_handler:client_error_handler
-        ~response_handler:(fun response _body ->
-          Eio.Promise.resolve resolve_upgraded response)
+    let exchange () =
+      let client = connect () in
+      let response, body =
+        request
+          client
+          (Request.create
+             ~headers:(Headers.of_list [ "host", "localhost" ])
+             `GET
+             "/hello")
+      in
+      Alcotest.(check int) "status" 200 (Status.to_code response.status);
+      Alcotest.(check string) "body" "hello world" body;
+      Eio.Promise.await (Ache_eio.Client.shutdown client)
     in
-    Body.Writer.close request_body;
-    let response = Eio.Promise.await upgraded in
-    Alcotest.(check int) "status" 101 (Status.to_code response.status);
-    let message = "hello over echo" in
-    let echoed, resolve_echoed = Eio.Promise.create () in
-    let received = Stdlib.Buffer.create 16 in
-    let echo_client =
-      Echo.create ~pending:message (fun t s ->
-        Stdlib.Buffer.add_string received s;
-        if Stdlib.Buffer.length received >= String.length message
-        then (
-          Echo.shutdown t;
-          Eio.Promise.resolve resolve_echoed (Stdlib.Buffer.contents received)))
-    in
-    Ache_eio.Client.upgrade client (Runtime.make (module Echo) echo_client);
-    Alcotest.(check string) "echoed" message (Eio.Promise.await echoed);
-    Eio.Promise.await (Ache_eio.Client.shutdown client))
+    let before = client_pooled () in
+    exchange ();
+    let after = client_pooled () in
+    Alcotest.(check int)
+      "read and write buffers given back"
+      (Int.max before 2)
+      after;
+    exchange ();
+    Alcotest.(check int) "given back again" after (client_pooled ());
+    upgrade_echo (connect ());
+    Alcotest.(check int)
+      "an upgraded client keeps its read buffer"
+      (after - 1)
+      (client_pooled ()))
 
 let test_upgrade_incomplete_token_reaches_new_protocol () =
   with_server (fun ~sw ~net addr ->
@@ -5012,6 +5053,9 @@ let () =
           , `Quick
           , test_many_requests_bounded_stack )
         ; "101 upgrade to an echo protocol", `Quick, test_upgrade
+        ; ( "a closed client gives its buffers to the pool"
+          , `Quick
+          , test_client_buffer_pool )
         ; ( "a closed connection gives its buffers to the pool"
           , `Quick
           , test_buffer_pool )

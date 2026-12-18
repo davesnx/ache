@@ -1516,6 +1516,13 @@ module Ache_private : sig
   end
 
   module Client_connection : sig
+    val release : Client_connection.t -> unit
+    (** [release t] gives the write buffer of [t], and the 64 KiB buffers of
+        its encoders, to the domain's pool when its writer is closed (every
+        later write raises). Call it after the runtime stopped reading and
+        writing [t]; it does nothing after the first time, or when the writer
+        is open. *)
+
     val is_waiting : Client_connection.t -> bool
     (** [is_waiting t] is [true] when [t] is open and no request waits for a
         response. *)

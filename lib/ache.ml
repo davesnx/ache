@@ -65,6 +65,7 @@ module Ache_private = struct
   end
 
   module Client_connection = struct
+    let release = Client_connection.release
     let is_waiting = Client_connection.is_waiting
     let write_calls_back = Client_connection.write_calls_back
     let expected_body_bytes = Client_connection.expected_body_bytes

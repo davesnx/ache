@@ -1662,6 +1662,7 @@ module Client = struct
     ; input_waiting : unit -> bool
     ; unread : bool ref
     ; reuse_deadline : float ref
+    ; upgraded : bool ref
     }
 
   let rec has_response_byte buf i stop =
@@ -1700,6 +1701,7 @@ module Client = struct
        given yet. The read runs in its own fiber, so the read loop gets them
        later. *)
     let unread = ref false in
+    let upgraded = ref false in
     let reuse_deadline = ref Float.infinity
     and watchdog_target = ref Float.infinity
     and rearm = Eio.Condition.create () in
@@ -1720,6 +1722,7 @@ module Client = struct
           | None, (Some _ | None) -> fun () -> false)
       ; unread
       ; reuse_deadline
+      ; upgraded
       }
     in
     (* The server's [Keep-Alive: timeout] hint: the connection is not reused
@@ -1779,17 +1782,26 @@ module Client = struct
       Fiber.first watch (fun () -> Promise.await shutdown_p);
       `Stop_daemon);
     Fiber.fork ~sw (fun () ->
-      Fun.protect ~finally:(Promise.resolve shutdown_u) (fun () ->
+      let read_buffer =
+        Buffer.acquire
+          ~expected:(fun () ->
+            if !upgraded
+            then -1
+            else
+              Ache.Ache_private.Client_connection.expected_body_bytes connection)
+          config.read_buffer_size
+      in
+      let release () =
+        if not !upgraded then Buffer.release read_buffer;
+        Ache.Ache_private.Client_connection.release connection;
+        Promise.resolve shutdown_u ()
+      in
+      Fun.protect ~finally:release (fun () ->
         match
           Switch.run (fun sw ->
             IO_loop.start
               (module Observed)
-              ~read_buffer:
-                (Buffer.create
-                   ~expected:(fun () ->
-                     Ache.Ache_private.Client_connection.expected_body_bytes
-                       connection)
-                   config.read_buffer_size)
+              ~read_buffer
               ~sw
               ~read_closed
               ~timeout:IO_loop.no_timeout
@@ -1840,5 +1852,8 @@ module Client = struct
     t.shutdown_complete
 
   let is_closed t = Upgradable.is_closed t.runtime
-  let upgrade t impl = Upgradable.upgrade t.runtime impl
+
+  let upgrade t impl =
+    t.upgraded := true;
+    Upgradable.upgrade t.runtime impl
 end

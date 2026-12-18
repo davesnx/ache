@@ -990,6 +990,30 @@ let request_after_write_closed_while_reading ~bytewise =
     [ "Connection_closed" ]
     !errors
 
+let release_gives_request_bodies_back () =
+  let pooled () = Ache_private.Buffer_pool.pooled 0x800 in
+  let large () = Ache_private.Buffer_pool.pooled 0x10000 in
+  let t = create () in
+  let opened = pooled () in
+  Ache_private.Client_connection.release t.c;
+  Alcotest.(check int) "an open connection keeps its buffers" opened (pooled ());
+  let size = 0x10000 in
+  let ex =
+    send
+      ~meth:`POST
+      ~headers:[ "host", "a"; "content-length", string_of_int size ]
+      ~body:(String.make size 'x')
+      t
+      "/"
+  in
+  let written = large () in
+  feed ~bytewise:false t (ok "r");
+  check_ex "response" ~statuses:[ 200 ] ~body:"r" ex;
+  Alcotest.(check int)
+    "a finished request body gives its buffer back"
+    (written + 1)
+    (large ())
+
 let tests =
   [ both "response body cut short calls on_error, not on_eof" response_body_end
   ; both "unsolicited response is an error, not an exception" unsolicited
@@ -1043,4 +1067,7 @@ let tests =
       request_after_write_closed_while_reading
   ; both "response body: one final ending" response_body_endings
   ; both "write side closed after a 101" write_closed_after_101
+  ; ( "a finished request body gives its buffer back"
+    , `Quick
+    , release_gives_request_bodies_back )
   ]
