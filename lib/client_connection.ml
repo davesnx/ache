@@ -63,6 +63,7 @@ type t =
        parsed for its Keep-Alive hint only when asked. *)
   ; mutable reuse_parsed : bool
   ; mutable reuse_timeout : float option
+  ; mutable released : bool
   }
 
 let is_closed t = Reader.is_closed t.reader && Writer.is_closed t.writer
@@ -88,12 +89,13 @@ let create ?(config = Config.default) () =
       Reader.client_response
         ~max_header_size:config.max_header_size
         request_queue
-  ; writer = Writer.create ()
+  ; writer = Writer.of_bigstring (Buffer_pool.take 0x800)
   ; request_queue
   ; pipeline = None
   ; last_headers = Headers.empty
   ; reuse_parsed = true
   ; reuse_timeout = None
+  ; released = false
   }
 
 let create_request_body t = function
@@ -298,8 +300,14 @@ let remember_response t respd =
     | _ -> Headers.empty);
   t.reuse_parsed <- false
 
+let release_request_body (respd : Response_descriptor.t) =
+  match respd.request_body with
+  | Stream { encoder; _ } -> Encoder.release encoder
+  | Empty _ -> ()
+
 let advance_request_queue t =
   let finished = Queue.take t.request_queue in
+  release_request_body finished;
   Reader.reset_response_cursor t.reader;
   remember_response t finished;
   (match t.pipeline with
@@ -483,3 +491,11 @@ let reuse_timeout t =
     t.reuse_timeout)
 
 let expected_body_bytes t = Reader.expected_body_bytes t.reader
+
+let release t =
+  if (not t.released) && Writer.is_closed t.writer
+  then (
+    t.released <- true;
+    Buffer_pool.give (Writer.buffer t.writer);
+    Encoder.release (Writer.encoder t.writer);
+    Queue.iter release_request_body t.request_queue)

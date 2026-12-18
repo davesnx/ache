@@ -687,45 +687,93 @@ let test_forward_reset () =
     Alcotest.(check bool) "echo" true (String.equal (Forward.payload n) echoed);
     Ache_lwt.Client.shutdown client)
 
+let upgrade_echo client =
+  let upgraded, resolve_upgraded = Lwt.wait () in
+  let request_body =
+    Ache_lwt.Client.request
+      client
+      (Request.create
+         ~headers:
+           (Headers.of_list
+              [ "host", "localhost"
+              ; "connection", "upgrade"
+              ; "upgrade", "echo"
+              ; "content-length", "0"
+              ])
+         `GET
+         "/upgrade")
+      ~error_handler:client_error_handler
+      ~response_handler:(fun response _body ->
+        Lwt.wakeup_later resolve_upgraded response)
+  in
+  Body.Writer.close request_body;
+  upgraded >>= fun response ->
+  Alcotest.(check int) "status" 101 (Status.to_code response.status);
+  let message = "hello over echo" in
+  let echoed, resolve_echoed = Lwt.wait () in
+  let received = Stdlib.Buffer.create 16 in
+  let echo_client =
+    Echo.create ~pending:message (fun t s ->
+      Stdlib.Buffer.add_string received s;
+      if Stdlib.Buffer.length received >= String.length message
+      then (
+        Echo.shutdown t;
+        Lwt.wakeup_later resolve_echoed (Stdlib.Buffer.contents received)))
+  in
+  Ache_lwt.Client.upgrade client (Runtime.make (module Echo) echo_client);
+  echoed >>= fun echoed ->
+  Alcotest.(check string) "echoed" message echoed;
+  Ache_lwt.Client.shutdown client
+
 let test_upgrade () =
   with_server (fun connect ->
-    connect () >>= Ache_lwt.Client.create_connection >>= fun client ->
-    let upgraded, resolve_upgraded = Lwt.wait () in
-    let request_body =
-      Ache_lwt.Client.request
+    connect () >>= Ache_lwt.Client.create_connection >>= upgrade_echo)
+
+let client_config = { Config.default with read_buffer_size = 0x800 }
+let client_pooled () = Ache_private.Buffer_pool.pooled 0x800
+
+let rec client_pooled_reaches ?(tries = 1000) expected =
+  if tries = 0 || client_pooled () = expected
+  then Lwt.return (client_pooled ())
+  else
+    Lwt_unix.sleep 0.001 >>= fun () ->
+    client_pooled_reaches ~tries:(tries - 1) expected
+
+let test_client_buffer_pool () =
+  with_server (fun connect ->
+    let connect () =
+      connect () >>= Ache_lwt.Client.create_connection ~config:client_config
+    in
+    let exchange () =
+      connect () >>= fun client ->
+      request
         client
         (Request.create
-           ~headers:
-             (Headers.of_list
-                [ "host", "localhost"
-                ; "connection", "upgrade"
-                ; "upgrade", "echo"
-                ; "content-length", "0"
-                ])
+           ~headers:(Headers.of_list [ "host", "localhost" ])
            `GET
-           "/upgrade")
-        ~error_handler:client_error_handler
-        ~response_handler:(fun response _body ->
-          Lwt.wakeup_later resolve_upgraded response)
+           "/hello")
+      >>= fun (response, body) ->
+      Alcotest.(check int) "status" 200 (Status.to_code response.status);
+      Alcotest.(check string) "body" "hello world" body;
+      Ache_lwt.Client.shutdown client
     in
-    Body.Writer.close request_body;
-    upgraded >>= fun response ->
-    Alcotest.(check int) "status" 101 (Status.to_code response.status);
-    let message = "hello over echo" in
-    let echoed, resolve_echoed = Lwt.wait () in
-    let received = Stdlib.Buffer.create 16 in
-    let echo_client =
-      Echo.create ~pending:message (fun t s ->
-        Stdlib.Buffer.add_string received s;
-        if Stdlib.Buffer.length received >= String.length message
-        then (
-          Echo.shutdown t;
-          Lwt.wakeup_later resolve_echoed (Stdlib.Buffer.contents received)))
-    in
-    Ache_lwt.Client.upgrade client (Runtime.make (module Echo) echo_client);
-    echoed >>= fun echoed ->
-    Alcotest.(check string) "echoed" message echoed;
-    Ache_lwt.Client.shutdown client)
+    let before = client_pooled () in
+    exchange () >>= fun () ->
+    client_pooled_reaches (Int.max before 2) >>= fun after ->
+    Alcotest.(check int)
+      "read and write buffers given back"
+      (Int.max before 2)
+      after;
+    exchange () >>= fun () ->
+    client_pooled_reaches after >>= fun again ->
+    Alcotest.(check int) "given back again" after again;
+    connect () >>= upgrade_echo >>= fun () ->
+    client_pooled_reaches (after - 1) >>= fun upgraded ->
+    Alcotest.(check int)
+      "an upgraded client keeps its read buffer"
+      (after - 1)
+      upgraded;
+    Lwt.return_unit)
 
 let read_exactly socket n =
   let buf = Bytes.create n in
@@ -4536,6 +4584,9 @@ let () =
           , `Quick
           , test_stream_does_not_block_event_loop )
         ; "101 upgrade to an echo protocol", `Quick, test_upgrade
+        ; ( "a closed client gives its buffers to the pool"
+          , `Quick
+          , test_client_buffer_pool )
         ; ( "CONNECT tunnel gets the bytes sent with the head"
           , `Quick
           , test_connect_tunnel_bytes_after_head )

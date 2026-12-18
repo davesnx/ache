@@ -1850,7 +1850,11 @@ struct
         let writer_waits (_ : t) = ()
         let linger = None
         let failed (_ : t) (_ : exn) = ()
-        let release (_ : t) (_ : Buffer.t) = ()
+
+        let release (_ : t) read_buffer =
+          if not reuse.upgraded then Buffer.release read_buffer;
+          Ache.Ache_private.Client_connection.release connection
+
         let writev (_ : t) iovecs = Io.writev socket iovecs
       end
       in
@@ -1859,10 +1863,13 @@ struct
         (module Observed)
         runtime
         ~read_buffer:
-          (Buffer.create
+          (Buffer.acquire
              ~expected:(fun () ->
-               Ache.Ache_private.Client_connection.expected_body_bytes
-                 connection)
+               if reuse.upgraded
+               then -1
+               else
+                 Ache.Ache_private.Client_connection.expected_body_bytes
+                   connection)
              config.read_buffer_size)
         socket;
       Lwt.return { connection; runtime; close; socket; unread; reuse }
