@@ -606,10 +606,14 @@ module Config : sig
       (** Server: the most bytes of a request body that is unread or closed
           by {!Body.Reader.close} the connection reads and discards after the
           response, to serve the next request.
-          A response sent while more than this remains of a body framed by
-          Content-Length has [connection: close]. The connection closes once
-          it has read this many bytes of a body it discards and the body is
-          not complete. Default is [262144]. *)
+          A response given whole, or a streaming response to a body the
+          application closed or before a [100 Continue] the client waits
+          for, has [connection: close] when more than this remains of a body
+          framed by Content-Length. Another streaming response does not: the
+          connection is kept if the application reads the body to its end,
+          and drained otherwise. The connection closes once it has read this
+          many bytes of a body it discards and the body is not complete.
+          Default is [262144]. *)
     ; max_pipelined_requests : int
       (** Client: the most requests that wait for a response on one
           connection. A request with a non-idempotent method, or one that may

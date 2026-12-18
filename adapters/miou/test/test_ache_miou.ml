@@ -704,11 +704,11 @@ let test_post_echo () =
     Ache_miou.Client.shutdown client;
     Miou_unix.close socket)
 
-let test_request_after_close () =
+let test_echo_keeps_connection () =
   with_server (fun addr ->
     let socket = connect addr in
     let client = Ache_miou.Client.create_connection socket in
-    let n = 4 * Config.default.max_discard_body in
+    let n = 1024 * 1024 in
     let payload = Forward.payload n in
     let response, body =
       request
@@ -718,9 +718,35 @@ let test_request_after_close () =
     in
     Alcotest.(check (option string))
       "connection"
-      (Some "close")
+      None
       (Headers.get response.headers "connection");
     Alcotest.(check bool) "echo" true (String.equal payload body);
+    let response, body =
+      request
+        client
+        (Request.create
+           ~headers:(Headers.of_list [ "host", "localhost" ])
+           `GET
+           "/hello")
+    in
+    Alcotest.(check int) "second status" 200 (Status.to_code response.status);
+    Alcotest.(check string) "second body" "hello world" body;
+    Ache_miou.Client.shutdown client;
+    Miou_unix.close socket)
+
+let test_request_after_close () =
+  with_server (fun addr ->
+    let socket = connect addr in
+    let client = Ache_miou.Client.create_connection socket in
+    let response, _ =
+      request
+        client
+        (Request.create ~headers:(Forward.headers 0) `POST "/early-close")
+    in
+    Alcotest.(check (option string))
+      "connection"
+      (Some "close")
+      (Headers.get response.headers "connection");
     let error = Miou.Computation.create () in
     let request_body =
       Ache_miou.Client.request
@@ -4915,6 +4941,9 @@ let () =
           , `Quick
           , test_auto_continue_upload )
         ; "POST echo larger than the read buffer", `Quick, test_post_echo
+        ; ( "1 MiB streaming echo keeps the connection"
+          , `Quick
+          , test_echo_keeps_connection )
         ; ( "request after a response that closes the connection"
           , `Quick
           , test_request_after_close )
