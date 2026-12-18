@@ -967,45 +967,86 @@ let test_many_requests_bounded_stack () =
          Alcotest.(check int) "responses" requests !received;
          Alcotest.(check int) "server errors" 0 (List.length !server_errors)))
 
+let upgrade_echo client =
+  let upgraded = Miou.Computation.create () in
+  let request_body =
+    Ache_miou.Client.request
+      client
+      (Request.create
+         ~headers:
+           (Headers.of_list
+              [ "host", "localhost"
+              ; "connection", "upgrade"
+              ; "upgrade", "echo"
+              ; "content-length", "0"
+              ])
+         `GET
+         "/upgrade")
+      ~error_handler:client_error_handler
+      ~response_handler:(fun response _body -> resolve upgraded response)
+  in
+  Body.Writer.close request_body;
+  let response = await upgraded in
+  Alcotest.(check int) "status" 101 (Status.to_code response.status);
+  let message = "hello over echo" in
+  let echoed = Miou.Computation.create () in
+  let received = Stdlib.Buffer.create 16 in
+  let echo_client =
+    Echo.create ~pending:message (fun t s ->
+      Stdlib.Buffer.add_string received s;
+      if Stdlib.Buffer.length received >= String.length message
+      then (
+        Echo.shutdown t;
+        resolve echoed (Stdlib.Buffer.contents received)))
+  in
+  Ache_miou.Client.upgrade client (Runtime.make (module Echo) echo_client);
+  Alcotest.(check string) "echoed" message (await echoed);
+  Ache_miou.Client.shutdown client
+
 let test_upgrade () =
   with_server (fun addr ->
     let socket = connect addr in
-    let client = Ache_miou.Client.create_connection socket in
-    let upgraded = Miou.Computation.create () in
-    let request_body =
-      Ache_miou.Client.request
-        client
-        (Request.create
-           ~headers:
-             (Headers.of_list
-                [ "host", "localhost"
-                ; "connection", "upgrade"
-                ; "upgrade", "echo"
-                ; "content-length", "0"
-                ])
-           `GET
-           "/upgrade")
-        ~error_handler:client_error_handler
-        ~response_handler:(fun response _body -> resolve upgraded response)
-    in
-    Body.Writer.close request_body;
-    let response = await upgraded in
-    Alcotest.(check int) "status" 101 (Status.to_code response.status);
-    let message = "hello over echo" in
-    let echoed = Miou.Computation.create () in
-    let received = Stdlib.Buffer.create 16 in
-    let echo_client =
-      Echo.create ~pending:message (fun t s ->
-        Stdlib.Buffer.add_string received s;
-        if Stdlib.Buffer.length received >= String.length message
-        then (
-          Echo.shutdown t;
-          resolve echoed (Stdlib.Buffer.contents received)))
-    in
-    Ache_miou.Client.upgrade client (Runtime.make (module Echo) echo_client);
-    Alcotest.(check string) "echoed" message (await echoed);
-    Ache_miou.Client.shutdown client;
+    upgrade_echo (Ache_miou.Client.create_connection socket);
     Miou_unix.close socket)
+
+let client_config = { Config.default with read_buffer_size = 0x800 }
+let client_pooled () = Ache.Ache_private.Buffer_pool.pooled 0x800
+
+let test_client_buffer_pool () =
+  with_server (fun addr ->
+    let with_client f =
+      let socket = connect addr in
+      f (Ache_miou.Client.create_connection ~config:client_config socket);
+      Miou_unix.close socket
+    in
+    let exchange () =
+      with_client (fun client ->
+        let response, body =
+          request
+            client
+            (Request.create
+               ~headers:(Headers.of_list [ "host", "localhost" ])
+               `GET
+               "/hello")
+        in
+        Alcotest.(check int) "status" 200 (Status.to_code response.status);
+        Alcotest.(check string) "body" "hello world" body;
+        Ache_miou.Client.shutdown client)
+    in
+    let before = client_pooled () in
+    exchange ();
+    let after = client_pooled () in
+    Alcotest.(check int)
+      "read and write buffers given back"
+      (Int.max before 2)
+      after;
+    exchange ();
+    Alcotest.(check int) "given back again" after (client_pooled ());
+    with_client upgrade_echo;
+    Alcotest.(check int)
+      "an upgraded client keeps its read buffer"
+      (after - 1)
+      (client_pooled ()))
 
 let test_connect_tunnel_bytes_after_head () =
   with_server (fun addr ->
@@ -4892,6 +4933,9 @@ let () =
           , `Quick
           , test_many_requests_bounded_stack )
         ; "101 upgrade to an echo protocol", `Quick, test_upgrade
+        ; ( "a closed client gives its buffers to the pool"
+          , `Quick
+          , test_client_buffer_pool )
         ; ( "a closed connection gives its buffers to the pool"
           , `Quick
           , test_buffer_pool )
