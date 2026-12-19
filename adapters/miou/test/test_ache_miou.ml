@@ -3570,7 +3570,7 @@ let test_idle_timeout_then_request () =
   Alcotest.(check int) "no request handled" 0 !requests_seen;
   Alcotest.(check int) "no error" 0 (List.length !server_errors)
 
-let test_client_shutdown_with_pending_read () =
+let test_client_shutdown_with_pending_read ~raise_error () =
   let errors = ref [] in
   Miou_unix.run ~domains:0 (fun () ->
     with_timeout 5.0 (fun () ->
@@ -3587,14 +3587,20 @@ let test_client_shutdown_with_pending_read () =
              ~headers:(Headers.of_list [ "host", "localhost" ])
              `GET
              "/")
-          ~error_handler:(fun error -> errors := error :: !errors)
+          ~error_handler:(fun error ->
+            errors := error :: !errors;
+            if raise_error then raise Exit)
           ~response_handler:(fun _ _ -> Alcotest.fail "unexpected response")
       in
       Body.Writer.close request_body;
       let (_ : string) = read_head server_end in
       send server_end "HTTP/1.1 200 OK\r\ncontent-le";
       Miou_unix.sleep 0.05;
-      Ache_miou.Client.shutdown client;
+      if raise_error
+      then
+        Alcotest.check_raises "handler exception" Exit (fun () ->
+          Ache_miou.Client.shutdown client)
+      else Ache_miou.Client.shutdown client;
       Alcotest.(check bool)
         "peer sees the end of input"
         true
@@ -5286,7 +5292,10 @@ let () =
           , test_idle_timeout_then_request )
         ; ( "Client.shutdown with a read pending"
           , `Quick
-          , test_client_shutdown_with_pending_read )
+          , test_client_shutdown_with_pending_read ~raise_error:false )
+        ; ( "Client.shutdown when an error handler raises"
+          , `Quick
+          , test_client_shutdown_with_pending_read ~raise_error:true )
         ; ( "Client.shutdown with a write blocked"
           , `Quick
           , test_client_shutdown_with_blocked_write )

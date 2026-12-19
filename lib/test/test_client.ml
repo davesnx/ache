@@ -208,7 +208,31 @@ let no_pipelining_after_post ~bytewise =
   check_ex "GET 2" ~statuses:[ 200 ] ~body:"r2" ex2;
   check_ex "GET 3" ~statuses:[ 200 ] ~body:"r3" ex3
 
-let early_close_stops_body ~bytewise =
+let no_pipelining_after_close ~bytewise =
+  let t =
+    create ~config:{ Config.default with max_pipelined_requests = 3 } ()
+  in
+  let first = send t "/1" in
+  let last = send ~headers:[ "host", "a"; "connection", "close" ] t "/2" in
+  let unsent = send t "/3" in
+  Alcotest.(check string)
+    "pipeline ends with the closing request"
+    "GET /1 HTTP/1.1\r\n\
+     host: a\r\n\
+     \r\n\
+     GET /2 HTTP/1.1\r\n\
+     host: a\r\n\
+     connection: close\r\n\
+     \r\n"
+    (take_written t);
+  feed ~bytewise t (ok "a" ^ ok "b");
+  check_ex "first" ~statuses:[ 200 ] ~body:"a" first;
+  check_ex "last" ~statuses:[ 200 ] ~body:"b" last;
+  check_ex "unsent" ~errors:[ "Connection_closed" ] unsent;
+  Alcotest.(check string) "no further requests" "" (take_written t);
+  check_closed "closed" t
+
+let early_close_stops_body prefix suffix ~bytewise =
   let t = create () in
   let ex =
     send
@@ -220,19 +244,93 @@ let early_close_stops_body ~bytewise =
       "/"
   in
   ignore (take_written t);
-  feed
-    ~bytewise
-    t
-    "HTTP/1.1 413 Content Too Large\r\n\
-     Connection: close\r\n\
-     Content-Length: 0\r\n\
-     \r\n";
+  let response = prefix ^ suffix in
+  let head =
+    Printf.sprintf
+      "HTTP/1.1 413 Content Too Large\r\n\
+       Connection: close\r\n\
+       Content-Length: %d\r\n\
+       \r\n"
+      (String.length response)
+  in
+  feed ~bytewise t (head ^ prefix);
+  Alcotest.(check bool) "upload stopped" true (Body.Writer.is_closed ex.writer);
   Body.Writer.write_string ex.writer "def";
   Body.Writer.close ex.writer;
   pump t;
-  check_ex "POST" ~statuses:[ 413 ] ex;
   Alcotest.(check string) "rest of the body not written" "" (take_written t);
+  feed ~bytewise t suffix;
+  check_ex "POST" ~statuses:[ 413 ] ~body:response ex;
+  Alcotest.(check bool) "received EOF" true ex.body_eof;
   check_closed "closed" t
+
+let early_close_during_write ~complete () =
+  let t = create () in
+  let ex =
+    send
+      ~meth:`POST
+      ~headers:[ "host", "a"; "content-length", "6" ]
+      ~close_body:false
+      t
+      "/"
+  in
+  ignore (take_written t : string);
+  let results = ref [] in
+  let queue s =
+    Body.Writer.write_string ex.writer s;
+    Body.Writer.flush ex.writer (fun r -> results := (s, r) :: !results)
+  in
+  queue "a";
+  queue "bc";
+  (match Client_connection.next_write_operation t.c with
+  | `Write vs -> Alcotest.(check int) "in flight" 3 (Iovec.lengthv vs)
+  | _ -> Alcotest.fail "expected upload");
+  queue "def";
+  let input =
+    "HTTP/1.1 413 Content Too Large\r\n\
+     Connection: close\r\n\
+     Content-Length: 4\r\n\
+     \r\n\
+     n"
+    ^ if complete then "ope" else ""
+  in
+  let len = String.length input in
+  let bs = Bigstring.of_string input ~off:0 ~len in
+  Alcotest.(check int)
+    "consumed"
+    len
+    (Client_connection.read t.c bs ~off:0 ~len);
+  ignore
+    (Client_connection.next_read_operation t.c : [ `Read | `Close | `Yield ]);
+  Alcotest.(check int) "write still outstanding" 0 (List.length !results);
+  Client_connection.report_write_result t.c (`Ok 1);
+  if complete then pump t else feed ~bytewise:false t "ope";
+  Alcotest.(check string) "no retry or queued bytes" "" (take_written t);
+  Alcotest.(check bool)
+    "each flush answered once"
+    true
+    (List.rev !results = [ "a", `Written; "bc", `Closed; "def", `Closed ]);
+  check_ex "rejection" ~statuses:[ 413 ] ~body:"nope" ex
+
+let local_close_keeps_upload ~bytewise =
+  let t = create () in
+  let ex =
+    send
+      ~meth:`POST
+      ~headers:[ "host", "a"; "connection", "close"; "content-length", "3" ]
+      ~close_body:false
+      t
+      "/"
+  in
+  ignore (take_written t : string);
+  feed ~bytewise t "HTTP/1.1 100 Continue\r\n\r\n";
+  Body.Writer.write_char ex.writer 'a';
+  feed ~bytewise t "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no";
+  Body.Writer.write_string ex.writer "bc";
+  Body.Writer.close ex.writer;
+  feed ~bytewise t "k";
+  Alcotest.(check string) "local close permits upload" "abc" (take_written t);
+  check_ex "POST" ~statuses:[ 200 ] ~body:"ok" ex
 
 let invalid_request_then_valid ~bytewise =
   let t = create () in
@@ -324,6 +422,45 @@ let pending_at_shutdown ~bytewise:_ =
   check_ex "first" ~errors:[ "Connection_closed" ] ex1;
   check_ex "second" ~errors:[ "Connection_closed" ] ex2;
   check_closed "closed" t
+
+let raising_shutdown ~report_exn () =
+  let t = create ~config:pipelining () in
+  let errors = ref [] in
+  let request target fail =
+    let headers = Headers.of_list [ "host", "a" ] in
+    Client_connection.request
+      t.c
+      (Request.create ~headers `GET target)
+      ~response_handler:(fun _ _ -> Alcotest.fail "unexpected response")
+      ~error_handler:(fun e ->
+        errors := (target, error_to_string e) :: !errors;
+        fail ())
+    |> Body.Writer.close
+  in
+  request "/1" (fun () -> raise Exit);
+  request "/2" (fun () ->
+    Client_connection.shutdown t.c;
+    raise Not_found);
+  request "/3" ignore;
+  pump t;
+  let woke = ref false in
+  Client_connection.yield_writer t.c (fun () ->
+    woke := true;
+    raise Division_by_zero);
+  Alcotest.check_raises "first handler wins" Exit (fun () ->
+    if report_exn
+    then Client_connection.report_exn t.c End_of_file
+    else Client_connection.shutdown t.c);
+  check_closed "closed despite exceptions" t;
+  Alcotest.(check bool) "writer woken" true !woke;
+  Client_connection.shutdown t.c;
+  Alcotest.(check (list (pair string string)))
+    "each notified once"
+    [ ("/1", if report_exn then "Exn End_of_file" else "Connection_closed")
+    ; "/2", "Connection_closed"
+    ; "/3", "Connection_closed"
+    ]
+    (List.rev !errors)
 
 let pending_after_malformed ~bytewise =
   let t = create () in
@@ -890,6 +1027,56 @@ let write_closed_after_101 ~bytewise =
   | `Write _ | `Close _ -> ());
   check_ex "upgrade" ~statuses:[ 101 ] ex
 
+let shutdown_pipelined_body ~bytewise =
+  let t = create ~config:pipelining () in
+  let first = send t "/a" in
+  let events = ref [] in
+  let rec read body =
+    Body.Reader.schedule_read
+      body
+      ~on_eof:(fun () -> Alcotest.fail "partial response ended normally")
+      ~on_error:(fun () ->
+        events := "error" :: !events;
+        Client_connection.shutdown t.c)
+      ~on_read:(fun bs ~off ~len ->
+        events := Bigstring.substring bs ~off ~len :: !events;
+        read body)
+  in
+  let body = ref None in
+  let headers = Headers.of_list [ "host", "a" ] in
+  Client_connection.request
+    t.c
+    (Request.create ~headers `GET "/b")
+    ~error_handler:(fun e -> Alcotest.fail (error_to_string e))
+    ~response_handler:(fun _ b ->
+      body := Some b;
+      read b)
+  |> Body.Writer.close;
+  pump t;
+  let input = ok "a" ^ "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nb" in
+  (if bytewise
+   then feed ~bytewise t input
+   else
+     let len = String.length input in
+     let bs = Bigstring.of_string input ~off:0 ~len in
+     Alcotest.(check int)
+       "consumed"
+       len
+       (Client_connection.read t.c bs ~off:0 ~len));
+  Client_connection.shutdown t.c;
+  Client_connection.shutdown t.c;
+  check_closed "closed" t;
+  check_ex "first" ~statuses:[ 200 ] ~body:"a" first;
+  Alcotest.(check bool)
+    "first ended normally"
+    true
+    (first.body_eof && not first.body_error);
+  read (Option.get !body);
+  Alcotest.(check (list string))
+    "second ending"
+    [ "b"; "error" ]
+    (List.rev !events)
+
 let response_body_endings ~bytewise =
   List.iter
     (fun (case, input, finish, expected) ->
@@ -1020,7 +1207,23 @@ let tests =
   ; both "second response after the last one closes" second_response
   ; both "CRLF around responses is discarded" crlf_between
   ; both "no pipelining behind a POST" no_pipelining_after_post
-  ; both "early Connection: close stops the request body" early_close_stops_body
+  ; both "pipeline stops after Connection: close" no_pipelining_after_close
+  ; both
+      "closing response head stops the upload"
+      (early_close_stops_body "" "nope")
+  ; both
+      "partial closing response stops the upload"
+      (early_close_stops_body "n" "ope")
+  ; both
+      "early Connection: close stops the request body"
+      (early_close_stops_body "" "")
+  ; ( "closing response during a write"
+    , `Quick
+    , early_close_during_write ~complete:false )
+  ; ( "closing response ends during a write"
+    , `Quick
+    , early_close_during_write ~complete:true )
+  ; both "local close permits upload after Continue" local_close_keeps_upload
   ; both "invalid request raises, next request works" invalid_request_then_valid
   ; both
       "HTTP/1.0 response with Transfer-Encoding closes"
@@ -1028,6 +1231,12 @@ let tests =
   ; both "pending requests after Connection: close" pending_after_close_option
   ; both "pending requests at EOF" pending_at_eof
   ; both "pending requests at shutdown" pending_at_shutdown
+  ; ( "shutdown survives raising error handlers"
+    , `Quick
+    , raising_shutdown ~report_exn:false )
+  ; ( "report_exn survives raising error handlers"
+    , `Quick
+    , raising_shutdown ~report_exn:true )
   ; both "pending requests after a malformed response" pending_after_malformed
   ; both "obs-fold in a response" obs_fold
   ; "obs-fold value", `Quick, obs_fold_value
@@ -1066,6 +1275,7 @@ let tests =
       "request after the write side closed, earlier response still read"
       request_after_write_closed_while_reading
   ; both "response body: one final ending" response_body_endings
+  ; both "shutdown ends a partial pipelined response" shutdown_pipelined_body
   ; both "write side closed after a 101" write_closed_after_101
   ; ( "a finished request body gives its buffer back"
     , `Quick

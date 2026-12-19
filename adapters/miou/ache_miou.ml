@@ -1643,9 +1643,7 @@ struct
         ~error_handler
         ~response_handler
 
-    let shutdown t =
-      Read_closed.close t.read_closed;
-      Upgradable.shutdown t.runtime;
+    let stop_and_wait t =
       ignore (Miou.Computation.try_return t.stopped `Abort : bool);
       Signal.wake t.main;
       if not t.awaited
@@ -1653,6 +1651,12 @@ struct
         t.awaited <- true;
         let (_ : (unit, exn) result) = Miou.await t.task in
         ())
+
+    let shutdown t =
+      Read_closed.close t.read_closed;
+      Fun.protect
+        ~finally:(fun () -> stop_and_wait t)
+        (fun () -> Upgradable.shutdown t.runtime)
 
     let is_closed t = Upgradable.is_closed t.runtime
 
