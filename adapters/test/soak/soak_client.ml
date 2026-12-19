@@ -102,7 +102,29 @@ let tls_conn st fd =
   in
   let state, hello = Tls.Engine.client config in
   let state = ref state
-  and lock = Mutex.create () in
+  and lock = Mutex.create ()
+  and output = Queue.create () in
+  let rec drain data =
+    raw_write fd data 0 (String.length data);
+    match
+      Mutex.protect lock (fun () ->
+        Queue.drop output;
+        Queue.peek_opt output)
+    with
+    | None -> ()
+    | Some next -> drain next
+  in
+  let with_tls f =
+    let result, first =
+      Mutex.protect lock (fun () ->
+        let result, records = f () in
+        let idle = Queue.is_empty output in
+        Option.iter (fun data -> Queue.push data output) records;
+        result, if idle then records else None)
+    in
+    Option.iter drain first;
+    result
+  in
   raw_write fd hello 0 (String.length hello);
   let raw = Bytes.create 65536
   and inbox = Buffer.create 65536 in
@@ -110,18 +132,19 @@ let tls_conn st fd =
   let pump () =
     let n = Unix.read fd raw 0 (Bytes.length raw) in
     if n = 0 then raise Eof;
-    Mutex.lock lock;
-    match Tls.Engine.handle_tls !state (Bytes.sub_string raw 0 n) with
-    | Ok (s, eof, `Response r, `Data d) ->
-      state := s;
-      Option.iter (fun r -> raw_write fd r 0 (String.length r)) r;
-      Mutex.unlock lock;
+    let input = Bytes.sub_string raw 0 n in
+    match
+      with_tls (fun () ->
+        match Tls.Engine.handle_tls !state input with
+        | Ok (s, eof, `Response r, `Data d) ->
+          state := s;
+          Ok (eof, d), r
+        | Error (f, `Response r) -> Error f, Some r)
+    with
+    | Ok (eof, d) ->
       Option.iter (Buffer.add_string inbox) d;
       if eof <> None && d = None then raise Eof
-    | Error (f, `Response r) ->
-      raw_write fd r 0 (String.length r);
-      Mutex.unlock lock;
-      failwith ("tls: " ^ Tls.Engine.string_of_failure f)
+    | Error f -> failwith ("tls: " ^ Tls.Engine.string_of_failure f)
   in
   while Tls.Engine.handshake_in_progress !state do
     pump ()
@@ -141,18 +164,13 @@ let tls_conn st fd =
       k
   in
   let send s off len =
-    Mutex.lock lock;
-    match Tls.Engine.send_application_data !state [ String.sub s off len ] with
-    | Some (s', out) ->
-      state := s';
-      (try raw_write fd out 0 (String.length out) with
-      | e ->
-        Mutex.unlock lock;
-        raise e);
-      Mutex.unlock lock
-    | None ->
-      Mutex.unlock lock;
-      failwith "tls: not ready"
+    let data = String.sub s off len in
+    with_tls (fun () ->
+      match Tls.Engine.send_application_data !state [ data ] with
+      | Some (s', out) ->
+        state := s';
+        (), Some out
+      | None -> failwith "tls: not ready")
   in
   { send; recv }
 
@@ -351,7 +369,13 @@ let conn_loop id deadline =
   done
 
 let () =
+  if not (Float.is_finite seconds && seconds > 0.)
+  then invalid_arg "SOAK_SECONDS must be finite and positive";
+  if conns <= 0 then invalid_arg "SOAK_CONNS must be positive";
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+  Thread.set_uncaught_exception_handler (fun exn ->
+    Atomic.incr failures;
+    Thread.default_uncaught_exception_handler exn);
   if tls then Mirage_crypto_rng_unix.use_default ();
   let deadline = Unix.gettimeofday () +. seconds in
   let ts =
@@ -359,6 +383,7 @@ let () =
       Thread.create (fun () -> conn_loop id deadline) ())
   in
   List.iter Thread.join ts;
+  if Atomic.get requests = 0 then fail "no responses received";
   Printf.printf
     "seed=%d requests=%d (%.0f/s) bytes=%d (%.0f MB/s) resets=%d failures=%d\n\
      %!"
