@@ -1104,6 +1104,29 @@ let read_head socket =
   in
   go ()
 
+let test_client_shutdown_raising_handler () =
+  fail_read := false;
+  fail_write := false;
+  closes := 0;
+  run (fun () ->
+    let server, socket = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+    Test_runtime.Client.create_connection socket >>= fun client ->
+    let headers = Headers.of_list [ "host", "localhost" ] in
+    Test_runtime.Client.request
+      client
+      (Request.create ~headers `GET "/")
+      ~error_handler:(fun _ -> raise Exit)
+      ~response_handler:(fun _ _ -> Alcotest.fail "unexpected response")
+    |> Body.Writer.close;
+    read_head server >>= fun _ ->
+    Alcotest.check_raises "handler exception" Exit (fun () ->
+      ignore (Test_runtime.Client.shutdown client : unit Lwt.t));
+    Alcotest.(check int) "close started" 1 !closes;
+    read_all server >>= fun rest ->
+    Alcotest.(check string) "peer sees end of input" "" rest;
+    Test_runtime.Client.shutdown client >>= fun () -> Lwt_unix.close server);
+  Alcotest.(check int) "close called once" 1 !closes
+
 let test_flush_after_peer_closed () =
   let flushed, resolve_flushed = Lwt.wait () in
   stream_flush_closed := Some resolve_flushed;
@@ -4715,6 +4738,9 @@ let () =
         ; ( "client shutdown closes the socket once"
           , `Quick
           , test_client_shutdown_closes_once )
+        ; ( "Client.shutdown when an error handler raises"
+          , `Quick
+          , test_client_shutdown_raising_handler )
         ; "peer closes mid-body", `Quick, test_eof_mid_body
         ; ( "a half-closed request gets all of a 16 MiB streamed response"
           , `Quick

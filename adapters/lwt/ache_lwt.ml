@@ -175,10 +175,12 @@ module IO_loop = struct
       match !closing with
       | Some closing -> closing
       | None ->
-        let p =
-          Lwt.catch (fun () -> close socket) (fun (_ : exn) -> Lwt.return_unit)
-        in
+        let p, resolve = Lwt.wait () in
         closing := Some p;
+        let finished () = Lwt.wakeup_later resolve () in
+        (match close socket with
+        | result -> Lwt.on_termination result finished
+        | exception _ -> finished ());
         p
 
   (* The state of the two loops of a connection. They run on callbacks, which
@@ -1764,8 +1766,12 @@ struct
       }
 
     let shutdown_runtime runtime close =
-      Upgradable.shutdown runtime;
-      close ()
+      match Upgradable.shutdown runtime with
+      | () -> close ()
+      | exception exn ->
+        let bt = Printexc.get_raw_backtrace () in
+        ignore (close () : unit Lwt.t);
+        Printexc.raise_with_backtrace exn bt
 
     let arm reuse connection runtime close =
       if (not reuse.upgraded) && Option.is_none reuse.deadline

@@ -2574,7 +2574,7 @@ let test_idle_timeout_then_request () =
      the pending read before the request arrives, so nothing is read. *)
   Poison_flow.check ~bytes_sent:0
 
-let test_client_shutdown_with_pending_read () =
+let test_client_shutdown_with_pending_read ~raise_error () =
   Poison_flow.reset ();
   let errors = ref [] in
   Eio_main.run (fun env ->
@@ -2591,7 +2591,9 @@ let test_client_shutdown_with_pending_read () =
              ~headers:(Headers.of_list [ "host", "localhost" ])
              `GET
              "/")
-          ~error_handler:(fun error -> errors := error :: !errors)
+          ~error_handler:(fun error ->
+            errors := error :: !errors;
+            if raise_error then raise Exit)
           ~response_handler:(fun _ _ -> Alcotest.fail "unexpected response")
       in
       Body.Writer.close request_body;
@@ -2604,7 +2606,16 @@ let test_client_shutdown_with_pending_read () =
          fun () -> Eio.Time.sleep (Eio.Stdenv.clock env) 0.05);
       Fun.protect
         ~finally:(fun () -> Poison_flow.shutdown_delay := ignore)
-        (fun () -> Eio.Promise.await (Ache_eio.Client.shutdown client));
+        (fun () ->
+           if raise_error
+           then (
+             Alcotest.check_raises "handler exception" Exit (fun () ->
+               ignore (Ache_eio.Client.shutdown client : unit Eio.Promise.t));
+             Alcotest.(check bool)
+               "peer sees EOF after exception"
+               true
+               (Eio.Buf_read.at_end_of_input reader));
+           Eio.Promise.await (Ache_eio.Client.shutdown client));
       Alcotest.(check bool)
         "peer sees the end of input"
         true
@@ -5411,7 +5422,10 @@ let () =
           , test_idle_timeout_then_request )
         ; ( "Client.shutdown cancels no read before its Send shutdown"
           , `Quick
-          , test_client_shutdown_with_pending_read )
+          , test_client_shutdown_with_pending_read ~raise_error:false )
+        ; ( "Client.shutdown when an error handler raises"
+          , `Quick
+          , test_client_shutdown_with_pending_read ~raise_error:true )
         ; ( "bytes sent before a delayed 101 reach the new protocol"
           , `Quick
           , test_upgrade_with_read_pending )
