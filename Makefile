@@ -36,6 +36,11 @@ clean: ## Clean artifacts
 test: ## Run the unit tests
 	$(DUNE) build --root . @runtest
 
+.PHONY: soak
+soak: ## Check every response byte under random pipelined load and resets, on each runtime, plain and TLS, with released pool buffers poisoned (adapters/test/soak/run.sh -h)
+	$(DUNE) build --root . --profile=release adapters/test/soak
+	SOAK_BIN=_build/default/adapters/test/soak adapters/test/soak/run.sh $(SOAK_RUNS)
+
 .PHONY: test-watch
 test-watch: ## Run the unit tests in watch mode
 	$(DUNE) build --root . @runtest -w

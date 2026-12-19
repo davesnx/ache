@@ -1,0 +1,37 @@
+(library
+ (name soak_handler)
+ (modules soak_handler)
+ (libraries ache unix))
+
+(executable
+ (name soak_client)
+ (modules soak_client)
+ (libraries unix threads.posix ache-tls mirage-crypto-rng.unix))
+
+(executables
+ (names soak_eio)
+ (modules soak_eio)
+ (libraries soak_handler ache-eio eio_main))
+
+(executables
+ (names soak_lwt)
+ (modules soak_lwt)
+ (libraries soak_handler ache-lwt lwt.unix))
+
+(executables
+ (names soak_miou)
+ (modules soak_miou)
+ (libraries soak_handler ache-miou miou.unix))
+
+(executables
+ (names soak_tls)
+ (modules soak_tls)
+ (libraries
+  soak_handler
+  ache_test_certs
+  ache-eio-tls
+  ache-lwt-tls
+  ache-miou-tls
+  eio_main
+  lwt.unix
+  miou.unix))
