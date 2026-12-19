@@ -9,7 +9,7 @@ let () =
        Ache_miou.Server.run
          ~domains
          ~backlog:512
-         ~on_listen:(fun _ -> print_endline "ready")
+         ~on_listen:ready_unix
          ~on_error:(fun e ->
            prerr_endline ("server error: " ^ Printexc.to_string e))
          ~request_handler:(request_handler ?proxy:None)

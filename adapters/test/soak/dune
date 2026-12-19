@@ -1,7 +1,7 @@
 (library
  (name soak_handler)
  (modules soak_handler)
- (libraries ache))
+ (libraries ache unix))
 
 (executable
  (name soak_client)

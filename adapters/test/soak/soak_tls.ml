@@ -21,7 +21,7 @@ let () =
             (Eio.Stdenv.net env)
             (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
         in
-        print_endline "ready";
+        ready_eio (Eio.Net.listening_addr socket);
         Eio.Net.run_server
           socket
           ~on_error
@@ -44,7 +44,7 @@ let () =
        Lwt_unix.setsockopt fd Unix.SO_REUSEADDR true;
        let* () = Lwt_unix.bind fd addr in
        Lwt_unix.listen fd 512;
-       print_endline "ready";
+       ready_unix (Lwt_unix.getsockname fd);
        let rec loop () =
          let* client, a = Lwt_unix.accept fd in
          Lwt.async (fun () -> handler client a);
@@ -55,7 +55,7 @@ let () =
     Miou_unix.run (fun () ->
       let socket = Miou_unix.tcpv4 () in
       Miou_unix.bind_and_listen ~backlog:512 socket addr;
-      print_endline "ready";
+      ready_unix (Unix.getsockname (Miou_unix.to_file_descr socket));
       let orphans = Miou.orphans () in
       let rec clean () =
         match Miou.care orphans with

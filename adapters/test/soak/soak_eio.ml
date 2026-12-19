@@ -5,13 +5,11 @@ let () =
   let domains = try int_of_string Sys.argv.(2) with _ -> 1 in
   Eio_main.run (fun env ->
     let net = Eio.Stdenv.net env in
-    let proxy sw : proxy =
+    let proxy addr sw : proxy =
      fun ~on_response k ->
       Eio.Fiber.fork ~sw (fun () ->
         Eio.Switch.run (fun sw ->
-          let flow =
-            Eio.Net.connect ~sw net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
-          in
+          let flow = Eio.Net.connect ~sw net addr in
           let client = Ache_eio.Client.create_connection ~sw flow in
           let finished, resolve = Eio.Promise.create () in
           let finish () = ignore (Eio.Promise.try_resolve resolve ()) in
@@ -35,7 +33,8 @@ let () =
           net
           (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
       in
-      print_endline "ready";
+      let upstream = Eio.Net.listening_addr socket in
+      ready_eio upstream;
       Eio.Net.run_server
         socket
         ~additional_domains:(Eio.Stdenv.domain_mgr env, domains - 1)
@@ -44,7 +43,7 @@ let () =
         (fun flow addr ->
            Eio.Switch.run (fun sw ->
              Ache_eio.Server.create_connection_handler
-               ~request_handler:(request_handler ~proxy:(proxy sw))
+               ~request_handler:(request_handler ~proxy:(proxy upstream sw))
                ~error_handler
                flow
                addr))))

@@ -1,5 +1,15 @@
 open Ache
 
+let ready port = Printf.printf "ready %d\n%!" port
+
+let ready_unix = function
+  | Unix.ADDR_INET (_, port) -> ready port
+  | Unix.ADDR_UNIX _ -> assert false
+
+let ready_eio = function
+  | `Tcp (_, port) -> ready port
+  | `Unix _ -> assert false
+
 let pattern n = String.init n (fun i -> Char.chr (((i * 31) + n) land 255))
 
 type proxy =
