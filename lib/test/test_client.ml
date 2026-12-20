@@ -375,6 +375,27 @@ let pending_after_close_option ~bytewise =
   close_input t;
   check_ex "second, after EOF" ~errors:[ "Connection_closed" ] ex2
 
+let streaming_pipeline_close ~bytewise =
+  let t = create ~config:pipelining () in
+  let first = send t "/1" in
+  let last = send t "/2" in
+  let pending = send t "/3" in
+  feed
+    ~bytewise
+    t
+    (ok "a"
+    ^ "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nb");
+  check_ex "first" ~statuses:[ 200 ] ~body:"a" first;
+  check_ex "initial bytes" ~statuses:[ 200 ] ~body:"b" last;
+  feed ~bytewise t "c";
+  check_ex "before EOF" ~statuses:[ 200 ] ~body:"bc" last;
+  check_ex "still pending" pending;
+  feed ~bytewise t "d";
+  check_ex "complete" ~statuses:[ 200 ] ~body:"bcd" last;
+  Alcotest.(check bool) "received EOF" true last.body_eof;
+  check_ex "cancelled" ~errors:[ "Connection_closed" ] pending;
+  check_closed "closed" t
+
 let eof_cases =
   [ "no response", "", [], "", [ "Connection_closed" ]
   ; "EOF after one response", ok "r1", [ 200 ], "r1", []
@@ -1229,6 +1250,7 @@ let tests =
       "HTTP/1.0 response with Transfer-Encoding closes"
       http_1_0_with_transfer_encoding
   ; both "pending requests after Connection: close" pending_after_close_option
+  ; both "a closing pipelined response streams" streaming_pipeline_close
   ; both "pending requests at EOF" pending_at_eof
   ; both "pending requests at shutdown" pending_at_shutdown
   ; ( "shutdown survives raising error handlers"

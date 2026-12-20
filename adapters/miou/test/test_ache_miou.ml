@@ -2033,6 +2033,7 @@ module Failing_io = struct
 
   let fail_read = ref false
   let fail_write = ref false
+  let before_write : (unit -> unit) ref = ref ignore
   let shutdowns : Unix.shutdown_command list ref = ref []
 
   let read socket buffer ~off ~len =
@@ -2044,6 +2045,7 @@ module Failing_io = struct
       raise End_of_file
 
   let writev socket iovecs =
+    !before_write ();
     if !fail_write then failwith "write failed";
     match
       List.iter
@@ -3608,6 +3610,47 @@ let test_client_shutdown_with_pending_read ~raise_error () =
       Miou_unix.close client_end;
       Miou_unix.close server_end));
   Alcotest.(check int) "one error" 1 (List.length !errors)
+
+let test_client_failed_upload_flush () =
+  Failing_io.fail_read := false;
+  Failing_io.fail_write := false;
+  let pending = ref false in
+  let results = ref [] in
+  Fun.protect ~finally:(fun () -> Failing_io.before_write := ignore)
+  @@ fun () ->
+  Miou_unix.run ~domains:0 (fun () ->
+    with_timeout 5.0 (fun () ->
+      let socket, server = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+      let socket = Miou_unix.of_file_descr socket
+      and server = Miou_unix.of_file_descr server in
+      let client = Failing_runtime.Client.create_connection socket in
+      let writing = Miou.Computation.create () in
+      let received = Miou.Computation.create () in
+      let body =
+        Failing_runtime.Client.request
+          client
+          ~flush_headers_immediately:true
+          upload_request
+          ~error_handler:ignore
+          ~response_handler:(fun _ _ -> resolve received ())
+      in
+      let (_ : string) = read_head server in
+      (Failing_io.before_write :=
+         fun () ->
+           resolve writing ();
+           await received;
+           pending := !results = [];
+           failwith "write failed");
+      Body.Writer.write_string body "abc";
+      Body.Writer.flush body (fun r -> results := r :: !results);
+      await writing;
+      send server partial_413;
+      Alcotest.(check bool) "peer sees EOF" true (at_end_of_input server);
+      Failing_runtime.Client.shutdown client;
+      Miou_unix.close socket;
+      Miou_unix.close server));
+  Alcotest.(check bool) "write still outstanding" true !pending;
+  Alcotest.(check bool) "flush closed once" true (!results = [ `Closed ])
 
 let test_upgrade_with_read_pending () =
   with_server (fun addr ->
@@ -5296,6 +5339,9 @@ let () =
         ; ( "Client.shutdown when an error handler raises"
           , `Quick
           , test_client_shutdown_with_pending_read ~raise_error:true )
+        ; ( "client flush after a closing response and a failed write"
+          , `Quick
+          , test_client_failed_upload_flush )
         ; ( "Client.shutdown with a write blocked"
           , `Quick
           , test_client_shutdown_with_blocked_write )

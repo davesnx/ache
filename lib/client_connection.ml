@@ -402,6 +402,17 @@ let rec has_response_byte bs i stop =
 let read_with_more t bs ~off ~len more =
   let idle = not (is_active t) in
   let consumed = Reader.read_with_more t.reader bs ~off ~len more in
+  (if
+     Writer.stop_requested t.writer
+     && is_active t
+     && Response_descriptor.persistent_connection (current_respd_exn t)
+   then
+     match reading t with
+     | None -> ()
+     | Some respd ->
+       while current_respd_exn t != respd do
+         advance_request_queue t
+       done);
   if is_active t
   then Response_descriptor.flush_response_body (current_respd_exn t)
   else if idle && has_response_byte bs off (off + consumed)

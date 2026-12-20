@@ -901,7 +901,7 @@ let fail_write = ref false
 let fail_shutdown = ref false
 
 (* Writes wait for it. *)
-let write_gate = ref Lwt.return_unit
+let write_gate : (unit -> unit Lwt.t) ref = ref Lwt.return
 
 (* Writes to this socket are dropped and complete at once, as those to a client
    that reads faster than the server writes. *)
@@ -926,7 +926,7 @@ module Test_io = struct
     else if Option.fold ~none:false ~some:(( == ) socket) !instant_socket
     then Lwt.return (`Ok (Iovec.lengthv iovecs))
     else
-      !write_gate >>= fun () ->
+      !write_gate () >>= fun () ->
       let vectors = Lwt_unix.IO_vectors.create () in
       List.iter
         (fun { Iovec.buffer; off; len } ->
@@ -1126,6 +1126,41 @@ let test_client_shutdown_raising_handler () =
     Alcotest.(check string) "peer sees end of input" "" rest;
     Test_runtime.Client.shutdown client >>= fun () -> Lwt_unix.close server);
   Alcotest.(check int) "close called once" 1 !closes
+
+let test_client_failed_upload_flush () =
+  fail_read := false;
+  fail_write := false;
+  let results = ref [] in
+  Fun.protect ~finally:(fun () -> write_gate := Lwt.return) @@ fun () ->
+  run (fun () ->
+    let server, socket = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+    Test_runtime.Client.create_connection socket >>= fun client ->
+    let received, signal = Lwt.wait () in
+    let body =
+      Test_runtime.Client.request
+        client
+        ~flush_headers_immediately:true
+        upload_request
+        ~error_handler:ignore
+        ~response_handler:(fun _ _ -> Lwt.wakeup_later signal ())
+    in
+    read_head server >>= fun _ ->
+    let writing, started = Lwt.wait () in
+    let gate, fail = Lwt.wait () in
+    (write_gate :=
+       fun () ->
+         Lwt.wakeup_later started ();
+         gate);
+    Body.Writer.write_string body "abc";
+    Body.Writer.flush body (fun r -> results := r :: !results);
+    writing >>= fun () ->
+    write_all server partial_413 >>= fun () ->
+    received >>= fun () ->
+    Alcotest.(check int) "write still outstanding" 0 (List.length !results);
+    Lwt.wakeup_later_exn fail (Failure "writev failed");
+    read_all server >>= fun _ ->
+    Test_runtime.Client.shutdown client >>= fun () -> Lwt_unix.close server);
+  Alcotest.(check bool) "flush closed once" true (!results = [ `Closed ])
 
 let test_flush_after_peer_closed () =
   let flushed, resolve_flushed = Lwt.wait () in
@@ -4054,7 +4089,7 @@ let test_write_timeout_restarts_after_drain () =
   let write_timeout = 0.25 in
   let clock, advance = manual_clock () in
   Fun.protect
-    ~finally:(fun () -> write_gate := Lwt.return_unit)
+    ~finally:(fun () -> write_gate := Lwt.return)
     (fun () ->
        with_server
          ~connection_handler:(fun ~request_handler ~error_handler socket addr ->
@@ -4080,7 +4115,7 @@ let test_write_timeout_restarts_after_drain () =
             settle () >>= fun () ->
             let write_blocked s =
               let gate, open_gate = Lwt.wait () in
-              write_gate := gate;
+              (write_gate := fun () -> gate);
               let flushed, resolve = Lwt.wait () in
               Body.Writer.write_string body s;
               Body.Writer.flush body (Lwt.wakeup_later resolve);
@@ -4741,6 +4776,9 @@ let () =
         ; ( "Client.shutdown when an error handler raises"
           , `Quick
           , test_client_shutdown_raising_handler )
+        ; ( "client flush after a closing response and a failed write"
+          , `Quick
+          , test_client_failed_upload_flush )
         ; "peer closes mid-body", `Quick, test_eof_mid_body
         ; ( "a half-closed request gets all of a 16 MiB streamed response"
           , `Quick
