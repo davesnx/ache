@@ -2634,9 +2634,10 @@ let test_client_shutdown_with_pending_read ~raise_error () =
         !Poison_flow.ops_after_cancel));
   Alcotest.(check int) "one error" 1 (List.length !errors)
 
-let test_client_failed_upload_flush () =
+let test_client_failed_upload_flush ~raise_flush =
   let pending = ref false in
   let results = ref [] in
+  let errors = ref [] in
   Fun.protect ~finally:(fun () -> Failing_flow.before_write := ignore)
   @@ fun () ->
   Eio_main.run (fun env ->
@@ -2652,7 +2653,7 @@ let test_client_failed_upload_flush () =
           client
           ~flush_headers_immediately:true
           upload_request
-          ~error_handler:ignore
+          ~error_handler:(fun error -> errors := error :: !errors)
           ~response_handler:(fun _ _ -> Eio.Promise.resolve signal ())
       in
       let reader = Eio.Buf_read.of_flow server ~max_size:65536 in
@@ -2664,7 +2665,9 @@ let test_client_failed_upload_flush () =
            pending := !results = [];
            failwith "write failed");
       Body.Writer.write_string body "abc";
-      Body.Writer.flush body (fun r -> results := r :: !results);
+      Body.Writer.flush body (fun r ->
+        results := r :: !results;
+        if raise_flush then raise Exit);
       Eio.Promise.await writing;
       Eio.Flow.copy_string partial_413 server;
       Alcotest.(check bool)
@@ -2673,7 +2676,11 @@ let test_client_failed_upload_flush () =
         (Eio.Buf_read.at_end_of_input reader);
       Eio.Promise.await (Ache_eio.Client.shutdown client)));
   Alcotest.(check bool) "write still outstanding" true !pending;
-  Alcotest.(check bool) "flush closed once" true (!results = [ `Closed ])
+  Alcotest.(check bool) "flush closed once" true (!results = [ `Closed ]);
+  Alcotest.(check bool)
+    "original write error reported once"
+    true
+    (!errors = [ `Exn (Failure "write failed") ])
 
 let test_upgrade_with_read_pending () =
   with_server (fun ~sw ~net addr ->
@@ -5472,7 +5479,9 @@ let () =
           , test_client_shutdown_with_pending_read ~raise_error:true )
         ; ( "client flush after a closing response and a failed write"
           , `Quick
-          , test_client_failed_upload_flush )
+          , fun () ->
+              test_client_failed_upload_flush ~raise_flush:false;
+              test_client_failed_upload_flush ~raise_flush:true )
         ; ( "bytes sent before a delayed 101 reach the new protocol"
           , `Quick
           , test_upgrade_with_read_pending )
