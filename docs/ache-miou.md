@@ -6,7 +6,7 @@ HTTP/1.1 features, request/response handling, configuration, and handler testing
 
 ## Installation
 
-Requires OCaml 5.3+, Miou 0.10+, and a 64-bit Linux or macOS platform.
+Requires OCaml 5.3+, Miou 0.10.3+, and a 64-bit Linux or macOS platform.
 
 ```sh
 opam pin add ache https://github.com/davesnx/ache.git
