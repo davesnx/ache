@@ -1077,11 +1077,11 @@ module Reader = struct
             ->
             t.state <- Fail (`Parse "empty transfer-encoding")
           | `No_body | `Fixed 0L ->
+            t.state <- Done;
             Response_descriptor.handle_response
               respd
               response
-              (Body.Reader.create_empty ());
-            t.state <- Done
+              (Body.Reader.create_empty ())
           | (`Fixed _ | `Chunked | `Close_delimited) as encoding ->
             let body = create_body t in
             let framing =
@@ -1343,9 +1343,14 @@ module Reader = struct
 
   let step t bs ~off ~len more =
     match t.state with
-    | Fail _ | Head_done -> 0
+    | Fail _ -> 0
+    (* The request handler raised for a request without a body. *)
+    | Head_done when t.request ->
+      t.state <- Done;
+      0
+    | Head_done -> 0
     | Cancelled_parse -> len
-    | Done when len = 0 || t.paused -> 0
+    | Done when len = 0 || t.paused || t.closed -> 0
     | Done ->
       t.state <- Head;
       t.stage <- Leading;
