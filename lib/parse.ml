@@ -848,6 +848,7 @@ module Reader = struct
     ; mutable excess : int
     ; mutable buffer : Bigstring.t
     ; mutable buffered : int
+    ; mutable window : bytes
     ; mutable paused : bool
     ; mutable closed : bool
     ; mutable wakeup : Optional_thunk.t
@@ -873,6 +874,7 @@ module Reader = struct
     ; excess = 0
     ; buffer = Bigstring.empty
     ; buffered = 0
+    ; window = Bytes.empty
     ; paused = false
     ; closed = false
     ; wakeup = Optional_thunk.none
@@ -1154,6 +1156,130 @@ module Reader = struct
       then q
       else (lines [@tailcall]) t bs q stop
 
+  module Batch = struct
+    let token = Parseff.Charset.of_predicate (is tchar)
+    let target = Parseff.Charset.of_predicate Char_class.is_target_char
+    let value = Parseff.Charset.of_predicate Char_class.is_field_char
+    let single = Array.init 256 (fun i -> String.make 1 (Char.chr i))
+    let suffix = " HTTP/1.1\r\n"
+
+    let field bs name first len =
+      if len = 10 && name = "Connection" && same_at bs first "keep-alive"
+      then "Connection", "keep-alive"
+      else if len = 5 && name = "Connection" && same_at bs first "close"
+      then "Connection", "close"
+      else
+        let text =
+          match len with
+          | 0 -> ""
+          | 1 -> single.(Char.code (Bigstring.unsafe_get bs first))
+          | _ -> substring bs ~off:first ~len
+        in
+        name, text
+
+    (* Commit only complete lines. The incremental reader owns the unfinished
+       line, including errors, so a split never changes where we reject it. *)
+    let rec fields t bs off stop p =
+      let s = t.window in
+      if p + 2 > stop
+      then p
+      else if Bytes.get_uint16_le s p = 0x0a0d
+      then (
+        t.stage <- Ended;
+        p + 2)
+      else if t.fields >= t.max_fields
+      then p
+      else
+        let start = off + p in
+        let common = common_name bs start (off + stop) in
+        let colon =
+          if common <> ""
+          then p + String.length common
+          else skip tchar bs (off + stop) start - off
+        in
+        if colon = p || Bytes.get s colon <> ':'
+        then p
+        else
+          let first = skip space bs (off + stop) (off + colon + 1) in
+          Parseff.advance_to (first - off);
+          Parseff.skip_while_in value;
+          let last = Parseff.position () in
+          if last + 2 > stop || Bytes.get_uint16_le s last <> 0x0a0d
+          then p
+          else
+            let key =
+              if common <> ""
+              then common
+              else if colon = p + 1
+              then single.(Bytes.get_uint8 s p)
+              else substring bs ~off:start ~len:(colon - p)
+            in
+            let len = trim_end bs first (off + last) - first in
+            t.out.fields <- field bs key first len :: t.out.fields;
+            t.fields <- t.fields + 1;
+            fields t bs off stop (last + 2)
+
+    let head t bs off stop () =
+      if t.stage = Fields
+      then fields t bs off stop 0
+      else (
+        Parseff.skip_while_in token;
+        let n = Parseff.position () in
+        if n = 0 || Bytes.get t.window n <> ' '
+        then 0
+        else (
+          Parseff.advance_to (n + 1);
+          Parseff.skip_while_in target;
+          let p = Parseff.position () in
+          if
+            p = n + 1
+            || p + String.length suffix > stop
+            || not (same_at bs (off + p) suffix)
+          then 0
+          else (
+            t.out.meth <- meth bs off n;
+            t.out.text <- substring bs ~off:(off + n + 1) ~len:(p - n - 1);
+            t.out.version <- Version.v1_1;
+            t.stage <- Fields;
+            t.fields <- 0;
+            fields t bs off stop (p + String.length suffix))))
+
+    (* Avoid copying the body or repeatedly copying a pipeline suffix. *)
+    let rec boundary bs p stop =
+      let nl = Bigstring.memchr bs ~off:p ~len:(stop - p) '\n' in
+      if nl < 0 || nl + 3 >= stop
+      then stop
+      else if same_at bs (nl + 1) "\r\n"
+      then nl + 3
+      else boundary bs (nl + 1) stop
+
+    let read t bs off len =
+      let n =
+        if len <= 512 && same_at bs (off + len - 4) "\r\n\r\n"
+        then len
+        else boundary bs off (off + min len 8192) - off
+      in
+      if n < 128
+      then 0
+      else (
+        if Bytes.length t.window <= n
+        then
+          t.window <-
+            Bytes.create (min 8193 (max (n + 1) (2 * Bytes.length t.window)));
+        let s = t.window in
+        Bigstring.unsafe_blit_to_bytes bs ~src_off:off s ~dst_off:0 ~len:n;
+        (* NUL ends every scan, even when the preceding read was longer. *)
+        Bytes.set s n '\000';
+        let result =
+          Parseff.parse
+            ~consume:`Partial
+            (Bytes.unsafe_to_string s)
+            (head t bs off n)
+        in
+        Bytes.fill s 0 n '\000';
+        match result with Ok consumed -> consumed | Error _ -> assert false)
+  end
+
   let save t bs off len =
     let size = t.buffered + len in
     if size > Bigstring.length t.buffer
@@ -1259,6 +1385,14 @@ module Reader = struct
     | _ -> line t t.buffer 0 t.buffered
 
   let parse_lines t bs ~off ~take more p =
+    let p =
+      if
+        t.request
+        && (t.stage = Leading || t.stage = Fields)
+        && off + take - p >= 128
+      then p + Batch.read t bs p (off + take - p)
+      else p
+    in
     let q = lines t bs p (off + take) in
     if q < 0
     then (
