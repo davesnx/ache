@@ -370,6 +370,7 @@ module Writer = struct
     ; mutable held : bool
     ; mutable woken_while_held : bool
     ; mutable pending_body_flushes : int
+    ; mutable stop_requested : bool
     }
 
   let of_bigstring buffer =
@@ -381,6 +382,7 @@ module Writer = struct
     ; held = false
     ; woken_while_held = false
     ; pending_body_flushes = 0
+    ; stop_requested = false
     }
 
   let create ?(buffer_size = 0x800) () =
@@ -465,10 +467,16 @@ module Writer = struct
   let yield t = Encoder.yield t.encoder
   let close t = Encoder.close t.encoder
 
+  let stop t =
+    t.stop_requested <- true;
+    close t
+
+  let stop_requested t = t.stop_requested
+
   let close_and_drain t =
     Encoder.close t.encoder;
-    let drained = Encoder.drain t.encoder in
-    t.drained_bytes <- t.drained_bytes + drained;
+    t.drained_bytes <- t.drained_bytes + Encoder.pending_bytes t.encoder;
+    ignore (Encoder.drain t.encoder : int);
     wakeup t
 
   let is_closed t = Encoder.is_closed t.encoder

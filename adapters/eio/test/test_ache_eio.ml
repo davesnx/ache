@@ -1059,7 +1059,10 @@ module Failing_flow = struct
     then failwith "read failed"
     else Eio.Flow.single_read t.inner buf
 
+  let before_write : (unit -> unit) ref = ref ignore
+
   let single_write t bufs =
+    !before_write ();
     if t.fail_write
     then failwith "write failed"
     else Eio.Flow.single_write t.inner bufs
@@ -2574,7 +2577,7 @@ let test_idle_timeout_then_request () =
      the pending read before the request arrives, so nothing is read. *)
   Poison_flow.check ~bytes_sent:0
 
-let test_client_shutdown_with_pending_read () =
+let test_client_shutdown_with_pending_read ~raise_error () =
   Poison_flow.reset ();
   let errors = ref [] in
   Eio_main.run (fun env ->
@@ -2591,7 +2594,9 @@ let test_client_shutdown_with_pending_read () =
              ~headers:(Headers.of_list [ "host", "localhost" ])
              `GET
              "/")
-          ~error_handler:(fun error -> errors := error :: !errors)
+          ~error_handler:(fun error ->
+            errors := error :: !errors;
+            if raise_error then raise Exit)
           ~response_handler:(fun _ _ -> Alcotest.fail "unexpected response")
       in
       Body.Writer.close request_body;
@@ -2604,7 +2609,16 @@ let test_client_shutdown_with_pending_read () =
          fun () -> Eio.Time.sleep (Eio.Stdenv.clock env) 0.05);
       Fun.protect
         ~finally:(fun () -> Poison_flow.shutdown_delay := ignore)
-        (fun () -> Eio.Promise.await (Ache_eio.Client.shutdown client));
+        (fun () ->
+           if raise_error
+           then (
+             Alcotest.check_raises "handler exception" Exit (fun () ->
+               ignore (Ache_eio.Client.shutdown client : unit Eio.Promise.t));
+             Alcotest.(check bool)
+               "peer sees EOF after exception"
+               true
+               (Eio.Buf_read.at_end_of_input reader));
+           Eio.Promise.await (Ache_eio.Client.shutdown client));
       Alcotest.(check bool)
         "peer sees the end of input"
         true
@@ -2619,6 +2633,54 @@ let test_client_shutdown_with_pending_read () =
         0
         !Poison_flow.ops_after_cancel));
   Alcotest.(check int) "one error" 1 (List.length !errors)
+
+let test_client_failed_upload_flush ~raise_flush =
+  let pending = ref false in
+  let results = ref [] in
+  let errors = ref [] in
+  Fun.protect ~finally:(fun () -> Failing_flow.before_write := ignore)
+  @@ fun () ->
+  Eio_main.run (fun env ->
+    Eio.Time.with_timeout_exn (Eio.Stdenv.clock env) 5.0 @@ fun () ->
+    Eio.Switch.run (fun sw ->
+      let socket, server = Eio_unix.Net.socketpair_stream ~sw () in
+      let flow = Failing_flow.wrap ~fail_read:false ~fail_write:false socket in
+      let client = Ache_eio.Client.create_connection ~sw flow in
+      let writing, started = Eio.Promise.create () in
+      let received, signal = Eio.Promise.create () in
+      let body =
+        Ache_eio.Client.request
+          client
+          ~flush_headers_immediately:true
+          upload_request
+          ~error_handler:(fun error -> errors := error :: !errors)
+          ~response_handler:(fun _ _ -> Eio.Promise.resolve signal ())
+      in
+      let reader = Eio.Buf_read.of_flow server ~max_size:65536 in
+      let (_ : string) = read_head reader in
+      (Failing_flow.before_write :=
+         fun () ->
+           Eio.Promise.resolve started ();
+           Eio.Promise.await received;
+           pending := !results = [];
+           failwith "write failed");
+      Body.Writer.write_string body "abc";
+      Body.Writer.flush body (fun r ->
+        results := r :: !results;
+        if raise_flush then raise Exit);
+      Eio.Promise.await writing;
+      Eio.Flow.copy_string partial_413 server;
+      Alcotest.(check bool)
+        "peer sees EOF"
+        true
+        (Eio.Buf_read.at_end_of_input reader);
+      Eio.Promise.await (Ache_eio.Client.shutdown client)));
+  Alcotest.(check bool) "write still outstanding" true !pending;
+  Alcotest.(check bool) "flush closed once" true (!results = [ `Closed ]);
+  Alcotest.(check bool)
+    "original write error reported once"
+    true
+    (!errors = [ `Exn (Failure "write failed") ])
 
 let test_upgrade_with_read_pending () =
   with_server (fun ~sw ~net addr ->
@@ -5411,7 +5473,15 @@ let () =
           , test_idle_timeout_then_request )
         ; ( "Client.shutdown cancels no read before its Send shutdown"
           , `Quick
-          , test_client_shutdown_with_pending_read )
+          , test_client_shutdown_with_pending_read ~raise_error:false )
+        ; ( "Client.shutdown when an error handler raises"
+          , `Quick
+          , test_client_shutdown_with_pending_read ~raise_error:true )
+        ; ( "client flush after a closing response and a failed write"
+          , `Quick
+          , fun () ->
+              test_client_failed_upload_flush ~raise_flush:false;
+              test_client_failed_upload_flush ~raise_flush:true )
         ; ( "bytes sent before a delayed 101 reach the new protocol"
           , `Quick
           , test_upgrade_with_read_pending )

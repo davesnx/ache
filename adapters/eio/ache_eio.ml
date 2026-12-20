@@ -518,6 +518,7 @@ module IO_loop = struct
     -> linger:(unit -> bool)
     -> ?write_timeout:float
     -> ?write_calls_back:(t -> bool)
+    -> ?on_write_failure:(unit -> unit)
     -> ?interrupt:(unit -> unit) ref
     -> ?on_read:(Ache.Bigstring.t -> off:int -> len:int -> unit)
     -> t
@@ -534,6 +535,7 @@ module IO_loop = struct
      ~linger:lingers
      ?write_timeout
      ?write_calls_back
+     ?(on_write_failure = ignore)
      ?interrupt
      ?(on_read = fun _ ~off:_ ~len:_ -> ())
      t
@@ -614,13 +616,16 @@ module IO_loop = struct
         cancel write_cancel;
         cancel loop_cancel)
     in
+    let remember_unreported exn =
+      if Option.is_none !unreported
+      then unreported := Some (exn, Printexc.get_raw_backtrace ())
+    in
     let report_exn exn =
       match Runtime.report_exn t exn with
       | () -> true
       | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
       | exception exn ->
-        let bt = Printexc.get_raw_backtrace () in
-        if Option.is_none !unreported then unreported := Some (exn, bt);
+        remember_unreported exn;
         fail_loops ();
         false
     in
@@ -1082,7 +1087,12 @@ module IO_loop = struct
         match next () with
         | `Write io_vectors ->
           (match writev io_vectors with
-          | (`Ok _ | `Closed) as result -> Runtime.report_write_result t result);
+          | (`Ok _ | `Closed) as result -> Runtime.report_write_result t result
+          | exception exn ->
+            let bt = Printexc.get_raw_backtrace () in
+            (try on_write_failure () with
+            | hook_exn -> remember_unreported hook_exn);
+            Printexc.raise_with_backtrace exn bt);
           if !write_expired then raise Late_cancel;
           (write_loop_step [@tailcall]) ()
         | `Yield ->
@@ -1806,6 +1816,10 @@ module Client = struct
               ~read_closed
               ~timeout:IO_loop.no_timeout
               ~linger:(fun () -> true)
+              ~on_write_failure:(fun () ->
+                if not !upgraded
+                then
+                  Ache.Client_connection.report_write_result connection `Closed)
               ~on_read:(fun buf ~off ~len ->
                 if has_response_byte buf off (off + len) then unread := true)
               runtime
