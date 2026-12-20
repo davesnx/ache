@@ -24,6 +24,7 @@
   test_server_connection
   test_drain
   test_server_timeouts
+  test_lifecycle
   test_clock
   test_version
   test_websocket

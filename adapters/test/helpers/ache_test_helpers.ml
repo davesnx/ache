@@ -513,3 +513,8 @@ module Forward = struct
 
   let cut = String.sub (post 0x10000) 0 0x8000
 end
+
+let rec take_iovecs n = function
+  | ({ Ache.Iovec.len; _ } as iovec) :: rest when n > 0 ->
+    { iovec with len = Int.min n len } :: take_iovecs (n - len) rest
+  | _ -> []

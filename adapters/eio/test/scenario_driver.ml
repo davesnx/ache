@@ -18,6 +18,9 @@ module Counted_flow = struct
     { inner : Eio.Flow.two_way_ty Eio.Resource.t
     ; fault : fault
     ; closed : string -> unit
+    ; wait : float -> unit
+    ; mutable reads : int
+    ; mutable slow : slow_write list
     }
 
   let read_methods = []
@@ -25,12 +28,31 @@ module Counted_flow = struct
   let single_read t buf =
     match t.fault with
     | Read_fails -> failwith "read failed"
-    | No_fault | Write_fails -> Eio.Flow.single_read t.inner buf
+    | Endless_input { input; yields } when t.reads > 0 ->
+      (* As a socket read of eio_linux and eio_posix does. *)
+      Eio.Fiber.yield ();
+      t.reads <- t.reads + 1;
+      if (not yields) && t.reads > endless_reads then raise End_of_file;
+      let len = Int.min (Cstruct.length buf) (String.length input) in
+      Cstruct.blit_from_string input 0 buf 0 len;
+      len
+    | No_fault | Write_fails | Endless_input _ | Slow_writes _ ->
+      t.reads <- t.reads + 1;
+      Eio.Flow.single_read t.inner buf
 
   let single_write t bufs =
     match t.fault with
     | Write_fails -> failwith "write failed"
-    | No_fault | Read_fails -> Eio.Flow.single_write t.inner bufs
+    | No_fault | Read_fails | Endless_input _ | Slow_writes _ ->
+      (match t.slow with
+      | [] -> Eio.Flow.single_write t.inner bufs
+      | { wait; most } :: slow ->
+        t.slow <- slow;
+        if wait > 0. then t.wait wait;
+        let buf = Cstruct.concat bufs in
+        let buf = Cstruct.sub buf 0 (Int.min most (Cstruct.length buf)) in
+        Eio.Flow.write t.inner [ buf ];
+        Cstruct.length buf)
 
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
 
@@ -46,13 +68,19 @@ end
 
 let closed_once = [ "receive"; "send" ]
 
-let with_io io ~closed socket =
+let with_io io ~closed ~wait socket =
   let inner = (socket :> Eio.Flow.two_way_ty Eio.Resource.t) in
   match io with
   | System_io -> inner
   | Counted_io fault ->
     Eio.Resource.T
-      ( { Counted_flow.inner; fault; closed }
+      ( { Counted_flow.inner
+        ; fault
+        ; closed
+        ; wait
+        ; reads = 0
+        ; slow = (match fault with Slow_writes slow -> slow | _ -> [])
+        }
       , Eio.Flow.Pi.two_way (module Counted_flow) )
 
 let with_server
@@ -102,7 +130,7 @@ let with_server
           ~request_handler:(fun addr ->
             handlers.request (Eio_unix.Net.sockaddr_to_unix addr))
           ~error_handler:(fun _ -> handlers.error)
-          (with_io io ~closed socket)
+          (with_io io ~closed ~wait:(Eio.Time.sleep mock) socket)
           addr;
         connection.returned <- true));
     f
@@ -146,6 +174,7 @@ let client io ~closed fd =
       (with_io
          io
          ~closed
+         ~wait:ignore
          (Eio_unix.Net.import_socket_stream ~sw ~close_unix:true fd))
   in
   { request = (fun request -> Ache_eio.Client.request client request)

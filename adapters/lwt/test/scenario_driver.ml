@@ -38,6 +38,9 @@ module Counted_io = struct
     { fd : Lwt_unix.file_descr
     ; fault : fault
     ; closed : string -> unit
+    ; wait : float -> unit Lwt.t
+    ; mutable reads : int
+    ; mutable slow : slow_write list
     }
 
   type addr = Unix.sockaddr
@@ -45,7 +48,21 @@ module Counted_io = struct
   let read t buffer ~off ~len =
     match t.fault with
     | Read_fails -> Lwt.fail (Failure "read failed")
-    | No_fault | Write_fails ->
+    | Endless_input { input; yields } when t.reads > 0 ->
+      t.reads <- t.reads + 1;
+      if (not yields) && t.reads > endless_reads
+      then Lwt.fail End_of_file
+      else
+        let len = Int.min len (String.length input) in
+        Ache.Bigstring.blit_from_string
+          input
+          ~src_off:0
+          buffer
+          ~dst_off:off
+          ~len;
+        Lwt.return len
+    | No_fault | Write_fails | Endless_input _ | Slow_writes _ ->
+      t.reads <- t.reads + 1;
       Lwt.bind (Lwt_bytes.read t.fd buffer off len) (function
         | 0 -> Lwt.fail End_of_file
         | n -> Lwt.return n)
@@ -53,13 +70,21 @@ module Counted_io = struct
   let writev t iovecs =
     match t.fault with
     | Write_fails -> Lwt.fail (Failure "write failed")
-    | No_fault | Read_fails ->
-      let vectors = Lwt_unix.IO_vectors.create () in
-      List.iter
-        (fun { Ache.Iovec.buffer; off; len } ->
-           Lwt_unix.IO_vectors.append_bigarray vectors buffer off len)
-        iovecs;
-      Lwt.map (fun n -> `Ok n) (Lwt_unix.writev t.fd vectors)
+    | No_fault | Read_fails | Endless_input _ | Slow_writes _ ->
+      let write iovecs =
+        let vectors = Lwt_unix.IO_vectors.create () in
+        List.iter
+          (fun { Ache.Iovec.buffer; off; len } ->
+             Lwt_unix.IO_vectors.append_bigarray vectors buffer off len)
+          iovecs;
+        Lwt.map (fun n -> `Ok n) (Lwt_unix.writev t.fd vectors)
+      in
+      (match t.slow with
+      | [] -> write iovecs
+      | { wait; most } :: slow ->
+        t.slow <- slow;
+        let write () = write (Ache_test_helpers.take_iovecs most iovecs) in
+        if wait > 0. then Lwt.bind (t.wait wait) write else write ())
 
   let shutdown command t =
     try Lwt_unix.shutdown t.fd command with Unix.Unix_error _ -> ()
@@ -140,7 +165,16 @@ let with_server
         (match io with
         | System_io -> serve (module Ache_lwt.Server) fd addr
         | Counted_io fault ->
-          serve (module Counted.Server) { fd; fault; closed } addr);
+          serve
+            (module Counted.Server)
+            { fd
+            ; fault
+            ; closed
+            ; wait = manual.sleep
+            ; reads = 0
+            ; slow = (match fault with Slow_writes slow -> slow | _ -> [])
+            }
+            addr);
       Alcotest.(check bool)
         "server socket closed"
         true
@@ -202,7 +236,10 @@ let client io ~closed fd =
   in
   match io with
   | System_io -> make (module Ache_lwt.Client) fd
-  | Counted_io fault -> make (module Counted.Client) { fd; fault; closed }
+  | Counted_io fault ->
+    make
+      (module Counted.Client)
+      { fd; fault; closed; wait = Lwt_unix.sleep; reads = 0; slow = [] }
 
 module Ws = struct
   module W = Ache_lwt.Websocket
