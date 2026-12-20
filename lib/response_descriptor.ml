@@ -61,19 +61,17 @@ let no_content_with_framing (request : Request.t) (response : Response.t) =
 
 let handle_response t response body =
   let request = t.request in
-  if t.persistent
-  then
-    t.persistent <-
-      Response.persistent_connection response
-      && (not
-            (Headers.mem response.headers "transfer-encoding"
-            && (Headers.mem response.headers "content-length"
-               || not (Message.at_least_v1_1 response.version))
-            && Response.body_length
-                 ~request_method:request.Request.meth
-                 response
-               <> `No_body))
-      && not (no_content_with_framing request response);
+  let persistent =
+    Response.persistent_connection response
+    && (not
+          (Headers.mem response.headers "transfer-encoding"
+          && (Headers.mem response.headers "content-length"
+             || not (Message.at_least_v1_1 response.version))
+          && Response.body_length ~request_method:request.Request.meth response
+             <> `No_body))
+    && not (no_content_with_framing request response)
+  in
+  t.persistent <- t.persistent && persistent;
   let next_request_state =
     match request.Request.meth, response.status with
     (* From RFC9110§6.4.1: * 2xx (Successful) responses to a CONNECT request
@@ -84,6 +82,17 @@ let handle_response t response body =
     | _ -> Received_response (response, body)
   in
   t.state <- next_request_state;
+  (* From RFC7230§6.5: * A client sending a message body SHOULD monitor the
+     network connection * for an error response while it is transmitting the
+     request. If the * client sees a response that indicates the server does not
+     wish to * receive the message body and is closing the connection, the
+     client * SHOULD immediately cease transmitting the body and close its side
+     of the * connection. *)
+  (match next_request_state with
+  | Received_response _ when not persistent ->
+    Writer.stop t.writer;
+    Body.Writer.force_close t.request_body
+  | _ -> ());
   t.response_handler response body
 
 let request { request; _ } = request
@@ -122,11 +131,12 @@ let persistent_connection t =
 
 let close_request_body t = Body.Writer.close t.request_body
 
-let fail_response_body t =
+let shutdown_reader t =
   match t.state with
-  | Uninitialized | Awaiting_response | Closed -> ()
+  | Uninitialized | Awaiting_response -> report_error t `Connection_closed
   | Received_response (_, response_body) -> Body.Reader.fail response_body
   | Upgraded _ -> t.state <- Closed
+  | Closed -> ()
 
 let input_state t : Io_state.t =
   match t.state with

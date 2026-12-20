@@ -116,6 +116,7 @@ module IO_loop = struct
     (* Closes the socket. Does not fail. *)
     val close : t -> unit Lwt.t
     val writer_waits : t -> unit
+    val on_write_failure : t -> unit
 
     (* [None]: the connection does not linger, and its write loop does not shut
        the send side. *)
@@ -175,10 +176,12 @@ module IO_loop = struct
       match !closing with
       | Some closing -> closing
       | None ->
-        let p =
-          Lwt.catch (fun () -> close socket) (fun (_ : exn) -> Lwt.return_unit)
-        in
+        let p, resolve = Lwt.wait () in
         closing := Some p;
+        let finished () = Lwt.wakeup_later resolve () in
+        (match close socket with
+        | result -> Lwt.on_termination result finished
+        | exception _ -> finished ());
         p
 
   (* The state of the two loops of a connection. They run on callbacks, which
@@ -272,6 +275,13 @@ module IO_loop = struct
     | () -> close_socket l
     | exception exn -> fail_loops l exn);
     write_loop_exits l
+
+  let writev_failed : type t fd. (t, fd) loop -> exn -> unit =
+   fun l exn ->
+    let (module H) = l.hooks in
+    (try H.on_write_failure l.t with
+    | error when Lwt.Exception_filter.run error -> H.failed l.t error);
+    write_failed l exn
 
   let read_loop_done : type t fd. (t, fd) loop -> unit =
    fun l ->
@@ -479,13 +489,13 @@ module IO_loop = struct
       then Lwt.on_success paused l.write_loop
       else (
         match H.writev l.t io_vectors with
-        | exception exn when Lwt.Exception_filter.run exn -> write_failed l exn
+        | exception exn when Lwt.Exception_filter.run exn -> writev_failed l exn
         | writing ->
           (match Lwt.state writing with
           | Lwt.Return result ->
             l.wrote_at_once <- true;
             written l result
-          | Lwt.Fail exn -> write_failed l exn
+          | Lwt.Fail exn -> writev_failed l exn
           | Lwt.Sleep ->
             l.in_flight <- l.in_flight + 1;
             Lwt.on_any writing l.on_written l.on_write_failed))
@@ -571,7 +581,7 @@ module IO_loop = struct
       ; on_write_failed =
           (fun exn ->
             l.in_flight <- l.in_flight - 1;
-            write_failed l exn)
+            writev_failed l exn)
       }
     in
     l.read_loop ();
@@ -1520,6 +1530,7 @@ struct
 
       let close c = close c.timers ()
       let writer_waits c = stop_write_clock c.timers
+      let on_write_failure _ = ()
       let linger = Some linger
       let failed c exn = Sessions.fail c.timers.sessions exn
 
@@ -1764,8 +1775,12 @@ struct
       }
 
     let shutdown_runtime runtime close =
-      Upgradable.shutdown runtime;
-      close ()
+      match Upgradable.shutdown runtime with
+      | () -> close ()
+      | exception exn ->
+        let bt = Printexc.get_raw_backtrace () in
+        ignore (close () : unit Lwt.t);
+        Printexc.raise_with_backtrace exn bt
 
     let arm reuse connection runtime close =
       if (not reuse.upgraded) && Option.is_none reuse.deadline
@@ -1848,6 +1863,11 @@ struct
           closing
 
         let writer_waits (_ : t) = ()
+
+        let on_write_failure (_ : t) =
+          if not reuse.upgraded
+          then Ache.Client_connection.report_write_result connection `Closed
+
         let linger = None
         let failed (_ : t) (_ : exn) = ()
 

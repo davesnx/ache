@@ -153,45 +153,60 @@ let request
      wakeup_writer t);
   request_body
 
-let fail_unanswered t =
-  Queue.iter
-    (fun respd ->
-       match respd.Response_descriptor.state with
-       | Uninitialized | Awaiting_response ->
-         Response_descriptor.report_error respd `Connection_closed
-       | Received_response _ | Upgraded _ | Closed -> ())
-    t.request_queue
+let run first_error f x =
+  try f x with
+  | exn ->
+    if Option.is_none !first_error
+    then first_error := Some (exn, Printexc.get_raw_backtrace ())
 
-let shutdown_reader t =
-  if is_active t
-  then Response_descriptor.fail_response_body (current_respd_exn t);
-  Reader.force_close t.reader;
-  fail_unanswered t;
-  wakeup_reader t
-
-let close_writer_and_drain_bodies t close =
-  let first_error = ref None in
-  let run f x =
-    try f x with
-    | exn ->
-      if Option.is_none !first_error
-      then first_error := Some (exn, Printexc.get_raw_backtrace ())
-  in
-  run close t.writer;
-  Queue.iter (run Response_descriptor.flush_request_body) t.request_queue;
+let reraise first_error =
   match !first_error with
   | None -> ()
   | Some (exn, backtrace) -> Printexc.raise_with_backtrace exn backtrace
 
-let shutdown_writer t =
-  if is_active t
-  then Response_descriptor.close_request_body (current_respd_exn t);
-  close_writer_and_drain_bodies t Writer.close;
-  wakeup_writer t
+let drain_bodies t first_error =
+  Queue.iter
+    (run first_error Response_descriptor.flush_request_body)
+    t.request_queue
 
-let shutdown t =
-  shutdown_reader t;
-  shutdown_writer t
+let discard_output t =
+  let first_error = ref None in
+  run first_error Writer.close_and_drain t.writer;
+  drain_bodies t first_error;
+  reraise first_error
+
+let finish_writer t first_error =
+  if is_active t
+  then
+    run first_error Response_descriptor.close_request_body (current_respd_exn t);
+  if not (Writer.stop_requested t.writer && Writer.pending_bytes t.writer > 0)
+  then drain_bodies t first_error;
+  run first_error wakeup_writer t
+
+let shutdown_writer t =
+  let first_error = ref None in
+  Writer.close t.writer;
+  finish_writer t first_error;
+  reraise first_error
+
+let shutdown_with_error t error =
+  let first_error = ref None in
+  Reader.force_close t.reader;
+  Writer.close t.writer;
+  Writer.hold t.writer;
+  (match error with
+  | Some (respd, error) ->
+    run first_error (Response_descriptor.report_error respd) error
+  | None -> ());
+  Queue.iter
+    (run first_error Response_descriptor.shutdown_reader)
+    t.request_queue;
+  run first_error wakeup_reader t;
+  finish_writer t first_error;
+  run first_error Writer.release t.writer;
+  reraise first_error
+
+let shutdown t = shutdown_with_error t None
 
 exception Reading of Response_descriptor.t option
 
@@ -221,16 +236,7 @@ let reading t =
   | exception Reading respd -> respd
 
 let set_error_and_handle t error =
-  (match reading t with
-  | Some respd -> Response_descriptor.report_error respd error
-  | None -> ());
-  (* From RFC7230§6.5: * A client sending a message body SHOULD monitor the
-     network connection * for an error response while it is transmitting the
-     request. If the * client sees a response that indicates the server does not
-     wish to * receive the message body and is closing the connection, the
-     client * SHOULD immediately cease transmitting the body and close its side
-     of the * connection. *)
-  shutdown t
+  shutdown_with_error t (Option.map (fun respd -> respd, error) (reading t))
 
 let report_exn t exn = set_error_and_handle t (`Exn exn)
 
@@ -255,6 +261,8 @@ let rec maybe_pipeline_queued_requests t =
     if
       (not write)
       || (pending < t.config.max_pipelined_requests
+         && (Response_descriptor.persistent_connection pipeline.previous
+            || Writer.is_closed t.writer)
          && pipelinable pipeline.previous
          && pipelinable respd
          && Response_descriptor.output_state pipeline.previous = Complete)
@@ -394,6 +402,17 @@ let rec has_response_byte bs i stop =
 let read_with_more t bs ~off ~len more =
   let idle = not (is_active t) in
   let consumed = Reader.read_with_more t.reader bs ~off ~len more in
+  (if
+     Writer.stop_requested t.writer
+     && is_active t
+     && Response_descriptor.persistent_connection (current_respd_exn t)
+   then
+     match reading t with
+     | None -> ()
+     | Some respd ->
+       while current_respd_exn t != respd do
+         advance_request_queue t
+       done);
   if is_active t
   then Response_descriptor.flush_response_body (current_respd_exn t)
   else if idle && has_response_byte bs off (off + consumed)
@@ -459,12 +478,22 @@ and _final_write_operation_for t respd =
         wakeup_reader t;
         (_next_write_operation [@tailcall]) t))
 
-let next_write_operation t = _next_write_operation t
+let next_write_operation t =
+  if Writer.stop_requested t.writer
+  then (
+    discard_output t;
+    Writer.next t.writer)
+  else _next_write_operation t
 
 let report_write_result t result =
   match result with
+  | `Ok _ when Writer.stop_requested t.writer ->
+    let first_error = ref None in
+    run first_error (Writer.report_result t.writer) result;
+    run first_error discard_output t;
+    reraise first_error
   | `Ok _ -> Writer.report_result t.writer result
-  | `Closed -> close_writer_and_drain_bodies t Writer.close_and_drain
+  | `Closed -> discard_output t
 
 (* A write step calls the application back when it answers a flush: of the
    connection's writer, or of a request body whose bytes it has not taken yet

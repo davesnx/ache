@@ -208,6 +208,15 @@ let large_413_response =
    \r\n\
    no"
 
+let partial_413 =
+  String.sub large_413_response 0 (String.length large_413_response - 1)
+
+let upload_request =
+  let headers =
+    Headers.of_list [ "host", "localhost"; "content-length", "6" ]
+  in
+  Request.create ~headers `POST "/"
+
 (* Decision 0010: after a response that keeps the connection, the server drains
    at most 256 KiB of an unread body. No timeout is set, so only that limit can
    close the connection. 63 chunks of 4 KiB end within it, 64 pass it. *)
