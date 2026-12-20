@@ -6,7 +6,7 @@ HTTP/1.1 features, request/response handling, configuration, and handler testing
 
 ## Installation
 
-Requires OCaml 5.3+, Miou 0.10+, and a 64-bit Linux or macOS platform.
+Requires OCaml 5.3+, Miou 0.10.3+, and a 64-bit Linux or macOS platform.
 
 ```sh
 opam pin add ache https://github.com/davesnx/ache.git
@@ -244,7 +244,7 @@ Notes for multicore deployments:
   `Miou_unix.run ~poll:16` (or `MIOU_POLL=16`) lets a busy domain run 16 tasks
   between polls: small keep-alive responses gained 11–20% requests per second
   on one domain with Miou 0.10.2. A busy domain notices new input later; an idle
-  one still polls at once. With multiple domains, use Miou 0.10.3 or later.
+  one still polls at once.
 - **Many cores on Linux.** Above roughly 8 cores with short-lived connections
   or TLS, running one single-domain process per core
   (`Miou_unix.run ~domains:0` with `Server.run` on the same port) avoids

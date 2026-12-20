@@ -196,7 +196,7 @@
    (= :version))
   (miou
    (and
-    (>= 0.10.0)
+    (>= 0.10.3)
     (< 0.11.0)))
   (alcotest
    (and
@@ -254,7 +254,7 @@
   ipaddr
   (miou
    (and
-    (>= 0.10.0)
+    (>= 0.10.3)
     (< 0.11.0)))
   (x509 :with-test)
   (ptime :with-test)
