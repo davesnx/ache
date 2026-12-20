@@ -315,6 +315,9 @@ let early_close_during_write ~raise_flush ~complete () =
       3
       (List.length !results))
   else acknowledge ();
+  (match Client_connection.next_write_operation t.c with
+  | `Close n -> Alcotest.(check int) "discarded connection bytes" 2 n
+  | _ -> Alcotest.fail "expected the writer to close");
   if complete then pump t else feed ~bytewise:false t "ope";
   Alcotest.(check string) "no retry or queued bytes" "" (take_written t);
   Alcotest.(check bool)

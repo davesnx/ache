@@ -475,8 +475,8 @@ module Writer = struct
 
   let close_and_drain t =
     Encoder.close t.encoder;
-    let drained = Encoder.drain t.encoder in
-    t.drained_bytes <- t.drained_bytes + drained;
+    t.drained_bytes <- t.drained_bytes + Encoder.pending_bytes t.encoder;
+    ignore (Encoder.drain t.encoder : int);
     wakeup t
 
   let is_closed t = Encoder.is_closed t.encoder

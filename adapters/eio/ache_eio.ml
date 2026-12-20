@@ -573,13 +573,16 @@ module IO_loop = struct
         cancel write_cancel;
         cancel loop_cancel)
     in
+    let remember_unreported exn =
+      if Option.is_none !unreported
+      then unreported := Some (exn, Printexc.get_raw_backtrace ())
+    in
     let report_exn exn =
       match Runtime.report_exn t exn with
       | () -> true
       | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
       | exception exn ->
-        let bt = Printexc.get_raw_backtrace () in
-        if Option.is_none !unreported then unreported := Some (exn, bt);
+        remember_unreported exn;
         fail_loops ();
         false
     in
@@ -921,8 +924,10 @@ module IO_loop = struct
             match writev io_vectors with
             | result -> result
             | exception exn ->
-              on_write_failure ();
-              raise exn
+              let bt = Printexc.get_raw_backtrace () in
+              (try on_write_failure () with
+              | hook_exn -> remember_unreported hook_exn);
+              Printexc.raise_with_backtrace exn bt
           in
           if !write_expired then raise (Eio.Cancel.Cancelled Write_timeout);
           Runtime.report_write_result t result;
