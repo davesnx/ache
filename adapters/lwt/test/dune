@@ -1,4 +1,12 @@
 (test
  (name test_ache_lwt)
  (package ache-lwt)
- (libraries ache ache-lwt ache_test_helpers alcotest lwt lwt.unix unix))
+ (libraries
+  ache
+  ache-lwt
+  ache_test_helpers
+  ache_test_scenarios
+  alcotest
+  lwt
+  lwt.unix
+  unix))
