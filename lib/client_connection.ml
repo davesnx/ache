@@ -487,6 +487,11 @@ let next_write_operation t =
 
 let report_write_result t result =
   match result with
+  | `Ok _ when Writer.stop_requested t.writer ->
+    let first_error = ref None in
+    run first_error (Writer.report_result t.writer) result;
+    run first_error discard_output t;
+    reraise first_error
   | `Ok _ -> Writer.report_result t.writer result
   | `Closed -> discard_output t
 

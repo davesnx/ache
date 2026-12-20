@@ -264,7 +264,7 @@ let early_close_stops_body prefix suffix ~bytewise =
   Alcotest.(check bool) "received EOF" true ex.body_eof;
   check_closed "closed" t
 
-let early_close_during_write ~complete () =
+let early_close_during_write ~raise_flush ~complete () =
   let t = create () in
   let ex =
     send
@@ -278,7 +278,10 @@ let early_close_during_write ~complete () =
   let results = ref [] in
   let queue s =
     Body.Writer.write_string ex.writer s;
-    Body.Writer.flush ex.writer (fun r -> results := (s, r) :: !results)
+    Body.Writer.flush ex.writer (fun r ->
+      results := (s, r) :: !results;
+      if raise_flush && s = "a" then raise Exit;
+      if raise_flush && s = "bc" then raise Not_found)
   in
   queue "a";
   queue "bc";
@@ -303,7 +306,15 @@ let early_close_during_write ~complete () =
   ignore
     (Client_connection.next_read_operation t.c : [ `Read | `Close | `Yield ]);
   Alcotest.(check int) "write still outstanding" 0 (List.length !results);
-  Client_connection.report_write_result t.c (`Ok 1);
+  let acknowledge () = Client_connection.report_write_result t.c (`Ok 1) in
+  if raise_flush
+  then (
+    Alcotest.check_raises "first flush exception" Exit acknowledge;
+    Alcotest.(check int)
+      "all answered before another poll"
+      3
+      (List.length !results))
+  else acknowledge ();
   if complete then pump t else feed ~bytewise:false t "ope";
   Alcotest.(check string) "no retry or queued bytes" "" (take_written t);
   Alcotest.(check bool)
@@ -1240,10 +1251,13 @@ let tests =
       (early_close_stops_body "" "")
   ; ( "closing response during a write"
     , `Quick
-    , early_close_during_write ~complete:false )
+    , early_close_during_write ~raise_flush:false ~complete:false )
   ; ( "closing response ends during a write"
     , `Quick
-    , early_close_during_write ~complete:true )
+    , early_close_during_write ~raise_flush:false ~complete:true )
+  ; ( "closing response during a write with raising flushes"
+    , `Quick
+    , early_close_during_write ~raise_flush:true ~complete:false )
   ; both "local close permits upload after Continue" local_close_keeps_upload
   ; both "invalid request raises, next request works" invalid_request_then_valid
   ; both
