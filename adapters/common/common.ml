@@ -43,15 +43,16 @@ let input_waiting fd =
     true
   | exception Unix.Unix_error _ -> false
 
-let accept_pauses = function
-  | Unix.Unix_error ((EMFILE | ENFILE | ENOBUFS | ENOMEM), _, _) -> true
-  | _ -> false
+type accept_error =
+  | Lasting
+  | Of_one_connection
+  | Passing
 
-let accept_retries = function
-  | Unix.Unix_error
-      ( ( ECONNABORTED | EPERM | ENETDOWN | ENETUNREACH | EHOSTDOWN
-        | EHOSTUNREACH | ENOPROTOOPT )
-      , _
-      , _ ) ->
-    true
-  | _ -> false
+let accept_error = function
+  | Unix.EBADF | EINVAL | ENOTSOCK | EFAULT -> Lasting
+  | ECONNABORTED | EPERM | ENETDOWN | ENETUNREACH | EHOSTDOWN | EHOSTUNREACH
+  | ENOPROTOOPT ->
+    Of_one_connection
+  | _ -> Passing
+
+let accept_pause = 0.1

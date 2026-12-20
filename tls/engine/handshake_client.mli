@@ -16,5 +16,3 @@ val handle_handshake :
   -> handshake_state
   -> string
   -> (handshake_return, failure) result
-
-val answer_hello_request : handshake_state -> (handshake_return, failure) result

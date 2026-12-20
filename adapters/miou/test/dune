@@ -1,4 +1,12 @@
 (test
  (name test_ache_miou)
  (package ache-miou)
- (libraries ache ache-miou ache_test_helpers alcotest miou miou.unix unix))
+ (libraries
+  ache
+  ache-miou
+  ache_test_helpers
+  ache_test_scenarios
+  alcotest
+  miou
+  miou.unix
+  unix))

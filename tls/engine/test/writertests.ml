@@ -6,8 +6,8 @@ let version_assembler (ver, res) () =
   assert_cs_eq buf res
 
 let version_assembler_tests =
-  [ `TLS_1_0, list_to_cstruct [ 3; 1 ]
-  ; `TLS_1_1, list_to_cstruct [ 3; 2 ]
+  [ `Unsupported 1, list_to_cstruct [ 3; 1 ]
+  ; `Unsupported 2, list_to_cstruct [ 3; 2 ]
   ; `TLS_1_2, list_to_cstruct [ 3; 3 ]
   ]
 
@@ -27,23 +27,15 @@ let hdr_assembler (ver, ct, cs, res) () =
 
 let hdr_assembler_tests =
   [ `TLS_1_2, Packet.CHANGE_CIPHER_SPEC, [], [ 20; 3; 3; 0; 0 ]
-  ; `TLS_1_1, Packet.CHANGE_CIPHER_SPEC, [], [ 20; 3; 2; 0; 0 ]
-  ; `TLS_1_0, Packet.CHANGE_CIPHER_SPEC, [], [ 20; 3; 1; 0; 0 ]
   ; ( `TLS_1_2
     , Packet.CHANGE_CIPHER_SPEC
     , [ 0; 0; 0 ]
     , [ 20; 3; 3; 0; 3; 0; 0; 0 ] )
   ; `TLS_1_2, Packet.ALERT, [], [ 21; 3; 3; 0; 0 ]
-  ; `TLS_1_1, Packet.ALERT, [], [ 21; 3; 2; 0; 0 ]
-  ; `TLS_1_0, Packet.ALERT, [], [ 21; 3; 1; 0; 0 ]
   ; `TLS_1_2, Packet.ALERT, [ 0; 0; 0 ], [ 21; 3; 3; 0; 3; 0; 0; 0 ]
   ; `TLS_1_2, Packet.HANDSHAKE, [], [ 22; 3; 3; 0; 0 ]
-  ; `TLS_1_1, Packet.HANDSHAKE, [], [ 22; 3; 2; 0; 0 ]
-  ; `TLS_1_0, Packet.HANDSHAKE, [], [ 22; 3; 1; 0; 0 ]
   ; `TLS_1_2, Packet.HANDSHAKE, [ 0; 0; 0 ], [ 22; 3; 3; 0; 3; 0; 0; 0 ]
   ; `TLS_1_2, Packet.APPLICATION_DATA, [], [ 23; 3; 3; 0; 0 ]
-  ; `TLS_1_1, Packet.APPLICATION_DATA, [], [ 23; 3; 2; 0; 0 ]
-  ; `TLS_1_0, Packet.APPLICATION_DATA, [], [ 23; 3; 1; 0; 0 ]
   ; `TLS_1_2, Packet.APPLICATION_DATA, [ 0; 0; 0 ], [ 23; 3; 3; 0; 3; 0; 0; 0 ]
   ]
 
@@ -123,61 +115,6 @@ let ccs_test () =
   let buf = Writer.assemble_change_cipher_spec in
   assert_cs_eq buf (list_to_cstruct [ 1 ])
 
-let dh_assembler (p, res) () =
-  let buf = Writer.assemble_dh_parameters p in
-  assert_cs_eq buf res
-
-let dh_assembler_tests =
-  let a =
-    list_to_cstruct [ 0; 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15 ]
-  in
-  let le = list_to_cstruct [ 0; 16 ] in
-  let le2 = list_to_cstruct [ 0; 32 ] in
-  let emp, empl = list_to_cstruct [], list_to_cstruct [ 0; 0 ] in
-  Core.
-    [ { dh_p = a; dh_g = a; dh_Ys = a }, le ^ a ^ le ^ a ^ le ^ a
-    ; ( { dh_p = a ^ a; dh_g = a; dh_Ys = a ^ a }
-      , le2 ^ a ^ a ^ le ^ a ^ le2 ^ a ^ a )
-    ; { dh_p = emp; dh_g = emp; dh_Ys = emp }, empl ^ empl ^ empl
-    ; { dh_p = a; dh_g = emp; dh_Ys = emp }, le ^ a ^ empl ^ empl
-    ; { dh_p = emp; dh_g = a; dh_Ys = emp }, empl ^ le ^ a ^ empl
-    ; { dh_p = emp; dh_g = emp; dh_Ys = a }, empl ^ empl ^ le ^ a
-    ; { dh_p = emp; dh_g = a; dh_Ys = a }, empl ^ le ^ a ^ le ^ a
-    ; { dh_p = a; dh_g = a; dh_Ys = emp }, le ^ a ^ le ^ a ^ empl
-    ; { dh_p = a; dh_g = emp; dh_Ys = a }, le ^ a ^ empl ^ le ^ a
-    ]
-
-let dh_tests =
-  List.mapi
-    (fun i f ->
-       Alcotest.test_case
-         ("Assemble dh parameters " ^ string_of_int i)
-         `Quick
-         (dh_assembler f))
-    dh_assembler_tests
-
-let ds_assembler (p, res) () =
-  let buf = Writer.assemble_digitally_signed p in
-  assert_cs_eq buf res
-
-let ds_assembler_tests =
-  let a =
-    list_to_cstruct [ 0; 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15 ]
-  in
-  let le = list_to_cstruct [ 0; 16 ] in
-  let le2 = list_to_cstruct [ 0; 32 ] in
-  let emp, empl = list_to_cstruct [], list_to_cstruct [ 0; 0 ] in
-  [ a, le ^ a; a ^ a, le2 ^ a ^ a; emp, empl ]
-
-let ds_tests =
-  List.mapi
-    (fun i f ->
-       Alcotest.test_case
-         ("Assemble digitally signed " ^ string_of_int i)
-         `Quick
-         (ds_assembler f))
-    ds_assembler_tests
-
 let ds_1_2_assembler (sigalg, p, res) () =
   let buf = Writer.assemble_digitally_signed_1_2 sigalg p in
   assert_cs_eq buf res
@@ -189,8 +126,8 @@ let ds_1_2_assembler_tests =
   let le = list_to_cstruct [ 0; 16 ] in
   let le2 = list_to_cstruct [ 0; 32 ] in
   let emp, empl = list_to_cstruct [], list_to_cstruct [ 0; 0 ] in
-  [ `RSA_PKCS1_MD5, a, list_to_cstruct [ 1; 1 ] ^ le ^ a
-  ; `RSA_PKCS1_SHA1, a ^ a, list_to_cstruct [ 2; 1 ] ^ le2 ^ a ^ a
+  [ `RSA_PKCS1_SHA256, a, list_to_cstruct [ 4; 1 ] ^ le ^ a
+  ; `RSA_PKCS1_SHA512, a ^ a, list_to_cstruct [ 6; 1 ] ^ le2 ^ a ^ a
   ; `RSA_PSS_RSAENC_SHA256, emp, list_to_cstruct [ 8; 4 ] ^ empl
   ]
 
@@ -258,7 +195,7 @@ let handshake_assembler_tests =
           }
       , [ 1; 0; 0; 39; 3; 3 ] @ a_l @ a_l @ [ 0; 0; 0; 1; 0 ] )
     ; ( ClientHello
-          { client_version = `TLS_1_1
+          { client_version = `Unsupported 2
           ; client_random = a_cs ^ a_cs
           ; sessionid = None
           ; ciphersuites = []
@@ -266,7 +203,7 @@ let handshake_assembler_tests =
           }
       , [ 1; 0; 0; 39; 3; 2 ] @ a_l @ a_l @ [ 0; 0; 0; 1; 0 ] )
     ; ( ClientHello
-          { client_version = `TLS_1_0
+          { client_version = `Unsupported 1
           ; client_random = a_cs ^ a_cs
           ; sessionid = None
           ; ciphersuites = []
@@ -277,45 +214,43 @@ let handshake_assembler_tests =
           { client_version = `TLS_1_2
           ; client_random = a_cs ^ a_cs
           ; sessionid = None
-          ; ciphersuites = [ Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA ]
+          ; ciphersuites = [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256 ]
           ; extensions = []
           }
-      , [ 1; 0; 0; 41; 3; 3 ] @ a_l @ a_l @ [ 0; 0; 2; 0; 0x0a; 1; 0 ] )
+      , [ 1; 0; 0; 41; 3; 3 ] @ a_l @ a_l @ [ 0; 0; 2; 0xC0; 0x2F; 1; 0 ] )
     ; ( ClientHello
           { client_version = `TLS_1_2
           ; client_random = a_cs ^ a_cs
           ; sessionid = None
           ; ciphersuites =
-              Packet.
-                [ TLS_RSA_WITH_3DES_EDE_CBC_SHA
-                ; TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA
-                ; TLS_RSA_WITH_AES_128_CBC_SHA
-                ; TLS_DHE_RSA_WITH_AES_128_CBC_SHA
-                ]
+              [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_256_GCM_SHA384
+              ; `ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+              ; `ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+              ]
           ; extensions = []
           }
       , [ 1; 0; 0; 47; 3; 3 ]
         @ a_l
         @ a_l
-        @ [ 0; 0; 8; 0; 0x0A; 0; 0x16; 0; 0x2F; 0; 0x33; 1; 0 ] )
+        @ [ 0; 0; 8; 0xC0; 0x2F; 0xC0; 0x30; 0xCC; 0xA8; 0xC0; 0x2B; 1; 0 ] )
     ; ( ClientHello
           { client_version = `TLS_1_2
           ; client_random = a_cs ^ a_cs
           ; sessionid = None
           ; ciphersuites =
-              Packet.
-                [ TLS_RSA_WITH_3DES_EDE_CBC_SHA
-                ; TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA
-                ; TLS_RSA_WITH_AES_128_CBC_SHA
-                ; TLS_DHE_RSA_WITH_AES_128_CBC_SHA
-                ]
+              [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_256_GCM_SHA384
+              ; `ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+              ; `ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+              ]
           ; extensions =
               [ `SignatureAlgorithms
                   [ `RSA_PKCS1_SHA512
                   ; `RSA_PKCS1_SHA384
                   ; `RSA_PKCS1_SHA256
-                  ; `RSA_PKCS1_SHA224
-                  ; `RSA_PKCS1_SHA1
+                  ; `RSA_PSS_RSAENC_SHA256
+                  ; `RSA_PSS_RSAENC_SHA512
                   ]
               ]
           }
@@ -325,14 +260,14 @@ let handshake_assembler_tests =
         @ [ 0
           ; 0
           ; 8
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x16
-          ; 0
+          ; 0xC0
           ; 0x2F
-          ; 0
-          ; 0x33
+          ; 0xC0
+          ; 0x30
+          ; 0xCC
+          ; 0xA8
+          ; 0xC0
+          ; 0x2B
           ; 1
           ; 0
           ; 0
@@ -350,16 +285,16 @@ let handshake_assembler_tests =
           ; 0x01
           ; 0x04
           ; 0x01
-          ; 0x03
-          ; 0x01
-          ; 0x02
-          ; 0x01
+          ; 0x08
+          ; 0x04
+          ; 0x08
+          ; 0x06
           ] )
     ; ( ClientHello
           { client_version = `TLS_1_2
           ; client_random = a_cs ^ a_cs
           ; sessionid = None
-          ; ciphersuites = [ Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA ]
+          ; ciphersuites = [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256 ]
           ; extensions = [ `ALPN [ "h2"; "http/1.1" ] ]
           }
       , [ 1; 0; 0; 61; 3; 3 ]
@@ -368,8 +303,8 @@ let handshake_assembler_tests =
         @ [ 0
           ; 0
           ; 2
-          ; 0
-          ; 0x0A
+          ; 0xC0
+          ; 0x2F
           ; 1
           ; 0
           ; 0
@@ -397,7 +332,7 @@ let handshake_assembler_tests =
           { client_version = `TLS_1_2
           ; client_random = a_cs ^ a_cs
           ; sessionid = None
-          ; ciphersuites = [ Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA ]
+          ; ciphersuites = [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256 ]
           ; extensions = [ make_hostname_ext "foo" ]
           }
       , [ 1; 0; 0; 55; 3; 3 ]
@@ -406,8 +341,8 @@ let handshake_assembler_tests =
         @ [ 0
           ; 0
           ; 2
-          ; 0
-          ; 0x0A
+          ; 0xC0
+          ; 0x2F
           ; 1
           ; 0
           ; 0
@@ -429,7 +364,7 @@ let handshake_assembler_tests =
           { client_version = `TLS_1_2
           ; client_random = a_cs ^ a_cs
           ; sessionid = None
-          ; ciphersuites = [ Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA ]
+          ; ciphersuites = [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256 ]
           ; extensions = [ make_hostname_ext "foofoofoofoofoofoofoofoofoofoo" ]
           }
       , [ 1; 0; 0; 82; 3; 3 ]
@@ -438,8 +373,8 @@ let handshake_assembler_tests =
         @ [ 0
           ; 0
           ; 2
-          ; 0
-          ; 0x0A
+          ; 0xC0
+          ; 0x2F
           ; 1
           ; 0
           ; 0
@@ -488,7 +423,7 @@ let handshake_assembler_tests =
           { client_version = `TLS_1_2
           ; client_random = a_cs ^ a_cs
           ; sessionid = None
-          ; ciphersuites = [ Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA ]
+          ; ciphersuites = [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256 ]
           ; extensions =
               [ make_hostname_ext
                   "foofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoo.foofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoo.foofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoof"
@@ -500,8 +435,8 @@ let handshake_assembler_tests =
         @ [ 0
           ; 0
           ; 2
-          ; 0
-          ; 0x0A
+          ; 0xC0
+          ; 0x2F
           ; 1
           ; 0
           ; 0
@@ -702,7 +637,7 @@ let handshake_assembler_tests =
           { client_version = `TLS_1_2
           ; client_random = a_cs ^ a_cs
           ; sessionid = None
-          ; ciphersuites = [ Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA ]
+          ; ciphersuites = [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256 ]
           ; extensions =
               [ make_hostname_ext
                   "foofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoo.foofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoo.foofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoo.foofoofoofoofoofoofo"
@@ -714,8 +649,8 @@ let handshake_assembler_tests =
         @ [ 0
           ; 0
           ; 2
-          ; 0
-          ; 0x0A
+          ; 0xC0
+          ; 0x2F
           ; 1
           ; 0
           ; 1
@@ -1191,7 +1126,7 @@ let handshake_assembler_tests =
           { client_version = `TLS_1_2
           ; client_random = a_cs ^ a_cs
           ; sessionid = None
-          ; ciphersuites = [ Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA ]
+          ; ciphersuites = [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256 ]
           ; extensions =
               [ make_hostname_ext
                   "foofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoo.foofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoo.foofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoofoo.foofoofoofoofoof"
@@ -1203,8 +1138,8 @@ let handshake_assembler_tests =
         @ [ 0
           ; 0
           ; 2
-          ; 0
-          ; 0x0A
+          ; 0xC0
+          ; 0x2F
           ; 1
           ; 0
           ; 0
@@ -1424,112 +1359,112 @@ let handshake_assembler_tests =
           ; client_random = a_cs ^ a_cs
           ; sessionid = None
           ; ciphersuites =
-              [ Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
+              [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
               ]
           ; extensions = []
           }
@@ -1539,218 +1474,218 @@ let handshake_assembler_tests =
         @ [ 0
           ; 0
           ; 212
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
           ; 1
           ; 0
           ] )
@@ -1760,113 +1695,113 @@ let handshake_assembler_tests =
           ; client_random = a_cs ^ a_cs
           ; sessionid = None
           ; ciphersuites =
-              [ Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
-              ; Packet.TLS_RSA_WITH_3DES_EDE_CBC_SHA
+              [ `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
+              ; `ECDHE_RSA_WITH_AES_128_GCM_SHA256
               ]
           ; extensions = []
           }
@@ -1876,220 +1811,220 @@ let handshake_assembler_tests =
         @ [ 0
           ; 0
           ; 214
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
-          ; 0
-          ; 0x0A
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
+          ; 0xC0
+          ; 0x2F
           ; 1
           ; 0
           ; 0
@@ -2352,7 +2287,7 @@ let handshake_assembler_tests =
           { server_version = `TLS_1_2
           ; server_random = a_cs ^ a_cs
           ; sessionid = None
-          ; ciphersuite = `RSA_WITH_AES_128_CCM
+          ; ciphersuite = `ECDHE_RSA_WITH_AES_128_GCM_SHA256
           ; extensions = []
           }
       , [ 2; 0; 0; 38; 3; 3 ]
@@ -2362,64 +2297,28 @@ let handshake_assembler_tests =
             0
           ; (* cipher *)
             0xc0
-          ; 0x9c
+          ; 0x2f
           ; (* comp *)
             0 (* exts *)
           ] )
     ; ( ServerHello
-          { server_version = `TLS_1_1
-          ; server_random = a_cs ^ a_cs
-          ; sessionid = None
-          ; ciphersuite = `RSA_WITH_AES_128_CCM
-          ; extensions = []
-          }
-      , [ 2; 0; 0; 38; 3; 2 ]
-        @ a_l
-        @ a_l
-        @ [ (* session id *)
-            0
-          ; (* cipher *)
-            0xc0
-          ; 0x9c
-          ; (* comp *)
-            0 (* exts *)
-          ] )
-    ; ( ServerHello
-          { server_version = `TLS_1_0
-          ; server_random = a_cs ^ a_cs
-          ; sessionid = None
-          ; ciphersuite = `RSA_WITH_AES_128_CCM
-          ; extensions = []
-          }
-      , [ 2; 0; 0; 38; 3; 1 ]
-        @ a_l
-        @ a_l
-        @ [ (* session id *)
-            0
-          ; (* cipher *)
-            0xc0
-          ; 0x9c
-          ; (* comp *)
-            0 (* exts *)
-          ] )
-    ; ( ServerHello
-          { server_version = `TLS_1_0
+          { server_version = `TLS_1_2
           ; server_random = a_cs ^ a_cs
           ; sessionid = Some a_cs
-          ; ciphersuite = `RSA_WITH_AES_128_CCM
+          ; ciphersuite = `ECDHE_RSA_WITH_AES_128_GCM_SHA256
           ; extensions = []
           }
-      , [ 2; 0; 0; 54; 3; 1 ]
+      , [ 2; 0; 0; 54; 3; 3 ]
         @ a_l
         @ a_l
         (* session id *) @ [ 16 ]
         @ a_l
-        @ [ (* cipher *) 0xc0; 0x9c; (* comp *) 0 (* exts *) ] )
+        @ [ (* cipher *) 0xc0; 0x2f; (* comp *) 0 (* exts *) ] )
     ; ( ServerHello
           { server_version = `TLS_1_2
           ; server_random = a_cs ^ a_cs
           ; sessionid = None
-          ; ciphersuite = `RSA_WITH_AES_128_CCM
+          ; ciphersuite = `ECDHE_RSA_WITH_AES_128_GCM_SHA256
           ; extensions = [ `Hostname ]
           }
       , [ 2; 0; 0; 44; 3; 3 ]
@@ -2429,7 +2328,7 @@ let handshake_assembler_tests =
             0
           ; (* cipher *)
             0xc0
-          ; 0x9c
+          ; 0x2f
           ; (* comp *)
             0
           ; (* exts *)
@@ -2444,7 +2343,7 @@ let handshake_assembler_tests =
           { server_version = `TLS_1_2
           ; server_random = a_cs ^ a_cs
           ; sessionid = None
-          ; ciphersuite = `RSA_WITH_AES_128_CCM
+          ; ciphersuite = `ECDHE_RSA_WITH_AES_128_GCM_SHA256
           ; extensions = [ `SecureRenegotiation "" ]
           }
       , [ 2; 0; 0; 45; 3; 3 ]
@@ -2454,7 +2353,7 @@ let handshake_assembler_tests =
             0
           ; (* cipher *)
             0xc0
-          ; 0x9c
+          ; 0x2f
           ; (* comp *)
             0
           ; (* exts *)
@@ -2470,7 +2369,7 @@ let handshake_assembler_tests =
           { server_version = `TLS_1_2
           ; server_random = a_cs ^ a_cs
           ; sessionid = None
-          ; ciphersuite = `RSA_WITH_AES_128_CCM
+          ; ciphersuite = `ECDHE_RSA_WITH_AES_128_GCM_SHA256
           ; extensions = [ `Hostname; `SecureRenegotiation "" ]
           }
       , [ 2; 0; 0; 49; 3; 3 ]
@@ -2480,7 +2379,7 @@ let handshake_assembler_tests =
             0
           ; (* cipher *)
             0xc0
-          ; 0x9c
+          ; 0x2f
           ; (* comp *)
             0
           ; (* exts *)
@@ -2500,7 +2399,7 @@ let handshake_assembler_tests =
           { server_version = `TLS_1_2
           ; server_random = a_cs ^ a_cs
           ; sessionid = None
-          ; ciphersuite = `RSA_WITH_AES_128_CCM
+          ; ciphersuite = `ECDHE_RSA_WITH_AES_128_GCM_SHA256
           ; extensions = [ `SecureRenegotiation ""; `Hostname ]
           }
       , [ 2; 0; 0; 49; 3; 3 ]
@@ -2510,7 +2409,7 @@ let handshake_assembler_tests =
             0
           ; (* cipher *)
             0xc0
-          ; 0x9c
+          ; 0x2f
           ; (* comp *)
             0
           ; (* exts *)
@@ -2530,7 +2429,7 @@ let handshake_assembler_tests =
           { server_version = `TLS_1_2
           ; server_random = a_cs ^ a_cs
           ; sessionid = None
-          ; ciphersuite = `RSA_WITH_AES_128_CCM
+          ; ciphersuite = `ECDHE_RSA_WITH_AES_128_GCM_SHA256
           ; extensions = [ `ALPN "h2" ]
           }
       , [ 2; 0; 0; 49; 3; 3 ]
@@ -2540,7 +2439,7 @@ let handshake_assembler_tests =
             0
           ; (* cipher *)
             0xc0
-          ; 0x9c
+          ; 0x2f
           ; (* comp *)
             0
           ; (* exts *)
@@ -2573,7 +2472,5 @@ let writer_tests =
   @ hdr_tests
   @ alert_tests
   @ [ Alcotest.test_case "CCS " `Quick ccs_test ]
-  @ dh_tests
-  @ ds_tests
   @ ds_1_2_tests
   @ handshake_tests

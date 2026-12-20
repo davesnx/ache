@@ -20,7 +20,7 @@ let add_pre_shared_key ~prefix (psk : psk13) cipher obf_age (ch : client_hello) 
         (Transcript.init early_secret.hash))
   in
   let hash =
-    let module H = (val Digestif.module_of_hash' (Ciphersuite.hash13 cipher)) in
+    let module H = (val Ciphersuite.(digest (suite cipher).hash)) in
     String.make H.digest_size '\x00'
   in
   let incomplete_psks = [ (psk.identifier, obf_age), hash ] in
@@ -46,12 +46,12 @@ let add_pre_shared_key ~prefix (psk : psk13) cipher obf_age (ch : client_hello) 
 let answer_server_hello state ch (sh : server_hello) secrets raw log =
   (* assume SH valid, version 1.3, extensions are subset *)
   match Ciphersuite.ciphersuite_to_ciphersuite13 sh.ciphersuite with
-  | None -> Error (`Fatal (`Handshake (`Message "not a TLS 1.3 ciphersuite")))
+  | None -> Error (`Fatal (`Illegal_parameter "not a TLS 1.3 ciphersuite"))
   | Some cipher ->
     let* () =
       guard
         (List.mem cipher (ciphers13 state.config))
-        (`Fatal (`Handshake (`Message "not a configured ciphersuite")))
+        (`Fatal (`Illegal_parameter "not an offered ciphersuite"))
     in
     let* () =
       guard
@@ -78,9 +78,7 @@ let answer_server_hello state ch (sh : server_hello) secrets raw log =
       | Some (_, secret) ->
         let* shared = Handshake_crypto13.dh_shared secret share in
         let hlen =
-          let module H =
-            (val Digestif.module_of_hash' (Ciphersuite.hash13 cipher))
-          in
+          let module H = (val Ciphersuite.(digest (suite cipher).hash)) in
           H.digest_size
         in
         let* psk, resumed =
@@ -103,7 +101,7 @@ let answer_server_hello state ch (sh : server_hello) secrets raw log =
         let hs_secret = Handshake_crypto13.derive early_secret shared in
         let transcript =
           Handshake_crypto13.Transcript.(
-            feed (of_string (Ciphersuite.hash13 cipher) log) raw)
+            feed (of_string (Ciphersuite.suite cipher).hash log) raw)
         in
         let server_hs_secret, server_ctx, client_hs_secret, client_ctx =
           Handshake_crypto13.hs_ctx hs_secret transcript
@@ -156,16 +154,13 @@ let answer_hello_retry_request state (ch : client_hello) hrr secrets raw log =
   let* () =
     guard
       (List.mem hrr.ciphersuite (ciphers13 state.config))
-      (`Fatal
-          (`Handshake
-              (`Message
-                  "hello retry request with ciphersuite we didn't advertise")))
+      (`Fatal (`Illegal_parameter "not an offered ciphersuite"))
   in
   (* generate a fresh keyshare *)
   let secret, keyshare =
     let g = hrr.selected_group in
     let priv, share = Handshake_crypto13.dh_gen_key g in
-    (g, priv), (group_to_named_group g, share)
+    (g, priv), (g, share)
   in
   (* append server extensions (i.e. cookie!) *)
   let cookie =
@@ -186,9 +181,7 @@ let answer_hello_retry_request state (ch : client_hello) hrr secrets raw log =
     { ch with extensions = (`KeyShare [ keyshare ] :: other_exts) @ cookie }
   in
   let ch0_data =
-    let module H =
-      (val Digestif.module_of_hash' (Ciphersuite.hash13 hrr.ciphersuite))
-    in
+    let module H = (val Ciphersuite.(digest (suite hrr.ciphersuite).hash)) in
     H.(to_raw_string (digest_string log))
   in
   let ch0_hdr = Writer.assemble_message_hash (String.length ch0_data) in
@@ -205,7 +198,9 @@ let answer_hello_retry_request state (ch : client_hello) hrr secrets raw log =
     with
     | true, Some (psk, epoch), Some cache ->
       (match Ciphersuite.ciphersuite_to_ciphersuite13 epoch.ciphersuite with
-      | Some c when Ciphersuite.hash13 c = Ciphersuite.hash13 hrr.ciphersuite ->
+      | Some c
+        when (Ciphersuite.suite c).hash
+             = (Ciphersuite.suite hrr.ciphersuite).hash ->
         Some (psk, c, obfuscated_ticket_age cache psk)
       | _ -> None)
     | _ -> None
@@ -225,7 +220,8 @@ let answer_hello_retry_request state (ch : client_hello) hrr secrets raw log =
     AwaitServerHello13
       ( new_ch
       , [ secret ]
-      , String.concat "" [ ch0_hdr; ch0_data; raw; new_ch_raw ] )
+      , String.concat "" [ ch0_hdr; ch0_data; raw; new_ch_raw ]
+      , hrr.ciphersuite )
   in
 
   Tracing.hs ~tag:"handshake-out" (ClientHello new_ch);
@@ -242,7 +238,7 @@ let answer_encrypted_extensions
       raw
       transcript
   =
-  (* TODO we now know: - hostname - early_data (preserve this in session!!) *)
+  (* TODO we now know: - hostname (preserve this in session!!) *)
   (* next message is either CertificateRequest or Certificate (or finished if PSK) *)
   let* alpn_protocol =
     match
@@ -305,7 +301,7 @@ let answer_certificate
       state.config.ip
       state.config.peer_name
   in
-  let* () = validate_server_keyusage peer_certificate `FFDHE in
+  let* () = validate_server_keyusage peer_certificate in
   let session =
     let common_session_data13 =
       { session.common_session_data13 with
@@ -398,12 +394,12 @@ let answer_finished
       raw
       transcript
   =
-  let hash = Ciphersuite.hash13 session.ciphersuite13 in
+  let hash = (Ciphersuite.suite session.ciphersuite13).hash in
   let f_data = Handshake_crypto13.finished hash server_hs_secret transcript in
   let* () =
     guard
       (String.equal fin f_data)
-      (`Fatal (`Handshake (`Message "couldn't verify finished")))
+      (`Fatal (`Decrypt_error "couldn't verify finished"))
   in
   let* () =
     guard (String.length state.hs_fragment = 0) (`Fatal (`Handshake `Fragments))
@@ -498,26 +494,16 @@ let answer_session_ticket state st =
       in
       let secret =
         Handshake_crypto13.res_secret
-          (Ciphersuite.hash13 session.ciphersuite13)
+          (Ciphersuite.suite session.ciphersuite13).hash
           session.resumption_secret
           st.nonce
       in
       let issued_at = cache.timestamp () in
-      let early_data =
-        match
-          Utils.map_find
-            ~f:(function `EarlyDataIndication x -> Some x | _ -> None)
-            st.extensions
-        with
-        | None -> 0l
-        | Some x -> x
-      in
       let psk =
         { identifier = st.ticket
         ; obfuscation = st.age_add
         ; secret
         ; lifetime = st.lifetime
-        ; early_data
         ; issued_at
         }
       in
@@ -565,7 +551,12 @@ let handle_handshake cs hs buf =
   let* handshake = map_reader_error (parse_handshake buf) in
   Tracing.hs ~tag:"handshake-in" handshake;
   match cs, handshake with
-  | AwaitServerHello13 (ch, secrets, log), ServerHello sh ->
+  | AwaitServerHello13 (ch, secrets, log, suite), ServerHello sh ->
+    let* () =
+      guard
+        (sh.ciphersuite = (suite :> Ciphersuite.ciphersuite))
+        (`Fatal (`Illegal_parameter "not the suite of the HelloRetryRequest"))
+    in
     answer_server_hello hs ch sh secrets buf log
   | AwaitServerEncryptedExtensions13 (sd, es, ss, tr), EncryptedExtensions ee ->
     answer_encrypted_extensions hs sd es ss ee buf tr

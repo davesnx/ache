@@ -17,18 +17,11 @@ let hostname (h : client_hello) : [ `host ] Domain_name.t option =
   Utils.map_find ~f:(function `Hostname s -> Some s | _ -> None) h.extensions
 
 let groups (h : client_hello) =
-  match
-    Utils.map_find
-      ~f:(function `SupportedGroups g -> Some g | _ -> None)
-      h.extensions
-  with
-  | Some xs ->
-    List.fold_left
-      (fun acc g ->
-         match named_group_to_group g with Some g -> g :: acc | _ -> acc)
-      []
-      xs
-  | None -> []
+  Option.value
+    ~default:[]
+    (Utils.map_find
+       ~f:(function `SupportedGroups g -> Some g | _ -> None)
+       h.extensions)
 
 let rec find_matching host certs =
   match certs with
@@ -56,7 +49,8 @@ let agreed_cert certs ?f ?signature_algorithms hostname =
   let filter_sigalg c =
     match signature_algorithms with
     | None -> true
-    | Some s -> List.exists (pk_matches_sa (snd c)) s
+    | Some s ->
+      List.exists (sigalg_matches_key (X509.Private_key.key_type (snd c))) s
   in
   match certs, hostname with
   | `None, _ -> Error (`Error `CouldntSelectCertificate)
@@ -130,12 +124,9 @@ let empty_common_session_data =
   ; alpn_protocol = None
   }
 
-let empty_session =
+let empty_session ciphersuite =
   { common_session_data = empty_common_session_data
-  ; client_version = `TLS_1_2
-  ; ciphersuite = `DHE_RSA_WITH_AES_256_CBC_SHA
-  ; group = Some `FFDHE2048
-  ; renegotiation = "", ""
+  ; ciphersuite
   ; session_id = ""
   ; extended_ms = false
   ; tls_unique = ""
@@ -147,7 +138,6 @@ let empty_session13 cipher =
   ; master_secret = Handshake_crypto13.empty cipher
   ; exporter_master_secret = ""
   ; resumption_secret = ""
-  ; state = `Established
   ; resumed = false
   ; client_app_secret = ""
   ; server_app_secret = ""
@@ -166,14 +156,13 @@ let common_session_data_of_epoch (epoch : epoch_data) common_session_data =
   ; alpn_protocol = epoch.alpn_protocol
   }
 
-let session_of_epoch (epoch : epoch_data) : session_data =
-  let empty = empty_session in
+let session_of_epoch ciphersuite (epoch : epoch_data) : session_data =
+  let empty = empty_session ciphersuite in
   let common_session_data =
     common_session_data_of_epoch epoch empty.common_session_data
   in
   { empty with
     common_session_data
-  ; ciphersuite = epoch.ciphersuite
   ; session_id = epoch.session_id
   ; extended_ms = epoch.extended_ms
   }
@@ -186,16 +175,8 @@ let session13_of_epoch cipher (epoch : epoch_data) : session_data13 =
   { empty with
     common_session_data13
   ; ciphersuite13 = cipher
-  ; state = epoch.state
   ; exporter_master_secret = epoch.exporter_master_secret
   }
-
-let supported_protocol_version (min, max) v =
-  if compare_tls_version min v > 0
-  then None
-  else if compare_tls_version v max > 0
-  then None
-  else Some v
 
 let to_client_ext_type = function
   | `Hostname _ -> `Hostname
@@ -226,7 +207,6 @@ let to_server_ext_type = function
   | `ExtendedMasterSecret -> `ExtendedMasterSecret
   | `ALPN _ -> `ALPN
   | `KeyShare _ -> `KeyShare
-  | `EarlyDataIndication -> `EarlyDataIndication
   | `PreSharedKey _ -> `PreSharedKey
   | `Draft _ -> `Draft
   | `SelectedVersion _ -> `SupportedVersion
@@ -250,7 +230,7 @@ let server_exts_subset_of_client sexts cexts =
   Utils.List_set.subset sexts' (`Cookie :: cexts')
 
 module Group = struct
-  type t = Packet.named_group
+  type t = group
 
   let compare = Stdlib.compare
 end
@@ -260,12 +240,6 @@ module GroupSet = Set.Make (Group)
 let of_list = GroupSet.of_list
 
 let client_hello_valid version (ch : client_hello) =
-  (* match ch.version with | TLS_1_0 -> if List.mem
-     TLS_DHE_DSS_WITH_3DES_EDE_CBC_SHA ch.ciphersuites then return () else fail
-     HANDSHAKE_FAILURE | TLS_1_1 -> if List.mem TLS_RSA_WITH_3DES_EDE_CBC_SHA
-     ch.ciphersuites then return () else fail HANDSHAKE_FAILURE | TLS_1_2 -> if
-     List.mem TLS_RSA_WITH_AES_128_CBC_SHA ch.ciphersuites then return () else
-     fail HANDSHAKE_FAILURE *)
   let sig_alg =
     Utils.map_find
       ~f:(function `SignatureAlgorithms sa -> Some sa | _ -> None)
@@ -282,15 +256,13 @@ let client_hello_valid version (ch : client_hello) =
 
   let version_good =
     match version with
-    | `TLS_1_2 | `TLS_1_X _ -> Ok ()
+    | `TLS_1_2 -> Ok ()
     | `TLS_1_3 ->
-      let good_sig_alg =
-        List.exists (fun sa ->
-          List.mem sa Config.supported_signature_algorithms)
-      in
       (match sig_alg with
       | None -> Error (`Fatal (`Missing_extension "signature algorithms"))
-      | Some sig_alg when good_sig_alg sig_alg ->
+      | Some [] ->
+        Error (`Fatal (`Handshake (`Message "no good signature algorithms")))
+      | Some (_ :: _) ->
         (match key_share, groups with
         | None, _ -> Error (`Fatal (`Missing_extension "key share"))
         | _, None -> Error (`Fatal (`Missing_extension "supported group"))
@@ -310,22 +282,13 @@ let client_hello_valid version (ch : client_hello) =
             Error
               (`Fatal
                   (`Handshake
-                      (`Message "key share is not a subset of supported group")))))
-      | Some _ ->
-        Error (`Fatal (`Handshake (`Message "no good signature algorithms"))))
-    | `SSL_3 | `TLS_1_0 | `TLS_1_1 -> Ok ()
+                      (`Message "key share is not a subset of supported group"))))))
   in
 
   let share_ciphers =
-    match
-      Utils.first_match
-        (List.filter_map
-           Ciphersuite.any_ciphersuite_to_ciphersuite
-           ch.ciphersuites)
-        Config.Ciphers.supported
-    with
-    | None -> false
-    | Some _ -> true
+    List.exists
+      (fun c -> Ciphersuite.offered_to_ciphersuite c <> None)
+      ch.ciphersuites
   in
   match
     ( not (empty ch.ciphersuites)
@@ -443,6 +406,16 @@ let sign_with_private_key hash ?scheme (key : X509.Private_key.t) data =
       Tls_ec.P521.Dsa.(ecdsa (h ()) byte_length (fun d -> sign ~key d))
     | _ -> Error (`Msg "invalid key and signature scheme combination"))
 
+let signed_data version ?context_string data =
+  match version with
+  | `TLS_1_2 -> data
+  | `TLS_1_3 -> to_sign_1_3 context_string ^ data
+
+let version_allows_sigalg version sig_alg =
+  match version with `TLS_1_2 -> true | `TLS_1_3 -> tls13_sigalg sig_alg
+
+(* RFC 5246 7.4.1.4.1 lets a TLS 1.2 client leave out signature_algorithms, for
+   SHA-1 signatures: this library does not make them. *)
 let signature
       version
       ?context_string
@@ -451,82 +424,28 @@ let signature
       signature_algorithms
       (private_key : X509.Private_key.t)
   =
-  match version with
-  | `TLS_1_0 | `TLS_1_1 ->
-    let* signed =
-      match private_key with
-      | `RSA key ->
-        begin try
-          let data =
-            Digestif.(
-              MD5.(to_raw_string (digest_string data))
-              ^ SHA1.(to_raw_string (digest_string data)))
-          in
-          Ok (Mirage_crypto_pk.Rsa.PKCS1.sig_encode ~key data)
-        with
-        | Mirage_crypto_pk.Rsa.Insufficient_key ->
-          Error (`Fatal (`Bad_certificate "RSA key too small"))
-        end
-      | k ->
-        (* not passing ~scheme: only non-RSA keys sig scheme is trivial *)
-        Result.map_error
-          (function
-            | `Msg m -> `Fatal (`Handshake (`Message ("signing failed: " ^ m))))
-          (sign_with_private_key `SHA1 k data)
-    in
-    Ok (Writer.assemble_digitally_signed signed)
-  | `TLS_1_2 ->
-    let* sig_alg =
-      match client_sig_algs with
-      | None ->
-        Ok
-          (match private_key with
-          | `RSA _ -> `RSA_PKCS1_SHA1
-          | `ED25519 _ -> `ED25519
-          | _ -> `ECDSA_SECP256R1_SHA1)
-      | Some client_algos ->
-        Option.to_result
-          ~none:(`Error (`NoConfiguredSignatureAlgorithm client_algos))
-          (Utils.first_match
-             client_algos
-             (List.filter (pk_matches_sa private_key) signature_algorithms))
-    in
-    let scheme = signature_scheme_of_signature_algorithm sig_alg
-    and hash = hash_of_signature_algorithm sig_alg in
-    let* signature =
-      Result.map_error
-        (function
-          | `Msg m -> `Fatal (`Handshake (`Message ("signing failed: " ^ m))))
-        (sign_with_private_key hash ~scheme private_key data)
-    in
-    Ok (Writer.assemble_digitally_signed_1_2 sig_alg signature)
-  | `TLS_1_3 ->
-    let to_sign =
-      let prefix = to_sign_1_3 context_string in
-      prefix ^ data
-    in
-    let* sig_alg =
-      let* client_algos =
-        (* 8446 4.2.3 "client MUST send signatureAlgorithms" *)
-        Option.to_result
-          ~none:(`Error (`NoConfiguredSignatureAlgorithm []))
-          client_sig_algs
-      in
-      let sa = List.filter tls13_sigalg signature_algorithms in
-      let sa = List.filter (pk_matches_sa private_key) sa in
-      Option.to_result
-        ~none:(`Error (`NoConfiguredSignatureAlgorithm client_algos))
-        (Utils.first_match client_algos sa)
-    in
-    let scheme = signature_scheme_of_signature_algorithm sig_alg
-    and hash = hash_of_signature_algorithm sig_alg in
-    let* signature =
-      Result.map_error
-        (function
-          | `Msg m -> `Fatal (`Handshake (`Message ("signing failed: " ^ m))))
-        (sign_with_private_key hash ~scheme private_key to_sign)
-    in
-    Ok (Writer.assemble_digitally_signed_1_2 sig_alg signature)
+  let client_algos = Option.value ~default:[] client_sig_algs in
+  let usable sig_alg =
+    version_allows_sigalg version sig_alg
+    && sigalg_matches_key (X509.Private_key.key_type private_key) sig_alg
+  in
+  let* sig_alg =
+    Option.to_result
+      ~none:(`Error (`NoConfiguredSignatureAlgorithm client_algos))
+      (Utils.first_match client_algos (List.filter usable signature_algorithms))
+  in
+  let { scheme; hash; _ } : signature_scheme = signature_scheme sig_alg in
+  let* signature =
+    Result.map_error
+      (function
+        | `Msg m -> `Fatal (`Handshake (`Message ("signing failed: " ^ m))))
+      (sign_with_private_key
+         hash
+         ~scheme
+         private_key
+         (signed_data version ?context_string data))
+  in
+  Ok (Writer.assemble_digitally_signed_1_2 sig_alg signature)
 
 let peer_key = function
   | None -> Error (`Fatal (`Bad_certificate "none received"))
@@ -541,73 +460,25 @@ let verify_digitally_signed
       certificate
   =
   let* pubkey = peer_key certificate in
-  match version with
-  | `TLS_1_0 | `TLS_1_1 ->
-    let* signature = map_reader_error (Reader.parse_digitally_signed data) in
-    begin match pubkey with
-    | `RSA key ->
-      let* raw =
-        Option.to_result
-          ~none:(`Fatal (`Handshake (`Message "couldn't decode PKCS1")))
-          (Mirage_crypto_pk.Rsa.PKCS1.sig_decode ~key signature)
-      in
-      let computed =
-        Digestif.(
-          MD5.(to_raw_string (digest_string signature_data))
-          ^ SHA1.(to_raw_string (digest_string signature_data)))
-      in
-      guard
-        (String.equal raw computed)
-        (`Fatal (`Handshake (`Message "RSA PKCS1 raw <> computed")))
-    | key ->
-      Result.map_error
-        (function
-          | `Msg m ->
-            `Fatal
-              (`Handshake (`Message ("signature verification failed: " ^ m))))
-        (X509.Public_key.verify `SHA1 ~signature key (`Message signature_data))
-    end
-  | `TLS_1_2 ->
-    let* sig_alg, signature =
-      map_reader_error (Reader.parse_digitally_signed_1_2 data)
-    in
-    let* () =
-      guard
-        (List.mem sig_alg sig_algs)
-        (`Error (`NoConfiguredSignatureAlgorithm sig_algs))
-    in
-    let hash = hash_of_signature_algorithm sig_alg
-    and scheme = signature_scheme_of_signature_algorithm sig_alg in
-    Result.map_error
-      (function
-        | `Msg m ->
-          `Fatal (`Handshake (`Message ("signature verification failed: " ^ m))))
-      (X509.Public_key.verify
-         hash
-         ~scheme
-         ~signature
-         pubkey
-         (`Message signature_data))
-  | `TLS_1_3 ->
-    let* sig_alg, signature =
-      map_reader_error (Reader.parse_digitally_signed_1_2 data)
-    in
-    let* () =
-      guard
-        (tls13_sigalg sig_alg && List.mem sig_alg sig_algs)
-        (`Error (`NoConfiguredSignatureAlgorithm sig_algs))
-    in
-    let hash = hash_of_signature_algorithm sig_alg
-    and scheme = signature_scheme_of_signature_algorithm sig_alg
-    and data =
-      let prefix = to_sign_1_3 context_string in
-      prefix ^ signature_data
-    in
-    Result.map_error
-      (function
-        | `Msg m ->
-          `Fatal (`Handshake (`Message ("signature verification failed: " ^ m))))
-      (X509.Public_key.verify hash ~scheme ~signature pubkey (`Message data))
+  let* sig_alg, signature =
+    map_reader_error (Reader.parse_digitally_signed_1_2 data)
+  in
+  let* () =
+    guard
+      (version_allows_sigalg version sig_alg && List.mem sig_alg sig_algs)
+      (`Error (`NoConfiguredSignatureAlgorithm sig_algs))
+  in
+  let { scheme; hash; _ } : signature_scheme = signature_scheme sig_alg in
+  Result.map_error
+    (function
+      | `Msg m ->
+        `Fatal (`Decrypt_error ("signature verification failed: " ^ m)))
+    (X509.Public_key.verify
+       hash
+       ~scheme
+       ~signature
+       pubkey
+       (`Message (signed_data version ?context_string signature_data)))
 
 let validate_chain authenticator certificates ip hostname =
   let authenticate authenticator host certificates =
@@ -622,23 +493,18 @@ let validate_chain authenticator certificates ip hostname =
     in
     guard (List.for_all check cs) (`Fatal (`Bad_certificate "key too small"))
   and parse_certificates certs =
-    let certificates =
-      let f cs =
-        match X509.Certificate.decode_der cs with
-        | Ok c -> Some c
-        | Error (`Msg msg) ->
+    let rec parse acc = function
+      | [] -> Ok (List.rev acc)
+      | cs :: rest ->
+        (match X509.Certificate.decode_der cs with
+        | Ok c -> (parse [@tailcall]) (c :: acc) rest
+        | Error (`Msg _) ->
+          (* The message of x509 has a dump of the certificate. *)
           Log.warn (fun m ->
-            m "cannot decode certificate %s:@.%a" msg (Ohex.pp_hexdump ()) cs);
-          None
-      in
-      List.filter_map f certs
+            m "cannot decode certificate (%u bytes)" (String.length cs));
+          Error (`Fatal (`Bad_certificate "couldn't decode some certificates")))
     in
-    let* () =
-      guard
-        (List.length certs = List.length certificates)
-        (`Fatal (`Bad_certificate "couldn't decode some certificates"))
-    in
-    Ok certificates
+    parse [] certs
   in
 
   (* RFC5246: must be x509v3, take signaturealgorithms into account! *)
@@ -656,8 +522,7 @@ let validate_chain authenticator certificates ip hostname =
          ~some:(fun (chain, anchor) -> server, certs, chain, Some anchor)
          anchor)
 
-let validate_server_keyusage certificate kex =
-  let usage = Ciphersuite.required_usage kex in
+let validate_server_keyusage certificate =
   let* cert =
     Option.to_result
       ~none:(`Fatal (`Bad_certificate "none received"))
@@ -665,7 +530,7 @@ let validate_server_keyusage certificate kex =
   in
   let* () =
     guard
-      (supports_key_usage ~not_present:true usage cert)
+      (supports_key_usage ~not_present:true `Digital_signature cert)
       (`Fatal (`Bad_certificate "key usage"))
   in
   guard
@@ -688,6 +553,16 @@ let validate_client_keyusage certificate =
     (supports_extended_key_usage `Client_auth cert
     || supports_extended_key_usage ~not_present:true `Any cert)
     (`Fatal (`Bad_certificate "extended key usage"))
+
+(* RFC 9846 5 sets no limit. This one stops an endless stream. *)
+let max_dummy_ccs = 16
+
+let refuse_renegotiation state =
+  Tracing.debug (fun m -> m "alert-out (warning, no_renegotiation)");
+  let alert =
+    Writer.assemble_alert ~level:Packet.WARNING Packet.NO_RENEGOTIATION
+  in
+  Ok (state, [ `Record (Packet.ALERT, alert) ])
 
 let output_key_update ~request state =
   let hs = state.handshake in

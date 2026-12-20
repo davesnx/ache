@@ -878,12 +878,9 @@ let upgrade
           ; "sec-websocket-accept", accept
           ]
          @ Headers.to_list headers))
-      (Runtime.make_with_hooks
-         (module Engine)
-         t
-         { protocol = `Websocket
-         ; drain = (fun t -> fail t 1001)
-         ; read_timeout
-         ; lingers
-         });
+      (Runtime.Impl
+         ( (module Engine)
+         , t
+         , Websocket { drain = (fun t -> fail t 1001); read_timeout; lingers }
+         ));
     Ok ()

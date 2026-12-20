@@ -2,7 +2,7 @@
  (name tls_crypto)
  (public_name ache-tls.crypto)
  (libraries eqaf)
- (private_modules aead chacha20 ccm cipher_block native sha256 uncommon)
+ (private_modules aead chacha20 cipher_block native sha256 uncommon)
  (foreign_stubs
   (language c)
   (names
@@ -15,7 +15,6 @@
    ghash_pclmul
    gcm_fast
    sha256
-   des_generic
    chacha20_poly1305)
   (flags
    (:standard)

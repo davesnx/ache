@@ -10,22 +10,7 @@ let suites =
   ; ( "TLS 1.2 ECDHE-CHACHA20-POLY1305"
     , `TLS_1_2
     , `ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 )
-  ; "TLS 1.2 ECDHE-AES-128-CBC", `TLS_1_2, `ECDHE_RSA_WITH_AES_128_CBC_SHA
-  ; ( "TLS 1.2 ECDHE-AES-256-CBC-SHA384"
-    , `TLS_1_2
-    , `ECDHE_RSA_WITH_AES_256_CBC_SHA384 )
-  ; "TLS 1.1 DHE-AES-256-CBC", `TLS_1_1, `DHE_RSA_WITH_AES_256_CBC_SHA
-  ; "TLS 1.0 DHE-AES-256-CBC", `TLS_1_0, `DHE_RSA_WITH_AES_256_CBC_SHA
-  ; "TLS 1.3 AES-128-CCM", `TLS_1_3, `AES_128_CCM_SHA256
-  ; "TLS 1.2 DHE-AES-128-CCM", `TLS_1_2, `DHE_RSA_WITH_AES_128_CCM
   ]
-
-(* CBC records of TLS 1.1 and 1.2 take a random IV: the same generator state
-   gives the same IV. *)
-let seeded f =
-  Mirage_crypto_rng.set_default_generator
-    (Mirage_crypto_rng.create ~seed:"138" (module Mirage_crypto_rng.Fortuna));
-  f ()
 
 let text n = String.init n (fun i -> Char.chr (i * 7 mod 251))
 let sizes = [ 0; 1; 100; 0x4000 - 1; 0x4000; 0x4000 + 1; 40000 ]
@@ -81,11 +66,9 @@ let sends v cipher () =
        let data = text n in
        let padded = "xyz" ^ data ^ "uvw" in
        let out = Bytes.make (n + 2048) '\000' in
-       let server', len =
-         seeded (fun () -> send_into server padded ~off:3 ~len:n out 7)
-       in
+       let server', len = send_into server padded ~off:3 ~len:n out 7 in
        let wire = Bytes.sub_string out 7 len in
-       let _, expected = seeded (fun () -> send server data) in
+       let _, expected = send server data in
        Alcotest.(check string)
          (Printf.sprintf "%d bytes: the records of send_application_data" n)
          expected

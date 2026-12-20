@@ -330,11 +330,3 @@ let client_config config = function
   | `Host host -> Tls.Config.peer config host
   | `Ip ip -> Tls.Config.ip config ip
   | `Insecure_no_name_check -> config
-
-let check_server_config ~caller config =
-  if (Tls.Config.of_server config).zero_rtt <> 0l
-  then
-    invalid_arg
-      (caller
-      ^ ": zero_rtt must be 0: early data can be replayed and ache does not \
-         check it")

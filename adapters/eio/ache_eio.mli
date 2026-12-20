@@ -87,19 +87,21 @@ module Server : sig
         arrived), a clock runs. It stops while the connection does not
         wait for body bytes, and starts again from zero with each request
         and after each 2048 bytes of input. When it reaches
-        [body_timeout], the body's [on_error] runs; then, if no response
-        has started, [error_handler] gets [`Request_timeout] (408),
-        otherwise the connection closes after its pending output. A body
+        [body_timeout], [error_handler] gets [`Request_timeout] (408) if no
+        response has started, and otherwise the connection closes after its
+        pending output; then the body's [on_error] runs. A body
         that trickles in, a few bytes at a time, times out.
-      - [write_timeout] (default [Some 60.]): while a write to [flow]
-        waits, a clock runs. It starts again from zero when the write is
-        complete and after each 2048 bytes written. When it reaches
+      - [write_timeout] (default [Some 60.]): the time in which a write
+        waits for the peer adds up. It starts again from zero when all output
+        is written and after each 2048 bytes written. When it reaches
         [write_timeout], the write is cancelled and the connection closes:
         a flush in progress gets [`Closed], and nothing more is read or
         written. A client that stops reading a response is closed this way.
 
       While the request handler runs and the connection waits for nothing
       from the peer, no timeout applies: a slow handler is not timed out.
+      Input that comes after the deadline of a read is dropped, also when the
+      action of the timeout has not run yet.
 
       Timeouts use [clock] when it is given, and [CLOCK_MONOTONIC] otherwise,
       which does not step when the wall clock is set.
@@ -124,8 +126,8 @@ module Server : sig
       input until the peer closes, so that unread input does not
       make the kernel reset the connection before the peer has read the
       response (RFC 9112 §9.6). It waits at most [idle_timeout], or
-      {!linger_without_idle_timeout} without [idle_timeout], after its last
-      write; input from the peer does not extend this time. A peer that
+      {!linger_without_idle_timeout} without [idle_timeout], after it stops
+      reading or after its last write, whichever is later; input from the peer does not extend this time. A peer that
       closes its sending side (a half-close) ends the wait; it is not an
       error, and the response is sent in full. It then ends a read that
       still waits with [Eio.Flow.shutdown flow `Receive]. A flow whose
@@ -261,9 +263,10 @@ module Server : sig
       {!create_connection_handler}.
 
       When an accept fails with an error that can go away, for example
-      [EMFILE], [ENFILE] or [ECONNABORTED], the loop gives the exception to
-      [on_error], waits 50 ms and accepts again. The connections in progress
-      continue.
+      [EMFILE] or [ENFILE], the loop gives the exception to [on_error], waits
+      0.1 s and accepts again. It does not wait after an error about one
+      connection ([ECONNABORTED], [EPERM], and network errors). The
+      connections in progress continue.
 
       Without [stop], [run] does not return: cancel its fiber to stop all
       domains at once. When [stop] is resolved, each domain stops accepting

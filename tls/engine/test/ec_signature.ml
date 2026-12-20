@@ -108,7 +108,7 @@ let der key_type hash ~keys ~per_key () =
     !long_form
 
 let sigalgs = function
-  | `P256 -> [ `ECDSA_SECP256R1_SHA256; `ECDSA_SECP256R1_SHA1 ]
+  | `P256 -> [ `ECDSA_SECP256R1_SHA256 ]
   | `P384 -> [ `ECDSA_SECP384R1_SHA384 ]
   | `P521 -> [ `ECDSA_SECP521R1_SHA512 ]
   | `ED25519 -> [ `ED25519 ]
@@ -122,11 +122,8 @@ let tls_signature key_type n () =
     | Error _ -> Alcotest.fail "Handshake_common.signature failed"
   in
   let reference sa data =
-    x509_sign
-      (Tls.Core.hash_of_signature_algorithm sa)
-      ~scheme:(Tls.Core.signature_scheme_of_signature_algorithm sa)
-      key
-      data
+    let { Tls.Core.hash; scheme; _ } = Tls.Core.signature_scheme sa in
+    x509_sign hash ~scheme key data
   in
   for i = 1 to n do
     let data = random 100 in
@@ -148,15 +145,7 @@ let tls_signature key_type n () =
               sa
               (reference sa data))
            (engine `TLS_1_2 data sa))
-      (sigalgs key_type);
-    List.iter
-      (fun version ->
-         Alcotest.(check string)
-           (Printf.sprintf "TLS 1.0/1.1 %d" i)
-           (Ache_tls_engine.Writer.assemble_digitally_signed
-              (x509_sign `SHA1 key data))
-           (engine version data (List.hd (sigalgs key_type))))
-      [ `TLS_1_0; `TLS_1_1 ]
+      (sigalgs key_type)
   done
 
 let () =

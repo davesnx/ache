@@ -24,6 +24,7 @@
   test_server_connection
   test_drain
   test_server_timeouts
+  test_lifecycle
   test_clock
   test_version
   test_websocket
@@ -32,5 +33,7 @@
   test_seen_fields
   test_config
   test_alloc
+  test_rejection
+  test_connection_states
   test_forward)
  (name test_ache))

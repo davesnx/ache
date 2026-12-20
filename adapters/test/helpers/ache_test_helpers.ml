@@ -131,15 +131,6 @@ let check_date_value value =
   if not (List.mem value near)
   then Alcotest.failf "Date %S is not within 5 s of now" value
 
-let ws_flood_request =
-  "GET /ws-flood HTTP/1.1\r\n\
-   host: localhost\r\n\
-   upgrade: websocket\r\n\
-   connection: Upgrade\r\n\
-   sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-   sec-websocket-version: 13\r\n\
-   \r\n"
-
 let ws_101 =
   "HTTP/1.1 101 Switching Protocols\r\n\
    upgrade: websocket\r\n\
@@ -522,3 +513,8 @@ module Forward = struct
 
   let cut = String.sub (post 0x10000) 0 0x8000
 end
+
+let rec take_iovecs n = function
+  | ({ Ache.Iovec.len; _ } as iovec) :: rest when n > 0 ->
+    { iovec with len = Int.min n len } :: take_iovecs (n - len) rest
+  | _ -> []

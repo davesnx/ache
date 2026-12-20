@@ -22,8 +22,7 @@ let check version () =
        cipher
        aes_hardware)
     (not aes_hardware)
-    (Tls.Ciphersuite.ciphersuite_privprot cipher
-    = `AEAD Tls.Ciphersuite.CHACHA20_POLY1305)
+    ((Tls.Ciphersuite.suite cipher).aead = Tls.Ciphersuite.CHACHA20_POLY1305)
 
 let () =
   Mirage_crypto_rng_unix.use_default ();

@@ -316,14 +316,18 @@ Key points when using TLS with ache:
   together with opam's `tls`, `tls-eio`, `tls-lwt`, or `tls-miou-unix` packages.
   Certificates still come from `x509` and random numbers from
   `mirage-crypto-rng`.
+- **Versions and ciphers.** TLS 1.3, and TLS 1.2 with ECDHE key exchange and
+  AES-GCM or ChaCha20-Poly1305. Older versions and other suites are refused.
 - **Peer verification.** Clients require `~peer` (`` `Host host `` or
   `` `Ip ip ``) so the server certificate is verified against the expected
   identity.
 - **Truncation protection.** If a close-delimited response ends without a TLS
   `close_notify` alert, TLS clients report an error (`Truncated`) instead of
   treating the cut response as complete.
-- **No TLS 1.3 early data.** Server handlers reject TLS configurations with
-  non-zero `zero_rtt`.
+- **No early data and no renegotiation.** A server skips up to 16384 bytes of
+  TLS 1.3 early data and does not give them to the handler: the client must
+  send its request after the handshake. Both sides refuse TLS 1.2
+  renegotiation.
 
 To generate a local test CA and certificate for `localhost` and `127.0.0.1` for
 the runtime TLS examples:

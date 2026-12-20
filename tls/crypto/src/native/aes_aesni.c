@@ -131,30 +131,6 @@ static inline void _mc_aesni_derive_e_key (const uint8_t *key, uint8_t *rk0, uin
   }
 }
 
-static inline void _mc_aesni_invert_e_key (const uint8_t *rk1, uint8_t *kr0, uint8_t rounds) {
-
-  __m128i rk[15];
-
-  for (uint8_t i = 0; i <= rounds; i++)
-    rk[i] = _mm_loadu_si128 ((__m128i*) rk1 + i);
-
-  _mm_storeu_si128((__m128i*) kr0 + 0, rk[rounds]);
-
-  for (uint8_t i = 1; i < rounds; i++)
-    _mm_storeu_si128((__m128i*) kr0 + i, _mm_aesimc_si128 (rk[rounds - i]));
-
-  _mm_storeu_si128((__m128i*) kr0 + rounds, rk[0]);
-}
-
-static void _mc_aesni_derive_d_key (const uint8_t *key, uint8_t *kr, uint8_t rounds, uint8_t *rk) {
-  if (!rk) {
-    _mc_aesni_derive_e_key (key, kr, rounds);
-    rk = kr;
-  }
-  _mc_aesni_invert_e_key (rk, kr, rounds);
-}
-
-
 static inline void _mc_aesni_enc (const uint8_t src[16], uint8_t dst[16], const uint8_t *rk0, uint8_t rounds) {
 
   __m128i r   = _mm_loadu_si128 ((__m128i*) src),
@@ -170,24 +146,6 @@ static inline void _mc_aesni_enc (const uint8_t src[16], uint8_t dst[16], const 
 
   rk = _mm_loadu_si128 ((__m128i*) rk0 + rounds);
   r = _mm_aesenclast_si128 (r, rk);
-  _mm_storeu_si128 ((__m128i*) dst, r);
-}
-
-static inline void _mc_aesni_dec (const uint8_t src[16], uint8_t dst[16], const uint8_t *rk0, uint8_t rounds) {
-
-  __m128i r   = _mm_loadu_si128 ((__m128i*) src),
-          rk;
-
-  rk = _mm_loadu_si128 ((__m128i*) rk0 + 0);
-  r = _mm_xor_si128 (r, rk);
-
-  for (uint8_t i = 1; i < rounds; i++) {
-    rk = _mm_loadu_si128 ((__m128i*) rk0 + i);
-    r = _mm_aesdec_si128 (r, rk);
-  }
-
-  rk = _mm_loadu_si128 ((__m128i*) rk0 + rounds);
-  r = _mm_aesdeclast_si128 (r, rk);
   _mm_storeu_si128 ((__m128i*) dst, r);
 }
 
@@ -248,63 +206,6 @@ static inline void _mc_aesni_enc8 (const uint8_t src[128], uint8_t dst[128], con
   _mm_storeu_si128 (out + 7, r7);
 }
 
-static inline void _mc_aesni_dec8 (const uint8_t src[128], uint8_t dst[128], const uint8_t *rk0, uint8_t rounds) {
-
-  __m128i *in  = (__m128i*) src,
-          *out = (__m128i*) dst,
-          rk;
-
-  __m128i r0 = _mm_loadu_si128 (in    ),
-          r1 = _mm_loadu_si128 (in + 1),
-          r2 = _mm_loadu_si128 (in + 2),
-          r3 = _mm_loadu_si128 (in + 3),
-          r4 = _mm_loadu_si128 (in + 4),
-          r5 = _mm_loadu_si128 (in + 5),
-          r6 = _mm_loadu_si128 (in + 6),
-          r7 = _mm_loadu_si128 (in + 7);
-
-  rk = _mm_loadu_si128 ((__m128i*) rk0 + 0);
-  r0 = _mm_xor_si128 (r0, rk);
-  r1 = _mm_xor_si128 (r1, rk);
-  r2 = _mm_xor_si128 (r2, rk);
-  r3 = _mm_xor_si128 (r3, rk);
-  r4 = _mm_xor_si128 (r4, rk);
-  r5 = _mm_xor_si128 (r5, rk);
-  r6 = _mm_xor_si128 (r6, rk);
-  r7 = _mm_xor_si128 (r7, rk);
-
-  for (uint8_t i = 1; i < rounds; i++) {
-    rk = _mm_loadu_si128 ((__m128i*) rk0 + i);
-    r0 = _mm_aesdec_si128 (r0, rk);
-    r1 = _mm_aesdec_si128 (r1, rk);
-    r2 = _mm_aesdec_si128 (r2, rk);
-    r3 = _mm_aesdec_si128 (r3, rk);
-    r4 = _mm_aesdec_si128 (r4, rk);
-    r5 = _mm_aesdec_si128 (r5, rk);
-    r6 = _mm_aesdec_si128 (r6, rk);
-    r7 = _mm_aesdec_si128 (r7, rk);
-  }
-
-  rk = _mm_loadu_si128 ((__m128i*) rk0 + rounds);
-  r0 = _mm_aesdeclast_si128 (r0, rk);
-  r1 = _mm_aesdeclast_si128 (r1, rk);
-  r2 = _mm_aesdeclast_si128 (r2, rk);
-  r3 = _mm_aesdeclast_si128 (r3, rk);
-  r4 = _mm_aesdeclast_si128 (r4, rk);
-  r5 = _mm_aesdeclast_si128 (r5, rk);
-  r6 = _mm_aesdeclast_si128 (r6, rk);
-  r7 = _mm_aesdeclast_si128 (r7, rk);
-
-  _mm_storeu_si128 (out    , r0);
-  _mm_storeu_si128 (out + 1, r1);
-  _mm_storeu_si128 (out + 2, r2);
-  _mm_storeu_si128 (out + 3, r3);
-  _mm_storeu_si128 (out + 4, r4);
-  _mm_storeu_si128 (out + 5, r5);
-  _mm_storeu_si128 (out + 6, r6);
-  _mm_storeu_si128 (out + 7, r7);
-}
-
 #define __b(ptr, n) (ptr + n * 16)
 
 #define __blocked_loop(f1, f8, src, dst, rk, rounds, blocks) \
@@ -343,10 +244,6 @@ static inline void _mc_aesni_enc_blocks (const uint8_t *src, uint8_t *dst, const
   __blocked_loop (_mc_aesni_enc, _mc_aesni_enc8, src, dst, rk, rounds, blocks);
 }
 
-static inline void _mc_aesni_dec_blocks (const uint8_t *src, uint8_t *dst, const uint8_t *rk, uint8_t rounds, size_t blocks) {
-  __blocked_loop (_mc_aesni_dec, _mc_aesni_dec8, src, dst, rk, rounds, blocks);
-}
-
 #endif /* __mc_ACCELERATE__ */
 
 CAMLprim value
@@ -369,33 +266,10 @@ ache_mc_aes_derive_e_key (value key, value rk, value rounds) {
 }
 
 CAMLprim value
-ache_mc_aes_derive_d_key (value key, value kr, value rounds, value rk) {
-  _mc_switch_accel(aesni,
-    ache_mc_aes_derive_d_key_generic(key, kr, rounds, rk),
-    _mc_aesni_derive_d_key (_st_uint8 (key),
-                            _bp_uint8 (kr),
-                            Int_val (rounds),
-                            Is_block(rk) ? _bp_uint8(Field(rk, 0)) : 0))
-  return Val_unit;
-}
-
-CAMLprim value
 ache_mc_aes_enc (value src, value off1, value dst, value off2, value rk, value rounds, value blocks) {
   _mc_switch_accel(aesni,
     ache_mc_aes_enc_generic(src, off1, dst, off2, rk, rounds, blocks),
     _mc_aesni_enc_blocks ( _st_uint8_off (src, off1),
-                           _bp_uint8_off (dst, off2),
-                           _st_uint8 (rk),
-                           Int_val (rounds),
-                           Int_val (blocks) ))
-  return Val_unit;
-}
-
-CAMLprim value
-ache_mc_aes_dec (value src, value off1, value dst, value off2, value rk, value rounds, value blocks) {
-  _mc_switch_accel(aesni,
-    ache_mc_aes_dec_generic(src, off1, dst, off2, rk, rounds, blocks),
-    _mc_aesni_dec_blocks ( _st_uint8_off (src, off1),
                            _bp_uint8_off (dst, off2),
                            _st_uint8 (rk),
                            Int_val (rounds),
@@ -412,4 +286,3 @@ CAMLprim value ache_mc_aes_mode (__unit ()) {
 }
 
 __define_bc_7 (ache_mc_aes_enc)
-__define_bc_7 (ache_mc_aes_dec)

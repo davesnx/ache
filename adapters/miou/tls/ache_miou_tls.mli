@@ -54,9 +54,7 @@ exception Tls_failure of Tls.Engine.failure
 val server_of_fd : Tls.Config.server -> Miou_unix.file_descr -> socket
 (** [server_of_fd config fd] does the server side of the TLS handshake on [fd].
     When the handshake fails, it raises [End_of_file] (the peer closed),
-    {!Tls_failure} or a [Unix.Unix_error]. It has no time limit.
-
-    Raises [Invalid_argument] if [config] has a non-zero [zero_rtt]. *)
+    {!Tls_failure} or a [Unix.Unix_error]. It has no time limit. *)
 
 type peer =
   [ `Host of [ `host ] Domain_name.t
@@ -133,9 +131,7 @@ module Server : sig
       returns.
 
       Raises [Invalid_argument]
-        in the cases of {!create_connection_handler}, before the handshake,
-        and if [tls] has a non-zero [zero_rtt]: ache does not accept TLS 1.3
-        early data, which an attacker can replay. *)
+        in the cases of {!create_connection_handler}, before the handshake. *)
 end
 
 module Client : sig
