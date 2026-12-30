@@ -1,0 +1,100 @@
+(library
+ (name vs)
+ (modules vs))
+
+(library
+ (name vs_ache)
+ (modules vs_ache)
+ (libraries ache vs))
+
+(library
+ (name vs_httpun)
+ (modules vs_httpun)
+ (optional)
+ (libraries httpun vs))
+
+(library
+ (name vs_httpaf)
+ (modules vs_httpaf)
+ (optional)
+ (libraries httpaf vs))
+
+(library
+ (name vs_lwt)
+ (modules vs_lwt)
+ (libraries lwt lwt.unix unix))
+
+(library
+ (name vs_eio)
+ (modules vs_eio)
+ (optional)
+ (libraries eio eio_main))
+
+(executable
+ (name server_ache_lwt)
+ (modules server_ache_lwt)
+ (libraries ache-lwt vs vs_ache vs_lwt))
+
+(executable
+ (name server_httpun_lwt)
+ (modules server_httpun_lwt)
+ (optional)
+ (libraries gluten httpun-lwt-unix vs vs_httpun vs_lwt))
+
+(executable
+ (name server_httpaf_lwt)
+ (modules server_httpaf_lwt)
+ (optional)
+ (libraries httpaf-lwt-unix vs vs_httpaf vs_lwt))
+
+(executable
+ (name server_ache_eio)
+ (modules server_ache_eio)
+ (optional)
+ (libraries ache-eio vs vs_ache vs_eio))
+
+(executable
+ (name server_httpun_eio)
+ (modules server_httpun_eio)
+ (optional)
+ (libraries gluten httpun-eio vs vs_eio vs_httpun))
+
+(executable
+ (name core_bench)
+ (modules core_bench)
+ (optional)
+ (libraries ache httpaf httpun str unix vs_ache vs_httpaf vs_httpun))
+
+(executable
+ (name server_ache_miou)
+ (modules server_ache_miou)
+ (libraries ache-miou miou miou.unix unix vs vs_ache))
+
+(executable
+ (name server_httpcats_miou)
+ (modules server_httpcats_miou)
+ (optional)
+ (libraries h1 h2 httpcats logs miou miou.unix unix vs))
+
+(executable
+ (name ws_load)
+ (modules ws_load)
+ (libraries threads.posix unix))
+
+(executable
+ (name server_ache_eio_tls)
+ (modules server_ache_eio_tls)
+ (optional)
+ (libraries ache-eio-tls ache_test_certs vs vs_ache vs_eio))
+
+(executable
+ (name server_ache_miou_tls)
+ (modules server_ache_miou_tls)
+ (optional)
+ (libraries ache-miou-tls ache_test_certs miou miou.unix unix vs vs_ache))
+
+(executable
+ (name server_ache_lwt_tls)
+ (modules server_ache_lwt_tls)
+ (optional)
+ (libraries ache-lwt-tls ache_test_certs vs vs_ache vs_lwt))

@@ -336,6 +336,7 @@ module Writer = struct
        * flushed. *)
     ; mutable held : bool
     ; mutable woken_while_held : bool
+    ; mutable pending_body_flushes : int
     }
 
   let of_bigstring buffer =
@@ -346,6 +347,7 @@ module Writer = struct
     ; wakeup = Optional_thunk.none
     ; held = false
     ; woken_while_held = false
+    ; pending_body_flushes = 0
     }
 
   let create ?(buffer_size = 0x800) () =
@@ -419,6 +421,17 @@ module Writer = struct
         | Drain -> `Closed
       in
       f result)
+
+  let has_pending_body_flushes t = t.pending_body_flushes <> 0
+
+  let flush_body t body f =
+    t.pending_body_flushes <- t.pending_body_flushes + 1;
+    flush_with_reason body (fun reason ->
+      (* Both the body and connection flush can call back synchronously. *)
+      t.pending_body_flushes <- t.pending_body_flushes - 1;
+      match reason with
+      | Drain -> f `Closed
+      | Nothing_pending | Shift -> flush t f)
 
   let unyield t = Encoder.unyield t.encoder
   let yield t = Encoder.yield t.encoder

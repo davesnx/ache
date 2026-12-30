@@ -1,0 +1,35 @@
+(test
+ (package ache)
+ (libraries ache alcotest oracle)
+ (deps oracle/oracle.data)
+ (modules
+  helpers
+  test_bigstring
+  grammar_corpus
+  test_grammar
+  test_oracle
+  test_parse
+  test_client_connection
+  test_client
+  test_headers
+  test_ache
+  test_iovec
+  test_encoder
+  test_method
+  test_request
+  test_request_syntax
+  test_response
+  test_status
+  test_framing
+  test_server_connection
+  test_drain
+  test_server_timeouts
+  test_clock
+  test_version
+  test_websocket
+  test_testing
+  test_trailers
+  test_seen_fields
+  test_config
+  test_alloc)
+ (name test_ache))
