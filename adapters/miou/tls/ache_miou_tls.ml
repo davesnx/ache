@@ -189,6 +189,7 @@ module Server = struct
         ?config
         ?idle_timeout
         ?head_timeout
+        ?body_timeout
         ~tls
         ~request_handler
         ~error_handler
@@ -198,6 +199,7 @@ module Server = struct
         ?config
         ?idle_timeout
         ?head_timeout
+        ?body_timeout
         ~request_handler
         ~error_handler
     in

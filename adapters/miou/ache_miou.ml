@@ -75,6 +75,87 @@ module Deadline = struct
   let stop t = Option.iter Miou.cancel t.timer
 end
 
+module Handlers = struct
+  type t =
+    { pending : (unit -> unit) Queue.t
+    ; changed : Signal.t
+    ; mutable running : int
+    ; mutable closing : bool
+    ; mutable failure : (exn * Printexc.raw_backtrace) option
+    ; on_failure : unit -> unit
+    }
+
+  let create ~on_failure =
+    { pending = Queue.create ()
+    ; changed = Signal.create ()
+    ; running = 0
+    ; closing = false
+    ; failure = None
+    ; on_failure
+    }
+
+  let failed t exn bt =
+    if Option.is_none t.failure
+    then (
+      t.failure <- Some (exn, bt);
+      t.on_failure ())
+
+  let spawn t handler =
+    Queue.push handler t.pending;
+    Signal.wake t.changed
+
+  let close t =
+    t.closing <- true;
+    Signal.wake t.changed
+
+  let supervise t =
+    let orphans = Miou.orphans () in
+    let collect task =
+      match Miou.await task with
+      | Ok () | Error Miou.Cancelled -> ()
+      | Error exn -> failed t exn (Printexc.get_callstack 0)
+    in
+    let rec collect_ended () =
+      match Miou.care orphans with
+      | Some (Some task) ->
+        collect task;
+        collect_ended ()
+      | Some None | None -> ()
+    in
+    let rec collect_all () =
+      match Miou.care orphans with
+      | Some (Some task) ->
+        collect task;
+        collect_all ()
+      | Some None ->
+        Miou.yield ();
+        collect_all ()
+      | None -> ()
+    in
+    let run handler () =
+      Fun.protect
+        ~finally:(fun () ->
+          t.running <- t.running - 1;
+          if t.closing then Signal.wake t.changed)
+        (fun () ->
+           match handler () with
+           | () -> ()
+           | exception (Miou.Cancelled as exn) -> raise exn
+           | exception exn -> failed t exn (Printexc.get_raw_backtrace ()))
+    in
+    let rec loop () =
+      Signal.wait_until t.changed (fun () ->
+        (not (Queue.is_empty t.pending)) || (t.closing && t.running = 0));
+      collect_ended ();
+      while not (Queue.is_empty t.pending) do
+        t.running <- t.running + 1;
+        ignore (Miou.async ~orphans (run (Queue.pop t.pending)) : unit Miou.t)
+      done;
+      if t.closing && t.running = 0 then collect_all () else loop ()
+    in
+    loop ()
+end
+
 module type IO = Ache_miou_intf.IO
 module type Server = Ache_miou_intf.Server
 module type Client = Ache_miou_intf.Client
@@ -110,8 +191,9 @@ module Make (Io : IO) = struct
       -> interruptible:bool
       -> timeout:
            ([ `Read | `Linger ]
-            -> ([ `Idle | `Head ] * float * (unit -> unit)) option)
+            -> ([ `Idle | `Head | `Body_read ] * float * (unit -> unit)) option)
       -> linger:bool
+      -> dropped:(unit -> bool)
       -> ?body_read:body_read
       -> stopped:[ `Done | `Abort ] Miou.Computation.t
       -> t
@@ -124,6 +206,7 @@ module Make (Io : IO) = struct
        ~interruptible
        ~timeout
        ~linger:lingers
+       ~dropped
        ?(body_read = no_body_read)
        ~stopped
        t
@@ -179,7 +262,8 @@ module Make (Io : IO) = struct
       in
       let read_buffer = Buffer.create read_buffer_size in
       let idle_deadline = Deadline.create ()
-      and head_deadline = Deadline.create () in
+      and head_deadline = Deadline.create ()
+      and body_deadline = Deadline.create () in
       let direct_reads = ref 0
       and direct_pending = ref false
       and stop_armed = ref 0
@@ -273,7 +357,7 @@ module Make (Io : IO) = struct
                  in
                  loop ()))
       in
-      let timed_read limit =
+      let timed_read ~recheck limit =
         if (not interruptible) && Option.is_none limit && not !pending_read
         then (
           incr direct_reads;
@@ -296,22 +380,24 @@ module Make (Io : IO) = struct
               start_reader ();
               Signal.wake request_read);
             let deadline =
-              Option.bind limit (fun (kind, at, _) ->
-                let deadline =
-                  match kind with
-                  | `Idle -> Some idle_deadline
-                  | `Head -> Some head_deadline
-                in
-                Option.iter
-                  (fun deadline ->
-                     Deadline.set deadline at ~expired:read_closed.ready)
-                  deadline;
-                deadline)
+              Option.map
+                (fun (kind, at, _) ->
+                   let deadline =
+                     match kind with
+                     | `Idle -> idle_deadline
+                     | `Head -> head_deadline
+                     | `Body_read -> body_deadline
+                   in
+                   Deadline.set deadline at ~expired:read_closed.ready;
+                   deadline)
+                limit
             in
+            let kind limit = Option.map (fun (kind, _, _) -> kind) limit in
             Signal.wait_until read_closed.ready (fun () ->
               Option.is_some !read_result
               || read_closed.closed
-              || Option.fold ~none:false ~some:Deadline.passed deadline));
+              || Option.fold ~none:false ~some:Deadline.passed deadline
+              || (recheck && kind limit <> kind (timeout `Read))));
           match !read_result with
           | Some result ->
             read_result := None;
@@ -319,16 +405,20 @@ module Make (Io : IO) = struct
             (match result with Ok n -> Ok n | Error exn -> raise exn)
           | None when read_closed.closed -> raise End_of_file
           | None ->
-            Option.iter (fun (_, _, on_timeout) -> on_timeout ()) limit;
-            Error `Timeout)
+            (match limit with
+            | Some (_, at, on_timeout) when at <= Unix.gettimeofday () ->
+              on_timeout ();
+              Error `Timeout
+            | Some _ | None -> Error `Retry))
       in
       let rec linger limit =
-        match timed_read limit with
+        match timed_read ~recheck:false limit with
         | Ok (_ : int) ->
           let (_ : int) =
             Buffer.get read_buffer ~f:(fun _ ~off:_ ~len -> len)
           in
           linger limit
+        | Error `Retry -> linger limit
         | Error `Timeout -> if not !send_shut then linger (timeout `Linger)
         | exception End_of_file -> ()
       in
@@ -338,12 +428,12 @@ module Make (Io : IO) = struct
           (match
              if Buffer.unread read_buffer
              then Ok 0
-             else timed_read (timeout `Read)
+             else timed_read ~recheck:true (timeout `Read)
            with
           | Ok (_ : int) ->
             let (_ : int) = Buffer.get read_buffer ~f:(Runtime.read t) in
             ()
-          | Error `Timeout -> ()
+          | Error (`Timeout | `Retry) -> ()
           | exception End_of_file ->
             let (_ : int) =
               Buffer.get read_buffer ~f:(fun buf ~off ~len ->
@@ -358,7 +448,7 @@ module Make (Io : IO) = struct
         | `Close ->
           if not read_closed.closed
           then (
-            if lingers then linger (timeout `Linger);
+            if lingers && not (dropped ()) then linger (timeout `Linger);
             shutdown_once SHUTDOWN_RECEIVE;
             Read_closed.close read_closed)
       in
@@ -369,11 +459,14 @@ module Make (Io : IO) = struct
           write_loop ()
         | `Yield ->
           stop_body_read ();
+          Signal.wake read_closed.ready;
           yield Runtime.yield_writer;
           write_loop ()
         | `Close _ ->
           stop_body_read ();
-          shutdown_once SHUTDOWN_SEND
+          if dropped ()
+          then shutdown_once SHUTDOWN_ALL
+          else shutdown_once SHUTDOWN_SEND
       in
       let read_task () =
         (match read_loop () with
@@ -386,7 +479,8 @@ module Make (Io : IO) = struct
             Read_closed.close read_closed));
         Option.iter Miou.cancel !reader;
         Deadline.stop idle_deadline;
-        Deadline.stop head_deadline
+        Deadline.stop head_deadline;
+        Deadline.stop body_deadline
       and write_task () =
         match write_loop () with () -> () | exception exn -> fail exn
       in
@@ -437,13 +531,17 @@ module Make (Io : IO) = struct
           ?(config = Ache.Config.default)
           ?idle_timeout
           ?head_timeout
+          ?body_timeout
           ~request_handler
           ~error_handler
       =
       check_timeout "idle_timeout" idle_timeout;
       check_timeout "head_timeout" head_timeout;
+      check_timeout "body_timeout" body_timeout;
       let untimed =
-        Option.is_none idle_timeout && Option.is_none head_timeout
+        Option.is_none idle_timeout
+        && Option.is_none head_timeout
+        && Option.is_none body_timeout
       in
       fun socket client_addr ->
         let head_deadline = ref None
@@ -451,16 +549,27 @@ module Make (Io : IO) = struct
         let error_handler ?request error start_response =
           try error_handler client_addr ?request error start_response with
           | Miou.Cancelled as exn -> raise exn
+          | Ache.Server_connection.Drop as exn -> raise exn
           | exn ->
             let bt = Printexc.get_raw_backtrace () in
             if Option.is_none !error_handler_failure
             then error_handler_failure := Some (exn, bt);
             Printexc.raise_with_backtrace exn bt
         in
+        let stopped = Miou.Computation.create () in
+        let handlers =
+          Handlers.create ~on_failure:(fun () ->
+            ignore (Miou.Computation.try_return stopped `Abort : bool))
+        in
         let connection =
           Ache.Server_connection.create ~config ~error_handler (fun reqd ->
             head_deadline := None;
-            request_handler client_addr reqd)
+            Handlers.spawn handlers (fun () ->
+              match request_handler client_addr reqd with
+              | () -> ()
+              | exception exn ->
+                (match exn with Miou.Cancelled -> Miou.yield () | _ -> ());
+                Ache.Request_descriptor.report_exn reqd exn))
         in
         let observe () =
           match head_timeout with
@@ -470,7 +579,8 @@ module Make (Io : IO) = struct
             | Some (`Head, _) ->
               if Option.is_none !head_deadline
               then head_deadline := Some (Unix.gettimeofday () +. seconds)
-            | Some ((`Idle | `Body), _) | None -> head_deadline := None)
+            | Some ((`Idle | `Body | `Body_read), _) | None ->
+              head_deadline := None)
         in
         let module Observed = struct
           include Ache.Server_connection
@@ -512,31 +622,56 @@ module Make (Io : IO) = struct
                 ( `Idle
                 , Unix.gettimeofday () +. Option.value idle_timeout ~default:0.
                 , on_timeout )
+            | Some (`Body_read, expire) ->
+              Option.map
+                (fun seconds ->
+                   `Body_read, Unix.gettimeofday () +. seconds, expire)
+                body_timeout
             | None -> None)
         in
-        IO_loop.start
-          (module Observed)
-          ~read_buffer_size:config.read_buffer_size
-          ~read_closed:(Read_closed.create ())
-          ~interruptible:false
-          ~timeout
-          ~linger:(not untimed)
-          ~body_read:
-            { stop =
-                (fun () ->
-                  match Ache.Server_connection.read_timeout connection with
-                  | Some (`Body, on_timeout) -> Some on_timeout
-                  | Some ((`Idle | `Head), _) | None -> None)
-            ; wait = Option.value idle_timeout ~default:0.
-            ; linger =
-                Option.value idle_timeout ~default:linger_without_idle_timeout
-            }
-          ~stopped:(Miou.Computation.create ())
-          connection
-          socket;
+        let supervisor = Miou.async (fun () -> Handlers.supervise handlers) in
+        (match
+           IO_loop.start
+             (module Observed)
+             ~read_buffer_size:config.read_buffer_size
+             ~read_closed:(Read_closed.create ())
+             ~interruptible:false
+             ~timeout
+             ~linger:(not untimed)
+             ~dropped:(fun () -> Ache.Server_connection.dropped connection)
+             ~body_read:
+               { stop =
+                   (fun () ->
+                     match Ache.Server_connection.read_timeout connection with
+                     | Some (`Body, on_timeout) -> Some on_timeout
+                     | Some ((`Idle | `Head | `Body_read), _) | None -> None)
+               ; wait = Option.value idle_timeout ~default:0.
+               ; linger =
+                   Option.value
+                     idle_timeout
+                     ~default:linger_without_idle_timeout
+               }
+             ~stopped
+             connection
+             socket
+         with
+        | () when Option.is_some handlers.failure -> Miou.cancel supervisor
+        | () ->
+          Handlers.close handlers;
+          (match Miou.await supervisor with
+          | Ok () -> ()
+          | Error exn -> raise exn)
+        | exception (Miou.Cancelled as exn) -> raise exn
+        | exception exn ->
+          let bt = Printexc.get_raw_backtrace () in
+          Miou.cancel supervisor;
+          Printexc.raise_with_backtrace exn bt);
         Option.iter
           (fun (exn, bt) -> Printexc.raise_with_backtrace exn bt)
-          !error_handler_failure
+          !error_handler_failure;
+        Option.iter
+          (fun (exn, bt) -> Printexc.raise_with_backtrace exn bt)
+          handlers.failure
   end
 
   module Client = struct
@@ -568,6 +703,7 @@ module Make (Io : IO) = struct
             ~interruptible:true
             ~timeout:(fun _ -> None)
             ~linger:true
+            ~dropped:(fun () -> false)
             ~stopped
             runtime
             socket)
@@ -657,6 +793,7 @@ module Server = struct
         ?config
         ?idle_timeout
         ?head_timeout
+        ?body_timeout
         ?domains
         ?(backlog = 128)
         ?(tcp_nodelay = false)
@@ -693,6 +830,7 @@ module Server = struct
         ?config
         ?idle_timeout
         ?head_timeout
+        ?body_timeout
         ~request_handler
         ~error_handler
     in
@@ -760,4 +898,12 @@ module Server = struct
            (List.filteri (fun i _ -> i < domains - 1) others)
     in
     match Miou.await_first loops with Ok () -> () | Error exn -> raise exn
+end
+
+module Body = struct
+  let read_all ?max reader =
+    let result = Miou.Computation.create () in
+    Ache.Body.Reader.read_all ?max reader (fun body ->
+      ignore (Miou.Computation.try_return result body : bool));
+    await_or_raise result
 end

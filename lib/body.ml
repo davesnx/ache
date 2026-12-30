@@ -142,6 +142,24 @@ module Reader = struct
       t.failed <- true;
       close t)
 
+  let read_all ?max t k =
+    (match max with
+    | Some max when max < 0 ->
+      invalid_arg "Body.Reader.read_all: max must not be negative"
+    | _ -> ());
+    if t.eof_has_been_called
+    then invalid_arg "Body.Reader.read_all: the body has already ended";
+    let buffer = Buffer.create 0x1000 in
+    let rec on_read bs ~off ~len =
+      match max with
+      | Some max when Buffer.length buffer + len > max -> k (Error `Too_large)
+      | _ ->
+        Buffer.add_string buffer (Bigstring.substring bs ~off ~len);
+        schedule_read t ~on_eof ~on_error ~on_read
+    and on_eof () = k (Ok (Buffer.contents buffer))
+    and on_error () = k (Error `Incomplete) in
+    schedule_read t ~on_eof ~on_error ~on_read
+
   let has_pending_output t = t.len > 0
   let is_read_scheduled t = t.read_scheduled
 end

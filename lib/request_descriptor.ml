@@ -38,6 +38,7 @@ type error =
   | `Internal_server_error
   | `Request_header_fields_too_large
   | `Request_timeout
+  | `Content_too_large
   | `Exn of exn
   ]
 
@@ -78,6 +79,7 @@ type t =
   ; response_body_buffer : Bigstring.t
   ; error_handler : error_handler
   ; upgrade : Runtime.impl -> unit
+  ; on_drop : unit -> unit
   ; mutable persistent : bool
   ; mutable response_state : Response_state.t
   ; mutable error_code : [ `Ok | error ]
@@ -87,6 +89,7 @@ type t =
 let create
       ~error_handler
       ~upgrade
+      ~on_drop
       ~reader
       ~writer
       ~response_body_buffer
@@ -101,6 +104,7 @@ let create
   ; response_body_buffer
   ; error_handler
   ; upgrade
+  ; on_drop
   ; persistent = Request.persistent_connection request
   ; response_state = Waiting
   ; error_code = `Ok
@@ -323,6 +327,15 @@ let respond_with_upgrade ?status t headers impl =
        handling error";
   unsafe_respond_with_upgrade ?status t headers impl
 
+let drop t =
+  t.persistent <- false;
+  t.on_drop ();
+  Writer.close_and_drain t.writer;
+  Reader.force_close t.reader;
+  Response_state.flush_response_body t.response_state;
+  Body.Reader.fail t.request_body;
+  Reader.wakeup t.reader
+
 let report_error t error =
   t.persistent <- false;
   match t.response_state, t.error_code with
@@ -350,12 +363,7 @@ let report_error t error =
          response_body)
      with
     | () -> ()
-    | exception _ ->
-      Body.Reader.fail t.request_body;
-      Writer.close_and_drain t.writer;
-      Response_state.flush_response_body t.response_state;
-      Reader.force_close t.reader;
-      Reader.wakeup t.reader)
+    | exception _ -> drop t)
   | other ->
     Body.Reader.fail t.request_body;
     (match other with

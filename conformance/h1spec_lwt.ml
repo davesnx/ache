@@ -14,7 +14,9 @@ let () =
          ~server_fd
          Unix.(ADDR_INET (inet_addr_loopback, port))
          (Ache_lwt.Server.create_connection_handler
-            ~request_handler:(fun _ -> Echo.request_handler)
+            ~request_handler:(fun _ reqd ->
+              Echo.request_handler reqd;
+              Lwt.return_unit)
             ~error_handler:(fun _ -> Echo.error_handler))
      in
      (match Lwt_unix.getsockname server_fd with

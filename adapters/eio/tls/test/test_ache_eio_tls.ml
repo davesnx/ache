@@ -79,6 +79,9 @@ let pending_upgrade : Request_descriptor.t option ref = ref None
 let pending_body : Request_descriptor.t option ref = ref None
 let pending_body_failed = ref false
 
+let read_all_result : (string, [ `Too_large | `Incomplete ]) result option ref =
+  ref None
+
 let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
   let request = Request_descriptor.request reqd in
   let body = Request_descriptor.request_body reqd in
@@ -125,6 +128,14 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
     and on_error () = pending_body_failed := true in
     Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
   | `GET, "/raise" -> failwith "handler failed"
+  | `POST, "/read-all" ->
+    pending_body := Some reqd;
+    let result = Ache_eio.Body.read_all body in
+    read_all_result := Some result;
+    (match result with
+    | Ok s ->
+      Request_descriptor.respond_with_string reqd (Response.create `OK) s
+    | Error _ -> ())
   | _, target ->
     Body.Reader.close body;
     Request_descriptor.respond_with_string reqd (Response.create `OK) target
@@ -221,6 +232,7 @@ let run f =
       Eio.Switch.run (fun sw -> f env sw)))
 
 let handler_errors : exn list ref = ref []
+let handlers_done = ref 0
 
 let with_listener env sw handler f =
   handler_errors := [];
@@ -232,7 +244,7 @@ let with_listener env sw handler f =
       (Eio.Stdenv.net env)
       (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
   in
-  let handlers_done = ref 0 in
+  handlers_done := 0;
   let connected = ref 0 in
   Eio.Fiber.fork_daemon ~sw (fun () ->
     let rec accept () =
@@ -261,7 +273,7 @@ let with_listener env sw handler f =
   wait 500;
   Alcotest.(check int) "connection handlers returned" !connected !handlers_done
 
-let with_server ?(timeouts = false) ?idle_timeout ?head_timeout f =
+let with_server ?(timeouts = false) ?idle_timeout ?head_timeout ?body_timeout f =
   server_errors := [];
   partial_body_cut := false;
   let fds = open_fds () in
@@ -274,6 +286,7 @@ let with_server ?(timeouts = false) ?idle_timeout ?head_timeout f =
          ?clock
          ?idle_timeout
          ?head_timeout
+         ?body_timeout
          ~tls:server_config
          ~request_handler
          ~error_handler)
@@ -603,6 +616,7 @@ let test_timeout_check_timing () =
                 ~clock:(Eio.Stdenv.clock env)
                 ~idle_timeout:1.
                 ~head_timeout:(-1.)
+                ~body_timeout:1.
                 ~tls:server_config
                 ~request_handler
                 ~error_handler
@@ -1081,6 +1095,69 @@ let test_handshake_no_timeout () =
       Alcotest.(check bool) "still open after 0.5 s" true (state = `Open);
       Eio.Flow.shutdown socket `Send))
 
+let read_all_request =
+  "POST /read-all HTTP/1.1\r\nhost: localhost\r\ncontent-length: 10\r\n\r\nabc"
+
+let test_body_timeout () =
+  read_all_result := None;
+  with_server ~timeouts:true ~body_timeout:0.2 (fun env connect ->
+    Eio.Switch.run (fun sw ->
+      let raw = raw_client (connect sw) in
+      let since = Eio.Time.now (Eio.Stdenv.clock env) in
+      Eio.Flow.copy_string read_all_request raw.tls;
+      let output, ending = raw_read_until_eof raw in
+      let elapsed = Eio.Time.now (Eio.Stdenv.clock env) -. since in
+      Alcotest.(check bool)
+        "408"
+        true
+        (String.starts_with ~prefix:"HTTP/1.1 408 Request Timeout\r\n" output);
+      Alcotest.(check bool) "close_notify" true (ending = `Close_notify);
+      Alcotest.(check bool) "at the body timeout" true (elapsed < 1.0);
+      Eio.Flow.shutdown raw.tls `Send));
+  Alcotest.(check bool)
+    "read_all: Incomplete"
+    true
+    (!read_all_result = Some (Error `Incomplete));
+  Alcotest.(check int) "one error" 1 (List.length !server_errors);
+  check_no_handler_error ()
+
+let test_drop_while_body_read_waits () =
+  pending_body := None;
+  read_all_result := None;
+  with_server (fun env connect ->
+    Eio.Switch.run (fun sw ->
+      let clock = Eio.Stdenv.clock env in
+      let raw = raw_client (connect sw) in
+      Eio.Flow.copy_string read_all_request raw.tls;
+      let rec pending () =
+        match !pending_body with
+        | Some reqd -> reqd
+        | None ->
+          Eio.Time.sleep clock 0.001;
+          pending ()
+      in
+      let reqd = pending () in
+      Eio.Time.sleep clock 0.05;
+      Request_descriptor.drop reqd;
+      let output, _ = raw_read_until_eof raw in
+      Alcotest.(check string) "no response" "" output;
+      let rec returned n =
+        !handlers_done = 1
+        || (n > 0
+           &&
+           (Eio.Time.sleep clock 0.01;
+            returned (n - 1)))
+      in
+      Alcotest.(check bool)
+        "the pending read ends while the client is open"
+        true
+        (returned 100)));
+  Alcotest.(check bool)
+    "read_all: Incomplete"
+    true
+    (!read_all_result = Some (Error `Incomplete));
+  check_no_handler_error ()
+
 let () =
   Alcotest.run
     "ache-eio-tls"
@@ -1203,5 +1280,13 @@ let () =
             "Client.shutdown with a read pending"
             `Quick
             test_client_shutdown_with_pending_read
+        ; Alcotest.test_case
+            "a body read that times out gets 408"
+            `Quick
+            test_body_timeout
+        ; Alcotest.test_case
+            "drop while a body read waits"
+            `Quick
+            test_drop_while_body_read_waits
         ] )
     ]

@@ -24,6 +24,7 @@ let request_error_pp_hum fmt = function
   | `Request_header_fields_too_large ->
     Format.fprintf fmt "Request_header_fields_too_large"
   | `Request_timeout -> Format.fprintf fmt "Request_timeout"
+  | `Content_too_large -> Format.fprintf fmt "Content_too_large"
   | `Exn exn -> Format.fprintf fmt "Exn (%s)" (Printexc.to_string exn)
 
 module Alcotest = struct
@@ -2819,10 +2820,10 @@ let test_invalid_response_head_writes_nothing () =
         Body.Writer.close (start_response Headers.empty))
       (fun reqd -> Request_descriptor.respond_with_string reqd bad "")
   in
-  (match Server_connection.read conn bs ~off:0 ~len:(String.length request) with
-  | (_ : int) -> Alcotest.fail "expected the request handler to raise"
-  | exception (Invalid_argument _ as exn) ->
-    Server_connection.report_exn conn exn);
+  Alcotest.(check int)
+    "the request is read; the connection catches the exception"
+    (String.length request)
+    (Server_connection.read conn bs ~off:0 ~len:(String.length request));
   Alcotest.(check (list string))
     "error handler sees the exception"
     [ {|ache: invalid value for field "X-A"|} ]
@@ -3511,7 +3512,7 @@ let test_head_timeout_is_408 () =
        Raw.feed ~chunk t "GET / HTTP/1.1\r\nHo";
        (match Server_connection.read_timeout t.conn with
        | Some (`Head, reject) -> reject ()
-       | Some ((`Idle | `Body), _) | None ->
+       | Some ((`Idle | `Body | `Body_read), _) | None ->
          Alcotest.fail "expected a head timeout");
        Alcotest.(check (list request_error))
          (split ^ ": error")
@@ -4174,6 +4175,7 @@ let read_timeout_kind conn =
   | Some (`Idle, _) -> "idle"
   | Some (`Head, _) -> "head"
   | Some (`Body, _) -> "body"
+  | Some (`Body_read, _) -> "body_read"
 
 let test_body_delivered_after_closing_response () =
   List.iter
@@ -4282,15 +4284,629 @@ let test_unread_body_after_response_is_timed () =
     splits
 
 let test_body_timeout_only_after_response () =
+  let t = Raw.create (fun _ -> ()) in
+  Raw.feed ~chunk:max_int t (post_head 10 ^ "01234");
+  Alcotest.(check string)
+    "no timeout while the response is pending and no read is scheduled"
+    "none"
+    (read_timeout_kind t.conn);
   let t =
     Raw.create (fun reqd ->
       record_body (ref []) (Request_descriptor.request_body reqd))
   in
   Raw.feed ~chunk:max_int t (post_head 10 ^ "01234");
   Alcotest.(check string)
-    "no timeout while the response is pending"
-    "none"
+    "a body read is pending before the response"
+    "body_read"
     (read_timeout_kind t.conn)
+
+let no_error_handler ?request:_ error _ =
+  Alcotest.failf
+    "error handler called with %a"
+    request_error_pp_hum
+    (error :> Server_connection.error)
+
+let recording_error_handler errors ?request error start_response =
+  errors :=
+    (Option.map (fun (r : Request.t) -> r.target) request, error) :: !errors;
+  Body.Writer.close (start_response Headers.empty)
+
+let test_first_request_handler_exception () =
+  List.iter
+    (fun (split, chunk) ->
+       let errors = ref [] in
+       let t =
+         Raw.create ~error_handler:(recording_error_handler errors) (fun _ ->
+           failwith "handler 1")
+       in
+       (match Raw.feed ~chunk t "GET / HTTP/1.1\r\nHost: a\r\n\r\n" with
+       | () -> ()
+       | exception exn ->
+         Alcotest.failf "%s: read raised %s" split (Printexc.to_string exn));
+       let write_op = Raw.write_all t in
+       Alcotest.(check (list (pair (option string) request_error)))
+         (split ^ ": error reported")
+         [ Some "/", `Exn (Failure "handler 1") ]
+         !errors;
+       Alcotest.(check string)
+         (split ^ ": error response")
+         "HTTP/1.1 500 Internal Server Error\r\nconnection: close\r\n\r\n"
+         (Raw.take_output t);
+       Alcotest.(check bool) (split ^ ": writer closed") true (write_op = `Close);
+       Alcotest.check
+         read_operation
+         (split ^ ": reader closed")
+         `Close
+         (Raw.read_op t))
+    splits
+
+let check_dropped label t =
+  Alcotest.check
+    read_operation
+    (label ^ ": reader closed")
+    `Close
+    (Raw.read_op t);
+  Alcotest.(check bool)
+    (label ^ ": writer closed")
+    true
+    (Raw.write_all t = `Close);
+  Alcotest.(check bool)
+    (label ^ ": connection closed")
+    true
+    (Server_connection.is_closed t.conn);
+  Alcotest.(check bool)
+    (label ^ ": dropped")
+    true
+    (Server_connection.dropped t.conn)
+
+let test_drop_before_response () =
+  List.iter
+    (fun (split, chunk) ->
+       let held = ref None in
+       let events = ref [] in
+       let t =
+         Raw.create ~error_handler:no_error_handler (fun reqd ->
+           held := Some reqd;
+           record_body events (Request_descriptor.request_body reqd))
+       in
+       Raw.feed ~chunk t (post_head 10 ^ "01234");
+       Alcotest.(check bool)
+         (split ^ ": not dropped yet")
+         false
+         (Server_connection.dropped t.conn);
+       let reqd = Option.get !held in
+       Request_descriptor.drop reqd;
+       check_one_ending split "error" events;
+       Alcotest.(check (option request_error))
+         (split ^ ": no error code")
+         None
+         (Request_descriptor.error_code reqd);
+       check_dropped split t;
+       Raw.feed ~chunk t "56789GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+       Alcotest.(check string)
+         (split ^ ": later input not read")
+         "56789GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+         t.pending;
+       Alcotest.(check string)
+         (split ^ ": nothing written")
+         ""
+         (Raw.take_output t))
+    splits
+
+let test_drop_pending_response () =
+  let held = ref None in
+  let t =
+    Raw.create ~error_handler:no_error_handler (fun reqd ->
+      held := Some reqd;
+      Body.Reader.close (Request_descriptor.request_body reqd);
+      Request_descriptor.respond_with_string reqd (Response.create `OK) "hello")
+  in
+  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  Request_descriptor.drop (Option.get !held);
+  check_dropped "fixed response" t;
+  Alcotest.(check string) "response discarded" "" (Raw.take_output t)
+
+let test_drop_cuts_streaming_response () =
+  let held = ref None in
+  let t =
+    Raw.create ~error_handler:no_error_handler (fun reqd ->
+      held := Some reqd;
+      Body.Reader.close (Request_descriptor.request_body reqd);
+      let body =
+        Request_descriptor.respond_with_streaming reqd (Response.create `OK)
+      in
+      Body.Writer.write_string body "abc";
+      Body.Writer.flush body ignore)
+  in
+  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  Alcotest.(check bool) "writer waits" true (Raw.write_all t = `Yield);
+  Alcotest.(check string)
+    "head and first chunk written"
+    "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n"
+    (Raw.take_output t);
+  Request_descriptor.drop (Option.get !held);
+  check_dropped "streaming response" t;
+  Alcotest.(check string) "response cut" "" (Raw.take_output t)
+
+let test_drop_resolves_pending_flush () =
+  let held = ref None in
+  let body = ref None in
+  let t =
+    Raw.create ~error_handler:no_error_handler (fun reqd ->
+      held := Some reqd;
+      Body.Reader.close (Request_descriptor.request_body reqd);
+      body :=
+        Some
+          (Request_descriptor.respond_with_streaming reqd (Response.create `OK)))
+  in
+  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  ignore (Raw.write_all t);
+  ignore (Raw.take_output t);
+  let body = Option.get !body in
+  let flushed = ref [] in
+  Body.Writer.write_string body "def";
+  Body.Writer.flush body (fun r -> flushed := r :: !flushed);
+  Request_descriptor.drop (Option.get !held);
+  Alcotest.(check bool) "flush answered `Closed" true (!flushed = [ `Closed ]);
+  check_dropped "pending flush" t;
+  Alcotest.(check string) "pending bytes discarded" "" (Raw.take_output t)
+
+let test_drop_dropped_before_writer_wakes () =
+  let held = ref None in
+  let t =
+    Raw.create ~error_handler:no_error_handler (fun reqd ->
+      held := Some reqd;
+      Body.Reader.close (Request_descriptor.request_body reqd);
+      ignore
+        (Request_descriptor.respond_with_streaming reqd (Response.create `OK)))
+  in
+  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  Alcotest.(check bool) "writer waits" true (Raw.write_all t = `Yield);
+  ignore (Raw.take_output t);
+  let seen = ref None in
+  Server_connection.yield_writer t.conn (fun () ->
+    match Server_connection.next_write_operation t.conn with
+    | `Close _ -> seen := Some (Server_connection.dropped t.conn)
+    | `Write _ | `Yield -> ());
+  Request_descriptor.drop (Option.get !held);
+  Alcotest.(check (option bool))
+    "dropped when the woken writer gets `Close"
+    (Some true)
+    !seen
+
+let test_not_dropped_on_normal_close () =
+  let t = Raw.create (request_handler_with_body "bye") in
+  Raw.feed
+    ~chunk:max_int
+    t
+    "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+  Alcotest.(check bool) "writer closed" true (Raw.write_all t = `Close);
+  Alcotest.(check bool)
+    "connection closed"
+    true
+    (Server_connection.is_closed t.conn);
+  Alcotest.(check bool) "not dropped" false (Server_connection.dropped t.conn)
+
+let test_drop_while_error_handler_pending () =
+  let held = ref None in
+  let respond = ref None in
+  let t =
+    Raw.create
+      ~error_handler:(fun ?request:_ _ r -> respond := Some r)
+      (fun reqd ->
+         held := Some reqd;
+         Request_descriptor.report_exn reqd (Failure "handler"))
+  in
+  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  Alcotest.(check bool)
+    "waits for the error response"
+    true
+    (Raw.write_all t = `Yield);
+  Request_descriptor.drop (Option.get !held);
+  check_dropped "pending error response" t;
+  Alcotest.(check string) "nothing written" "" (Raw.take_output t)
+
+exception Drop_it
+
+let test_raising_error_handler_drops () =
+  let t =
+    Raw.create
+      ~error_handler:(fun ?request:_ _ _ -> raise Drop_it)
+      (fun _ -> assert false)
+  in
+  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\n\r\n";
+  check_dropped "pre-handler error" t;
+  Alcotest.(check string) "nothing written" "" (Raw.take_output t);
+  let t =
+    Raw.create
+      ~error_handler:(fun ?request:_ _ _ -> raise Drop_it)
+      (fun reqd -> Request_descriptor.report_exn reqd (Failure "handler"))
+  in
+  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  check_dropped "request error" t;
+  Alcotest.(check string) "nothing written" "" (Raw.take_output t)
+
+let test_error_handler_raises_drop () =
+  let errors = ref [] in
+  let drop ?request:_ error _ =
+    errors := error :: !errors;
+    raise Server_connection.Drop
+  in
+  let t = Raw.create ~error_handler:drop (fun _ -> assert false) in
+  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHo";
+  (match Server_connection.read_timeout t.conn with
+  | Some (`Head, reject) -> reject ()
+  | _ -> Alcotest.fail "expected a head timeout");
+  Alcotest.(check (list request_error))
+    "head timeout reported"
+    [ `Request_timeout ]
+    !errors;
+  check_dropped "head timeout" t;
+  Alcotest.(check string) "nothing written" "" (Raw.take_output t);
+  errors := [];
+  let t =
+    Raw.create ~error_handler:drop (fun reqd ->
+      Request_descriptor.report_exn reqd (Failure "handler"))
+  in
+  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  Alcotest.(check (list request_error))
+    "request error reported"
+    [ `Exn (Failure "handler") ]
+    !errors;
+  check_dropped "request error" t;
+  Alcotest.(check string) "nothing written" "" (Raw.take_output t)
+
+let limited n = { Config.default with max_body_size = Some n }
+
+let test_content_length_over_max_body_size () =
+  List.iter
+    (fun (split, chunk) ->
+       let errors = ref [] in
+       let t =
+         Raw.create
+           ~config:(limited 10)
+           ~error_handler:(recording_error_handler errors)
+           (fun _ -> Alcotest.fail "handler called")
+       in
+       Raw.feed ~chunk t (post_head 11 ^ "01234");
+       let write_op = Raw.write_all t in
+       Alcotest.(check (list (pair (option string) request_error)))
+         (split ^ ": 413 reported")
+         [ Some "/", `Content_too_large ]
+         !errors;
+       Alcotest.(check string)
+         (split ^ ": 413 response")
+         "HTTP/1.1 413 Content Too Large\r\nconnection: close\r\n\r\n"
+         (Raw.take_output t);
+       Alcotest.(check bool) (split ^ ": writer closed") true (write_op = `Close);
+       Alcotest.check
+         read_operation
+         (split ^ ": reader closed")
+         `Close
+         (Raw.read_op t);
+       Alcotest.(check bool)
+         (split ^ ": not dropped")
+         false
+         (Server_connection.dropped t.conn))
+    splits
+
+let test_content_length_at_max_body_size () =
+  let received = ref "" in
+  let t =
+    Raw.create ~config:(limited 10) ~error_handler:no_error_handler (fun reqd ->
+      Body.Reader.read_all (Request_descriptor.request_body reqd) (function
+        | Ok s ->
+          received := s;
+          Request_descriptor.respond_with_string reqd (Response.create `OK) "ok"
+        | Error _ -> Alcotest.fail "body not read"))
+  in
+  Raw.feed ~chunk:max_int t (post_head 10 ^ "0123456789");
+  ignore (Raw.write_all t);
+  Alcotest.(check string) "body" "0123456789" !received;
+  Alcotest.(check string)
+    "response"
+    "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+    (Raw.take_output t)
+
+let chunked_post =
+  "POST / HTTP/1.1\r\nHost: a\r\ntransfer-encoding: chunked\r\n\r\n"
+
+let test_chunked_over_max_body_size () =
+  List.iter
+    (fun (split, chunk) ->
+       let errors = ref [] in
+       let events = ref [] in
+       let received = ref "" in
+       let t =
+         Raw.create
+           ~config:(limited 10)
+           ~error_handler:(recording_error_handler errors)
+           (fun reqd ->
+              let body = Request_descriptor.request_body reqd in
+              let rec loop () =
+                Body.Reader.schedule_read
+                  body
+                  ~on_eof:(fun () -> events := "eof" :: !events)
+                  ~on_error:(fun () -> events := "error" :: !events)
+                  ~on_read:(fun bs ~off ~len ->
+                    received :=
+                      !received ^ Ache.Bigstring.substring bs ~off ~len;
+                    events := "read" :: !events;
+                    loop ())
+              in
+              loop ())
+       in
+       Raw.feed
+         ~chunk
+         t
+         (chunked_post ^ "5\r\nabcde\r\n6\r\nfghijk\r\n0\r\n\r\n");
+       let write_op = Raw.write_all t in
+       Alcotest.(check string)
+         (split ^ ": bytes under the limit")
+         "abcde"
+         !received;
+       check_one_ending split "error" events;
+       Alcotest.(check (list (pair (option string) request_error)))
+         (split ^ ": 413 reported")
+         [ Some "/", `Content_too_large ]
+         !errors;
+       Alcotest.(check string)
+         (split ^ ": 413 response")
+         "HTTP/1.1 413 Content Too Large\r\nconnection: close\r\n\r\n"
+         (Raw.take_output t);
+       Alcotest.(check bool) (split ^ ": writer closed") true (write_op = `Close);
+       Alcotest.check
+         read_operation
+         (split ^ ": reader closed")
+         `Close
+         (Raw.read_op t))
+    splits
+
+let test_chunked_at_max_body_size () =
+  let received = ref None in
+  let t =
+    Raw.create ~config:(limited 11) ~error_handler:no_error_handler (fun reqd ->
+      Body.Reader.read_all (Request_descriptor.request_body reqd) (fun r ->
+        received := Some r;
+        Request_descriptor.respond_with_string reqd (Response.create `OK) ""))
+  in
+  Raw.feed ~chunk:1 t (chunked_post ^ "5\r\nabcde\r\n6\r\nfghijk\r\n0\r\n\r\n");
+  Alcotest.(check bool) "whole body" true (!received = Some (Ok "abcdefghijk"))
+
+let test_chunked_over_max_body_size_after_response () =
+  let events = ref [] in
+  let t =
+    Raw.create ~config:(limited 4) ~error_handler:no_error_handler (fun reqd ->
+      record_body events (Request_descriptor.request_body reqd);
+      let body =
+        Request_descriptor.respond_with_streaming
+          ~flush_headers_immediately:true
+          reqd
+          (Response.create `OK)
+      in
+      Body.Writer.write_string body "abc";
+      Body.Writer.flush body ignore)
+  in
+  Raw.feed ~chunk:max_int t (chunked_post ^ "5\r\nabcde\r\n");
+  let write_op = Raw.write_all t in
+  check_one_ending "started response" "error" events;
+  Alcotest.(check string)
+    "response cut after its head, unwritten body bytes dropped"
+    "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+    (Raw.take_output t);
+  Alcotest.(check bool) "writer closed" true (write_op = `Close);
+  Alcotest.check read_operation "reader closed" `Close (Raw.read_op t)
+
+let test_negative_max_body_size () =
+  Alcotest.check_raises
+    "negative limit"
+    (Invalid_argument
+       "ache.Server_connection.create: max_body_size must not be negative")
+    (fun () -> ignore (Server_connection.create ~config:(limited (-1)) ignore))
+
+let read_all_result =
+  Alcotest.(
+    option
+      (result
+         string
+         (of_pp (fun fmt -> function
+            | `Too_large -> Format.fprintf fmt "Too_large"
+            | `Incomplete -> Format.fprintf fmt "Incomplete"))))
+
+let test_read_all () =
+  List.iter
+    (fun (case, max, input, eof, expected) ->
+       List.iter
+         (fun (split, chunk) ->
+            let label = case ^ ", " ^ split in
+            let results = ref [] in
+            let t =
+              Raw.create (fun reqd ->
+                Body.Reader.read_all
+                  ?max
+                  (Request_descriptor.request_body reqd)
+                  (fun r -> results := r :: !results))
+            in
+            Raw.feed ~eof ~chunk t input;
+            Alcotest.(check int)
+              (label ^ ": called once")
+              1
+              (List.length !results);
+            Alcotest.check
+              read_all_result
+              label
+              expected
+              (List.nth_opt !results 0))
+         splits)
+    [ "fixed", None, post_head 10 ^ "0123456789", false, Some (Ok "0123456789")
+    ; "empty", None, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", false, Some (Ok "")
+    ; ( "chunked"
+      , None
+      , chunked_post ^ "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+      , false
+      , Some (Ok "abcde") )
+    ; ( "at max"
+      , Some 10
+      , post_head 10 ^ "0123456789"
+      , false
+      , Some (Ok "0123456789") )
+    ; ( "over max"
+      , Some 9
+      , post_head 10 ^ "0123456789"
+      , false
+      , Some (Error `Too_large) )
+    ; "cut short", None, post_head 10 ^ "01234", true, Some (Error `Incomplete)
+    ]
+
+let test_read_all_after_end () =
+  List.iter
+    (fun (case, input, eof, first) ->
+       let results = ref [] in
+       let raised = ref None in
+       let t =
+         Raw.create (fun reqd ->
+           let body = Request_descriptor.request_body reqd in
+           Body.Reader.read_all body (fun r ->
+             results := r :: !results;
+             match Body.Reader.read_all body ignore with
+             | () -> raised := Some "no exception"
+             | exception Invalid_argument msg -> raised := Some msg))
+       in
+       Raw.feed ~eof ~chunk:max_int t input;
+       Alcotest.check
+         read_all_result
+         (case ^ ": first read")
+         first
+         (List.nth_opt !results 0);
+       Alcotest.(check (option string))
+         (case ^ ": second read raises")
+         (Some "Body.Reader.read_all: the body has already ended")
+         !raised)
+    [ "complete", post_head 3 ^ "abc", false, Some (Ok "abc")
+    ; "empty", "GET / HTTP/1.1\r\nHost: a\r\n\r\n", false, Some (Ok "")
+    ; "failed", post_head 10 ^ "01234", true, Some (Error `Incomplete)
+    ]
+
+let test_read_all_negative_max () =
+  let raised = ref None in
+  let read = ref false in
+  let t =
+    Raw.create (fun reqd ->
+      let body = Request_descriptor.request_body reqd in
+      match Body.Reader.read_all ~max:(-1) body (fun _ -> read := true) with
+      | () -> raised := Some "no exception"
+      | exception Invalid_argument msg -> raised := Some msg)
+  in
+  Raw.feed ~eof:false ~chunk:max_int t (post_head 3 ^ "abc");
+  Alcotest.(check (option string))
+    "raises"
+    (Some "Body.Reader.read_all: max must not be negative")
+    !raised;
+  Alcotest.(check bool) "no read scheduled" false !read
+
+let test_read_all_closed_unread () =
+  let results = ref [] in
+  let t =
+    Raw.create (fun reqd ->
+      let body = Request_descriptor.request_body reqd in
+      Body.Reader.close body;
+      Body.Reader.read_all body (fun r -> results := r :: !results);
+      Request_descriptor.respond_with_string reqd (Response.create `OK) "")
+  in
+  Raw.feed ~chunk:max_int t "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  Alcotest.(check (list read_all_result))
+    "closed, not read: answered"
+    [ Some (Ok "") ]
+    (List.map Option.some !results)
+
+let test_body_read_timeout_before_response () =
+  List.iter
+    (fun (split, chunk) ->
+       let errors = ref [] in
+       let events = ref [] in
+       let t =
+         Raw.create ~error_handler:(recording_error_handler errors) (fun reqd ->
+           record_body events (Request_descriptor.request_body reqd))
+       in
+       Raw.feed ~chunk t (post_head 10 ^ "01234");
+       (match Server_connection.read_timeout t.conn with
+       | Some (`Body_read, expire) -> expire ()
+       | _ ->
+         Alcotest.failf
+           "%s: expected a body read timeout, got %s"
+           split
+           (read_timeout_kind t.conn));
+       let write_op = Raw.write_all t in
+       Alcotest.(check (list (pair (option string) request_error)))
+         (split ^ ": 408 reported")
+         [ Some "/", `Request_timeout ]
+         !errors;
+       Alcotest.(check string)
+         (split ^ ": 408 response")
+         "HTTP/1.1 408 Request Timeout\r\nconnection: close\r\n\r\n"
+         (Raw.take_output t);
+       check_one_ending split "error" events;
+       Alcotest.(check bool) (split ^ ": writer closed") true (write_op = `Close);
+       Alcotest.check
+         read_operation
+         (split ^ ": reader closed")
+         `Close
+         (Raw.read_op t))
+    splits
+
+let test_body_read_timeout_after_response_started () =
+  let events = ref [] in
+  let t =
+    Raw.create ~error_handler:no_error_handler (fun reqd ->
+      record_body events (Request_descriptor.request_body reqd);
+      let body =
+        Request_descriptor.respond_with_streaming
+          ~flush_headers_immediately:true
+          reqd
+          (Response.create `OK)
+      in
+      Body.Writer.write_string body "abc";
+      Body.Writer.flush body ignore)
+  in
+  Raw.feed ~chunk:max_int t (post_head 10 ^ "01234");
+  Alcotest.(check bool) "writer waits" true (Raw.write_all t = `Yield);
+  Alcotest.(check string)
+    "head and first chunk"
+    "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n"
+    (Raw.take_output t);
+  (match Server_connection.read_timeout t.conn with
+  | Some (`Body_read, expire) -> expire ()
+  | _ ->
+    Alcotest.failf
+      "expected a body read timeout, got %s"
+      (read_timeout_kind t.conn));
+  let write_op = Raw.write_all t in
+  check_one_ending "started response" "error" events;
+  Alcotest.(check string) "nothing more written" "" (Raw.take_output t);
+  Alcotest.(check bool) "writer closed" true (write_op = `Close);
+  Alcotest.check read_operation "reader closed" `Close (Raw.read_op t);
+  Alcotest.(check bool)
+    "connection closed"
+    true
+    (Server_connection.is_closed t.conn)
+
+let test_body_read_timeout_kinds () =
+  let t =
+    Raw.create (fun reqd ->
+      Body.Reader.read_all (Request_descriptor.request_body reqd) ignore)
+  in
+  Raw.feed ~chunk:max_int t (post_head 5 ^ "01234");
+  Alcotest.(check string)
+    "body read, response pending"
+    "none"
+    (read_timeout_kind t.conn);
+  let t =
+    Raw.create (fun reqd ->
+      record_body (ref []) (Request_descriptor.request_body reqd);
+      Request_descriptor.respond_with_string reqd (Response.create `OK) "")
+  in
+  Raw.feed ~chunk:max_int t (post_head 10 ^ "01234");
+  Alcotest.(check string) "response complete" "body" (read_timeout_kind t.conn)
 
 let test_connect_upgrade_status () =
   let impl () =
@@ -4617,6 +5233,47 @@ let tests =
   ; ( "no body timeout before the response"
     , `Quick
     , test_body_timeout_only_after_response )
+  ; "first request handler raises", `Quick, test_first_request_handler_exception
+  ; "drop before the response", `Quick, test_drop_before_response
+  ; "drop a pending response", `Quick, test_drop_pending_response
+  ; "drop cuts a streaming response", `Quick, test_drop_cuts_streaming_response
+  ; "drop answers a pending flush", `Quick, test_drop_resolves_pending_flush
+  ; ( "drop sets dropped before the writer wakes"
+    , `Quick
+    , test_drop_dropped_before_writer_wakes )
+  ; "a normal close is not a drop", `Quick, test_not_dropped_on_normal_close
+  ; ( "drop while the error handler has not responded"
+    , `Quick
+    , test_drop_while_error_handler_pending )
+  ; "raising error handler drops", `Quick, test_raising_error_handler_drops
+  ; ( "error handler raises Server_connection.Drop"
+    , `Quick
+    , test_error_handler_raises_drop )
+  ; ( "content-length over max_body_size"
+    , `Quick
+    , test_content_length_over_max_body_size )
+  ; ( "content-length at max_body_size"
+    , `Quick
+    , test_content_length_at_max_body_size )
+  ; "chunked over max_body_size", `Quick, test_chunked_over_max_body_size
+  ; "chunked at max_body_size", `Quick, test_chunked_at_max_body_size
+  ; ( "chunked over max_body_size after the response started"
+    , `Quick
+    , test_chunked_over_max_body_size_after_response )
+  ; "negative max_body_size", `Quick, test_negative_max_body_size
+  ; "Body.Reader.read_all", `Quick, test_read_all
+  ; "read_all on an ended body raises", `Quick, test_read_all_after_end
+  ; "read_all on a closed unread body", `Quick, test_read_all_closed_unread
+  ; "read_all with a negative max raises", `Quick, test_read_all_negative_max
+  ; ( "body read timeout before the response"
+    , `Quick
+    , test_body_read_timeout_before_response )
+  ; ( "body read timeout after the response started"
+    , `Quick
+    , test_body_read_timeout_after_response_started )
+  ; ( "read timeout kinds around a body read"
+    , `Quick
+    , test_body_read_timeout_kinds )
   ]
 
 (* https://httpwg.org/specs/rfc9110.html For example, a CONNECT request (Section

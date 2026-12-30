@@ -8,7 +8,7 @@ let localhost = Domain_name.(host_exn (of_string_exn "localhost"))
 let server_errors : Server_connection.error list ref = ref []
 let partial_body_cut = ref false
 
-let request_handler (_ : Unix.sockaddr) reqd =
+let respond reqd =
   let request = Request_descriptor.request reqd in
   let body = Request_descriptor.request_body reqd in
   match request.meth, request.target with
@@ -42,6 +42,17 @@ let request_handler (_ : Unix.sockaddr) reqd =
   | _, target ->
     Body.Reader.close body;
     Request_descriptor.respond_with_string reqd (Response.create `OK) target
+
+let request_handler (_ : Unix.sockaddr) reqd =
+  let request = Request_descriptor.request reqd in
+  match request.meth, request.target with
+  | `POST, "/read-all" ->
+    Ache_lwt.Body.read_all (Request_descriptor.request_body reqd) >|= fun _ ->
+    ()
+  | `GET, "/reject" -> Lwt.pause () >>= fun () -> Lwt.fail Exit
+  | _ ->
+    respond reqd;
+    Lwt.return_unit
 
 let error_handler (_ : Unix.sockaddr) ?request:_ error start_response =
   server_errors := error :: !server_errors;
@@ -78,7 +89,7 @@ let with_listener handler f =
          (Lwt_unix.state fd = Lwt_unix.Closed))
     !accepted
 
-let with_server ?idle_timeout ?head_timeout f =
+let with_server ?idle_timeout ?head_timeout ?body_timeout f =
   server_errors := [];
   partial_body_cut := false;
   run (fun () ->
@@ -86,6 +97,7 @@ let with_server ?idle_timeout ?head_timeout f =
       (Ache_lwt_tls.Server.create_connection_handler_with_fd
          ?idle_timeout
          ?head_timeout
+         ?body_timeout
          ~tls:server_config
          ~request_handler
          ~error_handler)
@@ -478,6 +490,57 @@ let test_head_timeout () =
     Alcotest.(check bool) "close_notify" true (ending = `Close_notify);
     raw_close raw)
 
+let test_body_timeout () =
+  with_server ~body_timeout:0.2 (fun connect ->
+    connect () >>= raw_client >>= fun raw ->
+    raw_write
+      raw
+      "POST /read-all HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 10\r\n\
+       \r\n\
+       abc"
+    >>= fun () ->
+    raw_read_until_eof raw >>= fun (output, ending) ->
+    Alcotest.(check bool)
+      "408"
+      true
+      (String.starts_with ~prefix:"HTTP/1.1 408 Request Timeout\r\n" output);
+    Alcotest.(check bool) "close_notify" true (ending = `Close_notify);
+    raw_close raw);
+  Alcotest.(check bool)
+    "Request_timeout"
+    true
+    (!server_errors = [ `Request_timeout ])
+
+let test_rejected_handler () =
+  with_server (fun connect ->
+    connect () >>= raw_client >>= fun raw ->
+    raw_write raw "GET /reject HTTP/1.1\r\nhost: localhost\r\n\r\n"
+    >>= fun () ->
+    raw_read_head raw >>= fun head ->
+    Alcotest.(check bool)
+      "500"
+      true
+      (String.starts_with ~prefix:"HTTP/1.1 500 Internal Server Error\r\n" head);
+    raw_close raw);
+  Alcotest.(check bool) "Exn Exit" true (!server_errors = [ `Exn Exit ])
+
+let test_body_timeout_must_be_positive () =
+  let fd = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  (match
+     Ache_lwt_tls.Server.create_connection_handler_with_fd
+       ~body_timeout:0.
+       ~tls:server_config
+       ~request_handler
+       ~error_handler
+       (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+       fd
+   with
+  | (_ : unit Lwt.t) -> Alcotest.fail "expected Invalid_argument"
+  | exception Invalid_argument _ -> ());
+  Lwt_main.run (Lwt_unix.close fd)
+
 let handshake_with peer =
   let result = ref None in
   with_server (fun connect ->
@@ -731,6 +794,15 @@ let () =
             test_peer_insecure
         ; Alcotest.test_case "idle timeout" `Quick test_idle_timeout
         ; Alcotest.test_case "head timeout" `Quick test_head_timeout
+        ; Alcotest.test_case "body timeout" `Quick test_body_timeout
+        ; Alcotest.test_case
+            "body_timeout must be positive"
+            `Quick
+            test_body_timeout_must_be_positive
+        ; Alcotest.test_case
+            "rejected request handler promise"
+            `Quick
+            test_rejected_handler
         ; Alcotest.test_case
             "completed handshakes do not pile up timers"
             `Quick

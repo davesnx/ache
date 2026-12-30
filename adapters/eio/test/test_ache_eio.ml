@@ -86,12 +86,40 @@ let big_size = 16 * 1024 * 1024
 exception Respond_later
 
 let late_error_response : (unit -> unit) option ref = ref None
+let drop_on_error = ref false
+let read_all_incomplete = ref false
+let read_whole_body ?max body = Ache_eio.Body.read_all ?max body
+
+let respond_with_body reqd status body =
+  Request_descriptor.respond_with_string
+    reqd
+    (Response.create
+       ~headers:
+         (Headers.of_list
+            [ "content-length", string_of_int (String.length body) ])
+       status)
+    body
+
+let respond_with_whole_body ?max reqd body =
+  match read_whole_body ?max body with
+  | Ok s -> respond_with_body reqd `OK s
+  | Error `Too_large -> respond_with_body reqd `Content_too_large ""
+  | Error `Incomplete -> read_all_incomplete := true
 
 let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
   incr requests_seen;
   let request = Request_descriptor.request reqd in
   let body = Request_descriptor.request_body reqd in
   match request.meth, request.target with
+  | `GET, "/drop" -> Request_descriptor.drop reqd
+  | `POST, "/read-all" -> respond_with_whole_body reqd body
+  | `POST, "/read-all-max" -> respond_with_whole_body ~max:4 reqd body
+  | `POST, "/read-all-raise" ->
+    let (_ : (string, _) result) = read_whole_body body in
+    failwith "handler failed after reading the body"
+  | `POST, "/read-all-pending" ->
+    pending_response := Some reqd;
+    respond_with_whole_body reqd body
   | `GET, "/hello" ->
     Body.Reader.close body;
     Request_descriptor.respond_with_string
@@ -216,6 +244,7 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
     in
     loop (big_size / String.length chunk)
   | `GET, "/raise" -> failwith "handler failed"
+  | `GET, "/raise-cancelled" -> raise (Eio.Cancel.Cancelled Exit)
   | `GET, "/raise-later" -> raise Respond_later
   | `POST, "/partial" ->
     let rec on_read _ ~off:_ ~len:_ =
@@ -236,6 +265,7 @@ let request_handler (_ : Eio.Net.Sockaddr.stream) reqd =
 
 let error_handler (_ : Eio.Net.Sockaddr.stream) ?request:_ error start_response =
   server_errors := error :: !server_errors;
+  if !drop_on_error then raise Server_connection.Drop;
   match error with
   | `Exn Respond_later ->
     late_error_response :=
@@ -250,6 +280,7 @@ let with_server
       ?clock
       ?idle_timeout
       ?head_timeout
+      ?body_timeout
       f
   =
   server_errors := [];
@@ -281,6 +312,7 @@ let with_server
                    ?clock
                    ?idle_timeout
                    ?head_timeout
+                   ?body_timeout
                    ~request_handler
                    ~error_handler
                    (flow socket)
@@ -1208,6 +1240,7 @@ let test_timeout_check_timing () =
               ~clock:(Eio_mock.Clock.make ())
               ~idle_timeout:(-1.)
               ~head_timeout:1.
+              ~body_timeout:1.
               ~request_handler
               ~error_handler
             : _ -> _ -> unit))))
@@ -1249,11 +1282,13 @@ let test_close_with_trailing_bytes () =
   Alcotest.(check int) "no error" 0 (List.length !server_errors);
   check_shutdowns ()
 
-let test_handler_exception () =
+let test_handler_exception target () =
   Failing_flow.shutdowns := [];
   with_server ~flow:counting_flow (fun ~sw ~net addr ->
     let socket = Eio.Net.connect ~sw net addr in
-    Eio.Flow.copy_string "GET /raise HTTP/1.1\r\nhost: localhost\r\n\r\n" socket;
+    Eio.Flow.copy_string
+      ("GET " ^ target ^ " HTTP/1.1\r\nhost: localhost\r\n\r\n")
+      socket;
     Alcotest.(check string)
       "status line"
       "HTTP/1.1 500 Internal Server Error"
@@ -2030,7 +2065,7 @@ let test_server_run_survives_accept_errors () =
 
 exception Error_handler_failed
 
-let test_server_run_error_handler_exception () =
+let test_server_run_error_handler_exception ~raised ~reported () =
   Eio_main.run (fun env ->
     let net = Eio.Stdenv.net env in
     let clock = Eio.Stdenv.clock env in
@@ -2052,7 +2087,7 @@ let test_server_run_error_handler_exception () =
     let request_handler _ _ = failwith "request handler failed" in
     let error_handler _ ?request:_ error start_response =
       match error with
-      | `Exn _ -> raise Error_handler_failed
+      | `Exn _ -> raise raised
       | #Status.standard -> Body.Writer.close (start_response Headers.empty)
     in
     Eio.Time.with_timeout_exn clock 10.0 (fun () ->
@@ -2084,19 +2119,422 @@ let test_server_run_error_handler_exception () =
            Eio.Switch.run (fun sw ->
              let socket = connect sw in
              Eio.Flow.copy_string get_close socket;
-             let (_ : string) = read_all socket in
-             ());
-           Alcotest.(check string)
-             "on_error gets the error_handler exception"
-             (Printexc.to_string Error_handler_failed)
-             (Printexc.to_string
-                (Eio.Time.with_timeout_exn clock 5.0 (fun () ->
-                   Eio.Stream.take errors)));
+             Alcotest.(check string) "no response" "" (read_all socket));
+           if reported
+           then
+             Alcotest.(check string)
+               "on_error gets the error_handler exception"
+               (Printexc.to_string raised)
+               (Printexc.to_string
+                  (Eio.Time.with_timeout_exn clock 5.0 (fun () ->
+                     Eio.Stream.take errors)));
            Eio.Time.sleep clock 0.1;
            Alcotest.(check int)
              "no other error, none for the reset"
              0
              (Eio.Stream.length errors))))
+
+let connection_done_within seconds =
+  let rec wait n =
+    match Eio.Stream.take_nonblocking connections_done with
+    | Some () -> true
+    | None when n = 0 -> false
+    | None ->
+      !real_sleep 0.01;
+      wait (n - 1)
+  in
+  wait (int_of_float (seconds /. 0.01))
+
+let test_drop_from_handler () =
+  with_server ~clock:(Eio_mock.Clock.make ()) (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    Eio.Flow.copy_string "GET /drop HTTP/1.1\r\nhost: localhost\r\n\r\n" socket;
+    Alcotest.(check string) "no response" "" (read_all socket);
+    Alcotest.(check bool)
+      "connection ends without a linger"
+      true
+      (connection_done_within 1.0);
+    Eio.Flow.close socket);
+  Alcotest.(check int) "request handled" 1 !requests_seen;
+  Alcotest.(check int) "no error" 0 (List.length !server_errors)
+
+let test_drop_on_head_timeout () =
+  let clock = Eio_mock.Clock.make () in
+  drop_on_error := true;
+  Fun.protect
+    ~finally:(fun () -> drop_on_error := false)
+    (fun () ->
+       with_server ~clock ~head_timeout:0.1 (fun ~sw ~net addr ->
+         let socket = Eio.Net.connect ~sw net addr in
+         Eio.Flow.copy_string "GET /hello HTTP/1.1\r\nHo" socket;
+         advance clock;
+         Alcotest.(check string) "no response" "" (read_all socket);
+         Alcotest.(check bool)
+           "connection ends without a linger"
+           true
+           (connection_done_within 1.0);
+         Eio.Flow.close socket));
+  Alcotest.(check int)
+    "error_handler called once"
+    1
+    (List.length !server_errors)
+
+let test_drop_while_body_read_waits () =
+  pending_response := None;
+  read_all_incomplete := false;
+  with_server (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    Eio.Flow.copy_string (unread_body_request "/read-all-pending") socket;
+    let rec pending () =
+      match !pending_response with
+      | Some reqd -> reqd
+      | None ->
+        !real_sleep 0.001;
+        pending ()
+    in
+    let reqd = pending () in
+    !real_sleep 0.05;
+    Request_descriptor.drop reqd;
+    Alcotest.(check string) "no response" "" (read_all socket);
+    Alcotest.(check bool)
+      "the pending read ends"
+      true
+      (connection_done_within 1.0);
+    Eio.Flow.close socket);
+  Alcotest.(check bool) "read_all: Incomplete" true !read_all_incomplete;
+  Alcotest.(check int) "no error" 0 (List.length !server_errors)
+
+let test_handler_reads_whole_body () =
+  with_server (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
+    Eio.Flow.copy_string
+      "POST /read-all HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 10\r\n\
+       \r\n\
+       hello"
+      socket;
+    !real_sleep 0.05;
+    Eio.Flow.copy_string "world" socket;
+    let expected = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhelloworld" in
+    Alcotest.(check string)
+      "response"
+      expected
+      (Eio.Buf_read.take (String.length expected) reader);
+    Eio.Flow.copy_string get_hello socket;
+    Alcotest.(check string)
+      "next request on the connection"
+      hello_response
+      (Eio.Buf_read.take (String.length hello_response) reader);
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done);
+  Alcotest.(check int) "no error" 0 (List.length !server_errors)
+
+let test_handler_raises_after_body () =
+  with_server (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    Eio.Flow.copy_string
+      "POST /read-all-raise HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 5\r\n\
+       \r\n"
+      socket;
+    !real_sleep 0.05;
+    Eio.Flow.copy_string "hello" socket;
+    Alcotest.(check string)
+      "status line"
+      "HTTP/1.1 500 Internal Server Error"
+      (status_line (read_all socket));
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done);
+  Alcotest.(check int) "one error" 1 (List.length !server_errors)
+
+let test_body_timeout_checks () =
+  let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, 0) in
+  let raises f =
+    match f () with () -> false | exception Invalid_argument _ -> true
+  in
+  Eio_mock.Backend.run (fun () ->
+    let flow = Eio_mock.Flow.make "flow" in
+    Alcotest.(check bool)
+      "body_timeout needs a clock"
+      true
+      (raises (fun () ->
+         Ache_eio.Server.create_connection_handler
+           ~body_timeout:1.
+           ~request_handler
+           ~error_handler
+           flow
+           addr));
+    Alcotest.(check bool)
+      "body_timeout must be positive"
+      true
+      (raises (fun () ->
+         Ache_eio.Server.create_connection_handler
+           ~clock:(Eio_mock.Clock.make ())
+           ~body_timeout:0.
+           ~request_handler
+           ~error_handler
+           flow
+           addr)))
+
+let body_timeout_request =
+  "POST /read-all HTTP/1.1\r\nhost: localhost\r\ncontent-length: 10\r\n\r\nabc"
+
+let test_body_timeout () =
+  let clock = Eio_mock.Clock.make () in
+  Poison_flow.reset ();
+  read_all_incomplete := false;
+  with_server
+    ~flow:Poison_flow.wrap
+    ~clock
+    ~body_timeout:0.1
+    (fun ~sw ~net addr ->
+       let socket = Eio.Net.connect ~sw net addr in
+       Eio.Flow.copy_string body_timeout_request socket;
+       advance clock;
+       Alcotest.(check (float 0.))
+         "fired at the body timeout"
+         0.1
+         (Eio.Time.now clock);
+       let output = read_all socket in
+       Alcotest.(check string)
+         "status line"
+         "HTTP/1.1 408 Request Timeout"
+         (status_line output);
+       Alcotest.(check string)
+         "error response, then the connection closes"
+         "HTTP/1.1 408 Request Timeout\r\nconnection: close\r\n\r\n"
+         output;
+       Eio.Flow.close socket;
+       Eio.Stream.take connections_done);
+  Alcotest.(check bool) "read_all: Incomplete" true !read_all_incomplete;
+  Alcotest.(check int) "one error" 1 (List.length !server_errors);
+  Poison_flow.check ~bytes_sent:(String.length body_timeout_request)
+
+let wait_for what condition =
+  let rec loop tries =
+    if not (condition ())
+    then
+      if tries = 0
+      then Alcotest.failf "timed out waiting for %s" what
+      else (
+        !real_sleep 0.001;
+        loop (tries - 1))
+  in
+  loop 5000
+
+module Recording_clock = struct
+  type t =
+    { inner : Eio_mock.Clock.t
+    ; mutable started : float list
+    ; mutable pending : float list
+    }
+
+  let now t = Eio.Time.now t.inner
+
+  let sleep_until t deadline =
+    t.started <- deadline :: t.started;
+    t.pending <- deadline :: t.pending;
+    Fun.protect
+      ~finally:(fun () ->
+        let rec remove = function
+          | [] -> []
+          | d :: rest when d = deadline -> rest
+          | d :: rest -> d :: remove rest
+        in
+        t.pending <- remove t.pending)
+      (fun () -> Eio.Time.sleep_until t.inner deadline)
+
+  let make () = { inner = Eio_mock.Clock.make (); started = []; pending = [] }
+
+  let clock t =
+    Eio.Resource.T
+      ( t
+      , Eio.Time.Pi.clock
+          (module struct
+            type nonrec t = t
+            type time = float
+
+            let now = now
+            let sleep_until = sleep_until
+          end) )
+end
+
+let test_body_timeout_per_read () =
+  let recording = Recording_clock.make () in
+  let clock = recording.inner in
+  Poison_flow.reset ();
+  with_server
+    ~flow:Poison_flow.wrap
+    ~clock:(Recording_clock.clock recording)
+    ~body_timeout:0.1
+    (fun ~sw ~net addr ->
+       let socket = Eio.Net.connect ~sw net addr in
+       let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
+       let head =
+         "POST /read-all HTTP/1.1\r\n\
+          host: localhost\r\n\
+          content-length: 10\r\n\
+          \r\n"
+       in
+       Eio.Flow.copy_string (head ^ "hel") socket;
+       wait_for "a body read after hel" (fun () ->
+         !Poison_flow.bytes_read >= String.length head + 3
+         && recording.pending <> []);
+       Eio_mock.Clock.set_time clock 0.08;
+       Eio.Flow.copy_string "lo" socket;
+       wait_for "a body read started at 0.08" (fun () ->
+         List.exists (fun deadline -> deadline > 0.17) recording.pending);
+       Eio_mock.Clock.set_time clock 0.16;
+       Eio.Flow.copy_string "world" socket;
+       let expected =
+         "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhelloworld"
+       in
+       Alcotest.(check string)
+         "response"
+         expected
+         (Eio.Buf_read.take (String.length expected) reader);
+       Eio.Flow.close socket;
+       Eio.Stream.take connections_done);
+  Alcotest.(check int) "no error" 0 (List.length !server_errors);
+  Poison_flow.check ~bytes_sent:(String.length body_timeout_request + 7)
+
+module Fiber_flow = struct
+  type t = { inner : Eio.Flow.two_way_ty Eio.Resource.t }
+
+  let reads : (Eio.Private.Trace.id * int) list ref = ref []
+  let read_methods = []
+
+  let single_read t buf =
+    let n = Eio.Flow.single_read t.inner buf in
+    let fiber =
+      Eio.Private.Fiber_context.tid
+        (Effect.perform Eio.Private.Effects.Get_context)
+    in
+    reads := (fiber, n) :: !reads;
+    n
+
+  let single_write t bufs = Eio.Flow.single_write t.inner bufs
+  let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
+  let shutdown t cmd = Eio.Flow.shutdown t.inner cmd
+
+  let wrap socket =
+    Eio.Resource.T
+      ( { inner = (socket :> Eio.Flow.two_way_ty Eio.Resource.t) }
+      , Eio.Flow.Pi.two_way
+          (module struct
+            type nonrec t = t
+
+            let read_methods = read_methods
+            let single_read = single_read
+            let single_write = single_write
+            let copy = copy
+            let shutdown = shutdown
+          end) )
+end
+
+let body_read_fibers ?clock ?body_timeout () =
+  Fiber_flow.reads := [];
+  with_server ~flow:Fiber_flow.wrap ?clock ?body_timeout (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
+    Eio.Flow.copy_string
+      "POST /read-all HTTP/1.1\r\nhost: localhost\r\ncontent-length: 10\r\n\r\n"
+      socket;
+    wait_for "the head read" (fun () -> !Fiber_flow.reads <> []);
+    Eio.Flow.copy_string "hello" socket;
+    wait_for "the hello read" (fun () -> List.length !Fiber_flow.reads >= 2);
+    Eio.Flow.copy_string "world" socket;
+    let expected = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhelloworld" in
+    Alcotest.(check string)
+      "response"
+      expected
+      (Eio.Buf_read.take (String.length expected) reader);
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done);
+  match List.rev !Fiber_flow.reads with
+  | (head, _) :: (hello, 5) :: (world, 5) :: _ -> head, [ hello; world ]
+  | reads ->
+    Alcotest.failf
+      "reads: %s"
+      (String.concat " " (List.map (fun (_, n) -> string_of_int n) reads))
+
+let respond_while_timed_body_read_pending ?idle_timeout () =
+  let recording = Recording_clock.make () in
+  let clock = recording.inner in
+  pending_response := None;
+  pending_body_failed := false;
+  with_server
+    ~clock:(Recording_clock.clock recording)
+    ?idle_timeout
+    ~body_timeout:30.
+    (fun ~sw ~net addr ->
+       let socket = Eio.Net.connect ~sw net addr in
+       let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
+       Eio.Flow.copy_string (unread_body_request "/respond-later") socket;
+       respond_when_pending ();
+       Alcotest.(check string)
+         "response"
+         late_response
+         (Eio.Buf_read.take (String.length late_response) reader);
+       wait_for "the body_timeout wait to end" (fun () ->
+         (not (List.mem 30. recording.pending))
+         &&
+         match idle_timeout with
+         | None -> !pending_body_failed
+         | Some seconds -> List.mem seconds recording.pending);
+       Alcotest.(check bool)
+         "request body failed at once"
+         (Option.is_none idle_timeout)
+         !pending_body_failed;
+       advance clock;
+       Alcotest.(check (float 0.))
+         "closed after the idle or linger time, not body_timeout"
+         (Option.value idle_timeout ~default:2.0)
+         (Eio.Time.now clock);
+       Alcotest.(check bool) "closed" true (Eio.Buf_read.at_end_of_input reader);
+       Eio.Flow.close socket;
+       Eio.Stream.take connections_done);
+  Alcotest.(check bool) "request body failed" true !pending_body_failed
+
+let test_direct_body_read () =
+  let head, body = body_read_fibers ~clock:(Eio_mock.Clock.make ()) () in
+  Alcotest.(check bool)
+    "body read in the read loop, as the head"
+    true
+    (List.for_all (fun fiber -> fiber = head) body)
+
+let test_timed_body_read () =
+  let head, body =
+    body_read_fibers ~clock:(Eio_mock.Clock.make ()) ~body_timeout:1. ()
+  in
+  Alcotest.(check bool)
+    "body read in the reader fiber"
+    true
+    (List.for_all (fun fiber -> fiber <> head) body)
+
+let test_read_all_max () =
+  with_server (fun ~sw ~net addr ->
+    let socket = Eio.Net.connect ~sw net addr in
+    let reader = Eio.Buf_read.of_flow socket ~max_size:65536 in
+    Eio.Flow.copy_string
+      "POST /read-all-max HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 10\r\n\
+       \r\n\
+       helloworld"
+      socket;
+    let expected =
+      "HTTP/1.1 413 Content Too Large\r\ncontent-length: 0\r\n\r\n"
+    in
+    Alcotest.(check string)
+      "response"
+      expected
+      (Eio.Buf_read.take (String.length expected) reader);
+    Eio.Flow.close socket;
+    Eio.Stream.take connections_done)
 
 let () =
   Alcotest.run
@@ -2139,7 +2577,14 @@ let () =
           , test_server_run_survives_accept_errors )
         ; ( "Server.run gives an error_handler exception to on_error"
           , `Quick
-          , test_server_run_error_handler_exception )
+          , test_server_run_error_handler_exception
+              ~raised:Error_handler_failed
+              ~reported:true )
+        ; ( "Server.run: Drop from error_handler is not reported"
+          , `Quick
+          , test_server_run_error_handler_exception
+              ~raised:Ache.Server_connection.Drop
+              ~reported:false )
         ; ( "a half-closed Connection: close request answered later"
           , `Quick
           , test_half_close_close_request )
@@ -2158,7 +2603,10 @@ let () =
         ; ( "normal close with trailing bytes shuts each direction once"
           , `Quick
           , test_close_with_trailing_bytes )
-        ; "request handler exception", `Quick, test_handler_exception
+        ; "request handler exception", `Quick, test_handler_exception "/raise"
+        ; ( "request handler raising Cancelled, connection not cancelled"
+          , `Quick
+          , test_handler_exception "/raise-cancelled" )
         ; "late error response", `Quick, test_late_error_response
         ; ( "cancelling the connection fiber is not an error"
           , `Quick
@@ -2181,6 +2629,41 @@ let () =
         ; ( "an exception from report_exn ends the connection"
           , `Quick
           , test_report_exn_raises )
+        ] )
+    ; ( "handlers"
+      , [ "drop from a request handler", `Quick, test_drop_from_handler
+        ; ( "Drop from error_handler on a head timeout"
+          , `Quick
+          , test_drop_on_head_timeout )
+        ; ( "drop while a body read waits"
+          , `Quick
+          , test_drop_while_body_read_waits )
+        ; ( "a handler that blocks on its body"
+          , `Quick
+          , test_handler_reads_whole_body )
+        ; ( "a handler that raises after reading its body"
+          , `Quick
+          , test_handler_raises_after_body )
+        ; "read_all ~max", `Quick, test_read_all_max
+        ] )
+    ; ( "body_timeout"
+      , [ "arguments are checked", `Quick, test_body_timeout_checks
+        ; "a body read that times out gets 408", `Quick, test_body_timeout
+        ; "each body read has its own limit", `Quick, test_body_timeout_per_read
+        ; ( "without body_timeout the body is read directly"
+          , `Quick
+          , test_direct_body_read )
+        ; ( "with body_timeout the body is read by the reader fiber"
+          , `Quick
+          , test_timed_body_read )
+        ; ( "response while a timed body read waits, no idle_timeout: the body \
+             fails at once"
+          , `Quick
+          , fun () -> respond_while_timed_body_read_pending () )
+        ; ( "response while a timed body read waits: idle_timeout"
+          , `Quick
+          , fun () -> respond_while_timed_body_read_pending ~idle_timeout:0.1 ()
+          )
         ] )
     ; ( "timeouts"
       , [ "idle connection is closed", `Quick, test_idle_timeout

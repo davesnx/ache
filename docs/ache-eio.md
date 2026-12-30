@@ -163,6 +163,53 @@ let () =
     (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
 ```
 
+## Request handlers and request bodies
+
+Each call of the request handler runs in its own fiber, forked in a switch
+of the connection. A handler can block: wait for a promise, call another
+service, or read its request body in direct style with
+`Ache_eio.Body.read_all`:
+
+```ocaml
+let request_handler _client_address reqd =
+  let body = Request_descriptor.request_body reqd in
+  match Ache_eio.Body.read_all ~max:65536 body with
+  | Ok contents ->
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create `OK)
+      (string_of_int (String.length contents))
+  | Error `Too_large ->
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create `Content_too_large)
+      ""
+  | Error `Incomplete -> ()
+```
+
+`read_all` returns `` Error `Incomplete `` when the body ends before its
+framing ends, for example when the client closes the connection, or when
+the body times out (below) and the connection has already answered.
+
+An exception that the handler raises, before or after it blocks, gives that
+request the error response, as `Request_descriptor.report_exn` does. The
+handler of a pipelined request still starts only when the response before
+it is complete. The connection handler returns when the connection has
+closed and every handler fiber has returned.
+
+`Request_descriptor.drop`, or `Server_connection.Drop` raised by the error
+handler, closes the connection without a response. The connection shuts
+down the socket in both directions at once, without the linger below, and
+`on_error` does not get `Drop`. An error handler that raises another
+exception drops the connection the same way, and that exception goes to
+`on_error`.
+
+`~body_timeout` (needs `~clock`) limits each read of the socket while the
+handler waits for request body bytes and its response is not complete.
+When it expires, the error handler gets `` `Request_timeout `` (408) and
+the connection closes after the error response; if the response has
+started, the body fails and the connection closes. It is off by default.
+
 ## WebSocket
 
 `ache-eio` has no promise API for WebSocket. Use the callbacks of
@@ -198,15 +245,17 @@ creates the core connection and runs the two loops in one switch:
  Eio.Net.run_server ── one fiber per accepted socket
         │
         ▼
- Switch.run
-  ├─ Fiber.first ─┬─ Fiber.both ─┬─ read loop  ── Eio.Flow.single_read
-  │               │              │     │           into the read buffer
-  │               │              │     └─ timed read ─► reader fiber
-  │               │              │                     (daemon)
-  │               │              └─ write loop ── Eio.Flow.write
-  │               │                                (one writev)
-  │               └─ waits for [failed] ─► shut down the socket
-  └─ when the switch ends: the reader fiber is cancelled
+ Switch.run (handler switch)
+  ├─ request handler fibers, one per request (Fiber.fork)
+  └─ Switch.run (loop switch)
+      ├─ Fiber.first ─┬─ Fiber.both ─┬─ read loop  ── Eio.Flow.single_read
+      │               │              │     │           into the read buffer
+      │               │              │     └─ timed read ─► reader fiber
+      │               │              │                     (daemon)
+      │               │              └─ write loop ── Eio.Flow.write
+      │               │                                (one writev)
+      │               └─ waits for [failed] ─► shut down the socket
+      └─ when the switch ends: the reader fiber is cancelled
 ```
 
 - **Waiting.** On `Yield`, a loop creates a promise, gives the core a
@@ -216,6 +265,17 @@ creates the core connection and runs the two loops in one switch:
   `Eio.Flow.write` on a list of `Cstruct`s. Eio makes one `writev` of it.
 - **Reads.** The read loop reads with `Eio.Flow.single_read` into free space
   in the read buffer, then gives the new bytes to the core.
+- **Request handlers.** When the core parses a request head, it calls the
+  request handler, and the connection forks a fiber for it in the handler
+  switch. `Fiber.fork` runs the handler at once, until it blocks or
+  returns; the read loop then goes on. An exception from the handler goes
+  to `Request_descriptor.report_exn`. The handler switch ends after the
+  loop switch, when every handler fiber has returned, so a handler never
+  outlives the socket. A fiber per request costs about 10 % of the
+  requests per second for small keep-alive responses on one core.
+- **Dropping.** When `Server_connection.dropped` is true, the loop that
+  sees `Close` first shuts the socket down in both directions: no linger,
+  and a read that waits ends.
 - **The loops call themselves in tail position.** A loop must not call itself
   inside an exception handler: each request would leave frames on the
   fiber's stack, and every minor GC scans fiber stacks.
@@ -225,7 +285,8 @@ creates the core connection and runs the two loops in one switch:
 - **Errors for `on_error`.** The core catches an exception that
   `error_handler` raises and closes the connection, so the handler wraps
   `error_handler` and keeps the first exception it raises, with its
-  backtrace. The loops keep the first exception that `report_exn` raises in
+  backtrace; `Server_connection.Drop` is a deliberate drop and is not
+  kept. The loops keep the first exception that `report_exn` raises in
   the same way. When the loops end, the handler raises the kept exception,
   and `Eio.Net.run_server`, `Eio.Net.accept_fork` or `Server.run` gives it to
   `on_error`. A peer that closes or resets the connection is the end of
@@ -245,13 +306,17 @@ read loop asks it to, and keeps the result until the read loop takes it.
 - The client always reads through the reader fiber, so `Client.shutdown` can
   stop the wait without cancelling the read.
 - A server read of a request body before its response is complete goes
-  through the reader fiber, with or without `?clock`, so that the write
-  loop can stop the wait when the response completes (see
-  [Timeouts](ache.md#timeouts)).
+  through the reader fiber when `~body_timeout` is set, since the read has
+  a timeout. Without `~body_timeout` it is direct. When the response
+  completes while a direct body read waits, the write loop forks a fiber
+  that fails the body after `idle_timeout` (at once without one), lingers
+  as below when there is a clock, and then shuts down the receive side of
+  the socket, which ends the read (see [Timeouts](ache.md#timeouts)).
 - Every other read is direct: the read loop calls `single_read` itself. A
-  server without `?clock` has no timeouts, so its other reads are direct.
-  With a clock, the reads of pipelined requests are direct, and the reads
-  that wait for a new request head use the reader fiber.
+  server without `?clock` has no timeouts, so its reads are direct. With a
+  clock, the reads of pipelined requests are direct, and the reads that
+  wait for a new request head use the reader fiber when `idle_timeout` or
+  `head_timeout` is set.
 
 A direct read saves two fiber switches and an `Eio.Condition` handoff for
 each read, and the objects of one read die young. In alternating runs of a
@@ -299,7 +364,8 @@ need `?clock`. With a clock, when the server stops reading (after a
 response that closes the connection) it reads and drops input until the
 peer closes, for at most `idle_timeout` (2 s without
 one), so that the peer can read the response before the connection is
-reset. Without a clock it closes at once.
+reset. Without a clock it closes at once. A dropped connection closes at
+once in every case.
 
 ## TLS
 

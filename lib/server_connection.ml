@@ -34,6 +34,8 @@ module Writer = Serialize.Writer
 
 type request_handler = Request_descriptor.t -> unit
 
+exception Drop
+
 type error =
   [ `Bad_gateway
   | `Bad_request
@@ -43,6 +45,7 @@ type error =
   | `Internal_server_error
   | `Request_header_fields_too_large
   | `Request_timeout
+  | `Content_too_large
   | `Exn of exn
   ]
 
@@ -72,6 +75,7 @@ type t =
        that might be streaming to the client. *)
   ; mutable upgraded : Runtime.impl option
   ; mutable reader_waits_for_output : bool
+  ; mutable dropped : bool
   }
 
 let is_closed t = Reader.is_closed t.reader && Writer.is_closed t.writer
@@ -151,6 +155,11 @@ let create
       request_handler
   =
   let { Config.response_buffer_size; response_body_buffer_size; _ } = config in
+  (match config.max_body_size with
+  | Some n when n < 0 ->
+    invalid_arg
+      "ache.Server_connection.create: max_body_size must not be negative"
+  | _ -> ());
   let writer = Writer.create ~buffer_size:response_buffer_size () in
   let request_queue = Queue.create () in
   let response_body_buffer = Bigstring.create response_body_buffer_size in
@@ -163,6 +172,8 @@ let create
         Request_descriptor.create
           ~error_handler
           ~upgrade
+          ~on_drop:(fun () ->
+            if Option.is_none t.upgraded then t.dropped <- true)
           ~reader:t.reader
           ~writer
           ~response_body_buffer
@@ -172,10 +183,18 @@ let create
       in
       let call_handler = Queue.is_empty request_queue in
       Queue.push reqd request_queue;
-      if call_handler then request_handler reqd
+      if call_handler
+      then (
+        match request_handler reqd with
+        | () -> ()
+        | exception exn -> Request_descriptor.report_exn reqd exn)
   in
   let t =
-    { reader = Reader.request ~max_header_size:config.max_header_size handler
+    { reader =
+        Reader.request
+          ?max_body_size:config.max_body_size
+          ~max_header_size:config.max_header_size
+          handler
     ; writer
     ; response_body_buffer
     ; request_handler
@@ -185,6 +204,7 @@ let create
     ; config
     ; upgraded = None
     ; reader_waits_for_output = false
+    ; dropped = false
     }
   in
   self := Some (t, upgrade t);
@@ -251,6 +271,7 @@ let set_error_and_handle ?request t error =
        with
       | () -> ()
       | exception _ ->
+        t.dropped <- true;
         Writer.close_and_drain t.writer;
         shutdown t)
     | Error _ ->
@@ -364,6 +385,9 @@ let next_read_operation t =
     `Close
   | `Error (`Invalid_request (request, error)) ->
     set_error_and_handle ~request t (error :> error);
+    `Close
+  | `Error `Body_too_large ->
+    set_error_and_handle t `Content_too_large;
     `Close
   | `Start | `Read -> `Read
   | (`Yield | `Close) as operation -> operation
@@ -520,6 +544,13 @@ let shutdown t =
   | None -> shutdown t
   | Some (Runtime.Impl ((module Engine), engine)) -> Engine.shutdown engine
 
+let dropped t = t.dropped
+
+let expire_body_read t reqd () =
+  match Request_descriptor.response reqd with
+  | None -> Request_descriptor.report_error reqd `Request_timeout
+  | Some _ -> shutdown t
+
 let read_timeout t =
   match t.upgraded, t.error_code with
   | None, No_error when not (is_active t) ->
@@ -527,12 +558,13 @@ let read_timeout t =
     | `Start -> Some (`Idle, fun () -> shutdown t)
     | `Read -> Some (`Head, fun () -> set_error_and_handle t `Request_timeout)
     | `Close | `Error _ -> None)
+  | None, No_error when Reader.is_closed t.reader -> None
   | None, No_error ->
     let reqd = current_reqd_exn t in
     (match
        Request_descriptor.output_state reqd, Request_descriptor.input_state reqd
      with
-    | Complete, (Wait | Ready) when not (Reader.is_closed t.reader) ->
-      Some (`Body, fun () -> shutdown t)
+    | Complete, (Wait | Ready) -> Some (`Body, fun () -> shutdown t)
+    | (Wait | Ready), Ready -> Some (`Body_read, expire_body_read t reqd)
     | _ -> None)
   | _ -> None

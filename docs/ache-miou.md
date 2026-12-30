@@ -184,6 +184,63 @@ let () =
     Unix.(ADDR_INET (inet_addr_loopback, port))
 ```
 
+## Request handlers and request bodies
+
+Each call of the request handler runs in a task of its own, made with
+`Miou.async` in the domain of the connection. The handler may block: the
+connection goes on reading and writing while it waits. Handlers are still
+called one at a time, in the order of the requests, and pipelined
+responses keep that order. An exception from the handler, also after it
+has blocked, goes to `Request_descriptor.report_exn`, so the request gets
+the error response (500 with the handler of the quick start).
+
+`Ache_miou.Body.read_all` reads a whole request body in direct style. It
+blocks the calling task until the body ends and returns `Ok body`,
+`` Error `Incomplete `` when the body is cut, or `` Error `Too_large `` as
+soon as the body is longer than `~max` bytes:
+
+```ocaml
+let request_handler _client_address reqd =
+  let body = Request_descriptor.request_body reqd in
+  match Ache_miou.Body.read_all ~max:65536 body with
+  | Ok body ->
+    Request_descriptor.respond_with_string reqd (Response.create `OK) body
+  | Error `Too_large ->
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create `Content_too_large)
+      ""
+  | Error `Incomplete -> ()
+```
+
+Call it in a request handler, or in another task of your own. Body
+callbacks, response handlers of the client and the error handler run in the
+read and write tasks of the connection: there `read_all` waits forever,
+because the connection cannot read while that task waits. To limit every
+request body of a connection, set `Config.max_body_size`.
+
+The connection task returns after the handler tasks have ended. When the
+connection closes, a handler that waits in `read_all` gets
+`` Error `Incomplete ``. When the connection fails or its task is
+cancelled, it cancels the handler tasks.
+
+`~body_timeout` limits each read of a request body before the response is
+complete, also a read scheduled with `Body.Reader.schedule_read`: when no
+byte arrives for `body_timeout` seconds, the error handler gets
+`` `Request_timeout `` (408) and the connection closes after the error
+response, or the response is cut if it has started. The request body ends
+with `on_error`. The time between reads, while the application holds the
+body, is not counted. It is off by default: a body read then waits as long
+as needed.
+
+To close a connection without a response, call `Request_descriptor.drop`,
+or raise `Server_connection.Drop` from the error handler, for example on
+`` `Request_timeout ``. An error handler that raises another exception
+drops the connection the same way, and that exception goes to `~on_error`. The connection then shuts down both directions of
+the socket at once: it does not read and drop the input of the peer first,
+as it does after a response (see [Runtime notes](#runtime-notes)). A drop
+is not an error: `Server.run` does not give it to `~on_error`.
+
 ## WebSocket
 
 `ache-miou` has no promise API for WebSocket. Use the callbacks of
@@ -221,7 +278,9 @@ core connection and starts the two loops as two child tasks:
   ├─ read task  ── Miou_unix.read into the read buffer
   │     └─ timed read ─► reader task (started on first use)
   ├─ write task ── one sendmsg for all buffers
-  └─ waits until both tasks end, or one fails ─► close the socket
+  ├─ handler task ── one task per request handler call
+  └─ waits until both loops end, or one fails, then until the
+     request handler tasks end ─► close the socket
 ```
 
 - **Waiting.** On `Yield`, a loop gives the core a callback that wakes it
@@ -235,17 +294,30 @@ core connection and starts the two loops as two child tasks:
   read buffer, then gives the new bytes to the core.
 - **The reader task.** As in `ache-eio`, a read with a timeout goes through
   a separate reader task, and only the wait is stopped when the timeout
-  fires. The client always reads through it, so `Client.shutdown` can stop
-  the wait. A server read of a request body before its response is
-  complete also goes through it, so that the write task can stop the wait
-  when the response completes (see [Timeouts](ache.md#timeouts)). Every
-  other read is direct. The reader task starts only on the first read that
-  needs it.
+  fires: the read itself goes on, so a TLS session is never cut in the
+  middle of a record. The client always reads through it, so
+  `Client.shutdown` can stop the wait. On a server, a read of a request
+  body before its response is complete goes through it only with
+  `~body_timeout`; without it the read is direct. When the response
+  completes while a direct body read waits, the write task stops the read
+  with a shutdown of reading on the socket (see
+  [Timeouts](ache.md#timeouts)); a read in the reader task asks again
+  which timeout applies each time the write task waits. Every other read is
+  direct. The reader task starts only on the first read that needs it.
+- **Handler tasks.** The connection calls the request handler through a
+  supervisor task. It starts a task for each call with `Miou.async ~orphans`
+  and collects ended tasks with `Miou.care`, so that a long keep-alive
+  connection keeps no ended task. The core calls the handler from the read
+  task, the write task or a handler task, and the supervisor makes every
+  handler task a child of the connection task.
 - **Timers.** A timer sleeps at most 0.5 s at a time and then checks its
   deadline again. A cancelled sleep stays in Miou's timer heap until it
   ends, so a short sleep keeps that heap small.
 - **Errors.** The core gets an exception from a read, a write or a
-  handler, and gives it to `error_handler` as `` `Exn ``. If
+  handler, and gives it to `error_handler` as `` `Exn ``. A drop
+  (`Request_descriptor.drop`, `Server_connection.Drop`, or an
+  `error_handler` that raises) shuts down both directions of the socket
+  at once, which also ends a direct read that waits, and skips lingering. If
   `error_handler` raises, or the core raises when it gets the exception,
   the connection cancels both tasks and closes the socket, and the server
   handler raises that exception when it returns. With `Server.run`, the
@@ -271,14 +343,16 @@ socket. For another socket type, implement `Ache_miou.IO` and apply
 `Ache_miou.Make`. Run the server handler in
 its own task for each accepted socket, and close the socket when it
 returns. Timeouts use `Miou_unix.sleep` and need no clock. With
-`?idle_timeout` or `?head_timeout`, when the server stops reading it reads
+`?idle_timeout`, `?head_timeout` or `?body_timeout`, when the server
+stops reading after a response it reads
 and drops input until the peer stops sending. It waits at most
 `idle_timeout` (2 s without one) after it stops reading or after its last
 write, whichever is later; input that arrives does not extend this limit.
 A peer that stops sending still gets the rest of the response. Without a
-timeout it closes at once. Handlers and body
-callbacks run in the connection tasks and must not leave a child task that
-they do not await. `Client.shutdown` must be called by the task that
+timeout, and after a drop, it closes at once. A request handler runs in a
+task of its own and may block. Body callbacks and the error handler run in
+the read and write tasks: they must not wait for input of the connection,
+and must not leave a child task that they do not await. `Client.shutdown` must be called by the task that
 created the connection.
 
 ## TLS

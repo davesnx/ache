@@ -79,6 +79,9 @@ let pending_upgrade : Request_descriptor.t option ref = ref None
 let pending_body : Request_descriptor.t option ref = ref None
 let pending_body_failed = ref false
 
+let read_all_result : (string, [ `Too_large | `Incomplete ]) result option ref =
+  ref None
+
 let request_handler (_ : Unix.sockaddr) reqd =
   let request = Request_descriptor.request reqd in
   let body = Request_descriptor.request_body reqd in
@@ -125,6 +128,13 @@ let request_handler (_ : Unix.sockaddr) reqd =
     and on_error () = pending_body_failed := true in
     Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
   | `GET, "/raise" -> failwith "handler failed"
+  | `POST, "/read-all" ->
+    let result = Ache_miou.Body.read_all body in
+    read_all_result := Some result;
+    Result.iter
+      (fun body ->
+         Request_descriptor.respond_with_string reqd (Response.create `OK) body)
+      result
   | _, target ->
     Body.Reader.close body;
     Request_descriptor.respond_with_string reqd (Response.create `OK) target
@@ -214,13 +224,15 @@ let with_listener handler f =
              !handlers_done)));
   Alcotest.(check int) "no file descriptor leaked" fds (open_fds ())
 
-let with_server ?idle_timeout ?head_timeout f =
+let with_server ?idle_timeout ?head_timeout ?body_timeout f =
   server_errors := [];
   partial_body_cut := false;
+  read_all_result := None;
   with_listener
     (Ache_miou_tls.Server.create_connection_handler_with_fd
        ?idle_timeout
        ?head_timeout
+       ?body_timeout
        ~tls:server_config
        ~request_handler
        ~error_handler)
@@ -603,6 +615,7 @@ let test_timeout_check_timing () =
               ~config:Ache.Config.default
               ~idle_timeout:1.
               ~head_timeout:(-1.)
+              ~body_timeout:1.
               ~tls:server_config
               ~request_handler
               ~error_handler
@@ -780,6 +793,57 @@ let test_head_timeout_then_data () =
       raw_close_notify raw;
       let _, ending = raw_read_until_eof raw in
       Alcotest.(check bool) "close_notify" true (ending = `Close_notify)));
+  Alcotest.(check int) "one error" 1 (List.length !server_errors);
+  check_no_handler_error ()
+
+let test_read_all () =
+  with_server ~body_timeout:1. (fun connect ->
+    with_raw_client connect (fun fd ->
+      let raw = raw_client fd in
+      raw_write
+        raw
+        "POST /read-all HTTP/1.1\r\n\
+         host: localhost\r\n\
+         content-length: 6\r\n\
+         \r\n\
+         abc";
+      Miou_unix.sleep 0.1;
+      raw_write raw "def";
+      let expected = "HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nabcdef" in
+      Alcotest.(check string)
+        "response"
+        expected
+        (raw_take raw (String.length expected));
+      raw_close_notify raw;
+      let _, ending = raw_read_until_eof raw in
+      Alcotest.(check bool) "close_notify" true (ending = `Close_notify)));
+  Alcotest.(check int) "no error" 0 (List.length !server_errors);
+  check_no_handler_error ()
+
+let test_body_timeout () =
+  with_server ~body_timeout:0.2 (fun connect ->
+    with_raw_client connect (fun fd ->
+      let raw = raw_client fd in
+      let from = Unix.gettimeofday () in
+      raw_write
+        raw
+        "POST /read-all HTTP/1.1\r\n\
+         host: localhost\r\n\
+         content-length: 6\r\n\
+         \r\n\
+         abc";
+      let output, ending = raw_read_until_eof raw in
+      check_bounded "closed at the body timeout" ~max:0.6 from;
+      Alcotest.(check bool)
+        "408"
+        true
+        (String.starts_with ~prefix:"HTTP/1.1 408 Request Timeout\r\n" output);
+      Alcotest.(check bool) "close_notify" true (ending = `Close_notify);
+      raw_close_notify raw));
+  Alcotest.(check bool)
+    "read_all"
+    true
+    (!read_all_result = Some (Error `Incomplete));
   Alcotest.(check int) "one error" 1 (List.length !server_errors);
   check_no_handler_error ()
 
@@ -1087,6 +1151,14 @@ let () =
             `Quick
             test_epoch
         ; Alcotest.test_case "POST echo of 200 kB" `Quick test_post_echo
+        ; Alcotest.test_case
+            "a handler blocks on Body.read_all"
+            `Quick
+            test_read_all
+        ; Alcotest.test_case
+            "body_timeout gets 408 and close_notify"
+            `Quick
+            test_body_timeout
         ; Alcotest.test_case "client pipelines" `Quick test_client_pipelined
         ; Alcotest.test_case
             "pipelined requests and connection: close"

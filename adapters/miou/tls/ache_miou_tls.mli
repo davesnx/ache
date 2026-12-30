@@ -91,6 +91,7 @@ module Server : sig
      ?config:Ache.Config.t
     -> ?idle_timeout:float
     -> ?head_timeout:float
+    -> ?body_timeout:float
     -> tls:Tls.Config.server
     -> request_handler:(Unix.sockaddr -> Ache.Request_descriptor.t -> unit)
     -> error_handler:(Unix.sockaddr -> Ache.Server_connection.error_handler)

@@ -11,6 +11,7 @@ let error_to_string = function
   | `Internal_server_error -> "Internal_server_error"
   | `Request_header_fields_too_large -> "Request_header_fields_too_large"
   | `Request_timeout -> "Request_timeout"
+  | `Content_too_large -> "Content_too_large"
   | `Exn exn -> Printexc.to_string exn
 
 let request_summary (r : Request.t) = Grammar_corpus.request_to_string r
@@ -836,7 +837,7 @@ let next r =
   | `Error `Header_too_large -> "header too large"
   | `Error
       ( `Invalid_request _ | `Invalid_response_body_length _
-      | `Unsolicited_response ) ->
+      | `Unsolicited_response | `Body_too_large ) ->
     "other error"
 
 let read_all r chunks = List.fold_left (fun n c -> n + read r c) 0 chunks

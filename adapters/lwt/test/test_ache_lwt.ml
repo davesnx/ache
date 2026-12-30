@@ -130,14 +130,15 @@ let ws_flood ws =
            | Some _ -> Ok "receive returned a message after the reset"))
       (Ache_lwt.Websocket.receive ws))
 
+open Lwt.Infix
+
 exception Respond_later
 
 let late_error_response : (unit -> unit) option ref = ref None
 let pending_response : Request_descriptor.t option ref = ref None
 let pending_body_failed = ref false
 
-let request_handler (_ : Unix.sockaddr) reqd =
-  incr requests_seen;
+let respond (_ : Unix.sockaddr) reqd =
   let request = Request_descriptor.request reqd in
   let body = Request_descriptor.request_body reqd in
   match request.meth, request.target with
@@ -204,6 +205,15 @@ let request_handler (_ : Unix.sockaddr) reqd =
                 reqd
                 (Response.create `OK)))
         !stream_start)
+  | `GET, "/drop" -> Request_descriptor.drop reqd
+  | `POST, "/drop-later" ->
+    let rec on_read _ ~off:_ ~len:_ =
+      Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
+    and on_eof () = Alcotest.fail "a dropped body completed"
+    and on_error () = pending_body_failed := true in
+    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read;
+    Lwt.async (fun () ->
+      Lwt.map (fun () -> Request_descriptor.drop reqd) (Lwt_unix.sleep 0.05))
   | `GET, "/raise" -> failwith "handler failed"
   | `GET, "/raise-later" -> raise Respond_later
   | `POST, "/early-close" ->
@@ -229,6 +239,27 @@ let request_handler (_ : Unix.sockaddr) reqd =
     and on_eof () = Alcotest.fail "a cut body completed"
     and on_error () = partial_body_cut := true in
     Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
+  | `POST, "/echo-partial" ->
+    let response_body =
+      Request_descriptor.respond_with_streaming
+        reqd
+        (Response.create
+           ~headers:
+             (Headers.of_list
+                [ ( "content-length"
+                  , Option.get (Headers.get request.headers "content-length") )
+                ])
+           `OK)
+    in
+    let rec on_read buffer ~off ~len =
+      Body.Writer.write_string
+        response_body
+        (Ache.Bigstring.substring buffer ~off ~len);
+      Body.Writer.flush response_body (fun _ ->
+        Body.Reader.schedule_read body ~on_eof ~on_error ~on_read)
+    and on_eof () = Body.Writer.close response_body
+    and on_error () = partial_body_cut := true in
+    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
   | _, target ->
     Body.Reader.close body;
     Request_descriptor.respond_with_string
@@ -240,6 +271,83 @@ let request_handler (_ : Unix.sockaddr) reqd =
          `OK)
       target
 
+let read_all_result : (string, [ `Too_large | `Incomplete ]) result option ref =
+  ref None
+
+let respond_string ?(headers = []) reqd status body =
+  Request_descriptor.respond_with_string
+    reqd
+    (Response.create
+       ~headers:
+         (Headers.of_list
+            (("content-length", string_of_int (String.length body)) :: headers))
+       status)
+    body
+
+let request_handler addr reqd =
+  incr requests_seen;
+  let request = Request_descriptor.request reqd in
+  let body = Request_descriptor.request_body reqd in
+  match request.meth, request.target with
+  | `GET, "/reject" ->
+    Lwt_unix.sleep 0.01 >>= fun () -> Lwt.fail (Failure "rejected")
+  | `GET, "/reject-streaming" ->
+    Body.Reader.close body;
+    let response_body =
+      Request_descriptor.respond_with_streaming reqd (Response.create `OK)
+    in
+    Body.Writer.write_string response_body "partial";
+    let flushed, written = Lwt.wait () in
+    Body.Writer.flush response_body (fun _ -> Lwt.wakeup_later written ());
+    flushed >>= fun () ->
+    Lwt_unix.sleep 0.05 >>= fun () -> Lwt.fail (Failure "rejected")
+  | `POST, "/reject-on-error-raises" ->
+    let response_body =
+      Request_descriptor.respond_with_streaming reqd (Response.create `OK)
+    in
+    Body.Writer.write_string response_body "partial";
+    let rec on_read _ ~off:_ ~len:_ =
+      Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
+    and on_eof () = ()
+    and on_error () = failwith "on_error" in
+    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read;
+    let flushed, written = Lwt.wait () in
+    Body.Writer.flush response_body (fun _ -> Lwt.wakeup_later written ());
+    flushed >>= fun () -> Lwt.fail (Failure "rejected")
+  | `GET, "/never" ->
+    Body.Reader.close body;
+    respond_string reqd `OK "never";
+    fst (Lwt.wait ())
+  | `POST, "/read-all" ->
+    Ache_lwt.Body.read_all ~max:16 body >|= fun result ->
+    read_all_result := Some result;
+    (match result with
+    | Ok body -> respond_string reqd `OK body
+    | Error `Too_large ->
+      respond_string
+        ~headers:[ "connection", "close" ]
+        reqd
+        `Content_too_large
+        ""
+    | Error `Incomplete -> ())
+  | `POST, "/read-all-twice" ->
+    Ache_lwt.Body.read_all body >|= fun (_ : (string, _) result) ->
+    let second =
+      match Ache_lwt.Body.read_all body with
+      | (_ : (string, _) result Lwt.t) -> "no exception"
+      | exception Invalid_argument msg -> msg
+    in
+    respond_string ~headers:[ "connection", "close" ] reqd `OK second
+  | `POST, "/read-all-then-hello" ->
+    Ache_lwt.Body.read_all body >>= fun (_ : (string, _) result) ->
+    (if request.headers |> Fun.flip Headers.get "x-delay" |> Option.is_some
+     then Lwt_unix.sleep 0.3
+     else Lwt.return_unit)
+    >|= fun () -> respond_string reqd `OK "hello world"
+  | _ ->
+    respond addr reqd;
+    Lwt.return_unit
+
 let error_handler (_ : Unix.sockaddr) ?request:_ error start_response =
   server_errors := error :: !server_errors;
   match error with
@@ -248,19 +356,19 @@ let error_handler (_ : Unix.sockaddr) ?request:_ error start_response =
       Some (fun () -> Body.Writer.close (start_response Headers.empty))
   | _ -> Body.Writer.close (start_response Headers.empty)
 
-open Lwt.Infix
-
 let run f = Lwt_main.run (Lwt_unix.with_timeout 10.0 f)
 let server_sockets : Lwt_unix.file_descr list ref = ref []
 
 let with_server
       ?idle_timeout
       ?head_timeout
+      ?body_timeout
       ?(connection_handler =
         fun ~request_handler ~error_handler addr socket ->
           Ache_lwt.Server.create_connection_handler
             ?idle_timeout
             ?head_timeout
+            ?body_timeout
             ~request_handler
             ~error_handler
             addr
@@ -1288,14 +1396,20 @@ let live_words () =
   Gc.full_major ();
   (Gc.stat ()).live_words
 
-let check_timers_bounded ?idle_timeout ?head_timeout ~requests send =
+let check_timers_bounded
+      ?idle_timeout
+      ?head_timeout
+      ?body_timeout
+      ~requests
+      send
+  =
   let previous = Lwt_engine.get () in
   Lwt_engine.set ~destroy:false (new Lwt_engine.select);
   let growth = ref 0 in
   Fun.protect
     ~finally:(fun () -> Lwt_engine.set previous)
     (fun () ->
-       with_server ?idle_timeout ?head_timeout (fun connect ->
+       with_server ?idle_timeout ?head_timeout ?body_timeout (fun connect ->
          let earlier_live_sleeper = Lwt_unix.sleep 20. in
          connect () >>= fun socket ->
          Lwt_unix.setsockopt socket Unix.TCP_NODELAY true;
@@ -1328,6 +1442,17 @@ let test_head_timer_bounded () =
     write_all socket "GET /hello HTTP/1.1\r\n" >>= fun () ->
     Lwt_unix.sleep 0.001 >>= fun () ->
     write_all socket "host: localhost\r\n\r\n")
+
+let test_body_timer_bounded () =
+  check_timers_bounded ~body_timeout:30. ~requests:500 (fun socket ->
+    write_all
+      socket
+      "POST /read-all-then-hello HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 5\r\n\
+       \r\n"
+    >>= fun () ->
+    Lwt_unix.sleep 0.001 >>= fun () -> write_all socket "hello")
 
 let check_connection_timers_bounded ~connections exchange =
   let previous = Lwt_engine.get () in
@@ -1631,6 +1756,341 @@ let test_flood_does_not_block_event_loop () =
   if !requests_seen = 0 then Alcotest.fail "no request served";
   if !max_gap > 1.0 then Alcotest.failf "event loop blocked for %.3f s" !max_gap
 
+let closed_without_bytes name ?(within = 0.5) socket =
+  let since = Unix.gettimeofday () in
+  read_all socket >>= fun output ->
+  let elapsed = Unix.gettimeofday () -. since in
+  Alcotest.(check string) (name ^ ": no bytes, then end of input") "" output;
+  if elapsed > within then Alcotest.failf "%s: closed after %.3f s" name elapsed;
+  Lwt_unix.close socket
+
+let test_drop_from_handler () =
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket "GET /drop HTTP/1.1\r\nhost: localhost\r\n\r\n"
+    >>= fun () -> closed_without_bytes "drop" socket);
+  Alcotest.(check int) "no error" 0 (List.length !server_errors);
+  check_server_sockets_closed ()
+
+let test_drop_while_body_read_waits () =
+  pending_body_failed := false;
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket (unread_body_request "/drop-later") >>= fun () ->
+    closed_without_bytes "drop while a body read waits" socket);
+  Alcotest.(check bool) "request body failed" true !pending_body_failed;
+  Alcotest.(check int) "no error" 0 (List.length !server_errors);
+  check_server_sockets_closed ()
+
+let dropping_error_handler (_ : Unix.sockaddr) ?request:_ error _ =
+  server_errors := error :: !server_errors;
+  raise Server_connection.Drop
+
+let test_drop_from_error_handler () =
+  with_server
+    ~connection_handler:(fun ~request_handler ~error_handler:_ addr socket ->
+      Ache_lwt.Server.create_connection_handler
+        ~head_timeout:0.1
+        ~request_handler
+        ~error_handler:dropping_error_handler
+        addr
+        socket)
+    (fun connect ->
+       connect () >>= fun socket ->
+       write_all socket "GET /hello HTTP/1.1\r\nHo" >>= fun () ->
+       closed_without_bytes "Drop on a head timeout" ~within:0.6 socket);
+  Alcotest.(check bool)
+    "error handler saw Request_timeout"
+    true
+    (!server_errors = [ `Request_timeout ]);
+  check_server_sockets_closed ()
+
+let test_rejected_handler () =
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket "GET /reject HTTP/1.1\r\nhost: localhost\r\n\r\n"
+    >>= fun () ->
+    read_all socket >>= fun output ->
+    Alcotest.(check string)
+      "status line"
+      "HTTP/1.1 500 Internal Server Error"
+      (status_line output);
+    Lwt_unix.close socket);
+  Alcotest.(check bool)
+    "error handler got the exception"
+    true
+    (!server_errors = [ `Exn (Failure "rejected") ]);
+  check_server_sockets_closed ()
+
+let test_rejected_handler_cuts_response () =
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket "GET /reject-streaming HTTP/1.1\r\nhost: localhost\r\n\r\n"
+    >>= fun () ->
+    read_all socket >>= fun output ->
+    Alcotest.(check string)
+      "the started response, cut"
+      "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n7\r\npartial\r\n"
+      output;
+    Lwt_unix.close socket);
+  Alcotest.(check int) "no error response" 0 (List.length !server_errors);
+  check_server_sockets_closed ()
+
+let test_rejected_handler_report_raises () =
+  let hooked = ref [] in
+  let previous_hook = !Lwt.async_exception_hook in
+  (Lwt.async_exception_hook := fun exn -> hooked := exn :: !hooked);
+  Fun.protect ~finally:(fun () -> Lwt.async_exception_hook := previous_hook)
+  @@ fun () ->
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket (unread_body_request "/reject-on-error-raises")
+    >>= fun () ->
+    read_all socket >>= fun output ->
+    Alcotest.(check string)
+      "the started response, cut"
+      "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n7\r\npartial\r\n"
+      output;
+    Lwt_unix.close socket);
+  check_server_sockets_closed ();
+  Alcotest.(check (list string))
+    "the report_exn exception reaches Lwt.async_exception_hook"
+    [ Printexc.to_string (Failure "on_error") ]
+    (List.map Printexc.to_string !hooked)
+
+let test_pending_handler_does_not_block_pipelining () =
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all
+      socket
+      "GET /never HTTP/1.1\r\n\
+       host: localhost\r\n\
+       \r\n\
+       GET /b HTTP/1.1\r\n\
+       host: localhost\r\n\
+       connection: close\r\n\
+       \r\n"
+    >>= fun () ->
+    read_all socket >>= fun output ->
+    Alcotest.(check string)
+      "both responses"
+      "HTTP/1.1 200 OK\r\n\
+       content-length: 5\r\n\
+       \r\n\
+       neverHTTP/1.1 200 OK\r\n\
+       content-length: 2\r\n\
+       connection: close\r\n\
+       \r\n\
+       /b"
+      output;
+    Lwt_unix.close socket)
+
+let read_all_request ?(headers = "") ~length body =
+  Printf.sprintf
+    "POST /read-all HTTP/1.1\r\n\
+     host: localhost\r\n\
+     content-length: %d\r\n\
+     %s\r\n\
+     %s"
+    length
+    headers
+    body
+
+let test_read_all () =
+  read_all_result := None;
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all
+      socket
+      (read_all_request
+         ~headers:"connection: close\r\n"
+         ~length:11
+         "hello world")
+    >>= fun () ->
+    read_all socket >>= fun output ->
+    Alcotest.(check string)
+      "echoed"
+      "HTTP/1.1 200 OK\r\n\
+       content-length: 11\r\n\
+       connection: close\r\n\
+       \r\n\
+       hello world"
+      output;
+    Lwt_unix.close socket)
+
+let test_read_all_ended () =
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all
+      socket
+      "POST /read-all-twice HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 3\r\n\
+       \r\n\
+       abc"
+    >>= fun () ->
+    read_all socket >>= fun output ->
+    Alcotest.(check string)
+      "second read_all raises at once"
+      "HTTP/1.1 200 OK\r\n\
+       content-length: 48\r\n\
+       connection: close\r\n\
+       \r\n\
+       Body.Reader.read_all: the body has already ended"
+      output;
+    Lwt_unix.close socket)
+
+let test_read_all_too_large () =
+  read_all_result := None;
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket (read_all_request ~length:17 (String.make 17 'x'))
+    >>= fun () ->
+    read_all socket >>= fun output ->
+    Alcotest.(check string)
+      "413"
+      "HTTP/1.1 413 Content Too Large\r\n\
+       content-length: 0\r\n\
+       connection: close\r\n\
+       \r\n"
+      output;
+    Lwt_unix.close socket);
+  Alcotest.(check bool)
+    "Too_large"
+    true
+    (!read_all_result = Some (Error `Too_large))
+
+let test_read_all_incomplete () =
+  read_all_result := None;
+  with_server (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket (read_all_request ~length:10 "abc") >>= fun () ->
+    Lwt_unix.shutdown socket Unix.SHUTDOWN_SEND;
+    read_all socket >>= fun (_ : string) -> Lwt_unix.close socket);
+  Alcotest.(check bool)
+    "Incomplete"
+    true
+    (!read_all_result = Some (Error `Incomplete))
+
+let test_body_timeout_408 () =
+  pending_body_failed := false;
+  with_server ~body_timeout:0.1 (fun connect ->
+    connect () >>= fun socket ->
+    let since = Unix.gettimeofday () in
+    write_all socket (unread_body_request "/respond-later") >>= fun () ->
+    read_all socket >>= fun output ->
+    check_elapsed "body timeout" ~since ~at_least:0.1;
+    Alcotest.(check string)
+      "408, then the connection closes"
+      "HTTP/1.1 408 Request Timeout\r\nconnection: close\r\n\r\n"
+      output;
+    Lwt_unix.close socket);
+  Alcotest.(check bool) "request body failed" true !pending_body_failed;
+  Alcotest.(check bool)
+    "Request_timeout"
+    true
+    (!server_errors = [ `Request_timeout ]);
+  check_server_sockets_closed ()
+
+let test_body_timeout_cuts_started_response () =
+  partial_body_cut := false;
+  with_server ~body_timeout:0.1 (fun connect ->
+    connect () >>= fun socket ->
+    write_all
+      socket
+      "POST /echo-partial HTTP/1.1\r\n\
+       host: localhost\r\n\
+       content-length: 10\r\n\
+       \r\n\
+       hello"
+    >>= fun () ->
+    let head = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhello" in
+    read_exactly socket (String.length head) >>= fun first ->
+    Alcotest.(check string) "first half echoed" head first;
+    let since = Unix.gettimeofday () in
+    read_all socket >>= fun rest ->
+    check_elapsed "cut at the body timeout" ~since ~at_least:0.05;
+    Alcotest.(check string) "then closed" "" rest;
+    Lwt_unix.close socket);
+  Alcotest.(check bool) "request body cut" true !partial_body_cut;
+  Alcotest.(check int) "no error response" 0 (List.length !server_errors);
+  check_server_sockets_closed ()
+
+let test_body_timeout_moves_with_reads () =
+  with_server ~body_timeout:0.4 (fun connect ->
+    connect () >>= fun socket ->
+    write_all
+      socket
+      "POST /echo HTTP/1.1\r\nhost: localhost\r\ncontent-length: 10\r\n\r\n"
+    >>= fun () ->
+    let rec send_slowly = function
+      | [] -> Lwt.return_unit
+      | part :: rest ->
+        Lwt_unix.sleep 0.1 >>= fun () ->
+        write_all socket part >>= fun () -> send_slowly rest
+    in
+    send_slowly [ "he"; "ll"; "ow"; "or"; "ld" ] >>= fun () ->
+    let response = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhelloworld" in
+    read_exactly socket (String.length response) >>= fun output ->
+    Alcotest.(check string) "whole body echoed" response output;
+    Lwt_unix.close socket);
+  Alcotest.(check int) "no error" 0 (List.length !server_errors)
+
+let test_body_timeout_not_after_body () =
+  with_server ~body_timeout:0.1 (fun connect ->
+    connect () >>= fun socket ->
+    write_all
+      socket
+      "POST /read-all-then-hello HTTP/1.1\r\n\
+       host: localhost\r\n\
+       x-delay: 1\r\n\
+       content-length: 5\r\n\
+       \r\n\
+       hello"
+    >>= fun () ->
+    read_exactly socket (String.length hello_response) >>= fun output ->
+    Alcotest.(check string) "response after 0.3 s" hello_response output;
+    Lwt_unix.close socket);
+  Alcotest.(check int) "no error" 0 (List.length !server_errors)
+
+let test_body_timeout_not_after_response () =
+  pending_response := None;
+  pending_body_failed := false;
+  with_server ~idle_timeout:0.3 ~body_timeout:0.05 (fun connect ->
+    connect () >>= fun socket ->
+    write_all socket (unread_body_request "/respond-later") >>= fun () ->
+    let rec respond () =
+      match !pending_response with
+      | Some reqd ->
+        Request_descriptor.respond_with_string reqd (Response.create `OK) "late";
+        Lwt.return_unit
+      | None -> Lwt_unix.sleep 0.001 >>= respond
+    in
+    respond () >>= fun () ->
+    let response = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nlate" in
+    read_exactly socket (String.length response) >>= fun first ->
+    Alcotest.(check string) "response" response first;
+    let since = Unix.gettimeofday () in
+    read_all socket >>= fun rest ->
+    check_elapsed "closed at the idle timeout" ~since ~at_least:0.25;
+    Alcotest.(check string) "then closed" "" rest;
+    Lwt_unix.close socket);
+  Alcotest.(check int) "no error" 0 (List.length !server_errors)
+
+let test_body_timeout_must_be_positive () =
+  let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  (match
+     Ache_lwt.Server.create_connection_handler
+       ~body_timeout:0.
+       ~request_handler
+       ~error_handler
+       (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+       socket
+   with
+  | (_ : unit Lwt.t) -> Alcotest.fail "expected Invalid_argument"
+  | exception Invalid_argument _ -> ());
+  Lwt_main.run (Lwt_unix.close socket)
+
 let test_timeout_create_must_be_positive () =
   List.iter
     (fun seconds ->
@@ -1678,6 +2138,21 @@ let () =
         ; "read failure ends the connection", `Quick, test_read_failure
         ; "write failure ends the connection", `Quick, test_write_failure
         ; "request handler exception", `Quick, test_handler_exception
+        ; "rejected request handler promise", `Quick, test_rejected_handler
+        ; ( "rejected request handler promise cuts a started response"
+          , `Quick
+          , test_rejected_handler_cuts_response )
+        ; ( "an exception while reporting a rejected promise closes the \
+             connection"
+          , `Quick
+          , test_rejected_handler_report_raises )
+        ; ( "a pending request handler promise does not hold later requests"
+          , `Quick
+          , test_pending_handler_does_not_block_pipelining )
+        ; "Body.read_all", `Quick, test_read_all
+        ; "Body.read_all ~max", `Quick, test_read_all_too_large
+        ; "Body.read_all on an ended body", `Quick, test_read_all_ended
+        ; "Body.read_all, body cut", `Quick, test_read_all_incomplete
         ; "late error response", `Quick, test_late_error_response
         ; ( "client shutdown closes the socket once"
           , `Quick
@@ -1696,6 +2171,15 @@ let () =
         ; ( "an exception from report_exn ends the connection"
           , `Quick
           , test_report_exn_raises )
+        ] )
+    ; ( "drop"
+      , [ "drop from the request handler", `Quick, test_drop_from_handler
+        ; ( "drop while a body read waits"
+          , `Quick
+          , test_drop_while_body_read_waits )
+        ; ( "Drop from the error handler on a head timeout"
+          , `Quick
+          , test_drop_from_error_handler )
         ] )
     ; ( "timeouts"
       , [ "idle connection is closed", `Quick, test_idle_timeout
@@ -1745,6 +2229,25 @@ let () =
         ; ( "keep-alive connections closed while idle do not pile up timers"
           , `Quick
           , test_idle_connection_timers_bounded )
+        ; "body timeout before the response: 408", `Quick, test_body_timeout_408
+        ; ( "body timeout after the response started: cut"
+          , `Quick
+          , test_body_timeout_cuts_started_response )
+        ; ( "body timeout counts from the last read"
+          , `Quick
+          , test_body_timeout_moves_with_reads )
+        ; ( "body timeout does not apply once the body is read"
+          , `Quick
+          , test_body_timeout_not_after_body )
+        ; ( "body timeout does not apply once the response is complete"
+          , `Quick
+          , test_body_timeout_not_after_response )
+        ; ( "body_timeout must be positive"
+          , `Quick
+          , test_body_timeout_must_be_positive )
+        ; ( "split request bodies do not pile up body timers"
+          , `Quick
+          , test_body_timer_bounded )
         ] )
     ; ( "Timeout"
       , [ "expires after its deadline", `Quick, test_timeout_expires

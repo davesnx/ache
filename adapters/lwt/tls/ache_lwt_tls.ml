@@ -148,6 +148,7 @@ module Server = struct
         ?config
         ?idle_timeout
         ?head_timeout
+        ?body_timeout
         ~tls
         ~request_handler
         ~error_handler
@@ -161,7 +162,7 @@ module Server = struct
            invalid_arg
              "Ache_lwt_tls.Server.create_connection_handler_with_fd: a timeout \
               must be positive"))
-      [ idle_timeout; head_timeout ];
+      [ idle_timeout; head_timeout; body_timeout ];
     let handshake = server_of_fd tls fd in
     let handshake =
       match handshake_limit idle_timeout head_timeout with
@@ -187,6 +188,7 @@ module Server = struct
            ?config
            ?idle_timeout
            ?head_timeout
+           ?body_timeout
            ~request_handler
            ~error_handler
            client_addr

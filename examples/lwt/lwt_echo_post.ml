@@ -2,7 +2,10 @@ open Lwt.Infix
 open Ache_lwt
 
 let error_handler (_ : Unix.sockaddr) = Ache_examples.Server.error_handler
-let request_handler (_ : Unix.sockaddr) = Ache_examples.Server.echo_post
+
+let request_handler (_ : Unix.sockaddr) reqd =
+  Ache_examples.Server.echo_post reqd;
+  Lwt.return_unit
 
 let main port =
   let listen_address = Unix.(ADDR_INET (inet_addr_loopback, port)) in

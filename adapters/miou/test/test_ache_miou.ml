@@ -91,6 +91,10 @@ let pending_body_failed = ref false
 exception Respond_later
 
 let late_error_response : (unit -> unit) option ref = ref None
+
+let read_all_result : (string, [ `Too_large | `Incomplete ]) result option ref =
+  ref None
+
 let big_body = String.make (16 * 1024 * 1024) 'a'
 
 let request_handler (_ : Unix.sockaddr) reqd =
@@ -204,6 +208,35 @@ let request_handler (_ : Unix.sockaddr) reqd =
     Body.Reader.schedule_read body ~on_eof ~on_error ~on_read;
     pending_response := Some reqd
   | `GET, "/raise" -> failwith "handler failed"
+  | `GET, "/raise-cancelled" -> raise Miou.Cancelled
+  | `GET, "/drop" -> Request_descriptor.drop reqd
+  | `POST, "/read-all" ->
+    let result = Ache_miou.Body.read_all body in
+    read_all_result := Some result;
+    Result.iter
+      (fun body ->
+         Request_descriptor.respond_with_string
+           reqd
+           (Response.create
+              ~headers:
+                (Headers.of_list
+                   [ "content-length", string_of_int (String.length body) ])
+              `OK)
+           body)
+      result
+  | `POST, "/read-all-max" ->
+    (match Ache_miou.Body.read_all ~max:4 body with
+    | Error `Too_large ->
+      Request_descriptor.respond_with_string
+        reqd
+        (Response.create
+           ~headers:(Headers.of_list [ "content-length", "3" ])
+           `Content_too_large)
+        "big"
+    | Ok _ | Error `Incomplete -> Alcotest.fail "a long body was read")
+  | `POST, "/read-all-raise" ->
+    read_all_result := Some (Ache_miou.Body.read_all body);
+    failwith "handler failed after reading"
   | `GET, "/raise-later" -> raise Respond_later
   | `POST, "/partial" ->
     let rec on_read _ ~off:_ ~len:_ =
@@ -222,9 +255,12 @@ let request_handler (_ : Unix.sockaddr) reqd =
          `OK)
       target
 
+let drop_on_timeout = ref false
+
 let error_handler (_ : Unix.sockaddr) ?request:_ error start_response =
   server_errors := error :: !server_errors;
   match error with
+  | `Request_timeout when !drop_on_timeout -> raise Server_connection.Drop
   | `Exn Respond_later ->
     late_error_response :=
       Some (fun () -> Body.Writer.close (start_response Headers.empty))
@@ -251,7 +287,9 @@ let with_timeout seconds f =
   | Ok value -> value
   | Error exn -> raise exn
 
-let with_server ?idle_timeout ?head_timeout f =
+let with_server ?idle_timeout ?head_timeout ?body_timeout ?(drop = false) f =
+  drop_on_timeout := drop;
+  read_all_result := None;
   server_errors := [];
   requests_seen := 0;
   connections_done := 0;
@@ -276,6 +314,7 @@ let with_server ?idle_timeout ?head_timeout f =
                     Ache_miou.Server.create_connection_handler
                       ?idle_timeout
                       ?head_timeout
+                      ?body_timeout
                       ~request_handler
                       ~error_handler
                       socket
@@ -663,16 +702,224 @@ let test_close_with_trailing_bytes () =
     wait_connection_done ());
   Alcotest.(check int) "no error" 0 (List.length !server_errors)
 
-let test_handler_exception () =
+let test_handler_exception target () =
   with_server (fun addr ->
     let socket = connect addr in
-    send socket "GET /raise HTTP/1.1\r\nhost: localhost\r\n\r\n";
+    send socket ("GET " ^ target ^ " HTTP/1.1\r\nhost: localhost\r\n\r\n");
     Alcotest.(check string)
       "status line"
       "HTTP/1.1 500 Internal Server Error"
       (status_line (read_all socket));
     Miou_unix.close socket;
     wait_connection_done ())
+
+let test_drop_from_handler () =
+  with_server ~idle_timeout:5. (fun addr ->
+    let socket = connect addr in
+    let from = Unix.gettimeofday () in
+    send socket "GET /drop HTTP/1.1\r\nhost: localhost\r\n\r\n";
+    Alcotest.(check string) "no byte" "" (read_all socket);
+    wait_connection_done ();
+    check_elapsed "closed at once" ~from ~min:0. ~max:0.5;
+    Miou_unix.close socket);
+  Alcotest.(check int) "error_handler not called" 0 (List.length !server_errors)
+
+let test_drop_on_head_timeout () =
+  with_server ~idle_timeout:5. ~head_timeout:0.3 ~drop:true (fun addr ->
+    let socket = connect addr in
+    let from = Unix.gettimeofday () in
+    send socket "GET /hello HTTP/1.1\r\nHo";
+    Alcotest.(check string) "no byte" "" (read_all socket);
+    wait_connection_done ();
+    check_elapsed "closed at the head timeout" ~from ~min:0.25 ~max:0.8;
+    Miou_unix.close socket);
+  Alcotest.(check bool)
+    "error_handler got the timeout"
+    true
+    (!server_errors = [ `Request_timeout ])
+
+let check_read_all name expected =
+  Alcotest.(check bool) name true (!read_all_result = Some expected)
+
+let post_head target length =
+  Printf.sprintf
+    "POST %s HTTP/1.1\r\nhost: localhost\r\ncontent-length: %d\r\n\r\n"
+    target
+    length
+
+let test_read_all_in_handler () =
+  with_server (fun addr ->
+    let socket = connect addr in
+    send socket (post_head "/read-all" 11 ^ "hel");
+    Miou_unix.sleep 0.1;
+    send socket "lo world";
+    let expected = "HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\nhello world" in
+    Alcotest.(check string)
+      "response"
+      expected
+      (take socket (String.length expected));
+    send socket (post_head "/read-all" 2 ^ "ab" ^ get_hello);
+    let expected = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nab" in
+    Alcotest.(check string)
+      "pipelined responses in order"
+      (expected ^ hello_response)
+      (take socket (String.length expected + String.length hello_response));
+    Miou_unix.close socket;
+    wait_connection_done ());
+  Alcotest.(check int) "no error" 0 (List.length !server_errors)
+
+let test_read_all_max () =
+  with_server (fun addr ->
+    let socket = connect addr in
+    send socket (post_head "/read-all-max" 8 ^ "abcdefgh" ^ get_hello);
+    let expected =
+      "HTTP/1.1 413 Content Too Large\r\ncontent-length: 3\r\n\r\nbig"
+    in
+    Alcotest.(check string)
+      "413, then the next request"
+      (expected ^ hello_response)
+      (take socket (String.length expected + String.length hello_response));
+    Miou_unix.close socket;
+    wait_connection_done ())
+
+let test_raise_after_read_all () =
+  with_server (fun addr ->
+    let socket = connect addr in
+    send socket (post_head "/read-all-raise" 3 ^ "a");
+    Miou_unix.sleep 0.05;
+    send socket "bc";
+    Alcotest.(check string)
+      "status line"
+      "HTTP/1.1 500 Internal Server Error"
+      (status_line (read_all socket));
+    Miou_unix.close socket;
+    wait_connection_done ());
+  check_read_all "body read" (Ok "abc")
+
+let test_eof_while_handler_blocked () =
+  with_server (fun addr ->
+    let socket = connect addr in
+    send socket (post_head "/read-all" 10 ^ "abc");
+    Miou_unix.sleep 0.05;
+    Miou_unix.close socket;
+    wait_connection_done ());
+  check_read_all "read_all" (Error `Incomplete)
+
+let test_cancel_while_handler_blocked () =
+  read_all_result := None;
+  requests_seen := 0;
+  Miou_unix.run ~domains:0 (fun () ->
+    let server, client = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+    let server = Miou_unix.of_file_descr server
+    and client = Miou_unix.of_file_descr client in
+    send client (post_head "/read-all" 10 ^ "abc");
+    let handler =
+      Miou.async (fun () ->
+        Ache_miou.Server.create_connection_handler
+          ~request_handler
+          ~error_handler
+          server
+          (Unix.ADDR_UNIX "socketpair"))
+    in
+    while !requests_seen = 0 do
+      Miou_unix.sleep 0.01
+    done;
+    Miou_unix.sleep 0.05;
+    Miou.cancel handler;
+    (match Miou.await handler with
+    | Error Miou.Cancelled -> ()
+    | Ok () -> Alcotest.fail "the handler returned"
+    | Error exn -> raise exn);
+    Miou_unix.close server;
+    Miou_unix.close client);
+  Alcotest.(check bool) "handler cancelled" true (!read_all_result = None)
+
+let test_drop_while_body_read_waits () =
+  pending_response := None;
+  pending_body_failed := false;
+  with_server (fun addr ->
+    let socket = connect addr in
+    send socket (post_head "/respond-later" 10 ^ "abc");
+    let rec drop () =
+      match !pending_response with
+      | Some reqd ->
+        Miou_unix.sleep 0.05;
+        Request_descriptor.drop reqd
+      | None ->
+        Miou_unix.sleep 0.001;
+        drop ()
+    in
+    drop ();
+    let from = Unix.gettimeofday () in
+    Alcotest.(check string) "no byte" "" (read_all socket);
+    wait_connection_done ();
+    check_elapsed "closed at once" ~from ~min:0. ~max:0.3;
+    Miou_unix.close socket);
+  Alcotest.(check bool) "request body failed" true !pending_body_failed;
+  Alcotest.(check int) "error_handler not called" 0 (List.length !server_errors)
+
+let test_body_timeout () =
+  with_server ~body_timeout:0.3 (fun addr ->
+    let socket = connect addr in
+    let from = Unix.gettimeofday () in
+    send socket (post_head "/read-all" 10 ^ "abc");
+    let output = read_all socket in
+    check_elapsed "closed at the body timeout" ~from ~min:0.25 ~max:0.6;
+    Alcotest.(check string)
+      "status line"
+      "HTTP/1.1 408 Request Timeout"
+      (status_line output);
+    Miou_unix.close socket;
+    wait_connection_done ());
+  check_read_all "read_all" (Error `Incomplete);
+  Alcotest.(check bool)
+    "error_handler got the timeout"
+    true
+    (!server_errors = [ `Request_timeout ])
+
+let test_body_timeout_callbacks () =
+  pending_body_failed := false;
+  with_server ~body_timeout:0.3 (fun addr ->
+    let socket = connect addr in
+    let from = Unix.gettimeofday () in
+    send socket (post_head "/respond-later" 10 ^ "abc");
+    Alcotest.(check string)
+      "status line"
+      "HTTP/1.1 408 Request Timeout"
+      (status_line (read_all socket));
+    check_elapsed "closed at the body timeout" ~from ~min:0.25 ~max:0.6;
+    Miou_unix.close socket;
+    wait_connection_done ());
+  Alcotest.(check bool) "request body failed" true !pending_body_failed
+
+let test_body_timeout_each_read () =
+  with_server ~body_timeout:0.3 (fun addr ->
+    let socket = connect addr in
+    send socket (post_head "/read-all" 8);
+    List.iter
+      (fun chunk ->
+         Miou_unix.sleep 0.1;
+         send socket chunk)
+      [ "ab"; "cd"; "ef"; "gh" ];
+    let expected = "HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\nabcdefgh" in
+    Alcotest.(check string)
+      "response"
+      expected
+      (take socket (String.length expected));
+    Miou_unix.close socket;
+    wait_connection_done ());
+  Alcotest.(check int) "no error" 0 (List.length !server_errors)
+
+let test_body_timeout_drop_while_handler_blocked () =
+  with_server ~idle_timeout:5. ~body_timeout:0.3 ~drop:true (fun addr ->
+    let socket = connect addr in
+    let from = Unix.gettimeofday () in
+    send socket (post_head "/read-all" 10 ^ "abc");
+    Alcotest.(check string) "no byte" "" (read_all socket);
+    wait_connection_done ();
+    check_elapsed "closed at the body timeout" ~from ~min:0.25 ~max:0.8;
+    Miou_unix.close socket);
+  check_read_all "read_all" (Error `Incomplete)
 
 let rec respond_late () =
   match !late_error_response with
@@ -1155,10 +1402,10 @@ let test_unread_body_idle_timeout () =
     wait_connection_done ();
     Miou_unix.close socket)
 
-let respond_while_body_read_pending ?idle_timeout ~min ~max () =
+let respond_while_body_read_pending ?idle_timeout ?body_timeout ~min ~max () =
   pending_response := None;
   pending_body_failed := false;
-  with_server ?idle_timeout (fun addr ->
+  with_server ?idle_timeout ?body_timeout (fun addr ->
     let socket = connect addr in
     send socket (unread_body_request "/respond-later");
     let rec respond () =
@@ -1184,6 +1431,9 @@ let respond_while_body_read_pending ?idle_timeout ~min ~max () =
 
 let test_respond_while_body_read_pending () =
   respond_while_body_read_pending ~min:0. ~max:0.2 ()
+
+let test_respond_while_body_read_pending_body_timeout () =
+  respond_while_body_read_pending ~body_timeout:5. ~min:0. ~max:0.2 ()
 
 let test_respond_while_body_read_pending_idle_timeout () =
   respond_while_body_read_pending ~idle_timeout:0.3 ~min:0.25 ~max:1.0 ()
@@ -1289,6 +1539,16 @@ let test_timeout_check_timing () =
       true
       (raises (fun () -> bound socket addr));
     Alcotest.(check bool)
+      "zero body_timeout raises"
+      true
+      (raises (fun () ->
+         Ache_miou.Server.create_connection_handler
+           ~body_timeout:0.
+           ~request_handler
+           ~error_handler
+           socket
+           addr));
+    Alcotest.(check bool)
       "zero head_timeout raises"
       true
       (raises (fun () ->
@@ -1324,6 +1584,7 @@ let test_timeout_check_timing () =
               ~config:Ache.Config.default
               ~idle_timeout:(-1.)
               ~head_timeout:1.
+              ~body_timeout:1.
               ~request_handler
               ~error_handler
             : _ -> _ -> unit)));
@@ -1738,14 +1999,83 @@ let test_server_run_accept_error () =
 
 exception Error_handler_failed
 
-let test_server_run_on_error () =
+let test_handler_failure_backtrace () =
+  let recording = Printexc.backtrace_status () in
+  Printexc.record_backtrace true;
+  Fun.protect ~finally:(fun () -> Printexc.record_backtrace recording)
+  @@ fun () ->
+  let failure = ref None in
+  let request_handler (_ : Unix.sockaddr) reqd =
+    let body = Request_descriptor.request_body reqd in
+    let rec on_read _ ~off:_ ~len:_ =
+      Body.Reader.schedule_read body ~on_eof ~on_error ~on_read
+    and on_eof () = ()
+    and on_error () = failwith "on_error" in
+    Body.Reader.schedule_read body ~on_eof ~on_error ~on_read;
+    let response_body =
+      Request_descriptor.respond_with_streaming reqd (Response.create `OK)
+    in
+    Body.Writer.write_string response_body "partial";
+    failwith "handler failed"
+  in
+  Miou_unix.run ~domains:0 (fun () ->
+    let listening = Miou_unix.tcpv4 () in
+    Miou_unix.bind_and_listen
+      ~backlog:1
+      listening
+      (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+    let addr = Unix.getsockname (Miou_unix.to_file_descr listening) in
+    let server =
+      Miou.async (fun () ->
+        let socket, peer = Miou_unix.accept listening in
+        Fun.protect
+          ~finally:(fun () -> Miou_unix.close socket)
+          (fun () ->
+             match
+               Ache_miou.Server.create_connection_handler
+                 ~request_handler
+                 ~error_handler
+                 socket
+                 peer
+             with
+             | () -> ()
+             | exception exn ->
+               failure := Some (exn, Printexc.get_raw_backtrace ())))
+    in
+    with_timeout 10.0 (fun () ->
+      let socket = connect addr in
+      send socket (unread_body_request "/");
+      let (_ : string) = read_all socket in
+      Miou_unix.close socket);
+    Miou.await_exn server;
+    Miou_unix.close listening);
+  match !failure with
+  | None -> Alcotest.fail "the connection handler did not raise"
+  | Some (exn, bt) ->
+    Alcotest.(check string)
+      "exception"
+      (Printexc.to_string (Failure "on_error"))
+      (Printexc.to_string exn);
+    let trace = Printexc.raw_backtrace_to_string bt in
+    let mentions file =
+      let n = String.length file in
+      let rec at i =
+        i + n <= String.length trace
+        && (String.sub trace i n = file || at (i + 1))
+      in
+      at 0
+    in
+    if not (mentions "request_descriptor.ml")
+    then Alcotest.failf "backtrace without the handler task frames:\n%s" trace
+
+let test_server_run_on_error ~raised ~reported () =
   let errors = ref [] in
   Miou_unix.run ~domains:0 (fun () ->
     let addr = Unix.ADDR_INET (Unix.inet_addr_loopback, free_port ()) in
     let request_handler (_ : Unix.sockaddr) _reqd = failwith "handler failed" in
     let error_handler (_ : Unix.sockaddr) ?request:_ error start_response =
       match error with
-      | `Exn _ -> raise Error_handler_failed
+      | `Exn _ -> raise raised
       | _ -> Body.Writer.close (start_response Headers.empty)
     in
     let server =
@@ -1773,16 +2103,19 @@ let test_server_run_on_error () =
            Alcotest.(check string) "no response" "" (read_all socket);
            Miou_unix.close socket;
            let from = Unix.gettimeofday () in
-           while !errors = [] && Unix.gettimeofday () -. from < 3. do
+           while
+             reported && !errors = [] && Unix.gettimeofday () -. from < 3.
+           do
              Miou_unix.sleep 0.01
            done;
            Miou_unix.sleep 0.3)));
-  match !errors with
-  | [ Error_handler_failed ] -> ()
-  | errors ->
+  let expected = if reported then [ raised ] else [] in
+  if !errors <> expected
+  then
     Alcotest.failf
-      "on_error got [%s], expected [Error_handler_failed]"
-      (String.concat "; " (List.map Printexc.to_string errors))
+      "on_error got [%s], expected [%s]"
+      (String.concat "; " (List.map Printexc.to_string !errors))
+      (String.concat "; " (List.map Printexc.to_string expected))
 
 let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
@@ -1818,7 +2151,33 @@ let () =
         ; ( "normal close with trailing bytes"
           , `Quick
           , test_close_with_trailing_bytes )
-        ; "request handler exception", `Quick, test_handler_exception
+        ; "request handler exception", `Quick, test_handler_exception "/raise"
+        ; ( "a failing request handler task keeps its backtrace"
+          , `Quick
+          , test_handler_failure_backtrace )
+        ; ( "request handler raising Cancelled, connection not cancelled"
+          , `Quick
+          , test_handler_exception "/raise-cancelled" )
+        ; ( "Request_descriptor.drop closes at once, without lingering"
+          , `Quick
+          , test_drop_from_handler )
+        ; ( "Drop from error_handler on a head timeout closes at once"
+          , `Quick
+          , test_drop_on_head_timeout )
+        ; ( "drop while a body read waits closes at once"
+          , `Quick
+          , test_drop_while_body_read_waits )
+        ; "a handler blocks on Body.read_all", `Quick, test_read_all_in_handler
+        ; "Body.read_all ~max", `Quick, test_read_all_max
+        ; ( "a handler that raises after blocking gets a 500"
+          , `Quick
+          , test_raise_after_read_all )
+        ; ( "the peer closes while a handler blocks"
+          , `Quick
+          , test_eof_while_handler_blocked )
+        ; ( "cancelling the connection while a handler blocks"
+          , `Quick
+          , test_cancel_while_handler_blocked )
         ; "late error response", `Quick, test_late_error_response
         ; ( "cancelling the connection task is not an error"
           , `Quick
@@ -1861,7 +2220,13 @@ let () =
           , test_server_run_accept_error )
         ; ( "Server.run gives an error_handler exception to on_error"
           , `Quick
-          , test_server_run_on_error )
+          , test_server_run_on_error ~raised:Error_handler_failed ~reported:true
+          )
+        ; ( "Server.run: Drop from error_handler is not reported"
+          , `Quick
+          , test_server_run_on_error
+              ~raised:Ache.Server_connection.Drop
+              ~reported:false )
         ] )
     ; ( "timeouts"
       , [ "idle connection is closed", `Quick, test_idle_timeout
@@ -1873,6 +2238,14 @@ let () =
           , `Quick
           , test_head_deadline )
         ; "slow request body is not cut", `Quick, test_slow_body_not_cut
+        ; "body_timeout gets 408 and closes", `Quick, test_body_timeout
+        ; ( "body_timeout with callback reads"
+          , `Quick
+          , test_body_timeout_callbacks )
+        ; "body_timeout limits each read", `Quick, test_body_timeout_each_read
+        ; ( "Drop on a body timeout while a handler blocks"
+          , `Quick
+          , test_body_timeout_drop_while_handler_blocked )
         ; "no timeout configured", `Quick, test_no_timeout_configured
         ; ( "unread body after the response, no idle_timeout: closes"
           , `Quick
@@ -1883,6 +2256,9 @@ let () =
         ; ( "response while a body read waits, no idle_timeout: closes"
           , `Quick
           , test_respond_while_body_read_pending )
+        ; ( "response while a body read waits, body_timeout: closes"
+          , `Quick
+          , test_respond_while_body_read_pending_body_timeout )
         ; ( "response while a body read waits: idle_timeout"
           , `Quick
           , test_respond_while_body_read_pending_idle_timeout )

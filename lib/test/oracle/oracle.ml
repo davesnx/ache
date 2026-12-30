@@ -115,11 +115,13 @@ module Run (Parser : module type of Ache_private.Parse) = struct
           (match error with
           | `Bad_request -> "bad_request"
           | `Not_implemented -> "not_implemented"
-          | `Http_version_not_supported -> "http_version_not_supported") )
+          | `Http_version_not_supported -> "http_version_not_supported"
+          | `Content_too_large -> "content_too_large") )
     | `Parse message -> "parse", message
     | `Method_too_long -> "method_too_long", ""
     | `Target_too_long -> "target_too_long", ""
     | `Header_too_large -> "header_too_large", ""
+    | `Body_too_large -> "body_too_large", ""
 
   let response_error = function
     | `Invalid_response_body_length response ->

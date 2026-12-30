@@ -9,7 +9,9 @@
     [Miou.async], in the domain of the caller. Callbacks given to ache (request
     and response handlers, body callbacks) run in these tasks: they must not
     leave a child task behind that they do not await, or Miou raises
-    [Still_has_children]. *)
+    [Still_has_children]. A server request handler runs in a task of its own
+    and may block; the other callbacks run in the read and write loops of the
+    connection and must not wait for input of the connection. *)
 
 module type IO = Ache_miou_intf.IO
 (** A socket type that the IO loop can drive. The loop runs one read and one
@@ -44,6 +46,7 @@ module Server : sig
      ?config:Ache.Config.t
     -> ?idle_timeout:float
     -> ?head_timeout:float
+    -> ?body_timeout:float
     -> ?domains:int
     -> ?backlog:int
     -> ?tcp_nodelay:bool
@@ -66,7 +69,7 @@ module Server : sig
       Call it inside [Miou_unix.run]. Each accepted socket is served in its
       own task, in the domain that accepted it, by the handler from
       {!create_connection_handler}, which takes [config], [idle_timeout],
-      [head_timeout], [request_handler] and [error_handler].
+      [head_timeout], [body_timeout], [request_handler] and [error_handler].
       [request_handler] and [error_handler] run in several domains at the
       same time. When the handler of a connection raises (see
       {!create_connection_handler}), [on_error] is called with the exception
@@ -98,3 +101,27 @@ module Server : sig
 end
 
 module Client : Client with type socket = Miou_unix.file_descr
+
+module Body : sig
+  val read_all :
+     ?max:int
+    -> Ache.Body.Reader.t
+    -> (string, [ `Too_large | `Incomplete ]) result
+  (** [read_all ?max body] reads [body] to its end, as
+      {!Ache.Body.Reader.read_all} does, and blocks the calling task until
+      then. It returns [Ok] with the body, [Error `Incomplete] when the body
+      ends before its framing ends, or [Error `Too_large] as soon as the body
+      is longer than [max] bytes.
+
+      Call it in a server request handler, which runs in a task of its own
+      (see {!Server.create_connection_handler}), or in a task other than the
+      tasks of the connection of [body]. In a callback that the connection
+      runs, such as a body callback, a client response handler or an
+      [error_handler], it waits forever: the connection cannot read while
+      that callback waits.
+
+      On a server with [body_timeout], each read of [body] is limited by it.
+
+      @raise Failure if a read is already scheduled on [body].
+      @raise Invalid_argument if [body] has already ended. *)
+end

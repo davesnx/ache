@@ -113,6 +113,33 @@ module Body : sig
         already received are still given to [on_read], then [on_eof] is
         called; a later failure of the connection does not call [on_error]. *)
 
+    val read_all :
+       ?max:int
+      -> t
+      -> ((string, [ `Too_large | `Incomplete ]) result -> unit)
+      -> unit
+    (** [read_all ?max t k] reads [t] to its end with {!schedule_read} and
+        calls [k] once:
+        - [Ok body] when the body is complete ([on_eof]).
+        - [Error `Incomplete] when the body ends before its framing ends
+          ([on_error]).
+        - [Error `Too_large] as soon as the body is longer than [max] bytes.
+          The bytes read are dropped and [read_all] stops reading. On a
+          server, the rest of the request body stays unread until the
+          response is complete, after which the connection drops it to find
+          the next request, or until {!Request_descriptor.drop}.
+
+        [max] has no default: without it the body is read whatever its
+        length. On a server, {!Config.max_body_size} limits every request
+        body for the connection.
+
+        A [t] that is closed but not read to its end yet is still read.
+
+        @raise Failure if a read is already scheduled on [t].
+        @raise Invalid_argument
+          if [max] is negative, or if [t] has already ended: an earlier read
+          got [on_eof] or [on_error]. *)
+
     val is_closed : t -> bool
     (** [is_closed t] is [true] if {!close} has been called on [t] and [false]
         otherwise. A closed [t] may still have bytes available for reading. *)
@@ -299,6 +326,7 @@ module Request_descriptor : sig
     | `Internal_server_error
     | `Request_header_fields_too_large
     | `Request_timeout
+    | `Content_too_large
     | `Exn of exn
     ]
 
@@ -425,6 +453,22 @@ module Request_descriptor : sig
   val error_code : t -> error option
   val report_exn : t -> exn -> unit
   val try_with : t -> (unit -> unit) -> (unit, exn) result
+
+  val drop : t -> unit
+  (** [drop t] closes the connection of [t] without a response. Output not
+      written yet is discarded, also the bytes of earlier pipelined responses
+      and of a response to [t] that has started, which the client then sees
+      cut. Pending {!Body.Writer.flush} calls get [`Closed]. The request
+      body ends with [on_error] if it has not ended, no more input is read,
+      and later responses to [t] write nothing.
+
+      The error handler is not called and {!error_code} does not change.
+      {!Server_connection.dropped} becomes [true], so that the runtime closes
+      the socket at once.
+
+      [drop] also ends a request whose error handler has not called its
+      response function. It has no effect after a protocol switch with
+      {!respond_with_upgrade}. *)
 end
 
 (** {2 Buffer Size Configuration} *)
@@ -445,6 +489,14 @@ module Config : sig
           connection reads and dispatches no new request. A client that
           pipelines requests and does not read the responses then stops
           being read. Default is [65536]. *)
+    ; max_body_size : int option
+      (** Server: largest request body, in bytes. Default is [None], no
+          limit. A request with a larger Content-Length gets a [413] before
+          the request handler runs. A chunked body that grows past it ends
+          with [on_error] before the chunk that crosses it is read, and the
+          request gets [`Content_too_large], see {!Server_connection.create}.
+          {!Server_connection.create} raises [Invalid_argument] if it is
+          negative. *)
     }
 
   val default : t
@@ -461,6 +513,17 @@ module Server_connection : sig
 
   type error_handler =
     ?request:Request.t -> error -> (Headers.t -> Body.Writer.t) -> unit
+
+  exception Drop
+  (** Raise [Drop] from [error_handler] to close the connection without a
+      reply, also for an error found before the request handler runs, such as
+      [`Request_timeout] or [`Bad_request]. It is a deliberate drop, as with
+      {!Request_descriptor.drop}, not an error: {!dropped} becomes [true] and
+      runtimes do not report it as a failure of [error_handler]. Raised
+      from a request handler, [Drop] is an ordinary exception: it goes to
+      {!Request_descriptor.report_exn}, which calls [error_handler] with
+      [`Exn Drop] (a [500] when no response has started); call
+      {!Request_descriptor.drop} there instead. *)
 
   val create :
      ?config:Config.t
@@ -495,6 +558,13 @@ module Server_connection : sig
       - [`Http_version_not_supported] (505): a major version other than 1.
       - [`Request_timeout] (408): a head that is not complete when the
         runtime's head timeout expires (see {!read_timeout}).
+      - [`Content_too_large] (413): a Content-Length over
+        [Config.max_body_size].
+
+      A chunked request body that grows past [Config.max_body_size] ends with
+      [on_error] and the request gets [`Content_too_large]: the error handler
+      is called if the response has not started, else the response is cut.
+      The connection then closes.
 
       A request with version HTTP/1.x, x > 1, is processed as HTTP/1.1. Its
       [version] field keeps the received minor version. Request-target bytes
@@ -508,8 +578,14 @@ module Server_connection : sig
       in a response to [HEAD], and a body without [Content-Length] ends when
       the connection closes. When [error_handler] raises, for example because
       the head it gives is invalid, the connection drops its pending output
-      and closes. Its response function raises [Failure] when called a second
-      time.
+      and closes, as with {!Request_descriptor.drop}; runtimes report that
+      exception as an error unless it is {!Drop}. Its response function
+      raises [Failure] when called a second time.
+
+      [error_handler] may return before it calls its response function and
+      call it later. Until then the connection waits, with no timeout. To
+      close without a response, raise {!Drop} from [error_handler], or call
+      {!Request_descriptor.drop} on the request descriptor.
 
       After a request that may switch protocols ([CONNECT], or an [Upgrade]
       field with the [upgrade] connection option), the connection reads
@@ -530,8 +606,8 @@ module Server_connection : sig
       While more than [Config.max_pending_output] bytes of responses are not
       written, the connection reads no new request, and does not call
       [request_handler] for a pipelined request that it has read. When
-      [request_handler] raises for a pipelined request, that request gets
-      the error response, as if {!Request_descriptor.report_exn} was called.
+      [request_handler] raises, that request gets the error response, as if
+      {!Request_descriptor.report_exn} was called.
 
       When the response is complete and no read is scheduled on the request
       body, the connection reads the rest of the body to find the next
@@ -599,13 +675,22 @@ module Server_connection : sig
   (** [error_code t] returns the [error_code] that caused the connection to
       close, if one exists. *)
 
+  val dropped : t -> bool
+  (** [dropped t] is [true] once the connection has discarded its output and
+      closed on purpose: after {!Request_descriptor.drop}, or after
+      [error_handler] raised. Nothing that it still has to write must reach
+      the peer, so a runtime closes the socket at once, without reading and
+      discarding input first. It stays [false] for every other close. *)
+
   (**/**)
 
   val shutdown : t -> unit
 
   (**/**)
 
-  val read_timeout : t -> ([ `Idle | `Head | `Body ] * (unit -> unit)) option
+  val read_timeout :
+     t
+    -> ([ `Idle | `Head | `Body | `Body_read ] * (unit -> unit)) option
   (** [read_timeout t] tells a runtime which read timeout applies while it
       waits for input on [t], and the action to run when that timeout expires.
       - [Some (`Idle, close)]: no request is in progress. [close] closes the
@@ -619,11 +704,21 @@ module Server_connection : sig
         at most its idle timeout; a runtime without an idle timeout calls
         [close] instead of waiting. [close] calls the body's [on_error] and
         closes the connection after its pending output.
+      - [Some (`Body_read, expire)]: a request is in progress, its response
+        is not complete, and the application has scheduled a read of the
+        request body that waits for input. A runtime with a body timeout
+        waits for it at most that timeout; a runtime without one treats it as
+        [None]. [expire] calls [error_handler] with [`Request_timeout] (408)
+        and closes after the error response when the response has not
+        started; otherwise it ends the body with [on_error] and closes the
+        connection after its pending output, which cuts the response.
       - [None]: a request is in progress and its response is not complete,
-        or the connection is closing or upgraded. No timeout applies. The
-        answer can change to [Some (`Body, _)] while the runtime waits for
-        input, when the response completes. A runtime asks again each time
-        its write loop waits or ends. *)
+        and no body read waits, or the connection is closing or upgraded. No
+        timeout applies. The answer can change to [Some (`Body, _)] or
+        [Some (`Body_read, _)] while the runtime waits for input, when the
+        response completes or the application schedules a read. A runtime
+        asks again each time its write loop waits or ends, and before each
+        read. *)
 end
 
 (** {2 WebSocket Server} *)
@@ -958,11 +1053,16 @@ module Ache_private : sig
       type request_error =
         [ `Invalid_request of
             Request.t
-            * [ `Bad_request | `Not_implemented | `Http_version_not_supported ]
+            * [ `Bad_request
+              | `Not_implemented
+              | `Http_version_not_supported
+              | `Content_too_large
+              ]
         | `Parse of string
         | `Method_too_long
         | `Target_too_long
         | `Header_too_large
+        | `Body_too_large
         ]
 
       type response_error =
@@ -977,7 +1077,8 @@ module Ache_private : sig
       type response = (Response.t, response_error) t
 
       val request :
-         max_header_size:int
+         ?max_body_size:int
+        -> max_header_size:int
         -> (Request.t -> Body.Reader.t -> unit)
         -> request
 

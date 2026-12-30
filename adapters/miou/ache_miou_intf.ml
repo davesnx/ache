@@ -18,6 +18,7 @@ module type Server = sig
      ?config:Ache.Config.t
     -> ?idle_timeout:float
     -> ?head_timeout:float
+    -> ?body_timeout:float
     -> request_handler:(Unix.sockaddr -> Ache.Request_descriptor.t -> unit)
     -> error_handler:(Unix.sockaddr -> Ache.Server_connection.error_handler)
     -> socket
@@ -35,14 +36,37 @@ module type Server = sig
         after its first byte was read, [error_handler] is called with
         [`Request_timeout] (408) and the connection closes after the error
         response. Each request head, pipelined or not, has its own limit.
+      - [body_timeout]: when a read of the request body waits, before the
+        response is complete, and no byte arrives for [body_timeout], the
+        request gets [`Request_timeout]: [error_handler] is called with it
+        (408) and the connection closes after the error response if the
+        response has not started, otherwise the response is cut. The request
+        body ends with [on_error]. Each read has its own limit; the time
+        between reads, while the application holds the body, is not counted.
+        Without [body_timeout] such a read waits as long as needed.
 
-      A request body or a response in progress is never timed out.
+      A response in progress is never timed out.
+
+      Each call of [request_handler] runs in its own task, made with
+      [Miou.async] in the domain of the connection, so a request handler may
+      block, for example on [Ache_miou.Body.read_all], while the connection
+      goes on reading. Handlers are called one at a time, in the order of the
+      requests, as [Ache.Server_connection.create] describes. An exception
+      from [request_handler] goes to [Ache.Request_descriptor.report_exn],
+      also after the handler has blocked, and also [Miou.Cancelled] when its
+      task is not cancelled. When that report raises (for example from the
+      [on_error] callback of a request body read), the connection closes at
+      once, cancels the other request handler tasks, and the handler raises
+      that exception with its backtrace. When the connection ends, the
+      handler returns only after the request handler tasks end; a task that
+      waits for input of the connection gets the end of the body first. When
+      the connection fails or its task is cancelled, it cancels them.
 
       Closing: when the connection stops reading (after a response with
       [Connection: close], an error response, or a timeout), it reads and
       discards input until the peer stops sending, so that unread input does
       not make the kernel reset the connection before the peer has read the
-      response (RFC 9112 §9.6). With [idle_timeout] or [head_timeout], it
+      response (RFC 9112 §9.6). With a timeout, it
       waits at most [idle_timeout], or {!linger_without_idle_timeout} without
       [idle_timeout], after it stops reading or after its last write,
       whichever is later. Input that arrives does not extend this limit. When
@@ -54,6 +78,11 @@ module type Server = sig
       it cannot give to [error_handler], the connection closes and the
       handler raises that exception. A peer that resets or closes the
       connection is not an exception.
+
+      A deliberate drop, [Ache.Request_descriptor.drop] or
+      [Ache.Server_connection.Drop] raised from [error_handler], closes the
+      connection at once in both directions: it does not wait for the peer
+      as described under closing, and the handler returns without raising.
 
       When a response completes while a read of its request body waits, the
       request body fails ([on_error] runs) at once without [idle_timeout], or
@@ -68,7 +97,7 @@ module type Server = sig
 
       @raise Invalid_argument
         if a timeout is not positive. It is raised when [~error_handler] is
-        applied if all three optional arguments are given too, and otherwise
+        applied if all four optional arguments are given too, and otherwise
         when the handler is applied to a socket. *)
 
   val linger_without_idle_timeout : float

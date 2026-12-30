@@ -27,6 +27,14 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   codes have constructors.
 - The `respond_with_*` functions and `Client_connection.request` raise
   `Invalid_argument` for a head they cannot send correctly.
+- `Server_connection.read_timeout` has a kind `` `Body_read ``, and the server
+  error type has `` `Content_too_large ``: exhaustive matches need the new
+  cases.
+- `ache-lwt`, `ache-lwt-tls`: the server request handler returns
+  `unit Lwt.t`. A raise or a rejected promise goes to
+  `Request_descriptor.report_exn` (500, or a cut response); the connection
+  does not wait for the promise. When `report_exn` itself raises, the
+  connection closes and the exception goes to `Lwt.async_exception_hook`.
 
 ### New
 
@@ -48,6 +56,31 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   `Ache_lwt.Websocket` gives it a promise API: `upgrade`, `send`, `receive`
   and `close`. A write to a client that reset the connection ends the
   connection (camlworks/dream#467).
+- `Request_descriptor.drop` closes the connection without a response and
+  without calling the error handler. `Server_connection.dropped` tells a
+  runtime to close the socket at once.
+- `Server_connection.Drop`: raised from the error handler, it closes the
+  connection without a reply, also before the request handler runs (for
+  example on a head timeout). `ache-eio` and `ache-miou` do not give it to
+  `on_error`.
+- `Config.max_body_size` (default: no limit): a larger Content-Length gets
+  a 413 before the request handler runs; a chunked body that grows past it
+  ends with `on_error`, gets `` `Content_too_large `` and closes the
+  connection.
+- `Body.Reader.read_all` reads a whole body into a string, with an optional
+  `?max`. It raises `Invalid_argument` on a negative `max` or on a body that
+  has already ended.
+  `Ache_lwt.Body.read_all` gives a promise, `Ache_eio.Body.read_all` and
+  `Ache_miou.Body.read_all` wait in direct style. `Ache_lwt.Body.Reader` and
+  `Writer` are those of `Ache.Body`.
+- `Server_connection.read_timeout` answers `` `Body_read `` while a request
+  body read waits before the response is complete; its action sends a 408
+  when the response has not started, and closes otherwise.
+- `?body_timeout` on every server (off by default), on the
+  `create_connection_handler` functions, `Server.run` (eio, miou) and
+  `create_connection_handler_with_fd` (lwt-tls, miou-tls): a request-body
+  read that waits before the response is complete gets a 408 after the
+  timeout, or a cut response if the response has started.
 
 ### Changed
 
@@ -78,6 +111,20 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   #86, #191, #192.
 - When `Request_descriptor.respond_with_upgrade` cannot write the 101, it
   shuts the new protocol down.
+- An exception from the request handler of the first request on a connection
+  gets that request an error response, as for a pipelined request. It
+  escaped `Server_connection.read`.
+- `ache-eio` runs each request handler in its own fiber on a switch of the
+  connection, and `ache-miou` in its own task owned by the connection, so a
+  handler may block while the connection reads. An exception, also after
+  the handler blocked, gets the error response. The connection handler
+  returns after its request handlers end (`ache-miou` cancels them when the
+  connection fails).
+- A dropped connection (`Request_descriptor.drop`, or an error handler that
+  raises) closes its socket at once in every runtime, without lingering,
+  also while a read waits.
+- `ache-eio-tls`: an `` `All `` shutdown of the server flow also shuts the
+  TCP receive side, so that a pending read ends.
 
 httpun history
 ==============

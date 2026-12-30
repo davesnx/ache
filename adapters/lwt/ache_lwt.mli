@@ -70,8 +70,8 @@ module type Client = Ache_lwt_intf.Client
     do not start or cancel a sleep.
 
     The servers of [ache-lwt] and [ache-lwt-tls] use [Timeout] for
-    [idle_timeout], [head_timeout] and the TLS handshake. Use it only from the
-    thread that runs Lwt. *)
+    [idle_timeout], [head_timeout], [body_timeout] and the TLS handshake. Use
+    it only from the thread that runs Lwt. *)
 module Timeout : sig
   type t
 
@@ -96,6 +96,31 @@ module Timeout : sig
       [set] and its deadline. After the promise resolved, [set t] starts a new
       deadline: call [expired t] again to wait for it. Cancelling the promise
       does not change [t]. *)
+end
+
+(** {!Ache.Body} with promise wrappers, for any socket type. [Reader] and
+    [Writer] are those of {!Ache.Body}, so that [open Ache_lwt] after
+    [open Ache] keeps them. *)
+module Body : sig
+  module Reader = Ache.Body.Reader
+  module Writer = Ache.Body.Writer
+
+  val read_all :
+     ?max:int
+    -> Ache.Body.Reader.t
+    -> (string, [ `Too_large | `Incomplete ]) result Lwt.t
+  (** [read_all ?max body] is {!Ache.Body.Reader.read_all} as a promise. It
+      resolves with [Ok s] when [body] is complete, with [Error `Incomplete]
+      when it ends before its framing does, and with [Error `Too_large] as
+      soon as it is longer than [max] bytes. On a server, the unread rest of
+      a body that is too large is dropped once the response is complete.
+
+      Cancelling the promise does not stop the read.
+
+      @raise Failure at once if a read is already scheduled on [body].
+      @raise Invalid_argument
+        at once if [body] has already ended, for example after an earlier
+        read got [on_eof]. *)
 end
 
 (** A promise API for {!Ache.Websocket}, for any socket type: it does not
@@ -158,6 +183,24 @@ end
 (** The function that results from [create_connection_handler] can be passed to
     [Lwt_io.establish_server_with_client_socket].
 
+    [request_handler] returns a promise for the work it does for the request.
+    When it raises, or when its promise is rejected, the exception goes to
+    {!Ache.Request_descriptor.report_exn}: [error_handler] responds [500]
+    with [`Exn exn] if no response has started, and a started response is cut
+    and the connection closed. The connection does not wait for the promise:
+    it reads and answers the next pipelined request as soon as the response
+    is complete, as when the handler returns [Lwt.return_unit] at once. A
+    rejection after the response is complete is reported to the same
+    request descriptor: it does not change the response, and the connection
+    may close after it. When that report raises (for example from the
+    [on_error] callback of a request body read), the connection closes at
+    once and the exception goes to [!Lwt.async_exception_hook], whose default
+    prints it and exits the process.
+
+    {!Ache.Request_descriptor.drop}, or [error_handler] raising
+    {!Ache.Server_connection.Drop} or another exception, closes the socket at
+    once: output not written yet is discarded and input is not read first.
+
     Timeouts of [create_connection_handler] are in seconds and are off by
     default:
     - [idle_timeout]: when no request is in progress and no byte arrives for
@@ -166,9 +209,16 @@ end
       its first bytes were read, [error_handler] is called with
       [`Request_timeout] (408) and the connection closes after the error
       response.
+    - [body_timeout]: when the application waits for request body bytes
+      ({!Ache.Body.Reader.schedule_read}) before its response is complete,
+      and no byte arrives for [body_timeout], [error_handler] is called with
+      [`Request_timeout] (408) and the connection closes after the error
+      response. If the response has started, it is cut and the connection
+      closes. Each read that gets bytes starts the limit again. The limit
+      does not run while no read waits or after the response is complete.
 
-    A request body or a response in progress is never timed out. Each request
-    head, pipelined or not, has its own limit.
+    Without [body_timeout], a request body or a response in progress is never
+    timed out. Each request head, pipelined or not, has its own limit.
 
     Closing: when the connection stops reading it calls [shutdown_receive]
     and does not wait for the peer to close; it closes the socket once the
@@ -178,6 +228,9 @@ end
 
     [create_connection_handler] raises [Invalid_argument] when applied to a
     socket if a timeout is not positive.
+
+    Each timeout uses one {!Timeout} for the connection: a read moves its
+    deadline and starts no sleep.
 
     The application must ignore [SIGPIPE], for example with
     [Sys.set_signal Sys.sigpipe Sys.Signal_ignore], before it serves

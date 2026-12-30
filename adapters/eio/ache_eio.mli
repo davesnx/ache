@@ -37,6 +37,7 @@ module Server : sig
     -> ?clock:_ Eio.Time.clock
     -> ?idle_timeout:float
     -> ?head_timeout:float
+    -> ?body_timeout:float
     -> request_handler:
          (Eio.Net.Sockaddr.stream -> Ache.Request_descriptor.t -> unit)
     -> error_handler:
@@ -57,8 +58,33 @@ module Server : sig
         after its first byte was read, [error_handler] is called with
         [`Request_timeout] (408) and the connection closes after the error
         response. Each request head, pipelined or not, has its own limit.
+      - [body_timeout]: while the application waits for request body bytes
+        (a read scheduled with {!Ache.Body.Reader.schedule_read}, or
+        {!Body.read_all}) and the response is not complete, each read of the
+        socket waits at most [body_timeout]. When it expires, [error_handler]
+        is called with [`Request_timeout] (408) and the connection closes
+        after the error response; if the response has started, the request
+        body fails ([on_error]) and the connection closes, which cuts the
+        response. Without [body_timeout], such reads have no limit.
 
-      A request body or a response in progress is never timed out.
+      A request body that the application does not wait for, and a response
+      in progress, are never timed out.
+
+      Request handlers: each call of [request_handler] runs in its own fiber,
+      forked in a switch of the connection, so a request handler may block,
+      for example in {!Body.read_all}, while the connection reads. When
+      [request_handler] raises, that request gets the error response, as
+      with {!Ache.Request_descriptor.report_exn}, also for
+      [Eio.Cancel.Cancelled] when its fiber is not cancelled. The order of requests does
+      not change: the handler of a pipelined request is called when the
+      response before it is complete. The connection handler returns when
+      the connection has closed and every request handler fiber has
+      returned; cancelling the connection fiber cancels them too.
+
+      Dropping: after {!Ache.Request_descriptor.drop}, or when
+      [error_handler] raises (for example {!Ache.Server_connection.Drop}),
+      the connection shuts down [flow] in both directions at once: it does
+      not read and discard input as below, and a pending read ends.
 
       Closing: when the connection stops reading (after a response with
       [Connection: close], an error response, or a timeout), it reads and
@@ -87,7 +113,8 @@ module Server : sig
       [Tls_eio] flow, keeps that read until input arrives;
       [Ache_eio_tls.Server] passes this shutdown to the TCP flow.
 
-      When [error_handler] raises, the connection closes, and after the
+      When [error_handler] raises an exception other than
+      {!Ache.Server_connection.Drop}, the connection closes, and after the
       connection ends the handler raises the first such exception with its
       backtrace, so that the [on_error] of [Eio.Net.run_server],
       [Eio.Net.accept_fork] or {!run} gets it. An exception that the
@@ -97,7 +124,7 @@ module Server : sig
 
       @raise Invalid_argument
         if a timeout is given without [clock] or a timeout is not positive.
-        It is raised when [~error_handler] is applied if all four optional
+        It is raised when [~error_handler] is applied if all five optional
         arguments are given too, and otherwise when the handler is applied
         to a flow: with [Eio.Net.run_server], in each connection fiber. *)
 
@@ -106,6 +133,7 @@ module Server : sig
     -> ?clock:_ Eio.Time.clock
     -> ?idle_timeout:float
     -> ?head_timeout:float
+    -> ?body_timeout:float
     -> ?domains:int
     -> ?backlog:int
     -> ?tcp_nodelay:bool
@@ -132,7 +160,7 @@ module Server : sig
       Each loop accepts connections with [Eio.Net.accept_fork] and [on_error],
       and serves them with the handler from {!create_connection_handler},
       which takes [config], [clock], [idle_timeout], [head_timeout],
-      [request_handler] and [error_handler].
+      [body_timeout], [request_handler] and [error_handler].
       [request_handler] and [error_handler] run in several domains at the
       same time.
 
@@ -165,6 +193,27 @@ module Server : sig
   val linger_without_idle_timeout : float
   (** Seconds a connection with [clock] and no [idle_timeout] waits for the
       peer to close after its last write: 2.0. *)
+end
+
+module Body : sig
+  val read_all :
+     ?max:int
+    -> Ache.Body.Reader.t
+    -> (string, [ `Too_large | `Incomplete ]) result
+  (** [read_all ?max body] reads [body] to its end with
+      {!Ache.Body.Reader.read_all} and waits for the result in the calling
+      fiber: [Ok contents], [Error `Incomplete] when the body ends before its
+      framing ends, or [Error `Too_large] as soon as the body is longer than
+      [max] bytes.
+
+      The bytes arrive only while the connection reads, so call it from a
+      fiber other than the connection's loops: in a server request handler
+      (see {!Server.create_connection_handler}), or, for a response body,
+      in a fiber other than the [response_handler] of {!Client.request}, which
+      runs in the read loop of the client connection and would wait forever.
+
+      @raise Failure if a read is already scheduled on [body].
+      @raise Invalid_argument if [body] has already ended. *)
 end
 
 module Client : sig

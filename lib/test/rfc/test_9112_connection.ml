@@ -810,7 +810,7 @@ let timeout_tests =
          ignore (Server.take_output s);
          (match timeout_action s with
          | Some (`Idle, close) -> close ()
-         | Some ((`Head | `Body), _) ->
+         | Some ((`Head | `Body | `Body_read), _) ->
            Alcotest.fail "head timeout between requests"
          | None -> Alcotest.fail "no timeout between requests");
          Server.pump s;
@@ -823,7 +823,7 @@ let timeout_tests =
          let s = Server.run "GET / HTTP/1.1\r\nHo" in
          (match timeout_action s with
          | Some (`Head, reject) -> reject ()
-         | Some ((`Idle | `Body), _) ->
+         | Some ((`Idle | `Body | `Body_read), _) ->
            Alcotest.fail "idle timeout inside a head"
          | None -> Alcotest.fail "no timeout inside a head");
          Server.pump s;
@@ -835,9 +835,11 @@ let timeout_tests =
           "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nab"
       in
       Alcotest.(check bool)
-        "no timeout"
+        "no timeout unless the runtime has a body timeout"
         true
-        (Option.is_none (timeout_action s)))
+        (match timeout_action s with
+        | None | Some (`Body_read, _) -> true
+        | Some ((`Idle | `Head | `Body), _) -> false))
   ]
 
 let tests =

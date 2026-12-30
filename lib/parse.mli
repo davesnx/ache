@@ -21,11 +21,12 @@ end
 
 module Reader : sig
   type request_error =
-    [ `Invalid_request of Request.t * Request.error
+    [ `Invalid_request of Request.t * [ Request.error | `Content_too_large ]
     | `Parse of string
     | `Method_too_long
     | `Target_too_long
     | `Header_too_large
+    | `Body_too_large
     ]
 
   type response_error =
@@ -43,12 +44,18 @@ module Reader : sig
   (** [CONNECT], or an [Upgrade] field with the [upgrade] connection option. *)
 
   val request :
-     max_header_size:int
+     ?max_body_size:int
+    -> max_header_size:int
     -> (Request.t -> Body.Reader.t -> unit)
     -> request
   (** After a request that may switch protocols (CONNECT, or an [Upgrade]
       field with the [upgrade] connection option), the reader consumes nothing
-      past the end of that message until {!resume}. *)
+      past the end of that message until {!resume}.
+
+      A Content-Length over [max_body_size] fails with
+      [`Invalid_request (request, `Content_too_large)] before the handler is
+      called; a chunk that takes the body over it fails with
+      [`Body_too_large] before its data is read. Default: no limit. *)
 
   val response :
      max_header_size:int

@@ -65,7 +65,11 @@ module Server_flow = struct
 
   let shutdown t = function
     | `Receive -> Eio.Flow.shutdown t.tcp `Receive
-    | (`Send | `All) as command -> Eio.Flow.shutdown t.tls command
+    | `Send -> Eio.Flow.shutdown t.tls `Send
+    | `All ->
+      Fun.protect
+        ~finally:(fun () -> Eio.Flow.shutdown t.tcp `Receive)
+        (fun () -> Eio.Flow.shutdown t.tls `All)
 
   let close t = Eio.Resource.close t.tls
 end
@@ -149,6 +153,7 @@ module Server = struct
         ?clock
         ?idle_timeout
         ?head_timeout
+        ?body_timeout
         ~tls
         ~request_handler
         ~error_handler
@@ -159,6 +164,7 @@ module Server = struct
         ?clock
         ?idle_timeout
         ?head_timeout
+        ?body_timeout
         ~request_handler
         ~error_handler
     in

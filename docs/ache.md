@@ -78,7 +78,7 @@ check.
 
 Timeouts: when `?idle_timeout` or `?head_timeout` is set (with `?clock` for
 Eio), the TLS handshake must be complete within the smaller of them. Without
-either, the handshake has no time limit. A client that sends plain HTTP to a
+either, the handshake has no time limit; `?body_timeout` does not limit it. A client that sends plain HTTP to a
 TLS port gets no answer, because ocaml-tls waits for the rest of what it
 reads as a TLS record, so without a timeout the connection stays open until
 the client closes it.
@@ -105,7 +105,14 @@ on the same connection get their responses first.
 | A target that makes the request line longer than `max_header_size` | 414 |
 | A head longer than `max_header_size` (default 16 KiB) | 431 |
 | A head that is not complete when `?head_timeout` expires (off by default) | 408 |
+| A `Content-Length` larger than `Config.max_body_size` (default: no limit), before the request handler runs | 413 |
 | A major version other than 1 | 505 |
+
+A chunked request body that grows past `Config.max_body_size` ends with
+`on_error` before the chunk that crosses the limit is read, and the request
+gets `` `Content_too_large `` (413): the error handler is called if the
+response has not started, else the response is cut. The connection then
+closes.
 
 ache accepts HTTP/1.x with x > 1 as HTTP/1.1, one empty line before the
 request line, chunk extensions (ignored) and trailer fields (discarded).
@@ -143,6 +150,45 @@ httpun rejected chunk extensions and trailers.
   `` `Payload_too_large `` is now `` `Content_too_large ``, and 422 is
   `` `Unprocessable_content ``.
 
+### Handlers and errors
+
+- When the request handler raises, for the first request on a connection or
+  a pipelined one, the request gets the error response, as with
+  `Request_descriptor.report_exn`: the error handler gets `` `Exn exn `` and
+  responds `500` if no response has started; a started response is cut and
+  the connection closes. Each runtime also catches what a handler raises
+  later (see its page): `ache-lwt` takes a `unit Lwt.t` from the handler and
+  reports a rejected promise, `ache-eio` runs each handler in a fiber and
+  `ache-miou` in a task.
+- The error handler may return before it calls its response function and
+  call it later. Until then the connection waits, with no timeout: a
+  returned error handler is not a closed connection. To close without a
+  reply, drop the connection (below).
+- When the error handler raises, the connection discards its pending output
+  and closes, as with a drop. `ache-eio` and `ache-miou` report that
+  exception to `on_error`, except `Server_connection.Drop`.
+
+### Dropping a connection
+
+- `Request_descriptor.drop reqd` closes the connection without a response.
+  Output not written yet is discarded, also earlier pipelined responses and
+  a started response to `reqd`, which the client sees cut. Pending
+  `Body.Writer.flush` calls get `` `Closed ``, a request body that has not
+  ended gets `on_error`, and no more input is read. The error handler is not
+  called and `Request_descriptor.error_code` does not change. It also ends a
+  request whose error handler has not called its response function.
+- `Server_connection.Drop`, raised from the error handler, drops the
+  connection too, also for an error found before the request handler runs,
+  such as a head timeout (`` `Request_timeout ``) or a 400. Raised from the
+  request handler, `Drop` is not a drop: like any exception there it goes to
+  `Request_descriptor.report_exn`, and the error handler gets
+  `` `Exn Drop `` (a `500` when no response has started). Call
+  `Request_descriptor.drop` from the request handler instead.
+- After a drop, `Server_connection.dropped` is `true`. Every runtime then
+  closes the socket at once: it does not read and discard input first (the
+  linger of RFC 9112 §9.6), and a read that waits ends. A drop is not an
+  error: `ache-eio` and `ache-miou` do not give `Drop` to `on_error`.
+
 ### Bodies
 
 - `Body.Reader.schedule_read` takes a required `~on_error`. A body cut by the
@@ -155,6 +201,17 @@ httpun rejected chunk extensions and trailers.
 - When the response is complete, the server reads and drops the rest of a
   request body that the application did not read. It waits for the rest of
   the body at most `?idle_timeout` (see [Limits](#limits)).
+- `Body.Reader.read_all ?max body k` reads a whole body and calls `k` once
+  with `Ok contents`, `` Error `Incomplete `` when the body ends before its
+  framing does, or `` Error `Too_large `` as soon as the body is longer than
+  `max` bytes (then it stops reading; on a server the rest is dropped after
+  the response). It raises `Failure` if a read is already scheduled, and
+  `Invalid_argument` if the body has already ended. `Ache_lwt.Body.read_all`
+  returns a promise; `Ache_eio.Body.read_all` and `Ache_miou.Body.read_all`
+  block the calling fiber or task.
+- `Config.max_body_size` limits every request body of a connection (see
+  [Requests the server rejects](#requests-the-server-rejects)); `?max` of
+  `read_all` limits one read.
 
 ### Client
 
@@ -239,6 +296,9 @@ let request_handler _client_address reqd =
   | Error (`Not_get | `Not_websocket | `Invalid_key) ->
     respond_empty reqd `Bad_request
 ```
+
+With `ache-lwt`, the request handler returns `unit Lwt.t`: return
+`Lwt.return_unit` after the `match`.
 
 `send_text` queues one text frame. The connection writes it after the `101`,
 also when you call it from your function before the `101` is written.
@@ -400,15 +460,22 @@ The core decides which limit applies to the next read
   request;
 - the idle timeout, once the response is complete and the rest of the
   request body has not arrived;
-- none, while a request is in progress and its response is not complete,
-  for example while a body arrives for a handler that has not answered.
+- the body timeout (`` `Body_read ``), while a request is in progress, its
+  response is not complete, and the application waits in a read of the
+  request body;
+- none, while a request is in progress, its response is not complete and no
+  body read waits, for example while a body arrives for a handler that has
+  not answered.
 
 The runtime owns the clock and starts the timer. When the timer fires first,
 the core sends `408`, or closes the connection (a request body that has not
-ended gets `on_error`). Without `?idle_timeout` and `?head_timeout` (and, in
-`ache-eio`, without `?clock`), no timer is used, and the runtime does not
-wait for the rest of a body after its response: it closes the connection
-at once.
+ended gets `on_error`). For the body timeout, it sends `408` when the
+response has not started, and cuts the response otherwise. A runtime
+without `?body_timeout` treats `` `Body_read `` as no timeout. Without
+`?idle_timeout`, `?head_timeout` and `?body_timeout` (and, in `ache-eio`,
+without `?clock`), no timer is used. Without `?idle_timeout`, the runtime
+does not wait for the rest of a body after its response: it closes the
+connection at once.
 
 A read can start before the response is complete, and the response can
 complete while the read waits. Each time the write loop waits or ends, it
@@ -446,8 +513,10 @@ runtimes.
 - Server timeouts are off by default. `?idle_timeout` closes a connection
   that waits for a request, or for the rest of a request body after its
   response. `?head_timeout` answers 408 to a request head that is not
-  complete in time. A request body is not timed out before its response is
-  complete, and a response in progress is never timed out.
+  complete in time. `?body_timeout` answers 408 (or cuts a started
+  response) when the application waits that long for request body bytes
+  before its response is complete; without it such a read has no limit. A
+  response in progress is never timed out.
 - After the response, the server waits for the rest of the request body at
   most `?idle_timeout`. Without `?idle_timeout` it does not wait: the body
   gets `on_error` and the connection closes. This applies to a response that
@@ -467,19 +536,19 @@ runtimes.
 ## Testing
 
 `dune test` runs these suites (counts from `dune test --force` on
-2026-11-15):
+2026-11-17):
 
 | Suite | Tests |
 |---|---|
-| `lib/test`: core unit tests | 280 |
+| `lib/test`: core unit tests | 367 |
 | `lib/test/rfc`: RFC 9110 | 159 |
 | `lib/test/rfc`: RFC 9112 | 178 |
-| `adapters/eio/test`: Eio on loopback sockets | 33 |
-| `adapters/eio/tls/test`: `ache-eio-tls` on loopback sockets | 34 |
-| `adapters/lwt/test`: Lwt on loopback sockets | 25 |
-| `adapters/lwt/tls/test`: `ache-lwt-tls` on loopback sockets | 24 |
-| `adapters/miou/test`: Miou on loopback sockets | 28 |
-| `adapters/miou/tls/test`: `ache-miou-tls` on loopback sockets | 33 |
+| `adapters/eio/test`: Eio on loopback sockets | 67 |
+| `adapters/eio/tls/test`: `ache-eio-tls` on loopback sockets | 39 |
+| `adapters/lwt/test`: Lwt on loopback sockets | 67 |
+| `adapters/lwt/tls/test`: `ache-lwt-tls` on loopback sockets | 29 |
+| `adapters/miou/test`: Miou on loopback sockets | 66 |
+| `adapters/miou/tls/test`: `ache-miou-tls` on loopback sockets | 39 |
 
 The RFC suites start from each sentence of RFC 9110 and RFC 9112 §2–§11 that
 has a requirement keyword (MUST, SHOULD, MAY and others), plus definitions

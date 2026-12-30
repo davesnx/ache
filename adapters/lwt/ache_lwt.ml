@@ -70,6 +70,8 @@ module IO_loop = struct
     -> timed_read:((unit -> int Lwt.t) -> (int, [ `Timeout ]) result Lwt.t)
     -> close:(unit -> unit Lwt.t)
     -> ?writer_waits:(unit -> unit)
+    -> ?stop:unit Lwt.t
+    -> ?dropped:(unit -> bool)
     -> fd
     -> unit Lwt.t
     =
@@ -80,6 +82,8 @@ module IO_loop = struct
      ~timed_read
      ~close
      ?(writer_waits = ignore)
+     ?(stop = fst (Lwt.wait ()))
+     ?dropped
      socket ->
     let read_buffer = Buffer.create read_buffer_size in
     let failed, notify_failed = Lwt.wait () in
@@ -161,7 +165,19 @@ module IO_loop = struct
     in
     read_loop ();
     write_loop ();
-    Lwt.choose [ Lwt.join [ read_loop_exited; write_loop_exited ]; failed ]
+    let dropped =
+      match dropped with
+      | None -> fst (Lwt.wait ())
+      | Some dropped ->
+        write_loop_exited >>= fun () ->
+        if dropped () then Lwt.return_unit else fst (Lwt.wait ())
+    in
+    Lwt.choose
+      [ Lwt.join [ read_loop_exited; write_loop_exited ]
+      ; failed
+      ; stop
+      ; dropped
+      ]
     >>= close
 end
 
@@ -241,6 +257,16 @@ module Timeout = struct
       Lwt.on_success (Lwt_unix.sleep queue.seconds) (run queue))
 
   let expired t = Lwt.protected (fst t.expired)
+end
+
+module Body = struct
+  module Reader = Ache.Body.Reader
+  module Writer = Ache.Body.Writer
+
+  let read_all ?max body =
+    let result, resolve = Lwt.wait () in
+    Ache.Body.Reader.read_all ?max body (Lwt.wakeup_later resolve);
+    result
 end
 
 module Websocket = struct
@@ -352,6 +378,7 @@ module Make (Io : IO) = struct
           ?(config = Ache.Config.default)
           ?idle_timeout
           ?head_timeout
+          ?body_timeout
           ~request_handler
           ~error_handler
           client_addr
@@ -359,12 +386,25 @@ module Make (Io : IO) = struct
       =
       check_timeout "idle_timeout" idle_timeout;
       check_timeout "head_timeout" head_timeout;
+      check_timeout "body_timeout" body_timeout;
       let head_timer = Option.map Timeout.create head_timeout
       and head_armed = ref false
-      and idle_timer = Option.map Timeout.create idle_timeout in
+      and idle_timer = Option.map Timeout.create idle_timeout
+      and body_timer = Option.map Timeout.create body_timeout in
       let stop_head_timer () =
         head_armed := false;
         Option.iter Timeout.stop head_timer
+      in
+      let stop, stop_now = Lwt.wait () in
+      let stop_now () =
+        if Lwt.is_sleeping stop then Lwt.wakeup_later stop_now ()
+      in
+      let handler_failed reqd exn =
+        match Ache.Request_descriptor.report_exn reqd exn with
+        | () -> ()
+        | exception exn ->
+          stop_now ();
+          !Lwt.async_exception_hook exn
       in
       let connection =
         Ache.Server_connection.create
@@ -372,7 +412,9 @@ module Make (Io : IO) = struct
           ~error_handler:(error_handler client_addr)
           (fun reqd ->
              stop_head_timer ();
-             request_handler client_addr reqd)
+             Lwt.on_failure
+               (request_handler client_addr reqd)
+               (handler_failed reqd))
       in
       let observe () =
         match head_timer with
@@ -384,7 +426,7 @@ module Make (Io : IO) = struct
             then (
               head_armed := true;
               Timeout.set timer)
-          | Some ((`Idle | `Body), _) | None -> stop_head_timer ())
+          | Some ((`Idle | `Body | `Body_read), _) | None -> stop_head_timer ())
       in
       let module Observed = struct
         include Ache.Server_connection
@@ -416,9 +458,20 @@ module Make (Io : IO) = struct
       in
       let writer_waits = Lwt_condition.create () in
       let rec until_response_complete () =
-        match Ache.Server_connection.read_timeout connection with
-        | Some (`Body, on_timeout) -> body_limit on_timeout
-        | Some ((`Idle | `Head), _) | None ->
+        match Ache.Server_connection.read_timeout connection, body_timer with
+        | Some (`Body, on_timeout), _ -> body_limit on_timeout
+        | Some (`Body_read, on_timeout), Some timer ->
+          Lwt.pick
+            [ (Timeout.expired timer >|= fun () -> true)
+            ; (Lwt_condition.wait writer_waits >|= fun () -> false)
+            ]
+          >>= fun expired ->
+          if expired
+          then (
+            on_timeout ();
+            Lwt.return (Error `Timeout))
+          else until_response_complete ()
+        | Some ((`Idle | `Head | `Body_read), _), _ | None, _ ->
           Lwt_condition.wait writer_waits >>= until_response_complete
       in
       let timed_read read =
@@ -438,7 +491,14 @@ module Make (Io : IO) = struct
               Option.map (fun timer -> expire timer on_timeout) head_timer
             | Some ((`Idle | `Head), _), _ -> None
             | Some (`Body, on_timeout), _ -> Some (body_limit on_timeout)
-            | None, _ -> Some (until_response_complete ())
+            | Some (`Body_read, _), _ when Option.is_some body_timer ->
+              Option.iter Timeout.set body_timer;
+              Some
+                (Lwt.finalize until_response_complete (fun () ->
+                   Option.iter Timeout.stop body_timer;
+                   Lwt.return_unit))
+            | (Some (`Body_read, _) | None), _ ->
+              Some (until_response_complete ())
         in
         match limit with
         | None -> reading
@@ -454,10 +514,13 @@ module Make (Io : IO) = struct
              ~timed_read
              ~close:(IO_loop.close_once Io.close socket)
              ~writer_waits:(fun () -> Lwt_condition.broadcast writer_waits ())
+             ~stop
+             ~dropped:(fun () -> Ache.Server_connection.dropped connection)
              socket)
         (fun () ->
            Option.iter Timeout.stop head_timer;
            Option.iter Timeout.stop idle_timer;
+           Option.iter Timeout.stop body_timer;
            Lwt.return_unit)
   end
 

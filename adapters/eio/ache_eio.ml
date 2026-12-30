@@ -94,6 +94,7 @@ module IO_loop = struct
           -> ((unit -> int) -> (int, [ `Timeout ]) result) option)
     -> linger:bool
     -> ?body_read:body_read
+    -> ?dropped:(unit -> bool)
     -> t
     -> _ Eio.Flow.two_way
     -> unit
@@ -104,6 +105,7 @@ module IO_loop = struct
      ~timeout
      ~linger:lingers
      ?(body_read = no_body_read)
+     ?(dropped = fun () -> false)
      t
      socket ->
     Switch.run @@ fun sw ->
@@ -189,6 +191,14 @@ module IO_loop = struct
                    shutdown_once `Receive));
           `Stop_daemon))
     in
+    let response_completes = ref None in
+    let response_completed () =
+      match !response_completes with
+      | Some interrupt when Option.is_some (body_read.stop ()) ->
+        response_completes := None;
+        Promise.resolve interrupt ()
+      | _ -> ()
+    in
     let pending_read = ref false
     and read_requested = ref false
     and read_result = ref None
@@ -251,7 +261,22 @@ module IO_loop = struct
             direct_read_ended ();
             raise exn)
       in
-      let timed_read phase = read_within (timeout phase) in
+      let timed_read phase =
+        match timeout phase with
+        | Some limited when Option.is_none (body_read.stop ()) ->
+          let interrupted, interrupt = Promise.create () in
+          response_completes := Some interrupt;
+          Fun.protect
+            ~finally:(fun () -> response_completes := None)
+            (fun () ->
+               Fiber.first
+                 (fun () ->
+                    (limited daemon_read :> (int, [ `Timeout | `Retry ]) result))
+                 (fun () ->
+                    Promise.await interrupted;
+                    Error `Retry))
+        | limit -> (read_within limit :> (int, [ `Timeout | `Retry ]) result)
+      in
       let rec linger limit =
         match read_within limit with
         | Ok (_ : int) ->
@@ -275,7 +300,7 @@ module IO_loop = struct
                   Runtime.read t buf ~off ~len)
               in
               ()
-            | Error `Timeout -> ()
+            | Error (`Timeout | `Retry) -> ()
             | exception End_of_file ->
               let (_ : int) =
                 Buffer.get read_buffer ~f:(fun buf ~off ~len ->
@@ -292,8 +317,11 @@ module IO_loop = struct
           | `Close ->
             if not (Promise.is_resolved read_closed)
             then (
-              if lingers then linger (timeout `Linger);
-              shutdown_once `Receive;
+              if dropped ()
+              then shutdown_once `All
+              else (
+                if lingers then linger (timeout `Linger);
+                shutdown_once `Receive);
               ignore (Promise.try_resolve resolve_read_closed () : bool))
         in
         match read_loop_step () with
@@ -314,12 +342,15 @@ module IO_loop = struct
           write_loop_step ()
         | `Yield ->
           stop_body_read ();
+          response_completed ();
           let p, u = Promise.create () in
           Runtime.yield_writer t (fun () -> Promise.resolve u ());
           Promise.await p;
           write_loop_step ()
+        | `Close _ when dropped () -> shutdown_once `All
         | `Close _ ->
           stop_body_read ();
+          response_completed ();
           shutdown_once `Send
       in
       match write_loop_step () with () -> () | exception exn -> fail exn
@@ -352,134 +383,149 @@ module Server = struct
         ?clock
         ?idle_timeout
         ?head_timeout
+        ?body_timeout
         ~request_handler
         ~error_handler
     =
     check_timeout "idle_timeout" idle_timeout;
     check_timeout "head_timeout" head_timeout;
-    (match clock, idle_timeout, head_timeout with
-    | None, Some _, _ | None, _, Some _ ->
+    check_timeout "body_timeout" body_timeout;
+    (match clock, idle_timeout, head_timeout, body_timeout with
+    | None, Some _, _, _ | None, _, Some _, _ | None, _, _, Some _ ->
       invalid_arg
         "Ache_eio.Server.create_connection_handler: a timeout needs ~clock"
     | _ -> ());
     fun socket client_addr ->
-      let head_deadline = ref None
-      and error_handler_failure = ref None in
-      let error_handler ?request error start_response =
-        try error_handler client_addr ?request error start_response with
-        | Eio.Cancel.Cancelled _ as exn -> raise exn
-        | exn ->
-          let bt = Printexc.get_raw_backtrace () in
-          if Option.is_none !error_handler_failure
-          then error_handler_failure := Some (exn, bt);
-          Printexc.raise_with_backtrace exn bt
-      in
-      let connection =
-        Ache.Server_connection.create ~config ~error_handler (fun reqd ->
-          head_deadline := None;
-          request_handler client_addr reqd)
-      in
-      let observe () =
-        match clock, head_timeout with
-        | Some clock, Some seconds ->
-          (match Ache.Server_connection.read_timeout connection with
-          | Some (`Head, _) ->
-            if Option.is_none !head_deadline
-            then head_deadline := Some (Eio.Time.now clock +. seconds)
-          | Some ((`Idle | `Body), _) | None -> head_deadline := None)
-        | _ -> ()
-      in
-      let module Observed = struct
-        include Ache.Server_connection
+      let error_handler_failure = ref None in
+      Switch.run (fun sw ->
+        let head_deadline = ref None in
+        let error_handler ?request error start_response =
+          try error_handler client_addr ?request error start_response with
+          | Eio.Cancel.Cancelled _ as exn -> raise exn
+          | Ache.Server_connection.Drop as exn -> raise exn
+          | exn ->
+            let bt = Printexc.get_raw_backtrace () in
+            if Option.is_none !error_handler_failure
+            then error_handler_failure := Some (exn, bt);
+            Printexc.raise_with_backtrace exn bt
+        in
+        let connection =
+          Ache.Server_connection.create ~config ~error_handler (fun reqd ->
+            head_deadline := None;
+            Fiber.fork ~sw (fun () ->
+              match request_handler client_addr reqd with
+              | () -> ()
+              | exception exn ->
+                (match exn with
+                | Eio.Cancel.Cancelled _ -> Fiber.check ()
+                | _ -> ());
+                Ache.Request_descriptor.report_exn reqd exn))
+        in
+        let observe () =
+          match clock, head_timeout with
+          | Some clock, Some seconds ->
+            (match Ache.Server_connection.read_timeout connection with
+            | Some (`Head, _) ->
+              if Option.is_none !head_deadline
+              then head_deadline := Some (Eio.Time.now clock +. seconds)
+            | Some ((`Idle | `Body | `Body_read), _) | None ->
+              head_deadline := None)
+          | _ -> ()
+        in
+        let module Observed = struct
+          include Ache.Server_connection
 
-        let read t bs ~off ~len =
-          let n = read t bs ~off ~len in
-          observe ();
-          n
+          let read t bs ~off ~len =
+            let n = read t bs ~off ~len in
+            observe ();
+            n
 
-        let read_eof t bs ~off ~len =
-          let n = read_eof t bs ~off ~len in
-          observe ();
-          n
-      end
-      in
-      let timeout =
-        match clock with
-        | None -> IO_loop.no_timeout
-        | Some clock ->
-          let limited seconds on_timeout read =
-            match
-              Eio.Time.with_timeout clock seconds (fun () -> Ok (read ()))
-            with
-            | Ok n -> Ok n
-            | Error `Timeout ->
-              on_timeout ();
-              Error `Timeout
-          in
-          (function
-            | `Linger ->
-              let deadline =
-                Eio.Time.now clock
-                +. Option.value
-                     idle_timeout
-                     ~default:linger_without_idle_timeout
-              in
-              Some
-                (fun read ->
-                  let seconds = deadline -. Eio.Time.now clock in
-                  if seconds > 0.
-                  then limited seconds ignore read
-                  else Error `Timeout)
-            | `Read ->
-              observe ();
-              (match Ache.Server_connection.read_timeout connection with
-              | Some ((`Idle | `Body), on_timeout) ->
-                Option.map (fun s -> limited s on_timeout) idle_timeout
-              | Some (`Head, on_timeout) ->
-                Option.map
-                  (fun deadline ->
-                     limited (deadline -. Eio.Time.now clock) on_timeout)
-                  !head_deadline
-              | None -> None))
-      in
-      let timeout phase =
-        match phase, Ache.Server_connection.read_timeout connection with
-        | `Read, Some (`Body, on_timeout) when Option.is_none idle_timeout ->
-          Some
-            (fun _ ->
-              on_timeout ();
-              Error `Timeout)
-        | _ -> timeout phase
-      in
-      IO_loop.start
-        (module Observed)
-        ~read_buffer_size:config.read_buffer_size
-        ~timeout
-        ~linger:(Option.is_some clock)
-        ~body_read:
-          { stop =
-              (fun () ->
-                match Ache.Server_connection.read_timeout connection with
-                | Some (`Body, on_timeout) -> Some on_timeout
-                | Some ((`Idle | `Head), _) | None -> None)
-          ; wait =
-              (match clock, idle_timeout with
-              | Some clock, Some seconds ->
-                fun () -> Eio.Time.sleep clock seconds
-              | _ -> ignore)
-          ; linger =
-              (match clock with
-              | Some clock ->
-                fun () ->
-                  Eio.Time.sleep
-                    clock
-                    (Option.value
+          let read_eof t bs ~off ~len =
+            let n = read_eof t bs ~off ~len in
+            observe ();
+            n
+        end
+        in
+        let timeout =
+          match clock with
+          | None -> IO_loop.no_timeout
+          | Some clock ->
+            let limited seconds on_timeout read =
+              match
+                Eio.Time.with_timeout clock seconds (fun () -> Ok (read ()))
+              with
+              | Ok n -> Ok n
+              | Error `Timeout ->
+                on_timeout ();
+                Error `Timeout
+            in
+            (function
+              | `Linger ->
+                let deadline =
+                  Eio.Time.now clock
+                  +. Option.value
                        idle_timeout
-                       ~default:linger_without_idle_timeout)
-              | None -> ignore)
-          }
-        connection
-        socket;
+                       ~default:linger_without_idle_timeout
+                in
+                Some
+                  (fun read ->
+                    let seconds = deadline -. Eio.Time.now clock in
+                    if seconds > 0.
+                    then limited seconds ignore read
+                    else Error `Timeout)
+              | `Read ->
+                observe ();
+                (match Ache.Server_connection.read_timeout connection with
+                | Some ((`Idle | `Body), on_timeout) ->
+                  Option.map (fun s -> limited s on_timeout) idle_timeout
+                | Some (`Head, on_timeout) ->
+                  Option.map
+                    (fun deadline ->
+                       limited (deadline -. Eio.Time.now clock) on_timeout)
+                    !head_deadline
+                | Some (`Body_read, expire) ->
+                  Option.map (fun s -> limited s expire) body_timeout
+                | None -> None))
+        in
+        let timeout phase =
+          match phase, Ache.Server_connection.read_timeout connection with
+          | `Read, Some (`Body, on_timeout) when Option.is_none idle_timeout ->
+            Some
+              (fun _ ->
+                on_timeout ();
+                Error `Timeout)
+          | _ -> timeout phase
+        in
+        IO_loop.start
+          (module Observed)
+          ~read_buffer_size:config.read_buffer_size
+          ~timeout
+          ~linger:(Option.is_some clock)
+          ~body_read:
+            { stop =
+                (fun () ->
+                  match Ache.Server_connection.read_timeout connection with
+                  | Some (`Body, on_timeout) -> Some on_timeout
+                  | Some ((`Idle | `Head | `Body_read), _) | None -> None)
+            ; wait =
+                (match clock, idle_timeout with
+                | Some clock, Some seconds ->
+                  fun () -> Eio.Time.sleep clock seconds
+                | _ -> ignore)
+            ; linger =
+                (match clock with
+                | Some clock ->
+                  fun () ->
+                    Eio.Time.sleep
+                      clock
+                      (Option.value
+                         idle_timeout
+                         ~default:linger_without_idle_timeout)
+                | None -> ignore)
+            }
+          ~dropped:(fun () -> Ache.Server_connection.dropped connection)
+          connection
+          socket);
       Option.iter
         (fun (exn, bt) -> Printexc.raise_with_backtrace exn bt)
         !error_handler_failure
@@ -500,6 +546,7 @@ module Server = struct
         ?clock
         ?idle_timeout
         ?head_timeout
+        ?body_timeout
         ?(domains = Domain.recommended_domain_count ())
         ?(backlog = 128)
         ?(tcp_nodelay = false)
@@ -518,6 +565,7 @@ module Server = struct
         ?clock
         ?idle_timeout
         ?head_timeout
+        ?body_timeout
         ~request_handler
         ~error_handler
     in
@@ -558,6 +606,13 @@ module Server = struct
       (serve
       :: List.init (domains - 1) (fun _ () ->
         Eio.Domain_manager.run domain_mgr serve))
+end
+
+module Body = struct
+  let read_all ?max body =
+    let result, resolve = Promise.create () in
+    Ache.Body.Reader.read_all ?max body (Promise.resolve resolve);
+    Promise.await result
 end
 
 module Client = struct

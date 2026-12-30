@@ -91,8 +91,10 @@ module Server : sig
      ?config:Ache.Config.t
     -> ?idle_timeout:float
     -> ?head_timeout:float
+    -> ?body_timeout:float
     -> tls:Tls.Config.server
-    -> request_handler:(Unix.sockaddr -> Ache.Request_descriptor.t -> unit)
+    -> request_handler:
+         (Unix.sockaddr -> Ache.Request_descriptor.t -> unit Lwt.t)
     -> error_handler:(Unix.sockaddr -> Ache.Server_connection.error_handler)
     -> Unix.sockaddr
     -> Lwt_unix.file_descr
@@ -101,9 +103,10 @@ module Server : sig
       can be passed to [Lwt_io.establish_server_with_client_socket]. It does the
       TLS handshake on the accepted file descriptor and then serves HTTP/1.1 as
       {!Ache_lwt.Server.create_connection_handler} does, with the same
-      timeouts. When [idle_timeout] or [head_timeout] is set, the handshake
-      must be complete within the smaller of them; without either, it has no
-      time limit.
+      timeouts and the same request handler supervision. When [idle_timeout]
+      or [head_timeout] is set, the handshake must be complete within the
+      smaller of them; without either, it has no time limit. [body_timeout]
+      does not limit the handshake.
 
       When the handshake fails, the promise resolves after the file descriptor
       is closed; the error is not reported. To see it, call {!server_of_fd} and

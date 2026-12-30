@@ -492,11 +492,12 @@ end
 
 module Reader = struct
   type request_error =
-    [ `Invalid_request of Request.t * Request.error
+    [ `Invalid_request of Request.t * [ Request.error | `Content_too_large ]
     | `Parse of string
     | `Method_too_long
     | `Target_too_long
     | `Header_too_large
+    | `Body_too_large
     ]
 
   type response_error =
@@ -532,6 +533,7 @@ module Reader = struct
 
   type ('head, 'error) t =
     { limit : int
+    ; body_limit : int64
     ; request : bool
     ; out : out
     ; on_head : ('head, 'error) t -> unit
@@ -540,8 +542,10 @@ module Reader = struct
         | `Header_too_large
         | `Method_too_long
         | `Target_too_long
+        | `Body_too_large
         ]
         -> 'error
+    ; mutable body_received : int64
     ; mutable state : ('head, 'error) state
     ; mutable stage : stage
     ; mutable fed : int
@@ -555,12 +559,14 @@ module Reader = struct
   type request = (Request.t, request_error) t
   type response = (Response.t, response_error) t
 
-  let create ~max_header_size ~request ~on_head ~fail =
+  let create ~body_limit ~max_header_size ~request ~on_head ~fail =
     { limit = Int.max 0 max_header_size
+    ; body_limit
     ; request
     ; out = out ()
     ; on_head
     ; fail
+    ; body_received = 0L
     ; state = Done
     ; stage = Ended
     ; fed = 0
@@ -606,13 +612,16 @@ module Reader = struct
             (Headers.get_multi request.headers "connection")
             "upgrade")
 
-  let request ~max_header_size handler =
+  let request ?max_body_size ~max_header_size handler =
     let on_head t =
       let request = request_of t.out in
       t.out.fields <- [];
       t.paused <- may_switch_protocols request;
+      t.body_received <- 0L;
       match Request.received_body_length request with
       | Error error -> t.state <- Fail (`Invalid_request (request, error))
+      | Ok (`Fixed n) when Int64.compare n t.body_limit > 0 ->
+        t.state <- Fail (`Invalid_request (request, `Content_too_large))
       | Ok (`Fixed 0L) ->
         handler request (Body.Reader.create_empty ());
         t.state <- Done
@@ -624,8 +633,13 @@ module Reader = struct
           | `Chunked -> chunk_line t body);
         handler request body
     in
-    create ~max_header_size ~request:true ~on_head ~fail:(fun e ->
-      (e :> request_error))
+    create
+      ~body_limit:
+        (Option.fold ~none:Int64.max_int ~some:Int64.of_int max_body_size)
+      ~max_header_size
+      ~request:true
+      ~on_head
+      ~fail:(fun e -> (e :> request_error))
 
   let response ~max_header_size request_queue =
     let on_head t =
@@ -675,9 +689,15 @@ module Reader = struct
               | `Close_delimited -> Body (body, Close_delimited));
             Response_descriptor.handle_response respd response body)
     in
-    create ~max_header_size ~request:false ~on_head ~fail:(function
+    create
+      ~body_limit:Int64.max_int
+      ~max_header_size
+      ~request:false
+      ~on_head
+      ~fail:(function
       | (`Parse _ | `Header_too_large) as e -> e
-      | `Method_too_long | `Target_too_long -> `Header_too_large)
+      | `Method_too_long | `Target_too_long -> `Header_too_large
+      | `Body_too_large -> `Parse "body too large")
 
   let line t bs p stop =
     let o = t.out in
@@ -738,6 +758,10 @@ module Reader = struct
     Body.Reader.close body;
     t.state <- Done
 
+  let failed t error =
+    t.buffer <- Bigstring.empty;
+    t.state <- Fail (t.fail error)
+
   let ended t =
     drop t;
     match t.state with
@@ -749,15 +773,18 @@ module Reader = struct
       then (
         t.stage <- Trailer;
         t.state <- Body (body, Trailers))
-      else t.state <- Body (body, Chunk_data (Int64.of_int t.out.size))
+      else
+        let size = Int64.of_int t.out.size in
+        let received = Int64.add t.body_received size in
+        if Int64.compare received t.body_limit > 0
+        then failed t `Body_too_large
+        else (
+          t.body_received <- received;
+          t.state <- Body (body, Chunk_data size))
     | Body (body, Trailers) ->
       t.out.fields <- [];
       finish t body
     | Done | Head_done | Body _ | Fail _ | Cancelled_parse -> ()
-
-  let failed t error =
-    t.buffer <- Bigstring.empty;
-    t.state <- Fail (t.fail error)
 
   let too_large t =
     match t.stage with

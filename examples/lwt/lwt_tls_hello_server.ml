@@ -6,7 +6,8 @@ let request_handler _client_address reqd =
   Request_descriptor.respond_with_string
     reqd
     (Response.create ~headers `OK)
-    body
+    body;
+  Lwt.return_unit
 
 let error_handler _client_address ?request:_ error start_response =
   let body = start_response Headers.empty in
