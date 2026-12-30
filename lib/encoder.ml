@@ -335,6 +335,7 @@ let close t =
   flush_buffer t
 
 let is_closed t = t.closed
+let buffer t = t.buffer
 
 let pending_bytes t =
   t.write_pos - t.scheduled_pos + (t.bytes_received - t.bytes_written)
