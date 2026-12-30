@@ -28,7 +28,7 @@
  (name vs_eio)
  (modules vs_eio)
  (optional)
- (libraries eio eio_main))
+ (libraries eio eio_main eio_linux))
 
 (executable
  (name server_ache_lwt)

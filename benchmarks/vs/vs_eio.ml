@@ -1,5 +1,9 @@
 let run ~port handler =
-  Eio_main.run @@ fun env ->
+  let int_env v = Option.map int_of_string (Sys.getenv_opt v) in
+  (match int_env "X10_QD", int_env "X10_SQPOLL" with
+   | None, None -> Eio_main.run
+   | queue_depth, polling_timeout -> fun f -> Eio_linux.run ?queue_depth ?polling_timeout f)
+  @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let socket =
     Eio.Net.listen
