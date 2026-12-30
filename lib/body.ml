@@ -73,12 +73,17 @@ module Reader = struct
   let ready_to_read t = Optional_thunk.call_if_some t.when_ready_to_read
 
   (* The application may keep bytes passed to [on_read]: never reuse them. *)
-  let write t bs ~off ~len =
+  let write t bs ~off ~len ~expected =
     if (not t.closed) && (not t.discarding) && len > 0
     then (
       if Bigstringaf.length t.buffer - (t.off + t.len) < len
       then (
-        let buffer = Bigstringaf.create (max 0x1000 ((2 * t.len) + len)) in
+        let floor =
+          if Int64.compare expected (Int64.of_int (0x1000 - t.len)) < 0
+          then t.len + Int64.to_int expected
+          else 0x1000
+        in
+        let buffer = Bigstringaf.create (max floor ((2 * t.len) + len)) in
         Bigstringaf.blit t.buffer ~src_off:t.off buffer ~dst_off:0 ~len:t.len;
         t.buffer <- buffer;
         t.off <- 0);

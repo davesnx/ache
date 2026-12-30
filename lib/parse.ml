@@ -793,13 +793,13 @@ module Reader = struct
           t.buffered <- 0;
           parse_lines t bs ~off ~take more (nl + 1)))
 
-  let deliver body bs ~off ~len remaining =
+  let deliver body bs ~off ~len ~expected remaining =
     let n =
       if Int64.compare remaining (Int64.of_int len) < 0
       then Int64.to_int remaining
       else len
     in
-    Body.Reader.write body bs ~off ~len:n;
+    Body.Reader.write body bs ~off ~len:n ~expected;
     n
 
   let step t bs ~off ~len more =
@@ -826,7 +826,10 @@ module Reader = struct
             | _ -> "expected more from body chunk"));
       0
     | Body (body, ((Fixed remaining | Chunk_data remaining) as framing)) ->
-      let n = deliver body bs ~off ~len remaining in
+      let expected =
+        match framing with Fixed _ -> remaining | _ -> Int64.max_int
+      in
+      let n = deliver body bs ~off ~len ~expected remaining in
       let remaining = Int64.sub remaining (Int64.of_int n) in
       (match framing with
       | Fixed _ when remaining = 0L -> finish t body
@@ -844,7 +847,11 @@ module Reader = struct
           (if seen = 0 then Body (body, Chunk_crlf 1) else chunk_line t body);
         1)
     | Body (body, Close_delimited) ->
-      if len > 0 then ignore (deliver body bs ~off ~len Int64.max_int : int);
+      if len > 0
+      then
+        ignore
+          (deliver body bs ~off ~len ~expected:Int64.max_int Int64.max_int
+           : int);
       (match more with Complete -> finish t body | Incomplete -> ());
       len
 
