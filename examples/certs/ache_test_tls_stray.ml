@@ -8,6 +8,8 @@ type stray =
   | Close_notify  (** A close_notify alert, with the TCP connection open. *)
   | Empty_records of int
   (** That many empty application-data records, in one write. *)
+  | Key_updates of int
+  (** That many TLS 1.3 KeyUpdates that ask for the client's, in one write. *)
 
 let write socket s =
   try ignore (Unix.write_substring socket s 0 (String.length s) : int) with
@@ -19,27 +21,41 @@ let has_head s =
   in
   from 0
 
-(* Reads TLS records until the plaintext holds a request head, or the input
-   ends. *)
+(* Reads TLS records, one at a time, until the plaintext holds a request head,
+   or the input ends. Also returns the number of records without data or
+   close_notify: after the handshake, the client's key updates. *)
 let read_head socket state =
   let buf = Bytes.create 0x4000 in
-  let rec loop state acc =
+  let rec loop state input acc updates =
     if has_head acc
-    then state, acc
+    then state, acc, updates
     else
       match Unix.read socket buf 0 (Bytes.length buf) with
-      | 0 | (exception Unix.Unix_error _) -> state, acc
-      | n ->
-        (match Tls.Engine.handle_tls state (Bytes.sub_string buf 0 n) with
-        | Ok (state, eof, `Response response, `Data data) ->
-          Option.iter (write socket) response;
-          let acc = acc ^ Option.value data ~default:"" in
-          if Option.is_some eof then state, acc else loop state acc
-        | Error (_, `Response response) ->
-          write socket response;
-          state, acc)
+      | 0 | (exception Unix.Unix_error _) -> state, acc, updates
+      | n -> records state (input ^ Bytes.sub_string buf 0 n) acc updates
+  and records state input acc updates =
+    let length = String.length input in
+    if length < 5 || length < 5 + String.get_uint16_be input 3
+    then loop state input acc updates
+    else
+      let size = 5 + String.get_uint16_be input 3 in
+      match Tls.Engine.handle_tls state (String.sub input 0 size) with
+      | Ok (state, eof, `Response response, `Data data) ->
+        Option.iter (write socket) response;
+        let acc = acc ^ Option.value data ~default:"" in
+        if Option.is_some eof
+        then state, acc, updates
+        else
+          records
+            state
+            (String.sub input size (length - size))
+            acc
+            (if Option.is_none data then updates + 1 else updates)
+      | Error (_, `Response response) ->
+        write socket response;
+        state, acc, updates
   in
-  loop state ""
+  loop state "" "" 0
 
 let send socket state s =
   match Tls.Engine.send_application_data state [ s ] with
@@ -71,11 +87,23 @@ let send_stray socket state = function
     let state, data = records state [] n in
     write socket data;
     state
+  | Key_updates n ->
+    let rec updates state acc = function
+      | 0 -> state, String.concat "" (List.rev acc)
+      | n ->
+        (match Tls.Engine.key_update ~request:true state with
+        | Ok (state, data) -> updates state (data :: acc) (n - 1)
+        | Error _ -> failwith "Ache_test_tls_stray: key update needs TLS 1.3")
+    in
+    let state, data = updates state [] n in
+    write socket data;
+    state
 
 (* For each of [strays] in turn: accepts a connection, answers the first request
    with [200 ok], sends the stray 50 ms later, and answers a second request with
-   [200 real] if one comes within 1 s. The domain returns the heads of the
-   second requests ([""] for none). *)
+   [200 real] if one comes within 1 s. The domain returns, for each, the head of
+   the second request ([""] for none) and the number of key updates the client
+   sent after the stray. *)
 let start config strays =
   let listening = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
   Unix.setsockopt listening Unix.SO_REUSEADDR true;
@@ -91,14 +119,14 @@ let start config strays =
     Fun.protect
       ~finally:(fun () -> Unix.close socket)
       (fun () ->
-         let state, _ = read_head socket (Tls.Engine.server config) in
+         let state, _, _ = read_head socket (Tls.Engine.server config) in
          let state =
            send socket state "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
          in
          Unix.sleepf 0.05;
          let state = send_stray socket state stray in
          Unix.setsockopt_float socket Unix.SO_RCVTIMEO 1.0;
-         let state, second = read_head socket state in
+         let state, second, updates = read_head socket state in
          (* After its close_notify the server sends nothing more. *)
          if has_head second && stray <> Close_notify
          then
@@ -108,10 +136,10 @@ let start config strays =
                 state
                 "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nreal"
               : Tls.Engine.state);
-         second)
+         second, updates)
   in
   let serve stray =
-    try serve stray with exn -> "exception " ^ Printexc.to_string exn
+    try serve stray with exn -> "exception " ^ Printexc.to_string exn, 0
   in
   ( port
   , Domain.spawn (fun () ->
@@ -134,8 +162,8 @@ let cases =
   ; "close_notify", Close_notify, "Connection_closed"
   ; "a key update", Key_update, "200 real"
   ; "an empty line", Data "\r\n", "200 real"
-  ; ( "32 KiB of empty records: records across two 16 KiB reads"
-    , Empty_records 1500
+  ; ( "15 KiB of empty records: less than the idle check reads"
+    , Empty_records 700
     , "200 real" )
   ]
 

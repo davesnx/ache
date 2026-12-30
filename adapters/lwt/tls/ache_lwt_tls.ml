@@ -164,9 +164,10 @@ let client_of_fd config ~(peer : peer) fd =
    give them to the TLS engine. Response bytes other than CR and LF, a
    close_notify or the end of TCP mean that the connection must not be reused
    (undici GHSA-35p6-xmwp-9g52). Decrypted bytes stay for the next read; a
-   session ticket or a key update is not input. Reading stops at the first
-   response byte. A blocking descriptor may be read by a Lwt thread at the same
-   time: only the bytes that reads returned are looked at then. *)
+   session ticket or a key update is not input. It reads at most 16 KiB; more
+   input also means that the connection must not be reused. A blocking
+   descriptor may be read by a Lwt thread at the same time: only the bytes that
+   reads returned are looked at then. *)
 let input_waiting t =
   let fd = Lwt_unix.unix_file_descr t.fd in
   let ready () = not (Lwt.is_sleeping t.answering) in
@@ -178,8 +179,10 @@ let input_waiting t =
       | Lwt.Return false -> true
       | Lwt.Return true | Lwt.Fail _ | Lwt.Sleep -> false
     then Tls_session.poll t.session ~ready ~feed:(feed t) fd
+    else Tls_session.waiting t.session
   with
-  | () | (exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) ->
+  | waiting -> waiting
+  | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _) ->
     Tls_session.waiting t.session
   | exception (Unix.Unix_error _ | Tls_lwt.Tls_alert _ | Tls_lwt.Tls_failure _)
     ->

@@ -352,7 +352,7 @@ let start_flood_server () =
       Fun.protect
         ~finally:(fun () -> Unix.close socket)
         (fun () ->
-           let state, _ =
+           let state, _, _ =
              Ache_test_tls_stray.read_head
                socket
                (Tls.Engine.server server_config)
@@ -1404,7 +1404,7 @@ module Make (R : RUNTIME) = struct
     Alcotest.(check (list bool))
       "second requests sent"
       Ache_test_tls_stray.second_requests_sent
-      (List.map (fun second -> second <> "") (Domain.join server))
+      (List.map (fun (second, _) -> second <> "") (Domain.join server))
 
   let test_idle_flood () =
     let port, server = start_flood_server () in
@@ -1424,4 +1424,42 @@ module Make (R : RUNTIME) = struct
          total)
       true
       (written <= total - (1024 * 1024))
+
+  (* Client: more key updates than the idle check reads (16 KiB) wait on an idle
+     connection. Each one costs the client a key derivation, so the check does
+     not reuse the connection rather than process them all. *)
+  let test_idle_key_updates () =
+    let key_updates = 1000 in
+    let port, server =
+      Ache_test_tls_stray.start
+        server_config
+        [ Key_updates key_updates; Close_notify ]
+    in
+    let second = ref "" in
+    run port (fun socket ->
+      let* client = client socket in
+      let* first = stray_outcome client in
+      Alcotest.(check string) "first" "200 ok" first;
+      await_bytes socket 0x4000;
+      let* outcome = stray_outcome client in
+      second := outcome;
+      shutdown client);
+    run port (fun socket ->
+      let* client = client socket in
+      let* first = stray_outcome client in
+      Alcotest.(check string) "on a new connection" "200 ok" first;
+      shutdown client);
+    match Domain.join server with
+    | [ (head, answered); _ ] ->
+      (* A key update record is 27 bytes. *)
+      if answered > 0x4000 / 27
+      then
+        Alcotest.failf
+          "the client answered %d of %d key updates (second request: %s)"
+          answered
+          key_updates
+          !second;
+      Alcotest.(check string) "second" "Connection_closed" !second;
+      Alcotest.(check string) "no second request" "" head
+    | _ -> assert false
 end

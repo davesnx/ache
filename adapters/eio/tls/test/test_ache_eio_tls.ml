@@ -387,6 +387,25 @@ end
 
 include Make (R)
 
+(* The idle check reads the socket only on a non-blocking descriptor
+   ([eio_posix]); with io_uring it looks only at the records that reads
+   returned. *)
+module Posix = Make (struct
+    include R
+
+    let run ?rcvbuf:_ port f =
+      Eio_posix.run (fun env ->
+        Eio.Switch.run (fun sw ->
+          f
+            { sw
+            ; flow =
+                Eio.Net.connect
+                  ~sw
+                  (Eio.Stdenv.net env)
+                  (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+            }))
+  end)
+
 (* tls-eio 2.1.5 raises End_of_file at the end of TCP with or without
    close_notify, so a client on a plain Tls_eio flow cannot see the
    truncation. *)
@@ -1230,6 +1249,11 @@ let () =
             "client: TLS records on an idle connection"
             `Quick
             test_stray_records_on_idle_connection
+        ; Alcotest.test_case
+            "client: an idle connection with over 16 KiB of key updates is not \
+             reused"
+            `Quick
+            Posix.test_idle_key_updates
         ; Alcotest.test_case
             "a streamed response: one TLS record for each 16 KiB"
             `Quick

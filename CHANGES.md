@@ -369,7 +369,9 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   head is complete, and `Client.request` checks an idle socket for such
   bytes before it writes (undici GHSA-35p6-xmwp-9g52). The TLS clients
   decrypt the records that wait, so a session ticket or a key update does
-  not close the connection.
+  not close the connection. They read at most 16 KiB of them: more closes
+  the connection, so that a server cannot make each reuse pay for an
+  unbounded number of key updates.
 - `ache-lwt-tls` and the client of `ache-eio-tls` drive `Tls.Engine`
   themselves, as `ache-miou-tls` does, instead of `Tls_lwt.Unix` and
   `Tls_eio`.

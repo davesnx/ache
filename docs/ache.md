@@ -297,16 +297,20 @@ let () =
   returned and the connection has not handled yet, or that wait on the
   socket, and for the end of input; if there are some, the connection closes
   and the request gets `` `Connection_closed `` instead of them as its
-  response (undici GHSA-35p6-xmwp-9g52). `Ache_eio.Client.request` yields
-  twice first, so that a read that io_uring completed returns. The socket is
+  response (undici GHSA-35p6-xmwp-9g52). `Ache_eio.Client.request` looks
+  at the socket, then yields twice, so that a read that io_uring completed
+  returns, and looks again. The socket is
   looked at by `ache-lwt` and `ache-miou`, and by `ache-eio` on a
   non-blocking descriptor (`eio_posix`). The TLS clients of
   `ache-lwt-tls`, `ache-eio-tls` and `ache-miou-tls` read the TLS records
   that wait on the socket, without blocking, and decrypt them: application
   data other than empty lines, a `close_notify` or the end of TCP closes
   the connection; a session ticket or a key update does not, and decrypted
-  bytes are kept for the next read. On a blocking descriptor (Lwt) or with
-  io_uring (Eio) they look only at the records that reads returned.
+  bytes are kept for the next read. They read at most 16 KiB: when more
+  waits, the connection closes without decrypting it, since each TLS 1.3
+  key update costs a key derivation and their number has no limit. On a
+  blocking descriptor (Lwt) or with io_uring (Eio) they look only at the
+  records that reads returned.
 - Interim 1xx responses other than 101 are dropped. After a 101, or a 2xx
   response to `CONNECT`, the client stops reading HTTP and `upgrade` gives
   the bytes after the head to the new protocol.

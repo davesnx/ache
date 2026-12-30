@@ -104,8 +104,8 @@ let epoch t = Tls.Engine.epoch (Tls_session.state t.session)
    give them to the TLS engine. Response bytes other than CR and LF, a
    close_notify or the end of TCP mean that the connection must not be reused
    (undici GHSA-35p6-xmwp-9g52). Decrypted bytes stay for the next read; a
-   session ticket or a key update is not input. Reading stops at the first
-   response byte. *)
+   session ticket or a key update is not input. It reads at most 16 KiB; more
+   input also means that the connection must not be reused. *)
 let input_waiting t =
   let fd = Miou_unix.to_file_descr t.fd in
   let ready () =
@@ -114,7 +114,8 @@ let input_waiting t =
     | _ :: _, _, _ -> true
   in
   match Tls_session.poll t.session ~ready ~feed:(feed t) fd with
-  | () | (exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) ->
+  | waiting -> waiting
+  | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _) ->
     Tls_session.waiting t.session
   | exception
       ( Unix.Unix_error _ | Tls_miou_unix.Tls_alert _

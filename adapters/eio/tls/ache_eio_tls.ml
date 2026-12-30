@@ -85,18 +85,22 @@ module Client_flow = struct
      them to the TLS engine. Response bytes other than CR and LF, a close_notify
      or the end of TCP mean that the connection must not be reused (undici
      GHSA-35p6-xmwp-9g52). Decrypted bytes stay for the next read; a session
-     ticket or a key update is not input. Reading stops at the first response
-     byte. Without a non-blocking descriptor ([eio_linux]) only the records that
-     reads returned are looked at. *)
+     ticket or a key update is not input. It reads at most 16 KiB; more input
+     also means that the connection must not be reused. Without a non-blocking
+     descriptor ([eio_linux]) only the records that reads returned are looked
+     at. *)
   let input_waiting t () =
+    let buffered () = Tls_session.waiting t.session in
     let poll =
       Tls_session.poll t.session ~ready:(fun () -> true) ~feed:(feed t)
     in
     match
-      Option.iter (fun fd -> Eio_unix.Fd.use fd ~if_closed:ignore poll) t.fd
+      Option.fold t.fd ~none:(buffered ()) ~some:(fun fd ->
+        Eio_unix.Fd.use fd ~if_closed:buffered poll)
     with
-    | () | (exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) ->
-      Tls_session.waiting t.session
+    | waiting -> waiting
+    | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _) ->
+      buffered ()
     | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
     | exception _ -> true
 

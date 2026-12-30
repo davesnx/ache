@@ -1381,17 +1381,21 @@ module Client = struct
     if !(t.reuse_deadline) <= Time.current Time.system then close_now t;
     (* Response bytes that wait on an idle connection would be taken as the
        response to this request (undici GHSA-35p6-xmwp-9g52): close the
-       connection instead. io_uring completes a read before its fiber runs:
-       yield so that a complete read returns, then look at what reads returned
-       and at the socket. *)
+       connection instead. The socket is looked at before the read fiber runs,
+       which on [eio_posix] would read all the input that waits. io_uring
+       completes a read before its fiber runs: yield so that a complete read
+       returns, then look at what reads returned and at the socket. *)
     let waiting () =
       Ache.Ache_private.Client_connection.is_waiting t.connection
     in
     if waiting ()
-    then (
-      Fiber.yield ();
-      Fiber.yield ();
-      if waiting () && (!(t.unread) || t.input_waiting ()) then close_now t);
+    then
+      if t.input_waiting ()
+      then close_now t
+      else (
+        Fiber.yield ();
+        Fiber.yield ();
+        if waiting () && (!(t.unread) || t.input_waiting ()) then close_now t);
     t.reuse_deadline := Float.infinity;
     Ache.Client_connection.request
       t.connection

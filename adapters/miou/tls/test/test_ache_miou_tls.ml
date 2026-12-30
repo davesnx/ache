@@ -945,6 +945,10 @@ let () =
             "client: TLS records on an idle connection"
             test_stray_records_on_idle_connection
         ; case
+            "client: an idle connection with over 16 KiB of key updates is not \
+             reused"
+            test_idle_key_updates
+        ; case
             "client: an idle connection flooded with data is dropped at the \
              first byte"
             test_idle_flood

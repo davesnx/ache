@@ -80,18 +80,22 @@ let has_response_byte t =
 
 let waiting t = ended t || has_response_byte t
 
+(* TLS 1.3 sets no limit on key updates, and one record can hold thousands, each
+   a key derivation for the client. A read that fills [buf] may leave more input
+   waiting: the connection is then not reused, and nothing is decrypted, so that
+   the check costs at most one read and the decryption of less than 16 KiB. *)
 let poll t ~ready ~feed fd =
-  let buf = Bytes.create 0x4000 in
-  let rec poll () =
-    if (not (waiting t)) && ready ()
-    then
-      match Unix.read fd buf 0 (Bytes.length buf) with
-      | 0 -> set_tcp_eof t
-      | n ->
-        feed (Bytes.sub_string buf 0 n);
-        poll ()
-  in
-  poll ()
+  if waiting t || not (ready ())
+  then waiting t
+  else
+    let buf = Bytes.create 0x4000 in
+    match Unix.read fd buf 0 (Bytes.length buf) with
+    | n when n > 0 && n < Bytes.length buf ->
+      feed (Bytes.sub_string buf 0 n);
+      waiting t
+    | _ ->
+      set_tcp_eof t;
+      true
 
 (* ocaml-tls makes one record for each string it is given, so the iovecs are
    joined into strings of up to 16 KiB, the largest record. *)
