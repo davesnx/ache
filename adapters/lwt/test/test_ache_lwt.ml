@@ -962,6 +962,23 @@ let test_websocket_cancelled_receive_then_close () =
     None
     (Lwt_main.run (receive_within 0.5 ws))
 
+let test_websocket_receive_in_callback () =
+  let ws, feed, (_ : unit -> unit) = ws_sans_io () in
+  let received = ref [] in
+  let receive name = Lwt.map (fun m -> name, m) (receive_text ws) in
+  let note message = received := message :: !received in
+  (* Outside a callback, [feed] runs the first one at once: it calls [receive]
+     again while the second still waits. *)
+  Lwt.on_success (receive "1") (fun message ->
+    note message;
+    Lwt.on_success (receive "3") note);
+  Lwt.on_success (receive "2") note;
+  List.iter (fun text -> feed (ws_frame 0x1 text)) [ "a"; "b"; "c" ];
+  Alcotest.(check (list (pair string (option string))))
+    "each receive gets a message, the oldest first"
+    [ "1", Some "a"; "2", Some "b"; "3", Some "c" ]
+    (List.rev !received)
+
 let test_websocket_cancelled_receives_bounded () =
   let ws, feed, (_ : unit -> unit) = ws_sans_io () in
   let cancel_many n =
@@ -1489,124 +1506,74 @@ let test_failing_shutdown_and_close () =
             Lwt_unix.close socket));
   Alcotest.(check int) "close called once" 1 !closes
 
-let check_expired name expected promise =
-  Alcotest.(check bool) name expected (not (Lwt.is_sleeping promise))
+let recorded_timer clock =
+  let calls = ref [] in
+  ( Ache_lwt.Timer.create clock (fun () ->
+      calls := clock.Ache_lwt.Clock.now () :: !calls)
+  , fun name expected ->
+      Alcotest.(check (list (float 0.))) name expected (List.rev !calls) )
 
-let test_timeout_expires () =
+let test_timer () =
   let clock, advance = manual_clock () in
-  let timer = Ache_lwt.Timeout.create ~clock 0.25 in
-  Ache_lwt.Timeout.set timer;
-  let expired = Ache_lwt.Timeout.expired timer in
-  advance 0.125;
-  check_expired "at 0.125" false expired;
-  advance 0.125;
-  check_expired "at 0.25" true expired
-
-let test_timeout_set_moves_deadline () =
-  let clock, advance = manual_clock () in
-  let timer = Ache_lwt.Timeout.create ~clock 0.5 in
-  Ache_lwt.Timeout.set timer;
-  let expired = Ache_lwt.Timeout.expired timer in
+  let timer, check = recorded_timer clock in
+  Ache_lwt.Timer.set timer 0.5;
   advance 0.25;
-  Ache_lwt.Timeout.set timer;
+  Ache_lwt.Timer.set timer 0.5;
   advance 0.375;
-  check_expired "at 0.625" false expired;
+  check "a later set moves it" [];
   advance 0.125;
-  check_expired "at 0.75" true expired;
-  Ache_lwt.Timeout.set timer;
-  let expired = Ache_lwt.Timeout.expired timer in
-  advance 0.375;
-  check_expired "set again, at 1.125" false expired;
-  advance 0.125;
-  check_expired "set again, at 1.25" true expired
-
-let test_timeout_stop () =
-  let clock, advance = manual_clock () in
-  let timer = Ache_lwt.Timeout.create ~clock 0.25 in
-  Ache_lwt.Timeout.set timer;
-  let expired = Ache_lwt.Timeout.expired timer in
-  Ache_lwt.Timeout.stop timer;
-  Ache_lwt.Timeout.stop timer;
+  check "at 0.75" [ 0.75 ];
   advance 1.;
-  check_expired "pending after stop" false expired;
-  Ache_lwt.Timeout.set timer;
-  advance 0.125;
-  check_expired "set after stop, at 1.125" false expired;
-  advance 0.125;
-  check_expired "set after stop, at 1.25" true expired
-
-let test_timeout_lengths () =
-  let clock, advance = manual_clock () in
-  let short = Ache_lwt.Timeout.create ~clock 0.125
-  and long = Ache_lwt.Timeout.create ~clock 0.5 in
-  Ache_lwt.Timeout.set long;
-  Ache_lwt.Timeout.set short;
-  let short_expired = Ache_lwt.Timeout.expired short
-  and long_expired = Ache_lwt.Timeout.expired long in
-  advance 0.125;
-  check_expired "short at 0.125" true short_expired;
-  check_expired "long at 0.125" false long_expired;
+  check "once" [ 0.75 ];
+  Ache_lwt.Timer.set timer 1.;
+  Ache_lwt.Timer.set timer 0.25;
   advance 0.25;
-  check_expired "long at 0.375" false long_expired;
-  advance 0.125;
-  check_expired "long at 0.5" true long_expired
+  check "an earlier set moves it" [ 0.75; 2. ];
+  Ache_lwt.Timer.set timer 0.25;
+  Ache_lwt.Timer.stop timer;
+  Ache_lwt.Timer.stop timer;
+  advance 1.;
+  check "stopped" [ 0.75; 2. ];
+  Ache_lwt.Timer.set timer 0.25;
+  advance 0.25;
+  check "set after stop" [ 0.75; 2.; 3.25 ]
 
-let test_timeout_cancelled_expired () =
+let test_timers_share_a_clock () =
   let clock, advance = manual_clock () in
-  let timer = Ache_lwt.Timeout.create ~clock 0.25 in
-  Ache_lwt.Timeout.set timer;
-  Lwt.cancel (Ache_lwt.Timeout.expired timer);
-  let expired = Ache_lwt.Timeout.expired timer in
-  advance 0.125;
-  check_expired "after cancel, at 0.125" false expired;
-  advance 0.125;
-  check_expired "after cancel, at 0.25" true expired
+  let late, check_late = recorded_timer clock
+  and early, check_early = recorded_timer clock in
+  let raising = Ache_lwt.Timer.create clock (fun () -> failwith "timer") in
+  let hook = !Lwt.async_exception_hook
+  and raised = ref 0 in
+  Fun.protect
+    ~finally:(fun () -> Lwt.async_exception_hook := hook)
+    (fun () ->
+       (Lwt.async_exception_hook := fun _ -> incr raised);
+       Ache_lwt.Timer.set late 0.5;
+       Ache_lwt.Timer.set raising 0.125;
+       Ache_lwt.Timer.set early 0.25;
+       advance 0.125;
+       advance 0.125;
+       check_early "early" [ 0.25 ];
+       check_late "late, at 0.25" [];
+       advance 0.25;
+       check_late "late" [ 0.5 ];
+       Alcotest.(check int) "raised" 1 !raised)
 
-(* A [set] of a queued timeout moves it behind the timeouts set after it was
-   queued: they expire first. *)
-let test_timeout_set_reorders () =
+(* A sleep that ends early does not lose the timer. *)
+let test_timer_early_sleep () =
   let clock, advance = manual_clock () in
-  let first = Ache_lwt.Timeout.create ~clock 0.5
-  and second = Ache_lwt.Timeout.create ~clock 0.5 in
-  let order = ref [] in
-  let record name timer =
-    Lwt.on_success (Ache_lwt.Timeout.expired timer) (fun () ->
-      order := (name, clock.now ()) :: !order)
+  let clock =
+    { clock with Ache_lwt.Clock.sleep = (fun s -> clock.sleep (s /. 2.)) }
   in
-  Ache_lwt.Timeout.set first;
-  advance 0.125;
-  Ache_lwt.Timeout.set second;
-  record "second" second;
-  advance 0.125;
-  Ache_lwt.Timeout.set first;
-  record "first" first;
-  let expiries = Alcotest.(list (pair string (float 0.))) in
+  let timer, check = recorded_timer clock in
+  Ache_lwt.Timer.set timer 1.;
+  advance 0.5;
+  check "at 0.5" [];
   advance 0.25;
-  Alcotest.check expiries "at 0.5" [] (List.rev !order);
-  advance 0.125;
-  Alcotest.check expiries "at 0.625" [ "second", 0.625 ] (List.rev !order);
-  advance 0.125;
-  Alcotest.check
-    expiries
-    "at 0.75"
-    [ "second", 0.625; "first", 0.75 ]
-    (List.rev !order)
-
-(* A timeout set over and over expires its length after the last [set]. *)
-let test_timeout_set_repeatedly () =
-  let clock, advance = manual_clock () in
-  let timer = Ache_lwt.Timeout.create ~clock 1. in
-  Ache_lwt.Timeout.set timer;
-  let expired = Ache_lwt.Timeout.expired timer in
-  for _ = 1 to 4 do
-    advance 0.25;
-    check_expired "pending while set" false expired;
-    Ache_lwt.Timeout.set timer
-  done;
-  advance 0.875;
-  check_expired "at 1.875" false expired;
-  advance 0.125;
-  check_expired "at 2" true expired
+  check "at 0.75" [];
+  advance 0.25;
+  check "at 1" [ 1. ]
 
 let test_flood_does_not_block_event_loop () =
   let flood_seconds = 2.0 in
@@ -1723,14 +1690,6 @@ let test_stream_does_not_block_event_loop () =
             Alcotest.(check bool) "served after the stream" false !starved;
             read_all first >>= fun (_ : string) ->
             Lwt_unix.close first >>= fun () -> Lwt_unix.close second))
-
-let test_timeout_create_must_be_positive () =
-  List.iter
-    (fun seconds ->
-       match Ache_lwt.Timeout.create seconds with
-       | (_ : Ache_lwt.Timeout.t) -> Alcotest.failf "accepted %g" seconds
-       | exception Invalid_argument _ -> ())
-    [ 0.; -1.; Float.nan ]
 
 let slow_request = "GET /slow HTTP/1.1\r\nhost: localhost\r\n\r\n"
 
@@ -2627,97 +2586,6 @@ let test_keep_alive_hint_max () =
       output;
     Lwt_unix.close socket)
 
-(* [Ok body] or the client error of a request. *)
-let request_result client target =
-  let p, u = Lwt.wait () in
-  let body =
-    Ache_lwt.Client.request
-      client
-      (Request.create
-         ~headers:(Headers.of_list [ "host", "localhost" ])
-         `GET
-         target)
-      ~error_handler:(fun error ->
-        if Lwt.is_sleeping p then Lwt.wakeup_later u (Error error))
-      ~response_handler:(fun _ response_body ->
-        Lwt.async (fun () ->
-          read_body response_body >|= fun body ->
-          if Lwt.is_sleeping p then Lwt.wakeup_later u (Ok body)))
-  in
-  Body.Writer.close body;
-  p
-
-let check_hello name = function
-  | Ok body -> Alcotest.(check string) name "hello world" body
-  | Error _ -> Alcotest.failf "%s: request failed" name
-
-let test_client_reuse_deadline () =
-  with_server ~idle_timeout:3.5 (fun connect ->
-    connect () >>= Ache_lwt.Client.create_connection >>= fun client ->
-    request_result client "/hello" >>= fun first ->
-    check_hello "first" first;
-    Lwt_unix.sleep 0.3 >>= fun () ->
-    request_result client "/hello" >>= fun second ->
-    check_hello "reused within the deadline" second;
-    Alcotest.(check int) "one connection" 1 (List.length !server_sockets);
-    Alcotest.(check bool) "open" false (Ache_lwt.Client.is_closed client);
-    Lwt_unix.sleep 1.2 >>= fun () ->
-    Alcotest.(check bool)
-      "closed 1 s (3 - 2) after the response"
-      true
-      (Ache_lwt.Client.is_closed client);
-    request_result client "/hello" >>= fun third ->
-    (match third with
-    | Error `Connection_closed -> ()
-    | Ok _ -> Alcotest.fail "request after the deadline served"
-    | Error _ -> Alcotest.fail "unexpected error");
-    Lwt_unix.sleep 0.05);
-  Alcotest.(check int)
-    "the late request never reached the server"
-    2
-    !requests_seen
-
-let test_client_deadline_before_timer () =
-  with_server ~idle_timeout:2.5 (fun connect ->
-    connect () >>= Ache_lwt.Client.create_connection >>= fun client ->
-    request_result client "/hello" >>= fun first ->
-    check_hello "first" first;
-    (* timeout=2: s = 0, the connection is not reusable at once. *)
-    request_result client "/hello" >>= fun second ->
-    (match second with
-    | Error `Connection_closed -> ()
-    | Ok _ -> Alcotest.fail "reused with timeout=2"
-    | Error _ -> Alcotest.fail "unexpected error");
-    Ache_lwt.Client.shutdown client);
-  Alcotest.(check int) "one request served" 1 !requests_seen
-
-let test_client_deadline_timer_late () =
-  with_server ~idle_timeout:3.5 (fun connect ->
-    connect () >>= Ache_lwt.Client.create_connection >>= fun client ->
-    request_result client "/hello" >>= fun first ->
-    check_hello "first" first;
-    Lwt_unix.sleep 0.05 >>= fun () ->
-    (* Block the event loop past the deadline, so its timer has not run. *)
-    Unix.sleepf 1.1;
-    request_result client "/hello" >>= fun second ->
-    (match second with
-    | Error `Connection_closed -> ()
-    | Ok _ -> Alcotest.fail "reused past the deadline"
-    | Error _ -> Alcotest.fail "unexpected error");
-    Ache_lwt.Client.shutdown client);
-  Alcotest.(check int) "one request served" 1 !requests_seen
-
-let test_client_without_hint () =
-  with_server ?idle_timeout:None (fun connect ->
-    connect () >>= Ache_lwt.Client.create_connection >>= fun client ->
-    request_result client "/hello" >>= fun first ->
-    check_hello "first" first;
-    Lwt_unix.sleep 1.2 >>= fun () ->
-    Alcotest.(check bool) "open" false (Ache_lwt.Client.is_closed client);
-    request_result client "/hello" >>= fun second ->
-    check_hello "reused after 1.2 s" second;
-    Ache_lwt.Client.shutdown client)
-
 let rec wait_child pid =
   match Unix.waitpid [] pid with
   | _, status -> status
@@ -2906,6 +2774,9 @@ let () =
         ; ( "WebSocket cancelled receive, then close"
           , `Quick
           , test_websocket_cancelled_receive_then_close )
+        ; ( "WebSocket receive from the callback of a receive"
+          , `Quick
+          , test_websocket_receive_in_callback )
         ; ( "WebSocket cancelled receives do not pile up"
           , `Quick
           , test_websocket_cancelled_receives_bounded )
@@ -3049,36 +2920,11 @@ let () =
         ; ( "a WebSocket keeps idle_timeout and the 101 has no hint"
           , `Quick
           , test_websocket_idle_with_hint )
-        ; ( "the client closes a connection past its reuse deadline"
-          , `Quick
-          , test_client_reuse_deadline )
-        ; ( "timeout=2 makes a connection not reusable at once"
-          , `Quick
-          , test_client_deadline_before_timer )
-        ; ( "a request past the deadline fails before its timer runs"
-          , `Quick
-          , test_client_deadline_timer_late )
-        ; ( "without a hint the client keeps the connection"
-          , `Quick
-          , test_client_without_hint )
         ] )
-    ; ( "Timeout"
-      , [ "expires after its deadline", `Quick, test_timeout_expires
-        ; "set moves the deadline", `Quick, test_timeout_set_moves_deadline
-        ; "stop keeps it from expiring", `Quick, test_timeout_stop
-        ; "two lengths expire in order", `Quick, test_timeout_lengths
-        ; ( "set orders a timeout behind later ones"
-          , `Quick
-          , test_timeout_set_reorders )
-        ; ( "set over and over expires after the last"
-          , `Quick
-          , test_timeout_set_repeatedly )
-        ; ( "cancelling expired does not change it"
-          , `Quick
-          , test_timeout_cancelled_expired )
-        ; ( "create rejects a length that is not positive"
-          , `Quick
-          , test_timeout_create_must_be_positive )
+    ; ( "timers"
+      , [ "a timer is set, moved and stopped", `Quick, test_timer
+        ; "timers of one clock", `Quick, test_timers_share_a_clock
+        ; "a sleep that ends early", `Quick, test_timer_early_sleep
         ] )
     ; ( "Stack_overflow leaves Lwt_main.run"
       , List.map

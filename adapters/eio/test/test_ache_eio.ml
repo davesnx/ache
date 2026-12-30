@@ -3105,112 +3105,62 @@ let test_keep_alive_hint () =
        ~idle_timeout:(Some 3.5)
        3)
 
-(* A client on a socket pair; the test plays the server. *)
-let with_raw_server f =
-  Eio_main.run (fun env ->
-    let clock = Eio.Stdenv.clock env in
-    Eio.Time.with_timeout_exn clock 10.0 (fun () ->
-      Eio.Switch.run (fun sw ->
-        let client_socket, server = Eio_unix.Net.socketpair_stream ~sw () in
-        let client = Ache_eio.Client.create_connection ~sw client_socket in
-        let reader = Eio.Buf_read.of_flow server ~max_size:65536 in
-        let serve response =
-          let rec head () = if Eio.Buf_read.line reader <> "" then head () in
-          head ();
-          Eio.Flow.copy_string response server
-        in
-        f ~clock ~client ~server ~reader ~serve)))
+module Stream_flow = struct
+  type t =
+    { input : string Eio.Stream.t
+    ; output : Buffer.t
+    }
 
-let try_request client =
-  let p, u = Eio.Promise.create () in
-  let body =
-    Ache_eio.Client.request
-      client
-      (Request.create
-         ~headers:(Headers.of_list [ "host", "localhost" ])
-         `GET
-         "/")
-      ~error_handler:(fun error ->
-        Eio.Promise.resolve
-          u
-          (match error with
-          | `Connection_closed -> Error "Connection_closed"
-          | _ -> Error "another error"))
-      ~response_handler:(fun response body ->
-        Body.Reader.close body;
-        Eio.Promise.resolve u (Ok (Status.to_code response.status)))
-  in
-  Body.Writer.close body;
-  p
+  let read_methods = []
 
-let outcome = Alcotest.(result int string)
+  let single_read t buf =
+    let s = Eio.Stream.take t.input in
+    Cstruct.blit_from_string s 0 buf 0 (String.length s);
+    String.length s
 
-let hinted =
-  "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nKeep-Alive: timeout=3\r\n\r\n"
+  let single_write t bufs =
+    List.iter (fun b -> Buffer.add_string t.output (Cstruct.to_string b)) bufs;
+    Cstruct.lenv bufs
 
-let test_client_reuse_deadline () =
-  with_raw_server (fun ~clock ~client ~server:_ ~reader ~serve ->
-    let first = try_request client in
-    serve hinted;
-    Alcotest.check outcome "first" (Ok 200) (Eio.Promise.await first);
-    Eio.Time.sleep clock 0.3;
-    let second = try_request client in
-    serve hinted;
-    Alcotest.check
-      outcome
-      "reused within the hint"
-      (Ok 200)
-      (Eio.Promise.await second);
-    Eio.Time.sleep clock 0.6;
-    Alcotest.(check bool)
-      "open after 0.6 s"
-      false
-      (Ache_eio.Client.is_closed client);
-    Eio.Time.sleep clock 0.6;
-    Alcotest.(check bool)
-      "closed after 1.2 s"
-      true
-      (Ache_eio.Client.is_closed client);
-    Alcotest.check
-      outcome
-      "a request after the deadline"
-      (Error "Connection_closed")
-      (Eio.Promise.await (try_request client));
-    Alcotest.(check string)
-      "no bytes reach the server"
-      ""
-      (Eio.Buf_read.take_all reader))
+  let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
+  let shutdown _ _ = ()
+end
 
-let test_client_deadline_before_timer () =
-  (* timeout=2 gives 0 s: the next request closes the connection first, even if
-     the timer has not run. *)
-  with_raw_server (fun ~clock:_ ~client ~server:_ ~reader ~serve ->
-    let first = try_request client in
-    serve
-      "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nKeep-Alive: timeout=2\r\n\r\n";
-    Alcotest.check outcome "first" (Ok 200) (Eio.Promise.await first);
-    Alcotest.check
-      outcome
-      "next request"
-      (Error "Connection_closed")
-      (Eio.Promise.await (try_request client));
-    Alcotest.(check string)
-      "no bytes reach the server"
-      ""
-      (Eio.Buf_read.take_all reader))
-
-let test_client_no_hint () =
-  with_raw_server (fun ~clock ~client ~server:_ ~reader:_ ~serve ->
-    let plain = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n" in
-    let first = try_request client in
-    serve plain;
-    Alcotest.check outcome "first" (Ok 200) (Eio.Promise.await first);
-    Eio.Time.sleep clock 1.2;
-    Alcotest.(check bool) "open" false (Ache_eio.Client.is_closed client);
-    let second = try_request client in
-    serve plain;
-    Alcotest.check outcome "reused" (Ok 200) (Eio.Promise.await second);
-    Eio.Promise.await (Ache_eio.Client.shutdown client))
+(* A read returns stray bytes, and the request comes before the read loop gives
+   them to the connection. *)
+let test_client_stray_bytes_in_buffer () =
+  Eio_main.run (fun _ ->
+    Eio.Switch.run (fun sw ->
+      let input = Eio.Stream.create 1
+      and output = Buffer.create 16 in
+      let client =
+        Ache_eio.Client.create_connection
+          ~sw
+          (Eio.Resource.T
+             ( { Stream_flow.input; output }
+             , Eio.Flow.Pi.two_way (module Stream_flow) ))
+      in
+      Eio.Fiber.yield ();
+      let error = ref None in
+      Eio.Fiber.both
+        (fun () ->
+           Body.Writer.close
+             (Ache_eio.Client.request
+                client
+                (Request.create
+                   ~headers:(Headers.of_list [ "host", "x" ])
+                   `GET
+                   "/")
+                ~error_handler:(fun e -> error := Some e)
+                ~response_handler:(fun _ _ -> Alcotest.fail "a response")))
+        (fun () ->
+           Eio.Stream.add input "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+      Eio.Promise.await (Ache_eio.Client.shutdown client);
+      Alcotest.(check bool)
+        "Connection_closed"
+        true
+        (!error = Some `Connection_closed);
+      Alcotest.(check string) "written" "" (Buffer.contents output)))
 
 let () =
   Alcotest.run
@@ -3220,6 +3170,9 @@ let () =
       , [ ( "a closed connection gives its buffers to the pool"
           , `Quick
           , test_buffer_pool )
+        ; ( "client: stray bytes that a read returned are not a response"
+          , `Quick
+          , test_client_stray_bytes_in_buffer )
         ; ( "a cancelled connection gives its read buffer back"
           , `Quick
           , test_buffer_pool_cancelled )
@@ -3332,17 +3285,7 @@ let () =
           , test_write_timeout_not_during_yield )
         ] )
     ; ( "keep-alive"
-      , [ "the server sends the hint", `Quick, test_keep_alive_hint
-        ; ( "the client closes the connection at the reuse deadline"
-          , `Quick
-          , test_client_reuse_deadline )
-        ; ( "a request past the deadline closes first, before the timer"
-          , `Quick
-          , test_client_deadline_before_timer )
-        ; ( "without a hint the client keeps the connection"
-          , `Quick
-          , test_client_no_hint )
-        ] )
+      , [ "the server sends the hint", `Quick, test_keep_alive_hint ] )
     ; ( "stop"
       , [ ( "an idle connection closes at once, no clock"
           , `Quick

@@ -27,7 +27,7 @@
 #define ACHE_SEND_FLAGS MSG_DONTWAIT
 #endif
 
-value ache_miou_sendmsg(value fd, value iovecs) {
+value ache_sendmsg(value fd, value iovecs) {
   struct iovec iov[ACHE_IOV_MAX];
   int count = 0;
   for (value cell = iovecs; cell != Val_emptylist && count < ACHE_IOV_MAX;
@@ -50,7 +50,7 @@ value ache_miou_sendmsg(value fd, value iovecs) {
   caml_uerror("sendmsg", Nothing);
 }
 
-value ache_miou_timerfd_create(value unit)
+value ache_timerfd_create(value unit)
 {
   (void)unit;
 #ifdef __linux__
@@ -63,7 +63,7 @@ value ache_miou_timerfd_create(value unit)
 #endif
 }
 
-value ache_miou_timerfd_set(value fd, double seconds)
+value ache_timerfd_set(value fd, double seconds)
 {
 #ifdef __linux__
   struct itimerspec its = { 0 };
@@ -86,12 +86,12 @@ value ache_miou_timerfd_set(value fd, double seconds)
   return Val_unit;
 }
 
-value ache_miou_timerfd_set_byte(value fd, value seconds)
+value ache_timerfd_set_byte(value fd, value seconds)
 {
-  return ache_miou_timerfd_set(fd, Double_val(seconds));
+  return ache_timerfd_set(fd, Double_val(seconds));
 }
 
-value ache_miou_timerfd_clear(value fd)
+value ache_timerfd_clear(value fd)
 {
   uint64_t expirations;
   ssize_t n = read(Int_val(fd), &expirations, sizeof expirations);

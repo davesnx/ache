@@ -74,25 +74,26 @@ module Upgradable = struct
   let next_read_operation { impl = Impl ((module Engine), engine, _) } =
     Engine.next_read_operation engine
 
-  let read { impl = Impl ((module Engine), engine, _) } = Engine.read engine
+  let read { impl = Impl ((module Engine), engine, _) } bs ~off ~len =
+    Engine.read engine bs ~off ~len
 
-  let read_eof { impl = Impl ((module Engine), engine, _) } =
-    Engine.read_eof engine
+  let read_eof { impl = Impl ((module Engine), engine, _) } bs ~off ~len =
+    Engine.read_eof engine bs ~off ~len
 
-  let yield_reader { impl = Impl ((module Engine), engine, _) } =
-    Engine.yield_reader engine
+  let yield_reader { impl = Impl ((module Engine), engine, _) } k =
+    Engine.yield_reader engine k
 
   let next_write_operation { impl = Impl ((module Engine), engine, _) } =
     Engine.next_write_operation engine
 
-  let report_write_result { impl = Impl ((module Engine), engine, _) } =
-    Engine.report_write_result engine
+  let report_write_result { impl = Impl ((module Engine), engine, _) } result =
+    Engine.report_write_result engine result
 
-  let yield_writer { impl = Impl ((module Engine), engine, _) } =
-    Engine.yield_writer engine
+  let yield_writer { impl = Impl ((module Engine), engine, _) } k =
+    Engine.yield_writer engine k
 
-  let report_exn { impl = Impl ((module Engine), engine, _) } =
-    Engine.report_exn engine
+  let report_exn { impl = Impl ((module Engine), engine, _) } exn =
+    Engine.report_exn engine exn
 
   let is_closed { impl = Impl ((module Engine), engine, _) } =
     Engine.is_closed engine
@@ -156,9 +157,12 @@ module Buffer = struct
       t.off <- 0)
 
   let get t ~f =
-    let n = f t.buffer ~off:t.off ~len:t.len in
-    t.off <- t.off + n;
-    t.len <- t.len - n;
+    let { off; len; _ } = t in
+    (* [f] may wait: its bytes are not input that waits. *)
+    t.len <- 0;
+    let n = f t.buffer ~off ~len in
+    t.off <- off + n;
+    t.len <- len - n;
     if t.len = 0 then t.off <- 0;
     t.unread <- n > 0 && t.len > 0;
     n

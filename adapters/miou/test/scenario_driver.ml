@@ -3,6 +3,13 @@ open Ache_test_scenarios
 let sleep = Miou_unix.sleep
 let in_handler f = f ()
 
+let both f g =
+  let first = Miou.async f in
+  let second = Miou.async g in
+  List.iter
+    (function Ok () -> () | Error exn -> raise exn)
+    (Miou.await_all [ first; second ])
+
 let run f =
   Miou_unix.run ~domains:0 (fun () ->
     let timer () =
@@ -26,20 +33,12 @@ module Counted_io = struct
   let read t buffer ~off ~len =
     match t.fault with
     | Read_fails -> failwith "read failed"
-    | Endless_input { input; yields } when t.reads > 0 ->
-      if yields then Miou.yield ();
+    | Endless_input input when t.reads > 0 ->
       t.reads <- t.reads + 1;
-      if (not yields) && t.reads > endless_reads
-      then raise End_of_file
-      else
-        let len = Int.min len (String.length input) in
-        Ache.Bigstring.blit_from_string
-          input
-          ~src_off:0
-          buffer
-          ~dst_off:off
-          ~len;
-        len
+      check_endless t.reads;
+      let len = Int.min len (String.length input) in
+      Ache.Bigstring.blit_from_string input ~src_off:0 buffer ~dst_off:off ~len;
+      len
     | No_fault | Write_fails | Endless_input _ | Slow_writes _ ->
       t.reads <- t.reads + 1;
       (match Miou_unix.read_bigstring t.fd buffer ~off ~len with

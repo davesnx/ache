@@ -1779,10 +1779,43 @@ let connect_beside () =
   let client, server = socket_pair () in
   client, serve_beside ~request_handler server
 
+let block_in_flush client =
+  let body =
+    Ache_miou.Client.request
+      client
+      (Request.create
+         ~headers:
+           (Headers.of_list
+              [ "host", "localhost"; "transfer-encoding", "chunked" ])
+         `POST
+         "/block")
+      ~error_handler:ignore
+      ~response_handler:(fun _ _ -> ())
+  in
+  Body.Writer.write_string body "first";
+  Body.Writer.flush body (fun _ ->
+    block ();
+    Body.Writer.close body)
+
+module Blocking_echo = struct
+  include Echo
+
+  let report_write_result t result =
+    report_write_result t result;
+    block ()
+end
+
+let block_in_upgrade client =
+  Ache_miou.Client.upgrade
+    client
+    (Runtime.make
+       (module Blocking_echo)
+       (Echo.create ~pending:"first" (fun _ _ -> ())))
+
 (* A client leads the domain's timers: a response with [Keep-Alive: timeout=60]
-   gives its reads a deadline. A flush callback of its next request body blocks;
+   gives its reads a deadline. [block_in] then blocks in a callback of a write;
    a server connection of the domain still gets its head timeout on time. *)
-let test_client_flush_callback_blocks_leader () =
+let test_client_callback_blocks_leader block_in () =
   Miou_unix.run ~domains:0 (fun () ->
     with_timeout 10.0 (fun () ->
       application_blocked := false;
@@ -1807,22 +1840,7 @@ let test_client_flush_callback_blocks_leader () =
              "/hint")
       in
       Miou.await_exn respond;
-      let body =
-        Ache_miou.Client.request
-          client
-          (Request.create
-             ~headers:
-               (Headers.of_list
-                  [ "host", "localhost"; "transfer-encoding", "chunked" ])
-             `POST
-             "/block")
-          ~error_handler:ignore
-          ~response_handler:(fun _ _ -> ())
-      in
-      Body.Writer.write_string body "first";
-      Body.Writer.flush body (fun _ ->
-        block ();
-        Body.Writer.close body);
+      block_in client;
       Miou_unix.sleep 0.1;
       Alcotest.(check bool) "the application blocks" true !application_blocked;
       head_timeout_beside ~from:0. connect_beside;
@@ -2988,103 +3006,6 @@ let test_keep_alive_hint () =
       (read_all socket);
     Miou_unix.close socket)
 
-(* [hint_server listening ~hint] serves the requests of one connection with "ok"
-   and [hint] as the Keep-Alive field, and returns how many it served and
-   whether any byte came after the last one. *)
-let hint_server listening ~hint =
-  let socket, _ = Miou_unix.accept listening in
-  Fun.protect
-    ~finally:(fun () -> Miou_unix.close socket)
-    (fun () ->
-       let served = ref 0
-       and extra = ref false in
-       let response =
-         "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n"
-         ^ (match hint with
-           | Some hint -> "Keep-Alive: " ^ hint ^ "\r\n"
-           | None -> "")
-         ^ "\r\nok"
-       in
-       let byte = Bytes.create 1 in
-       (* [line] holds the bytes of the current line, [pending] whether a byte
-          came since the last response. *)
-       let rec loop line =
-         match Miou_unix.read socket byte with
-         | 0 | (exception Unix.Unix_error _) -> ()
-         | _ ->
-           extra := true;
-           (match Bytes.get byte 0 with
-           | '\n' when line = "" ->
-             incr served;
-             extra := false;
-             Miou_unix.write socket response;
-             loop ""
-           | '\n' -> loop ""
-           | '\r' -> loop line
-           | c -> loop (line ^ String.make 1 c))
-       in
-       loop "";
-       !served, !extra)
-
-let test_client_reuse_deadline () =
-  let run ~hint ~closes =
-    Miou_unix.run ~domains:0 (fun () ->
-      let listening = Miou_unix.tcpv4 () in
-      Miou_unix.bind_and_listen
-        listening
-        (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
-      let addr = Unix.getsockname (Miou_unix.to_file_descr listening) in
-      let server = Miou.async (fun () -> hint_server listening ~hint) in
-      with_timeout 10.0 (fun () ->
-        let socket = connect addr in
-        let client = Ache_miou.Client.create_connection socket in
-        let get () =
-          request
-            client
-            (Request.create
-               ~headers:(Headers.of_list [ "host", "localhost" ])
-               `GET
-               "/")
-        in
-        Alcotest.(check string) "first" "ok" (snd (get ()));
-        Miou_unix.sleep 0.3;
-        Alcotest.(check string) "reused" "ok" (snd (get ()));
-        Miou_unix.sleep 1.3;
-        Alcotest.(check bool)
-          "closed after the reuse deadline"
-          closes
-          (Ache_miou.Client.is_closed client);
-        if closes
-        then (
-          let errors = ref [] in
-          let body =
-            Ache_miou.Client.request
-              client
-              (Request.create
-                 ~headers:(Headers.of_list [ "host", "localhost" ])
-                 `GET
-                 "/")
-              ~error_handler:(fun error -> errors := error :: !errors)
-              ~response_handler:(fun _ _ -> Alcotest.fail "a response")
-          in
-          Body.Writer.close body;
-          Alcotest.(check bool)
-            "Connection_closed"
-            true
-            (match !errors with [ `Connection_closed ] -> true | _ -> false))
-        else Alcotest.(check string) "third" "ok" (snd (get ()));
-        Ache_miou.Client.shutdown client;
-        Miou_unix.close socket);
-      let served, extra =
-        match Miou.await server with Ok v -> v | Error exn -> raise exn
-      in
-      Alcotest.(check int) "requests served" (if closes then 2 else 3) served;
-      Alcotest.(check bool) "no byte after the last request" false extra;
-      Miou_unix.close listening)
-  in
-  run ~hint:(Some "timeout=3") ~closes:true;
-  run ~hint:None ~closes:false
-
 let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   Option.iter
@@ -3240,12 +3161,7 @@ let () =
           , `Quick
           , test_server_run_stop )
         ] )
-    ; ( "keep-alive"
-      , [ "Keep-Alive hint", `Quick, test_keep_alive_hint
-        ; ( "client: not reused after the Keep-Alive deadline"
-          , `Quick
-          , test_client_reuse_deadline )
-        ] )
+    ; "keep-alive", [ "Keep-Alive hint", `Quick, test_keep_alive_hint ]
     ; ( "timeouts"
       , [ "a head timeout of 1e30 s", `Quick, test_huge_head_timeout
         ; ( "a slow error_handler does not delay another idle timeout"
@@ -3266,7 +3182,10 @@ let () =
         ; ( "a head timeout fires while a leading client blocks in a flush \
              callback"
           , `Quick
-          , test_client_flush_callback_blocks_leader )
+          , test_client_callback_blocks_leader block_in_flush )
+        ; ( "a head timeout fires while a leading client blocks after an upgrade"
+          , `Quick
+          , test_client_callback_blocks_leader block_in_upgrade )
         ; ( "a head timeout fires while an aborted connection blocks in a \
              flush callback"
           , `Quick

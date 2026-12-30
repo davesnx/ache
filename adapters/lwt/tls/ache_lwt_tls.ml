@@ -20,8 +20,7 @@ type socket =
   ; mutable answers : int
   ; mutable written : int
   ; mutable answering : unit Lwt.t
-  ; mutable answer_timeout : Ache_lwt.Timeout.t option
-  ; mutable start_answer_timeout : unit -> unit
+  ; mutable answer_timeout : (Ache_lwt.Timer.t * float) option
   }
 
 let create fd state =
@@ -37,7 +36,6 @@ let create fd state =
   ; written = 0
   ; answering = Lwt.return_unit
   ; answer_timeout = None
-  ; start_answer_timeout = ignore
   }
 
 let close_fd fd =
@@ -49,12 +47,12 @@ let close_fd fd =
 
 let progress t n =
   match t.answer_timeout with
-  | Some timeout when t.answers > 0 && not t.broken ->
+  | Some (timer, seconds) when t.answers > 0 && not t.broken ->
     t.written <- t.written + n;
     if t.written >= Ache.Ache_private.Server_timeouts.progress_bytes
     then (
       t.written <- 0;
-      Ache_lwt.Timeout.set timeout)
+      Ache_lwt.Timer.set timer seconds)
   | Some _ | None -> ()
 
 let write_string t data =
@@ -110,6 +108,9 @@ let break t =
     if Lwt_unix.state t.fd = Lwt_unix.Opened
     then try Lwt_unix.shutdown t.fd SHUTDOWN_ALL with Unix.Unix_error _ -> ())
 
+let stop_answer_timeout t =
+  Option.iter (fun (timer, _) -> Ache_lwt.Timer.stop timer) t.answer_timeout
+
 let answer t data =
   if t.broken
   then Lwt.return_unit
@@ -118,19 +119,17 @@ let answer t data =
     match Lwt.state sent with
     | Lwt.Return () | Lwt.Fail _ -> sent
     | Lwt.Sleep ->
-      if Option.is_none t.answer_timeout then t.start_answer_timeout ();
       (match t.answer_timeout with
-      | Some timeout when t.answers = 0 ->
+      | Some (timer, seconds) when t.answers = 0 ->
         t.written <- 0;
-        Ache_lwt.Timeout.set timeout
+        Ache_lwt.Timer.set timer seconds
       | Some _ | None -> ());
       t.answers <- t.answers + 1;
       Lwt.finalize
         (fun () -> sent)
         (fun () ->
            t.answers <- t.answers - 1;
-           if t.answers = 0
-           then Option.iter Ache_lwt.Timeout.stop t.answer_timeout;
+           if t.answers = 0 then stop_answer_timeout t;
            Lwt.return_unit)
 
 (* The reader waits for [answering] before it reads more, so that answers cannot
@@ -140,13 +139,9 @@ let send_ignoring_errors t data =
   if Lwt.is_sleeping sent
   then t.answering <- Lwt.catch (fun () -> sent) (fun _ -> Lwt.return_unit)
 
-let bound_answers ?clock t seconds =
-  t.start_answer_timeout <-
-    (fun () ->
-      let timeout = Ache_lwt.Timeout.create ?clock seconds in
-      t.answer_timeout <- Some timeout;
-      Lwt.async (fun () ->
-        Ache_lwt.Timeout.expired timeout >|= fun () -> break t))
+let bound_answers ?(clock = Ache_lwt.Clock.monotonic) t seconds =
+  t.answer_timeout <-
+    Some (Ache_lwt.Timer.create clock (fun () -> break t), seconds)
 
 let feed t = function
   | Ok response -> Option.iter (send_ignoring_errors t) response
@@ -268,7 +263,7 @@ module Io = struct
   (* close_notify goes out only if it does not wait: not behind a write in
      progress, and in one write that does not block. *)
   let close t =
-    Option.iter Ache_lwt.Timeout.stop t.answer_timeout;
+    stop_answer_timeout t;
     let writable =
       (not t.broken)
       && (not (Lwt_mutex.is_locked t.writing))
@@ -348,17 +343,17 @@ module Server = struct
         with
         | None -> handshake
         | Some seconds ->
-          let timer = Ache_lwt.Timeout.create ?clock seconds in
-          Ache_lwt.Timeout.set timer;
+          let expired, expire = Lwt.task () in
+          let timer =
+            Ache_lwt.Timer.create
+              (Option.value clock ~default:Ache_lwt.Clock.monotonic)
+              (fun () -> Lwt.wakeup_later_exn expire Lwt_unix.Timeout)
+          in
+          Ache_lwt.Timer.set timer seconds;
           Lwt.finalize
+            (fun () -> Lwt.pick [ handshake; expired ])
             (fun () ->
-               Lwt.pick
-                 [ handshake
-                 ; ( Ache_lwt.Timeout.expired timer >>= fun () ->
-                     Lwt.fail Lwt_unix.Timeout )
-                 ])
-            (fun () ->
-               Ache_lwt.Timeout.stop timer;
+               Ache_lwt.Timer.stop timer;
                Lwt.return_unit)
       in
       (* A handshake in progress at [stop] is closed, as an idle connection. *)

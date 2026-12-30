@@ -1,0 +1,7 @@
+(library
+ (name ache_unix)
+ (public_name ache.unix)
+ (foreign_stubs
+  (language c)
+  (names ache_unix_stubs))
+ (libraries ache unix))

@@ -26,6 +26,7 @@
   test_server_timeouts
   test_lifecycle
   test_clock
+  test_deadlines
   test_version
   test_websocket
   test_testing

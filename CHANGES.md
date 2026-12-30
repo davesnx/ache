@@ -55,6 +55,8 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   then the client address, as on Eio and Miou. Pass it to
   `Lwt_io.establish_server_with_client_socket` as
   `(fun addr fd -> handler fd addr)`.
+- `Ache_eio.Websocket.Closed`, `Ache_lwt.Websocket.Closed` and
+  `Ache_miou.Websocket.Closed` are one exception.
 - `Ache_lwt.Websocket.upgrade`: the connection waits for the session, as on
   Eio and Miou (decision 0005). The promise of the connection handler
   resolves when the socket is closed and the session has ended; a stop with
@@ -82,7 +84,7 @@ Fork of httpun at 37fdcd8 (httpun 0.2.0 and 10 commits).
   - A body timeout calls `error_handler` once, and the client gets the 408 when
     `error_handler` waits while more of the body arrives (Eio, Miou).
   - A peer that sends without a pause does not extend a lingering close, nor
-    hold up the other connections meanwhile (Miou).
+    hold up the other connections and the timeouts at any time (Miou).
   - A handler applied after `stop` shuts down its socket (Miou).
   - `Server.run` stops when the listening socket is not usable, and tries
     again after any other accept error: at once after an error about one

@@ -1,5 +1,8 @@
 module Buffer = Ache.Ache_private.Runtime.Buffer
 module Upgradable = Ache.Ache_private.Runtime.Upgradable
+module Client_reuse = Ache.Ache_private.Client_reuse
+module Deadlines = Ache.Ache_private.Deadlines
+module Timerfd = Ache_unix.Timerfd
 module Lifecycle = Ache.Ache_private.Lifecycle
 
 let await_or_raise computation =
@@ -78,25 +81,24 @@ end
    the action of the deadlines that passed, then schedules itself again at the
    earliest of its deadlines. *)
 module Timers = struct
-  (* A float alone in its record, so that setting it does not allocate.
-     [Float.infinity] when not in the heap. *)
-  type key = { mutable key : float }
+  type leadership =
+    | Follower
+    | Leader
+    | Leader_must_restart (* its ticker sleeps too long *)
 
-  type entry =
-    { d : key
-    ; mutable index : int
+  type connection =
+    { main : Signal.t (* wakes the connection's main task *)
     ; mutable due : bool (* the key passed: the connection looks at it *)
-    ; main : Signal.t (* wakes the connection's main task *)
-    ; mutable lead : bool
-    ; mutable restart : bool (* the leader's ticker sleeps too long *)
-    ; mutable removed : bool
+    ; mutable leadership : leadership
+    ; (* The reads in a row, as values of [reads]. *)
+      mutable first_read : int
+    ; mutable last_read : int
     }
 
   type t =
     { clock : Clock.t
-    ; mutable heap : entry array
-    ; mutable size : int
-    ; mutable leader : entry option
+    ; deadlines : connection Deadlines.t
+    ; mutable leader : connection option
     ; mutable target : float (* the ticker sleeps until then *)
     ; parked : Signal.t (* the ticker waits there while the heap is empty *)
     ; (* With the monotonic clock on Linux, the ticker waits for a timerfd:
@@ -104,36 +106,15 @@ module Timers = struct
          while the domain has a leader or a ticker. *)
       mutable timerfd : Unix.file_descr option
     ; mutable tickers : int
+    ; mutable reads : int (* of all connections, see [reads_per_turn] *)
     }
-
-  external timerfd_create : unit -> Unix.file_descr = "ache_miou_timerfd_create"
-
-  external timerfd_set :
-     Unix.file_descr
-    -> (float[@unboxed])
-    -> unit
-    = "ache_miou_timerfd_set_byte" "ache_miou_timerfd_set"
-
-  external timerfd_clear : Unix.file_descr -> unit = "ache_miou_timerfd_clear"
-  [@@noalloc]
-
-  let timerfd_available = ref true
 
   (* A cancelled sleep stays in Miou's timer heap until it ends: the ticker
      sleeps at most this long, so that one cancelled leaves the heap soon. *)
   let longest_sleep = 0.5
 
-  let entry main =
-    { d = { key = Float.infinity }
-    ; index = -1
-    ; due = false
-    ; main
-    ; lead = false
-    ; restart = false
-    ; removed = false
-    }
-
-  let empty = entry (Signal.create ())
+  let connection main =
+    { main; due = false; leadership = Follower; first_read = 0; last_read = 0 }
 
   let domain : (Clock.t * t) list ref Domain.DLS.key =
     Domain.DLS.new_key (fun () -> ref [])
@@ -145,127 +126,63 @@ module Timers = struct
     | None ->
       let t =
         { clock
-        ; heap = [||]
-        ; size = 0
+        ; deadlines = Deadlines.create (connection (Signal.create ()))
         ; leader = None
         ; target = Float.infinity
         ; parked = Signal.create ()
         ; timerfd = None
         ; tickers = 0
+        ; reads = 0
         }
       in
       timers := (clock, t) :: !timers;
       t
 
-  let[@inline] place t i e =
-    t.heap.(i) <- e;
-    e.index <- i
+  let lead t c leadership =
+    t.leader <- Some c;
+    c.leadership <- leadership;
+    Signal.wake c.main
 
-  let rec sift_up t i e =
-    if i = 0
-    then place t 0 e
-    else
-      let parent = (i - 1) / 2 in
-      let p = t.heap.(parent) in
-      if e.d.key < p.d.key
-      then (
-        place t i p;
-        sift_up t parent e)
-      else place t i e
-
-  let rec sift_down t i e =
-    let left = (2 * i) + 1 in
-    if left >= t.size
-    then place t i e
-    else
-      let right = left + 1 in
-      let child =
-        if right < t.size && t.heap.(right).d.key < t.heap.(left).d.key
-        then right
-        else left
-      in
-      let c = t.heap.(child) in
-      if c.d.key < e.d.key
-      then (
-        place t i c;
-        sift_down t child e)
-      else place t i e
-
-  let remove t e =
-    let i = e.index in
-    if i >= 0
-    then (
-      e.index <- -1;
-      e.d.key <- Float.infinity;
-      t.size <- t.size - 1;
-      let last = t.heap.(t.size) in
-      t.heap.(t.size) <- empty;
-      if i < t.size
-      then
-        if i > 0 && last.d.key < t.heap.((i - 1) / 2).d.key
-        then sift_up t i last
-        else sift_down t i last)
-
-  let elect t e =
-    t.leader <- Some e;
-    e.lead <- true;
-    Signal.wake e.main
+  (* Whether the leader [c] must start a ticker. *)
+  let must_tick c ticker =
+    match c.leadership with
+    | Follower -> false
+    | Leader -> Option.is_none ticker
+    | Leader_must_restart -> true
 
   (* [schedule t e at] makes sure that the ticker looks at [e] at [at] at the
      latest. *)
-  let schedule t e at =
-    if at < e.d.key && not e.removed
+  let schedule t (e : _ Deadlines.entry) at =
+    if at < e.d.key
     then (
-      e.d.key <- at;
-      if e.index < 0
-      then (
-        if t.size = Array.length t.heap
-        then (
-          let heap = Array.make (Int.max 16 (2 * t.size)) empty in
-          Array.blit t.heap 0 heap 0 t.size;
-          t.heap <- heap);
-        t.size <- t.size + 1;
-        sift_up t (t.size - 1) e)
-      else sift_up t e.index e;
+      Deadlines.schedule t.deadlines e at;
       match t.leader with
-      | None -> elect t e
+      | None -> lead t e.value Leader
       | Some leader ->
         if at < t.target
         then (
           match t.timerfd with
           | Some fd ->
             t.target <- at;
-            timerfd_set fd at
+            Timerfd.set fd at
           | None ->
             if t.target = Float.infinity
             then Signal.wake t.parked
             else (
               (* Only the leader can cancel the sleep of its ticker. *)
               t.target <- Float.infinity;
-              leader.restart <- true;
-              Signal.wake leader.main)))
+              lead t leader Leader_must_restart)))
 
   let expire t now =
-    while t.size > 0 && t.heap.(0).d.key <= now do
-      let e = t.heap.(0) in
-      remove t e;
-      e.due <- true;
-      Signal.wake e.main
-    done
+    Deadlines.expire t.deadlines ~now (fun c ->
+      c.due <- true;
+      Signal.wake c.main)
 
-  let timerfd t =
-    match t.timerfd with
-    | Some _ as fd -> fd
-    | None when t.clock == Clock.monotonic && !timerfd_available ->
-      (match timerfd_create () with
-      | fd ->
-        t.timerfd <- Some fd;
-        t.target <- Float.infinity;
-        Some fd
-      | exception Unix.Unix_error _ ->
-        timerfd_available := false;
-        None)
-    | None -> None
+  let open_timerfd t =
+    if Option.is_none t.timerfd && t.clock == Clock.monotonic
+    then (
+      t.timerfd <- Timerfd.create ();
+      t.target <- Float.infinity)
 
   let close_timerfd t =
     match t.timerfd with
@@ -282,13 +199,13 @@ module Timers = struct
     let rec loop () =
       let now = Clock.now t.clock in
       expire t now;
-      let target = if t.size = 0 then Float.infinity else t.heap.(0).d.key in
+      let target = Deadlines.first t.deadlines in
       if not (Float.equal target t.target)
       then (
         t.target <- target;
-        timerfd_set fd target);
+        Timerfd.set fd target);
       Miou_unix.blocking_read fd;
-      timerfd_clear fd;
+      Timerfd.clear fd;
       loop ()
     in
     t.tickers <- t.tickers + 1;
@@ -302,18 +219,21 @@ module Timers = struct
     let rec loop () =
       let now = Clock.now t.clock in
       expire t now;
-      (if t.size = 0
+      let first = Deadlines.first t.deadlines in
+      (if first = Float.infinity
        then (
          t.target <- Float.infinity;
-         Signal.wait_until t.parked (fun () -> t.size > 0))
+         Signal.wait_until t.parked (fun () ->
+           Deadlines.first t.deadlines < Float.infinity))
        else
-         let target = Float.min t.heap.(0).d.key (now +. longest_sleep) in
+         let target = Float.min first (now +. longest_sleep) in
          t.target <- target;
          t.clock.sleep (target -. now));
       loop ()
     in
+    open_timerfd t;
     match
-      match timerfd t with Some fd -> tick_timerfd t fd | None -> loop ()
+      match t.timerfd with Some fd -> tick_timerfd t fd | None -> loop ()
     with
     | () -> ()
     | exception (Miou.Cancelled as exn) ->
@@ -322,28 +242,26 @@ module Timers = struct
     | exception exn ->
       (* Not expected: the leader starts another ticker. *)
       t.target <- Float.infinity;
-      (match t.leader with
-      | Some leader ->
-        leader.restart <- true;
-        Signal.wake leader.main
-      | None -> ());
+      Option.iter (fun leader -> lead t leader Leader_must_restart) t.leader;
       raise exn
 
-  (* [abdicate t e]: the leader [e] no longer runs the ticker. Another
+  (* [leave t e]: the connection has no deadline any more. If it led, another
      connection that has a deadline takes over: the last of the heap, a leaf,
      which has one of the latest keys, so that it is not the next to end. *)
-  let abdicate t e =
-    if e.lead
-    then (
-      e.lead <- false;
-      e.restart <- false;
+  let leave t (e : _ Deadlines.entry) =
+    Deadlines.leave t.deadlines e;
+    match e.value.leadership with
+    | Follower -> ()
+    | Leader | Leader_must_restart ->
+      e.value.leadership <- Follower;
       t.leader <- None;
       t.target <- Float.infinity;
-      if t.size > 0
-      then (
-        expire t (Clock.now t.clock);
-        if t.size > 0 then elect t t.heap.(t.size - 1));
-      close_timerfd t)
+      if Deadlines.first t.deadlines < Float.infinity
+      then expire t (Clock.now t.clock);
+      Option.iter
+        (fun (e : _ Deadlines.entry) -> lead t e.value Leader)
+        (Deadlines.last t.deadlines);
+      close_timerfd t
 end
 
 let sleep_until clock at =
@@ -369,7 +287,8 @@ let await_stop stop =
 let run_until ?stop clock at f =
   let main = Signal.create () in
   let timers = Timers.get clock in
-  let entry = Timers.entry main in
+  let connection = Timers.connection main in
+  let entry = Deadlines.entry connection in
   let ended = ref false
   and stopped = ref false
   and ticker = ref None in
@@ -391,10 +310,7 @@ let run_until ?stop clock at f =
   in
   Timers.schedule timers entry at;
   let ready () =
-    !ended
-    || !stopped
-    || entry.due
-    || (entry.lead && (Option.is_none !ticker || entry.restart))
+    !ended || !stopped || connection.due || Timers.must_tick connection !ticker
   in
   let rec wait () =
     Signal.wait_until main ready;
@@ -402,7 +318,7 @@ let run_until ?stop clock at f =
     then `Ended
     else if !stopped
     then `Stopped
-    else if entry.due
+    else if connection.due
     then `Timeout
     else (
       (match !ticker with
@@ -410,18 +326,17 @@ let run_until ?stop clock at f =
         Miou.cancel old;
         ticker := None
       | None -> Miou.yield ());
-      if entry.lead && not (!ended || !stopped || entry.due)
+      if
+        Timers.must_tick connection !ticker
+        && not (!ended || !stopped || connection.due)
       then (
-        entry.restart <- false;
+        connection.leadership <- Leader;
         ticker := Some (Miou.async (Timers.tick timers)));
       wait ())
   in
-  let leave () =
-    entry.removed <- true;
-    Timers.remove timers entry;
-    Timers.abdicate timers entry
+  let outcome =
+    Fun.protect ~finally:(fun () -> Timers.leave timers entry) wait
   in
-  let outcome = Fun.protect ~finally:leave wait in
   Option.iter Miou.cancel !ticker;
   Option.iter Miou.cancel watch;
   match outcome with
@@ -544,6 +459,11 @@ struct
        many writes in a row. *)
     let writes_per_turn = 16
 
+    (* A read that finds input does not suspend either: the read loop yields
+       after this many reads in a row, with no read of another connection of the
+       domain between them. *)
+    let reads_per_turn = 64
+
     type graceful =
       { stop : unit Miou.Computation.t
       ; grace : float option
@@ -604,7 +524,8 @@ struct
       (* The deadlines live in [life]. One later than the key of [entry] in the
          timers of the domain costs nothing: no task wakes. *)
       let timers = Timers.get clock in
-      let entry = Timers.entry main in
+      let connection = Timers.connection main in
+      let entry = Deadlines.entry connection in
       let[@inline] arm () =
         let next = Lifecycle.next life in
         if next < entry.d.key then Timers.schedule timers entry next
@@ -721,13 +642,20 @@ struct
           (match result with Ok n -> n | Error exn -> raise exn)
       in
       let read_input () =
+        let reads = timers.reads in
+        timers.reads <- reads + 1;
+        if reads <> connection.last_read
+        then connection.first_read <- reads
+        else if reads - connection.first_read >= reads_per_turn
+        then (
+          connection.first_read <- reads;
+          Miou.yield ());
+        connection.last_read <- reads + 1;
         if interruptible then await_read () else read socket read_buffer
       in
-      (* A read that finds input does not suspend: the yield lets the other
-         tasks run while a peer always has input ready. *)
       let drop () =
         let (_ : int) = Buffer.get read_buffer ~f:(fun _ ~off:_ ~len -> len) in
-        Miou.yield ()
+        ()
       in
       let raise_expire_failed () =
         match !expire_failed with
@@ -947,9 +875,9 @@ struct
       in
       let ticker = ref None in
       let lead () =
-        if entry.lead
-        then
-          match !ticker with
+        if Timers.must_tick connection !ticker
+        then (
+          (match !ticker with
           | None ->
             (* See [Timers]: the ticker starts a round later, if this connection
                still leads then. *)
@@ -957,19 +885,16 @@ struct
             (* The response may have come meanwhile: writing it may end the
                connection. [write_now] does not wait, so the ticker of the
                domain does not wait behind the application. *)
-            write_now start_writing;
-            if
-              entry.lead
-              && Option.is_none !ticker
-              && Miou.Computation.is_running stopped
-            then (
-              entry.restart <- false;
-              ticker := Some (Miou.async (Timers.tick timers)))
-          | Some old when entry.restart ->
-            entry.restart <- false;
-            Miou.cancel old;
-            ticker := Some (Miou.async (Timers.tick timers))
-          | Some _ -> ()
+            write_now start_writing
+          | Some old ->
+            ticker := None;
+            Miou.cancel old);
+          if
+            Timers.must_tick connection !ticker
+            && Miou.Computation.is_running stopped
+          then (
+            connection.leadership <- Leader;
+            ticker := Some (Miou.async (Timers.tick timers))))
       in
       (* The action of a deadline runs in its own task: it may wait (the
          [error_handler] of a 408), while the main task goes on leading the
@@ -984,9 +909,9 @@ struct
           let (_ : (unit, exn) result) = Miou.await task in
           arm ()
         | Some _ | None -> ());
-        if entry.due && Option.is_none !action
+        if connection.due && Option.is_none !action
         then (
-          entry.due <- false;
+          connection.due <- false;
           let now = Clock.now clock in
           if Lifecycle.next life <= now
           then
@@ -1006,8 +931,8 @@ struct
         || (match sessions with
           | Some sessions -> sessions.Sessions.pending <> []
           | None -> false)
-        || (entry.lead && (Option.is_none !ticker || entry.restart))
-        || (entry.due && Option.is_none !action)
+        || Timers.must_tick connection !ticker
+        || (connection.due && Option.is_none !action)
         || !action_ended
         || !write_ready
         || Option.is_some !deferred
@@ -1032,11 +957,7 @@ struct
       in
       (* The connection leaves the timers of the domain before its socket is
          closed. *)
-      let leave () =
-        entry.removed <- true;
-        Timers.remove timers entry;
-        Timers.abdicate timers entry
-      in
+      let leave () = Timers.leave timers entry in
       Fun.protect ~finally:leave @@ fun () ->
       (match serve () with
       | `Abort ->
@@ -1201,83 +1122,43 @@ struct
     type socket = Io.socket
 
     type t =
-      { connection : Ache.Client_connection.t
-      ; runtime : Upgradable.t
-      ; read_closed : Read_closed.t
+      { reuse : Client_reuse.t
       ; stopped : [ `Done | `Abort ] Miou.Computation.t
       ; main : Signal.t
       ; task : unit Miou.t
       ; mutable awaited : bool
-      ; socket : socket
-      ; reuse : reuse
       }
-
-    (* The connection is not reused after [deadline]: the server announced with
-       [Keep-Alive: timeout=n] that it may close it then. *)
-    and reuse =
-      { mutable deadline : float option
-      ; mutable upgraded : bool
-      }
-
-    (* [close_idle] closes the connection as {!shutdown} does, from any task of
-       the connection, without waiting for its task. *)
-    let close_idle runtime read_closed =
-      Read_closed.close read_closed;
-      Upgradable.shutdown runtime
 
     let create_connection ?(config = Ache.Config.default) socket =
-      let connection = Ache.Client_connection.create ~config () in
-      let runtime =
-        Upgradable.create
-          (Ache.Runtime.make (module Ache.Client_connection) connection)
-      in
       let read_closed = Read_closed.create ()
       and stopped = Miou.Computation.create ()
-      and main = Signal.create ()
-      and reuse = { deadline = None; upgraded = false } in
-      (* The read waits at most until the reuse deadline, once a response has
-         given a hint. *)
-      let until now =
-        if reuse.upgraded
-        then Float.infinity
-        else
-          match
-            Ache.Client_connection.reuse_timeout connection, reuse.deadline
-          with
-          | None, _ -> Float.infinity
-          | Some _, Some deadline -> deadline
-          | Some seconds, None ->
-            let deadline = now +. seconds in
-            reuse.deadline <- Some deadline;
-            deadline
-      and close () = close_idle runtime read_closed in
+      and main = Signal.create () in
+      (* The read loop gives the bytes of a read to the connection before it
+         yields, so the socket holds all the input that waits. *)
+      let reuse =
+        Client_reuse.create
+          ~config
+          ~input_waiting:(fun () -> Idle.input_waiting socket)
+          ~close:(fun runtime ->
+            Read_closed.close read_closed;
+            Upgradable.shutdown runtime)
+      in
       let task =
         Miou.async (fun () ->
           IO_loop.start
             (module Upgradable)
-            ~read_buffer:(Buffer.create config.read_buffer_size)
+            ~read_buffer:(Client_reuse.read_buffer reuse)
             ~read_closed
             ~clock:Clock.monotonic
             ~interruptible:true
-            ~life:(Lifecycle.client ~reuse:{ until; close } ())
-            ~write_calls_back:(fun _ ->
-              reuse.upgraded
-              || Ache.Ache_private.Client_connection.write_calls_back connection)
+            ~life:(Lifecycle.client reuse)
+            ~write_calls_back:(fun _ -> Client_reuse.write_calls_back reuse)
             ~main
             ~stopped
-            runtime
+            (Client_reuse.runtime reuse)
             socket)
       in
-      { connection
-      ; runtime
-      ; read_closed
-      ; stopped
-      ; main
-      ; task
-      ; awaited = false
-      ; socket
-      ; reuse
-      }
+      { reuse; stopped; main; task; awaited = false }
 
     let request
           t
@@ -1286,33 +1167,16 @@ struct
           ~error_handler
           ~response_handler
       =
-      (* Past the [Keep-Alive] deadline, the request gets [`Connection_closed]
-         and nothing is written. *)
-      (match t.reuse.deadline with
-      | Some deadline when deadline <= Ache.Ache_private.Clock.monotonic () ->
-        close_idle t.runtime t.read_closed
-      | Some _ | None -> ());
-      t.reuse.deadline <- None;
-      (* Response bytes that wait on an idle connection would be taken as the
-         response to this request (undici GHSA-35p6-xmwp-9g52): close the
-         connection instead. The read loop gives the bytes of a read to the
-         connection before it yields, so the socket holds all of them. *)
-      if
-        Ache.Ache_private.Client_connection.is_waiting t.connection
-        && Idle.input_waiting t.socket
-      then (
-        Read_closed.close t.read_closed;
-        Upgradable.shutdown t.runtime);
-      Ache.Client_connection.request
-        t.connection
+      Client_reuse.request
+        t.reuse
+        ~now:Ache.Ache_private.Clock.monotonic
         ?flush_headers_immediately
         request
         ~error_handler
         ~response_handler
 
     let shutdown t =
-      Read_closed.close t.read_closed;
-      Upgradable.shutdown t.runtime;
+      Client_reuse.close t.reuse;
       ignore (Miou.Computation.try_return t.stopped `Abort : bool);
       Signal.wake t.main;
       if not t.awaited
@@ -1321,12 +1185,8 @@ struct
         let (_ : (unit, exn) result) = Miou.await t.task in
         ())
 
-    let is_closed t = Upgradable.is_closed t.runtime
-
-    let upgrade t impl =
-      t.reuse.upgraded <- true;
-      t.reuse.deadline <- None;
-      Upgradable.upgrade t.runtime impl
+    let is_closed t = Upgradable.is_closed (Client_reuse.runtime t.reuse)
+    let upgrade t impl = Upgradable.upgrade (Client_reuse.runtime t.reuse) impl
   end
 end
 
@@ -1340,12 +1200,6 @@ module Io = struct
     | exception Unix.Unix_error ((ECONNRESET | ENOTCONN), _, _) ->
       raise End_of_file
 
-  external sendmsg :
-     Unix.file_descr
-    -> Ache.Bigstring.t Ache.Iovec.t list
-    -> int
-    = "ache_miou_sendmsg"
-
   let write_each socket iovecs =
     List.fold_left
       (fun total { Ache.Iovec.buffer; off; len } ->
@@ -1357,7 +1211,7 @@ module Io = struct
   let writev socket iovecs =
     let fd = Miou_unix.to_file_descr socket in
     let rec send () =
-      match sendmsg fd iovecs with
+      match Ache_unix.sendmsg fd iovecs with
       | -1 ->
         Miou_unix.blocking_write fd;
         (send [@tailcall]) ()
@@ -1380,7 +1234,7 @@ module Io = struct
   (* [writev] without its wait: [`Would_block] also when the descriptor is not a
      socket, so that [writev] writes it. *)
   let try_writev socket iovecs =
-    match sendmsg (Miou_unix.to_file_descr socket) iovecs with
+    match Ache_unix.sendmsg (Miou_unix.to_file_descr socket) iovecs with
     | -1 -> `Would_block
     | n -> `Ok n
     | exception Unix.Unix_error ((EPIPE | ECONNRESET | ENOTCONN), _, _) ->
@@ -1670,55 +1524,37 @@ module Server = struct
 end
 
 module Websocket = struct
+  module Mailbox = Ache.Ache_private.Websocket_mailbox
+
   type t =
-    { connection : Ache.Websocket.t
-    ; messages : Ache.Websocket.message Queue.t
-    ; receivers : unit Miou.Computation.t Queue.t
-    ; pingers : unit Miou.Computation.t Queue.t
-    ; mutable ended : bool
-    ; mutable client_close : Ache.Websocket.close option
-    ; closed : unit Miou.Computation.t
+    { mailbox : Mailbox.t
+    ; waiters : unit Miou.Computation.t Queue.t
     }
 
-  exception Closed
+  exception Closed = Mailbox.Closed
 
-  let max_queued_messages = 8
-
-  let rec wake_one waiters =
-    match Queue.take_opt waiters with
-    | Some waiter ->
-      if not (Miou.Computation.try_return waiter ())
-      then (wake_one [@tailcall]) waiters
-    | None -> ()
-
-  let end_all waiters result =
+  let wake_all waiters () =
+    let woken = Queue.create () in
+    Queue.transfer waiters woken;
     Queue.iter
-      (fun waiter ->
-         ignore
-           ((match result with
-            | Ok () -> Miou.Computation.try_return waiter ()
-            | Error error -> Miou.Computation.try_cancel waiter error)
-            : bool))
-      waiters;
-    Queue.clear waiters
+      (fun waiter -> ignore (Miou.Computation.try_return waiter () : bool))
+      woken
 
-  let wait waiters =
-    let pending = Queue.of_seq (Queue.to_seq waiters) in
-    Queue.clear waiters;
-    Queue.iter
-      (fun waiter ->
-         if Miou.Computation.is_running waiter then Queue.push waiter waiters)
-      pending;
-    let waiter = Miou.Computation.create () in
-    Queue.push waiter waiters;
-    let fail exn bt =
-      ignore (Miou.Computation.try_cancel waiter (exn, bt) : bool);
-      Printexc.raise_with_backtrace exn bt
-    in
-    match Miou.Computation.await waiter with
-    | Ok () -> ()
-    | Error (exn, bt) -> fail exn bt
-    | exception exn -> fail exn (Printexc.get_raw_backtrace ())
+  let rec await t poll =
+    match poll () with
+    | Some result -> result
+    | None ->
+      let waiter = Miou.Computation.create () in
+      Queue.push waiter t.waiters;
+      (match await_or_raise waiter with
+      | () -> ()
+      | exception exn ->
+        let bt = Printexc.get_raw_backtrace () in
+        let others = Queue.create () in
+        Queue.transfer t.waiters others;
+        Queue.iter (fun w -> if w != waiter then Queue.push w t.waiters) others;
+        Printexc.raise_with_backtrace exn bt);
+      (await [@tailcall]) t poll
 
   let upgrade ?max_message_size ?headers reqd session =
     let sessions =
@@ -1729,95 +1565,42 @@ module Websocket = struct
           "Ache_miou.Websocket.upgrade: call it from the request handler of an \
            Ache_miou server"
     in
-    let messages = Queue.create ()
-    and receivers = Queue.create ()
-    and pingers = Queue.create ()
-    and closed = Miou.Computation.create () in
-    let t = ref None in
+    let waiters = Queue.create () in
     match
-      Ache.Websocket.upgrade ?max_message_size ?headers reqd (fun connection ->
-        let ws =
-          { connection
-          ; messages
-          ; receivers
-          ; pingers
-          ; ended = false
-          ; client_close = None
-          ; closed
-          }
-        in
-        t := Some ws;
-        { on_message =
-            (fun message ->
-              Queue.push message messages;
-              if Queue.length messages >= max_queued_messages
-              then Ache.Websocket.pause_reading connection;
-              wake_one receivers)
-        ; on_pong = (fun (_ : string) -> end_all pingers (Ok ()))
-        ; on_close =
-            (fun close ->
-              ws.ended <- true;
-              ws.client_close <- close;
-              end_all receivers (Ok ());
-              end_all pingers (Error (Closed, Printexc.get_callstack 0));
-              ignore (Miou.Computation.try_return closed () : bool))
-        })
+      Mailbox.upgrade
+        ?max_message_size
+        ?headers
+        reqd
+        ~changed:(wake_all waiters)
     with
     | Error _ as error -> error
-    | Ok () ->
-      let t = Option.get !t in
+    | Ok mailbox ->
+      let connection = Mailbox.connection mailbox in
       Sessions.add sessions (fun () ->
-        match session t with
+        match session { mailbox; waiters } with
         | () | (exception Closed) ->
           (* Nothing reads the messages any more: close, unless the connection
              already ended. *)
-          Ache.Websocket.close t.connection ~code:1000
+          Ache.Websocket.close connection ~code:1000
         | exception (Miou.Cancelled as exn) -> raise exn
         | exception exn ->
           let bt = Printexc.get_raw_backtrace () in
-          Ache.Websocket.close t.connection ~code:1011;
+          Ache.Websocket.close connection ~code:1011;
           Printexc.raise_with_backtrace exn bt);
       Ok ()
 
-  let written t =
+  let send send t message =
+    let connection = Mailbox.connection t.mailbox in
+    send connection message;
     let flushed = Miou.Computation.create () in
-    Ache.Websocket.flush t.connection (fun result ->
+    Ache.Websocket.flush connection (fun result ->
       ignore (Miou.Computation.try_return flushed result : bool));
     match await_or_raise flushed with `Written -> () | `Closed -> raise Closed
 
-  let send_text t message =
-    Ache.Websocket.send_text t.connection message;
-    written t
-
-  let send_binary t message =
-    Ache.Websocket.send_binary t.connection message;
-    written t
-
-  let rec receive t =
-    match Queue.take_opt t.messages with
-    | Some message ->
-      if Queue.length t.messages < max_queued_messages
-      then Ache.Websocket.resume_reading t.connection;
-      Some message
-    | None when t.ended -> None
-    | None ->
-      Ache.Websocket.resume_reading t.connection;
-      (match wait t.receivers with
-      | () -> ()
-      | exception exn ->
-        let bt = Printexc.get_raw_backtrace () in
-        if not (Queue.is_empty t.messages) then wake_one t.receivers;
-        Printexc.raise_with_backtrace exn bt);
-      (receive [@tailcall]) t
-
-  let ping t payload =
-    Ache.Websocket.ping t.connection payload;
-    if t.ended then raise Closed;
-    wait t.pingers
-
-  let client_close t = t.client_close
-
-  let close ?reason t ~code =
-    Ache.Websocket.close ?reason t.connection ~code;
-    await_or_raise t.closed
+  let send_text t message = send Ache.Websocket.send_text t message
+  let send_binary t message = send Ache.Websocket.send_binary t message
+  let receive t = await t (fun () -> Mailbox.receive t.mailbox)
+  let ping t payload = await t (Mailbox.ping t.mailbox payload)
+  let client_close t = Mailbox.client_close t.mailbox
+  let close ?reason t ~code = await t (Mailbox.close ?reason t.mailbox ~code)
 end

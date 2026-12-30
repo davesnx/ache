@@ -21,6 +21,7 @@ let () =
     ; "server timeouts", Test_server_timeouts.tests
     ; "lifecycle", Test_lifecycle.tests
     ; "clock", Test_clock.tests
+    ; "deadlines", Test_deadlines.tests
     ; "request syntax", Test_request_syntax.tests
     ; "websocket", Test_websocket.tests
     ; "testing", Test_testing.tests

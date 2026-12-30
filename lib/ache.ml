@@ -34,7 +34,10 @@ module Ache_private = struct
 
   module Http_date = Http_date
   module Server_timeouts = Server_timeouts
+  module Client_reuse = Client_reuse
+  module Deadlines = Deadlines
   module Lifecycle = Lifecycle
+  module Websocket_mailbox = Websocket_mailbox
   module Clock = Clock
 
   module Response_descriptor = struct
@@ -55,7 +58,6 @@ module Ache_private = struct
   end
 
   module Client_connection = struct
-    let is_waiting = Client_connection.is_waiting
     let write_calls_back = Client_connection.write_calls_back
   end
 

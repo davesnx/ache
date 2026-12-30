@@ -75,7 +75,7 @@ module type Client = Ache_lwt_intf.Client
     [request] before [s] clears the deadline. Without the hint nothing
     changes. *)
 
-(** The time source of {!Timeout}. *)
+(** The time source of the timeouts. *)
 module Clock : sig
   type t = Ache_lwt_intf.Clock.t =
     { now : unit -> float  (** seconds from any fixed start *)
@@ -91,46 +91,22 @@ module Clock : sig
       use it. *)
 end
 
-(** Timeouts that share one Lwt timer for each length.
+(**/**)
 
-    With Lwt's [select] and [poll] engines, a cancelled [Lwt_unix.sleep] stays
-    in memory until no other sleep in the engine ends before it. A server that
-    starts a sleep for each connection and cancels it when the connection ends
-    keeps about (connections per second × timeout) cancelled sleeps. [Timeout]
-    puts all timeouts of one length in one queue, in deadline order, with one
-    sleep for the front of the queue that is never cancelled. [set] and [stop]
-    do not start or cancel a sleep.
-
-    The servers of [ache-lwt] and [ache-lwt-tls] use [Timeout] for
-    [idle_timeout], [head_timeout], [close_timeout] and the TLS handshake.
-    Use it only from the thread that runs Lwt. Deadlines are [int]
-    microseconds, so [ache-lwt] needs a 64-bit platform. *)
-module Timeout : sig
+(** For [ache-lwt-tls] only. *)
+module Timer : sig
   type t
 
-  val create : ?clock:Clock.t -> float -> t
-  (** [create seconds] is a timeout of [seconds] that is not set. Timeouts with
-      equal [clock] and [seconds] share one queue, which stays allocated for
-      the life of the program. [clock] (default {!Clock.monotonic}) gives the
-      time of [set] and the sleep of the queue.
+  val create : Clock.t -> (unit -> unit) -> t
 
-      Raises [Invalid_argument] if [seconds] is not positive. *)
-
-  val set : t -> unit
-  (** [set t] sets the deadline of [t] to now + [seconds], also when [t] is
-      already set. *)
+  val set : t -> float -> unit
+  (** Calls the function once, that many seconds from now, and not at the time
+      of an earlier [set]. *)
 
   val stop : t -> unit
-  (** [stop t] removes the deadline of [t]. It does nothing when [t] is not
-      set. *)
-
-  val expired : t -> unit Lwt.t
-  (** [expired t] resolves when the deadline of [t] passes. A [set] before the
-      deadline moves it. After [stop], the promise stays pending until a later
-      [set] and its deadline. After the promise resolved, [set t] starts a new
-      deadline: call [expired t] again to wait for it. Cancelling the promise
-      does not change [t]. *)
 end
+
+(**/**)
 
 (** A promise API for {!Ache.Websocket}, for any socket type: it does not
     depend on [IO], so the servers of [Make] and [ache-lwt-tls] use it too. *)
