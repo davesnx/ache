@@ -36,6 +36,15 @@ module Http = struct
   let close_writer writer = Body.Writer.close writer
   let writer_is_closed = Body.Writer.is_closed
 
+  let x10_lease () =
+    match Ache_private.Buffer_pool.take_lent () with
+    | None -> None
+    | Some b ->
+      Some
+        (function
+          | `Written -> Ache_private.Buffer_pool.give b
+          | `Closed -> ())
+
   let echo ws =
     { Websocket.on_message =
         (fun message ->

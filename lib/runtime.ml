@@ -126,6 +126,7 @@ module Buffer = struct
     ; mutable last : int
     ; mutable first_k : int -> unit
     ; first_k_read : int -> unit
+    ; mutable detached : bool
     }
 
   let no_k (_ : int) = ()
@@ -136,6 +137,7 @@ module Buffer = struct
     t.last <- n
 
   let large_size = Buffer_pool.max_size
+  let lend = Sys.getenv_opt "X10_LEND" = Some "1"
 
   let make ~expected buffer size =
     let rec t =
@@ -153,6 +155,7 @@ module Buffer = struct
           (fun n ->
             read_done t n;
             t.first_k n)
+      ; detached = false
       }
     in
     t
@@ -204,18 +207,54 @@ module Buffer = struct
       Bigstring.blit t.buffer ~src_off:t.off t.buffer ~dst_off:0 ~len:t.len;
       t.off <- 0)
 
+  let current : t option ref Domain.DLS.key = Domain.DLS.new_key (fun () -> ref None)
+
+  let () =
+    if Buffer_pool.lease_mode
+    then (
+      let take () =
+        match !(Domain.DLS.get current) with
+        | Some t when (not t.detached) && (not t.reading) && Bigstring.length t.buffer > 0 ->
+          t.detached <- true;
+          Some t.buffer
+        | Some _ | None -> None
+      in
+      Buffer_pool.(Domain.DLS.get lend_key).take <- take)
+
   let get t ~f =
-    let n = f t.buffer ~off:t.off ~len:t.len in
+    let n =
+      if Buffer_pool.lease_mode
+      then (
+        let cur = Domain.DLS.get current in
+        let prev = !cur in
+        cur := Some t;
+        match f t.buffer ~off:t.off ~len:t.len with
+        | n -> cur := prev; n
+        | exception e -> cur := prev; raise e)
+      else f t.buffer ~off:t.off ~len:t.len
+    in
+    if t.detached
+    then (
+      t.detached <- false;
+      let old = t.buffer in
+      let fresh = Buffer_pool.take (Bigstring.length old) in
+      let rest = t.len - n in
+      if rest > 0
+      then Bigstring.blit old ~src_off:(t.off + n) fresh ~dst_off:0 ~len:rest;
+      t.buffer <- fresh;
+      if old == t.base then t.base <- fresh;
+      t.off <- -n);
     t.off <- t.off + n;
     t.len <- t.len - n;
     if t.len = 0 then t.off <- 0;
     t.unread <- n > 0 && t.len > 0;
-    resize t;
+    if not lend then resize t;
     n
 
   let unread t = t.unread
 
   let put t ~f k =
+    if lend then resize t;
     compress t;
     let off = t.off + t.len in
     let len = t.cap - t.len - t.off in

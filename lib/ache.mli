@@ -1430,6 +1430,9 @@ module Ache_private : sig
     val pooled : int -> int
     (** [pooled size] is the number of free buffers of [size] bytes in the
         pool of the current domain. *)
+
+    val take_lent : unit -> Bigstring.t option
+    val give : Bigstring.t -> unit
   end
 
   module Server_timeouts : sig

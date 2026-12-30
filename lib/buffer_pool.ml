@@ -72,4 +72,12 @@ let give buffer =
       pool.buffers.(pool.count) <- buffer;
       pool.count <- pool.count + 1)
 
+(* x10 prototype: lending the runtime read buffer to the application. *)
+let lease_mode = Sys.getenv_opt "X10_LEND" = Some "2"
+type lend = { mutable borrowed : bool; mutable take : unit -> Bigstring.t option }
+let lend_key = Domain.DLS.new_key (fun () -> { borrowed = false; take = (fun () -> None) })
+let take_lent () =
+  let s = Domain.DLS.get lend_key in
+  if s.borrowed then s.take () else None
+
 let pooled size = (find !(Domain.DLS.get key) size 0).count

@@ -23,6 +23,7 @@ module Http = struct
 
   let write_bigstring = Body.write_bigstring
   let schedule_bigstring = Body.schedule_bigstring
+  let x10_lease () = None
   let flush = Body.flush
   let close_writer = Body.close_writer
   let writer_is_closed = Body.is_closed

@@ -39,6 +39,8 @@ module Ache_private = struct
 
   module Buffer_pool = struct
     let pooled = Buffer_pool.pooled
+    let take_lent = Buffer_pool.take_lent
+    let give = Buffer_pool.give
   end
 
   module Http_date = Http_date

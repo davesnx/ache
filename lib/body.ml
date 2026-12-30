@@ -178,7 +178,15 @@ module Reader = struct
       then bs
       else Bigarray.Array1.sub bs off len
     in
-    deliver t t.on_read input ~off:0 ~len
+    if Buffer_pool.lease_mode
+    then (
+      let s = Domain.DLS.get Buffer_pool.lend_key in
+      let b = s.borrowed in
+      s.borrowed <- true;
+      match deliver t t.on_read input ~off:0 ~len with
+      | () -> s.borrowed <- b
+      | exception e -> s.borrowed <- b; raise e)
+    else deliver t t.on_read input ~off:0 ~len
 
   let schedule_read t ~on_eof ~on_error ~on_read =
     if t.read_scheduled

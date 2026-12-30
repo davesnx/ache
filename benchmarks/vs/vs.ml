@@ -31,6 +31,10 @@ module type HTTP = sig
   (* Upgrades [GET /ws] to a WebSocket that echoes each message and counts it in
      [requests]; [None] where the library has no WebSocket. *)
   val websocket_echo : (reqd -> unit) option
+
+  (* x10: inside [on_read], take the delivered read buffer; the result gives
+     it back once a flush reports. *)
+  val x10_lease : unit -> (flushed -> unit) option
 end
 
 (* Requests the handler has started in each domain, for [cost.sh] and
@@ -291,12 +295,67 @@ module Make (Http : HTTP) = struct
     in
     Http.schedule_read body ~on_eof ~on_read
 
+  let echo_mode =
+    match Sys.getenv_opt "X10_ECHO" with
+    | None | Some "copy" -> 0
+    | Some "unsafe" -> 1
+    | Some "lend" -> 2
+    | Some "copyflush" -> 3
+    | Some "lease" -> 4
+    | Some "copybound" -> 5
+    | Some m -> failwith ("X10_ECHO " ^ m)
+
+  let lease_max =
+    match Sys.getenv_opt "X10_LEASES" with Some n -> int_of_string n | None -> 4
+
   let echo reqd =
     let body = Http.request_body reqd in
     let writer = Http.respond_with_streaming reqd chunked in
+    let leases = ref 0
+    and parked = ref false in
     let rec on_read bs ~off ~len =
-      Http.write_bigstring writer ~off ~len bs;
-      Http.schedule_read body ~on_eof ~on_read
+      match echo_mode with
+      | 4 | 5 ->
+        (match if echo_mode = 4 then Http.x10_lease () else None with
+        | None when echo_mode = 5 ->
+          Http.write_bigstring writer ~off ~len bs;
+          incr leases;
+          Http.flush writer (fun _ ->
+            decr leases;
+            if !parked && not (Http.writer_is_closed writer)
+            then (
+              parked := false;
+              Http.schedule_read body ~on_eof ~on_read))
+        | Some give ->
+          Http.schedule_bigstring writer ~off ~len bs;
+          incr leases;
+          Http.flush writer (fun r ->
+            give r;
+            decr leases;
+            if !parked && not (Http.writer_is_closed writer)
+            then (
+              parked := false;
+              Http.schedule_read body ~on_eof ~on_read))
+        | None -> Http.write_bigstring writer ~off ~len bs);
+        if !leases >= lease_max
+        then parked := true
+        else Http.schedule_read body ~on_eof ~on_read
+      | 0 ->
+        Http.write_bigstring writer ~off ~len bs;
+        Http.schedule_read body ~on_eof ~on_read
+      | 1 ->
+        Http.schedule_bigstring writer ~off ~len bs;
+        Http.schedule_read body ~on_eof ~on_read
+      | 2 ->
+        Http.schedule_bigstring writer ~off ~len bs;
+        Http.flush writer (fun _ ->
+          if not (Http.writer_is_closed writer)
+          then Http.schedule_read body ~on_eof ~on_read)
+      | _ ->
+        Http.write_bigstring writer ~off ~len bs;
+        Http.flush writer (fun _ ->
+          if not (Http.writer_is_closed writer)
+          then Http.schedule_read body ~on_eof ~on_read)
     and on_eof () = Http.close_writer writer in
     Http.schedule_read body ~on_eof ~on_read
 
