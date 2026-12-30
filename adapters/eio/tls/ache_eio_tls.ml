@@ -187,7 +187,16 @@ module Server_flow = struct
     ; mutable writing : bool
     ; written : Eio.Condition.t
     ; mutable broken : bool
+    ; mutable ktls : int (* x10: fd with kernel TX, or -1 *)
     }
+
+  external ktls_tx : int -> string -> string -> int64 -> int
+    = "ache_x10_ktls_tx"
+
+  external cork : int -> bool -> unit = "ache_x10_cork"
+
+  let ktls_on = Sys.getenv_opt "ACHE_KTLS" = Some "1"
+  let cork_on = Sys.getenv_opt "ACHE_KTLS_CORK" = Some "1"
 
   let mark_broken t =
     t.broken <- true;
@@ -300,12 +309,25 @@ module Server_flow = struct
       ; writing = false
       ; written = Eio.Condition.create ()
       ; broken = false
+      ; ktls = -1
       }
     in
     while Tls.Engine.handshake_in_progress (Tls_session.state t.session) do
       if Tls_session.ended t.session then raise End_of_file;
       pull t.tcp t.input t.session ~feed:(feed t)
     done;
+    (if ktls_on && Queue.is_empty t.records
+     then
+       match
+         ( Tls.Engine.ktls_tx_13 (Tls_session.state t.session)
+         , Eio_unix.Resource.fd_opt t.tcp )
+       with
+       | Some (key, nonce, seq), Some fd ->
+         let ufd : int = Eio_unix.Fd.use_exn "ktls" fd (fun u -> (Obj.magic (u : Unix.file_descr) : int)) in
+         (match ktls_tx ufd key nonce seq with
+          | 0 -> t.ktls <- ufd
+          | e -> Printf.eprintf "ktls_tx failed: %d\n%!" e)
+       | _ -> prerr_endline "ktls: no keys or fd");
     t.bound <- bound;
     t
 
@@ -330,6 +352,16 @@ module Server_flow = struct
     let length = Cstruct.lenv bufs in
     if length = 0
     then 0
+    else if t.ktls >= 0
+    then (
+      let c = cork_on && length > 0x4000 in
+      if c then cork t.ktls true;
+      (try Eio.Flow.write t.tcp bufs with
+       | exn ->
+         if c then cork t.ktls false;
+         break t exn);
+      if c then cork t.ktls false;
+      length)
     else if t.writing
     then (
       await_writer t;
@@ -378,6 +410,7 @@ module Server_flow = struct
 
   let shutdown t = function
     | `Receive -> Eio.Flow.shutdown t.tcp `Receive
+    | `Send | `All when t.ktls >= 0 -> ()
     | `Send when t.broken -> ()
     | `Send ->
       Option.iter

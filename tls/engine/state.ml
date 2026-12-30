@@ -27,6 +27,7 @@ type 'k aead_cipher = (module AEAD with type key = 'k)
 type 'k aead_state =
   { cipher : 'k aead_cipher
   ; cipher_secret : 'k
+  ; raw_secret : string
   ; nonce : nonce
   ; explicit_nonce : bool
     (* RFC 7905: no explicit nonce, instead TLS 1.3 construction is adapted *)

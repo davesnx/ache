@@ -238,3 +238,5 @@ val seal_inner_13 : state -> string -> string
       when [state] has no TLS 1.3 AEAD write keys. *)
 
 (**/**)
+
+val ktls_tx_13 : state -> (string * string * int64) option

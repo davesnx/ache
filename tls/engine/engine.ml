@@ -1397,3 +1397,10 @@ let seal_inner_13 st inner =
       ~nonce
       inner
   | _ -> invalid_arg "Tls.Engine.seal_inner_13: no TLS 1.3 AEAD write keys"
+
+let ktls_tx_13 st =
+  match st.handshake.protocol_version, st.encryptor, st.handshake.machina with
+  | `TLS_1_3, Some { cipher_st = AEAD c; sequence; _ }, Server13 Established13
+    when c.explicit_nonce ->
+    Some (c.raw_secret, c.nonce, sequence)
+  | _ -> None
