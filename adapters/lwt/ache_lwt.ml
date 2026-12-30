@@ -273,8 +273,10 @@ module IO_loop = struct
                       timing.waits ();
                       reading)
                     else
-                      reading >>= fun n ->
-                      timing.pause () >|= fun () -> n)
+                      let paused = timing.pause () in
+                      if Lwt.is_sleeping paused
+                      then paused >>= fun () -> reading
+                      else reading)
                >|= fun n ->
                timing.returned n;
                let (_ : int) = Buffer.get read_buffer ~f:(Runtime.read t) in
