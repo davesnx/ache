@@ -309,6 +309,27 @@ let scenarios =
     ; first_read = String.length (get "/fixed/12" "") / 2
     ; responses = 1
     }
+  ; { id = "get_browser_head_split"
+    ; side = Server_side browser_head
+    ; expect_suffix = String.make 12 'x'
+    ; expect_body = 0
+    ; first_read = String.length browser_head / 2
+    ; responses = 1
+    }
+  ; { id = "get_3k_head"
+    ; side = Server_side (get "/fixed/12" (fields 85))
+    ; expect_suffix = String.make 12 'x'
+    ; expect_body = 0
+    ; first_read = window
+    ; responses = 1
+    }
+  ; { id = "get_3k_head_split"
+    ; side = Server_side (get "/fixed/12" (fields 85))
+    ; expect_suffix = String.make 12 'x'
+    ; expect_body = 0
+    ; first_read = String.length (get "/fixed/12" (fields 85)) / 2
+    ; responses = 1
+    }
   ; { id = "get_small_pipelined_8"
     ; side = Server_side (times 8 (get "/fixed/12" ""))
     ; expect_suffix = String.make 12 'x'
