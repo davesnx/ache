@@ -91,28 +91,25 @@ module Clock : sig
       use it. *)
 end
 
-(** Timeouts that share one Lwt timer for each length.
+(** Timeouts that share the Lwt timers of their clock.
 
     With Lwt's [select] and [poll] engines, a cancelled [Lwt_unix.sleep] stays
     in memory until no other sleep in the engine ends before it. A server that
     starts a sleep for each connection and cancels it when the connection ends
     keeps about (connections per second × timeout) cancelled sleeps. [Timeout]
-    puts all timeouts of one length in one queue, in deadline order, with one
-    sleep for the front of the queue that is never cancelled. [set] and [stop]
-    do not start or cancel a sleep.
+    puts all timeouts of a clock in one heap, and sleeps until the earliest
+    deadline. No sleep is cancelled, and a [set] that moves a deadline later
+    starts none.
 
-    The servers of [ache-lwt] and [ache-lwt-tls] use [Timeout] for
-    [idle_timeout], [head_timeout], [close_timeout] and the TLS handshake.
-    Use it only from the thread that runs Lwt. Deadlines are [int]
-    microseconds, so [ache-lwt] needs a 64-bit platform. *)
+    The servers of [ache-lwt] and [ache-lwt-tls] use [Timeout] for [grace] and
+    the TLS handshake. Use it only from the thread that runs Lwt. *)
 module Timeout : sig
   type t
 
   val create : ?clock:Clock.t -> float -> t
-  (** [create seconds] is a timeout of [seconds] that is not set. Timeouts with
-      equal [clock] and [seconds] share one queue, which stays allocated for
-      the life of the program. [clock] (default {!Clock.monotonic}) gives the
-      time of [set] and the sleep of the queue.
+  (** [create seconds] is a timeout of [seconds] that is not set. [clock]
+      (default {!Clock.monotonic}) gives the time of [set] and the sleeps. Its
+      heap stays allocated for the life of the program.
 
       Raises [Invalid_argument] if [seconds] is not positive. *)
 

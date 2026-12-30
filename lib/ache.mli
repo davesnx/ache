@@ -1395,6 +1395,8 @@ module Ache_private : sig
   module Encoder = Encoder
 
   module Runtime : sig
+    type impl = Runtime.impl
+
     module Upgradable : sig
       include Runtime.ENGINE
 
@@ -1443,6 +1445,115 @@ module Ache_private : sig
     end
   end
 
+  (** The state of a WebSocket session with blocking functions. [receive],
+      [ping] and [close] give what the caller waits for: [None] is not yet, and
+      can change only when [changed] is called. *)
+  module Websocket_mailbox : sig
+    type t
+
+    exception Closed
+
+    val upgrade :
+       ?max_message_size:int
+      -> ?headers:Headers.t
+      -> Request_descriptor.t
+      -> changed:(unit -> unit)
+      -> (t, Websocket.handshake_error) result
+
+    val connection : t -> Websocket.t
+
+    val receive : t -> Websocket.message option option
+    (** Takes the next message, or [None] after the end. *)
+
+    val ping : t -> string -> unit -> unit option
+    (** Waits for the next pong. Raises {!Closed} after the end. *)
+
+    val close : ?reason:string -> t -> code:int -> unit -> unit option
+    val client_close : t -> Websocket.close option
+  end
+
+  (** A heap of times at which to look at a value again. *)
+  module Deadlines : sig
+    type key = { mutable key : float }
+
+    type 'a entry =
+      { d : key
+      ; mutable index : int
+      ; mutable value : 'a
+      }
+    (** [d.key] is the time, [Float.infinity] when not in a heap. Read only. *)
+
+    type 'a t
+
+    val create : 'a -> 'a t
+    (** The value is for unused places: it is never passed to a function. *)
+
+    val entry : 'a -> 'a entry
+
+    val schedule : 'a t -> 'a entry -> float -> unit
+    (** Makes the time earlier. It does nothing for a later time, or after
+        {!leave}. *)
+
+    val remove : 'a t -> 'a entry -> unit
+    val leave : 'a t -> 'a entry -> unit
+
+    val first : 'a t -> float
+    (** The earliest time, [Float.infinity] for none. *)
+
+    val last : 'a t -> 'a entry option
+    (** An entry with one of the latest times. *)
+
+    val expire : 'a t -> now:float -> ('a -> unit) -> unit
+    (** Removes the entries whose time is [now] or before, the earliest first,
+        and calls the function with each value. *)
+  end
+
+  (** A client connection, and when it must not be reused: after the deadline
+      of the server's [Keep-Alive] hint, or with response bytes that no request
+      waits for. *)
+  module Client_reuse : sig
+    type t
+
+    val create :
+       config:Config.t
+      -> input_waiting:(unit -> bool)
+      -> close:(Runtime.Upgradable.t -> unit)
+      -> t
+    (** [input_waiting ()] is [true] when a read would return input at once.
+        [close] shuts the runtime down and ends its reads. *)
+
+    val runtime : t -> Runtime.Upgradable.t
+    val read_buffer : t -> Runtime.Buffer.t
+    val close : t -> unit
+
+    val upgrade : t -> Runtime.impl -> unit
+    (** The deadline ends, and the connection keeps its read buffer. *)
+
+    val write_failed : t -> unit
+    (** Reports [`Closed] to the connection, unless it was upgraded. *)
+
+    val release : t -> unit
+    (** Gives the buffers to the domain's pool. Call it once, after the last
+        read and write. *)
+
+    val is_waiting : t -> bool
+    (** The connection is open and no request waits for a response. *)
+
+    val write_calls_back : t -> bool
+    (** As [Client_connection.write_calls_back], and [true] after an upgrade. *)
+
+    val request :
+       t
+      -> now:(unit -> float)
+      -> ?flush_headers_immediately:bool
+      -> Request.t
+      -> error_handler:Client_connection.error_handler
+      -> response_handler:Client_connection.response_handler
+      -> Body.Writer.t
+    (** A connection that must not be reused is closed first: the request gets
+        [`Connection_closed] and nothing is written. *)
+  end
+
   (** When the reads and writes of a connection end: its deadlines, its linger
       and its drain. It reads no clock and does no I/O: the runtime passes
       [now], keeps a timer for {!next}, and does what an {!action} says. *)
@@ -1472,14 +1583,7 @@ module Ache_private : sig
     val server : limits -> clocks -> Server_connection.t -> t
     (** [clocks] are those of this connection only. *)
 
-    type reuse =
-      { until : float -> float
-      ; close : unit -> unit
-      }
-    (** [until now] is the deadline of a client's idle connection,
-        [Float.infinity] for none, and [close] closes it. *)
-
-    val client : ?reuse:reuse -> unit -> t
+    val client : Client_reuse.t -> t
 
     (** What the read side does. [Waiting_*] is a read that waits, named after
         the clock that bounds it. [Lingering]: reads only drop their input. *)
@@ -1495,17 +1599,9 @@ module Ache_private : sig
 
     val input : t -> input
 
-    val span : limits -> input -> float
-    (** The most that the read deadline of that state is ahead of [now] when it
-        is set. *)
-
-    val read_deadline : t -> float
-    (** [Float.infinity] for none. *)
-
-    val write_deadline : t -> float
-
     val next : t -> float
-    (** The earlier of both. *)
+    (** The earliest deadline of the read and the write that wait,
+        [Float.infinity] for none. *)
 
     type action =
       | Keep_waiting  (** the read goes on; {!next} may have changed *)
@@ -1667,11 +1763,6 @@ module Ache_private : sig
     val is_waiting : Client_connection.t -> bool
     (** [is_waiting t] is [true] when [t] is open and no request waits for a
         response. *)
-
-    val expected_body_bytes : Client_connection.t -> int
-    (** The bytes left of the body, or of the chunk, that the connection is
-        reading: [max_int] when only the end of input ends it, [0] when it
-        reads no body. *)
 
     val write_calls_back : Client_connection.t -> bool
     (** [write_calls_back t] is [false] when the next

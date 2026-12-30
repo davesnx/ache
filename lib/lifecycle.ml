@@ -6,14 +6,9 @@ type timeouts =
   ; close : float option
   }
 
-type reuse =
-  { until : float -> float
-  ; close : unit -> unit
-  }
-
 type peer =
   | Server of Server_connection.t
-  | Client of reuse option
+  | Client of Client_reuse.t
 
 (* Constant constructors only: setting one is a plain store. *)
 type input =
@@ -128,7 +123,8 @@ let request_starts c =
 
 let server limits clocks connection = make (Server connection) limits clocks
 
-let no_limits =
+(* A client's only deadline is that of {!Client_reuse}. *)
+let client_limits =
   { idle = Float.infinity
   ; between_requests = Float.infinity
   ; head = Float.infinity
@@ -136,21 +132,12 @@ let no_limits =
   ; write = Float.infinity
   ; close = Float.infinity
   ; linger = Float.infinity
-  ; shortest_read = Float.infinity
+  ; shortest_read = 0.
   }
 
-let reuse_limits = { no_limits with shortest_read = 0. }
-
-let client ?reuse () =
-  make
-    (Client reuse)
-    (if Option.is_some reuse then reuse_limits else no_limits)
-    (clocks ())
-
+let client reuse = make (Client reuse) client_limits (clocks ())
 let[@inline] timed t = t.limits.shortest_read < Float.infinity
 let[@inline] input t = t.input
-let[@inline] read_deadline t = t.clocks.read
-let[@inline] write_deadline t = t.clocks.write
 
 let[@inline] next t =
   if t.clocks.read < t.clocks.write then t.clocks.read else t.clocks.write
@@ -162,14 +149,6 @@ let waiting t =
     true
   | Between_reads | Lingering | Receive_shut -> false
 
-let span (limits : limits) = function
-  | Waiting_idle -> limits.between_requests
-  | Waiting_head -> limits.head
-  | Waiting_body -> limits.body
-  | Waiting_close -> limits.close
-  | Lingering -> limits.linger
-  | Between_reads | Waiting_untimed | Receive_shut -> recheck
-
 let start_close t =
   let c = t.clocks in
   if c.close = Float.infinity then c.close <- c.now +. t.limits.close
@@ -178,11 +157,8 @@ let start_close t =
 let wait t =
   let c = t.clocks in
   match t.peer with
-  | Client None ->
-    c.read <- Float.infinity;
-    t.input <- Waiting_untimed
-  | Client (Some reuse) ->
-    c.read <- reuse.until c.now;
+  | Client reuse ->
+    c.read <- Client_reuse.until reuse ~now:c.now;
     t.input <- Waiting_idle
   | Server connection ->
     (match Server_connection.read_timeout connection with
@@ -225,8 +201,9 @@ let stop_waiting t =
    it. *)
 let due t =
   match t.peer, t.input with
-  | Client (Some reuse), Waiting_idle ->
-    if reuse.until t.clocks.now <= t.clocks.now then Some reuse.close else None
+  | Client reuse, Waiting_idle
+    when Client_reuse.until reuse ~now:t.clocks.now <= t.clocks.now ->
+    Some (fun () -> Client_reuse.close reuse)
   | Server connection, input ->
     (match Server_connection.read_timeout connection, input with
     | Some (`Idle, action), Waiting_idle

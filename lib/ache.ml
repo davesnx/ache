@@ -27,6 +27,8 @@ module Ache_private = struct
   module Encoder = Encoder
 
   module Runtime = struct
+    type impl = Runtime.impl
+
     module Upgradable = Runtime.Upgradable
     module Buffer = Runtime.Buffer
   end
@@ -43,7 +45,10 @@ module Ache_private = struct
 
   module Http_date = Http_date
   module Server_timeouts = Server_timeouts
+  module Client_reuse = Client_reuse
+  module Deadlines = Deadlines
   module Lifecycle = Lifecycle
+  module Websocket_mailbox = Websocket_mailbox
   module Clock = Clock
 
   module Response_descriptor = struct
@@ -69,7 +74,6 @@ module Ache_private = struct
     let release = Client_connection.release
     let is_waiting = Client_connection.is_waiting
     let write_calls_back = Client_connection.write_calls_back
-    let expected_body_bytes = Client_connection.expected_body_bytes
   end
 
   module Parse = Parse

@@ -38,7 +38,7 @@ let test_write_clock () =
   let _, t = server () in
   Alcotest.(check bool) "stopped at first" true (L.write_clock_stopped t);
   L.start_write_clock t ~now:1.;
-  Alcotest.check seconds "while the write waits" 5. (L.write_deadline t);
+  Alcotest.check seconds "while the write waits" 5. (L.next t);
   L.written t ~now:2. 1000;
   Alcotest.check seconds "not between two writes" Float.infinity (L.next t);
   Alcotest.check
@@ -47,16 +47,16 @@ let test_write_clock () =
     Keep_waiting
     (L.expired t ~now:100.);
   L.start_write_clock t ~now:100.;
-  Alcotest.check seconds "goes on after 1 s" 103. (L.write_deadline t);
+  Alcotest.check seconds "goes on after 1 s" 103. (L.next t);
   L.written t ~now:102. 1047;
   L.start_write_clock t ~now:200.;
-  Alcotest.check seconds "2047 bytes: after 3 s" 201. (L.write_deadline t);
+  Alcotest.check seconds "2047 bytes: after 3 s" 201. (L.next t);
   L.written t ~now:200.5 1;
   L.start_write_clock t ~now:300.;
-  Alcotest.check seconds "2048 bytes: from zero" 304. (L.write_deadline t);
+  Alcotest.check seconds "2048 bytes: from zero" 304. (L.next t);
   L.written t ~now:303. 1;
   L.stop_write_clock t;
-  Alcotest.check seconds "stopped" Float.infinity (L.write_deadline t);
+  Alcotest.check seconds "stopped" Float.infinity (L.next t);
   L.start_write_clock t ~now:10.;
   Alcotest.check action "before it" Keep_waiting (L.expired t ~now:13.);
   Alcotest.check action "at it" Abort (L.expired t ~now:14.)
@@ -70,15 +70,15 @@ let test_written_at_once () =
   waits ~now:0. 3. 1000;
   L.written_at_once t 1047;
   L.start_write_clock t ~now:10.;
-  Alcotest.check seconds "2047 bytes: after 3 s" 11. (L.write_deadline t);
+  Alcotest.check seconds "2047 bytes: after 3 s" 11. (L.next t);
   L.written t ~now:10. 0;
   L.written_at_once t 1;
   L.start_write_clock t ~now:20.;
-  Alcotest.check seconds "2048 bytes: from zero" 24. (L.write_deadline t);
+  Alcotest.check seconds "2048 bytes: from zero" 24. (L.next t);
   L.written t ~now:21. 0;
   L.stop_write_clock t;
   L.start_write_clock t ~now:30.;
-  Alcotest.check seconds "all written: from zero" 34. (L.write_deadline t)
+  Alcotest.check seconds "all written: from zero" 34. (L.next t)
 
 (* A bad request: the connection stops reading, and lingers. *)
 let lingering () =

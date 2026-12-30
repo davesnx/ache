@@ -31,6 +31,12 @@ let direct f =
 
 let sleep seconds = await (Lwt_unix.sleep seconds)
 let in_handler f = Lwt.async (fun () -> direct f)
+
+let both f g =
+  let first = direct f in
+  let second = direct g in
+  await (Lwt.join [ first; second ])
+
 let run f = Lwt_main.run (Lwt_unix.with_timeout 10. (fun () -> direct f))
 
 module Counted_io = struct
@@ -48,19 +54,12 @@ module Counted_io = struct
   let read t buffer ~off ~len =
     match t.fault with
     | Read_fails -> Lwt.fail (Failure "read failed")
-    | Endless_input { input; yields } when t.reads > 0 ->
+    | Endless_input input when t.reads > 0 ->
       t.reads <- t.reads + 1;
-      if (not yields) && t.reads > endless_reads
-      then Lwt.fail End_of_file
-      else
-        let len = Int.min len (String.length input) in
-        Ache.Bigstring.blit_from_string
-          input
-          ~src_off:0
-          buffer
-          ~dst_off:off
-          ~len;
-        Lwt.return len
+      check_endless t.reads;
+      let len = Int.min len (String.length input) in
+      Ache.Bigstring.blit_from_string input ~src_off:0 buffer ~dst_off:off ~len;
+      Lwt.return len
     | No_fault | Write_fails | Endless_input _ | Slow_writes _ ->
       t.reads <- t.reads + 1;
       Lwt.bind (Lwt_bytes.read t.fd buffer off len) (function

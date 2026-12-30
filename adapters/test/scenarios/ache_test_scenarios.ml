@@ -18,20 +18,22 @@ type fault =
   | No_fault
   | Read_fails
   | Write_fails
-  | Endless_input of
-      { input : string
-      ; yields : bool
-      }
+  | Endless_input of string
   | Slow_writes of slow_write list
 
 (* [Endless_input]: after the first read, each read finds that input at once,
-   and with [yields] lets other Miou tasks run: the read loop of Miou does not.
    [Slow_writes]: the first writes wait that long on the clock of the server, or
    not at all for 0, and take at most that many bytes. *)
 
-(* Without [yields], the input ends after this many reads, more than a server
-   does that lets the test run. *)
-let endless_reads = 5_000_000
+(* The input ends, and the test fails, after more reads than a server does that
+   lets the test run. *)
+let starved = ref false
+
+let check_endless reads =
+  if reads > 5_000_000
+  then (
+    starved := true;
+    raise End_of_file)
 
 type io =
   | System_io
@@ -108,6 +110,7 @@ module type DRIVER = sig
   val in_handler : (unit -> unit) -> unit
   (** Runs a function that waits, from a request handler. *)
 
+  val both : (unit -> unit) -> (unit -> unit) -> unit
   val client : io -> closed:(string -> unit) -> Unix.file_descr -> client
 
   module Ws : sig
@@ -185,6 +188,7 @@ type session =
   | Send_raised_closed
   | On_close of Websocket.close option
   | Unexpected_message
+  | Received of string list
 
 type event =
   | Request of string
@@ -220,6 +224,7 @@ let event_to_string =
   | Session Send_raised_closed -> "send raised Closed, receive None"
   | Session (On_close c) -> "on_close, " ^ close c
   | Session Unexpected_message -> "a message after the end"
+  | Session (Received messages) -> "received " ^ String.concat " " messages
 
 let readable socket =
   match Unix.select [ socket ] [] [] 0. with [], _, _ -> false | _ -> true
@@ -387,10 +392,7 @@ let http_cases =
       [ Request "/big-close" ]
   ; raw
       "a peer that always has input ready does not hold the linger"
-      ~server:
-        { server with
-          io = Counted_io (Endless_input { input = "x"; yields = false })
-        }
+      ~server:{ server with io = Counted_io (Endless_input "x") }
       [ Send "BAD\r\n\r\n"
       ; Expect "HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n"
       ]
@@ -542,6 +544,35 @@ let upgrade_cases =
       ; Session (Close_returned (Some { code = 4000; reason = "" }))
       ]
   ; raw
+      "WebSocket: two receives at once get the messages in order"
+      (after_101
+         [ Send (ws_frame 0x1 "receive-two")
+         ; Settle
+         ; Send (ws_frame 0x1 "a")
+         ; Settle
+         ; Send (ws_frame 0x1 "b")
+         ; Expect (ws_out 0x1 "1a 2b")
+         ; Send (ws_frame 0x1 "receive-two")
+         ; Settle
+         ; Send (ws_frame 0x1 "a" ^ ws_frame 0x1 "b")
+         ; Expect (ws_out 0x1 "1a 2b")
+         ]
+         "/ws-echo")
+      Client_closes
+      [ Request "/ws-echo"; Session (Receive_none None) ]
+  ; raw
+      "WebSocket: messages before the client's close are received after it"
+      (after_101
+         [ Send (ws_frame 0x1 "receive-late")
+         ; Settle
+         ; Send (ws_frame 0x1 "a" ^ ws_frame 0x2 "b" ^ ws_frame 0x8 "\x03\xe8")
+         ; Expect (ws_out 0x8 "\x03\xe8")
+         ; Resume
+         ]
+         "/ws-echo")
+      Server_closes
+      [ Request "/ws-echo"; Session (Received [ "a"; "b" ]) ]
+  ; raw
       "WebSocket server close drops a message before the client's close"
       (after_101
          [ Send (ws_frame 0x1 "close-me")
@@ -584,9 +615,7 @@ let upgrade_cases =
       "WebSocket close timeout: the client always has input ready"
       ~server:
         { (timeouts { off with close = Some 0.25 }) with
-          io =
-            Counted_io
-              (Endless_input { input = ws_frame 0xA ""; yields = true })
+          io = Counted_io (Endless_input (ws_frame 0xA ""))
         }
       [ Send (ws_handshake "/ws-echo" ^ ws_frame 0x1 "close-me")
       ; Expect (ws_101 ^ ws_out 0x8 "\x03\xe9")
@@ -1128,11 +1157,12 @@ module Make (D : DRIVER) = struct
 
   let echo_session t ws =
     let closed () =
+      let close = D.Ws.client_close ws in
       log
         t
         (Session
            (match D.Ws.receive ws with
-           | None -> Close_returned (D.Ws.client_close ws)
+           | None -> Close_returned close
            | Some _ -> Unexpected_message))
     in
     let rec loop () =
@@ -1147,6 +1177,28 @@ module Make (D : DRIVER) = struct
       | Some (Text "bye-reason") ->
         D.Ws.close ~reason:"done here" ws ~code:4000;
         closed ()
+      | Some (Text "receive-two") ->
+        let received = Queue.create () in
+        let receive name () =
+          match D.Ws.receive ws with
+          | Some (Text s) -> Queue.push (name ^ s) received
+          | Some (Binary _) | None -> Queue.push name received
+        in
+        D.both (receive "1") (receive "2");
+        D.Ws.send_text
+          ws
+          (String.concat " " (List.of_seq (Queue.to_seq received)));
+        loop ()
+      | Some (Text "receive-late") ->
+        let released = ref false in
+        Queue.add (fun () -> released := true) t.held;
+        until (fun () -> !released);
+        let rec receive messages =
+          match D.Ws.receive ws with
+          | Some (Text s | Binary s) -> receive (s :: messages)
+          | None -> log t (Session (Received (List.rev messages)))
+        in
+        receive []
       | Some (Text "big") ->
         D.Ws.send_text ws (String.make big_message_size 'x');
         loop ()
@@ -1501,7 +1553,7 @@ module Make (D : DRIVER) = struct
     List.iteri (run_step t control socket) steps;
     run_ending t control socket ending
 
-  let fetch client request body =
+  let start client request body =
     let result = ref None in
     let finish r = if Option.is_none !result then result := Some r in
     let out =
@@ -1520,7 +1572,9 @@ module Make (D : DRIVER) = struct
     in
     Body.Writer.write_string out body;
     Body.Writer.close out;
-    await result
+    result
+
+  let fetch client request body = await (start client request body)
 
   let request_upgrade client =
     let response = ref None in
@@ -1574,6 +1628,7 @@ module Make (D : DRIVER) = struct
 
   let run { name = _; server; peer; events; checks_pool } () =
     let t = create () in
+    starved := false;
     let closed what = t.closes <- what :: t.closes in
     let clock, stop, server_closed =
       match peer with
@@ -1619,6 +1674,7 @@ module Make (D : DRIVER) = struct
            | _ ->
              Alcotest.(check bool) "client closed" true (client.is_closed ())));
          until (fun () -> t.accepted <> [] && returned t));
+    Alcotest.(check bool) "the reads left time for others" false !starved;
     Alcotest.(check (list string))
       "events"
       (List.map event_to_string events)
@@ -1678,6 +1734,155 @@ module Make (D : DRIVER) = struct
       "second requests not sent"
       (List.map (fun _ -> "") stray_cases)
       (Domain.join server)
+
+  (* A client and the socket of its server, which the test plays. *)
+  let with_peer f () =
+    D.run (fun () ->
+      let listening = listen () in
+      let client =
+        D.client System_io ~closed:ignore (connect (Unix.getsockname listening))
+      in
+      let peer, _ = Unix.accept ~cloexec:true listening in
+      Unix.close listening;
+      Unix.set_nonblock peer;
+      f client peer;
+      client.shutdown ();
+      Unix.close peer)
+
+  let client_request =
+    Request.create ~headers:(Headers.of_list [ "host", "x" ]) `GET "/"
+
+  let client_head = "GET / HTTP/1.1\r\nhost: x\r\n\r\n"
+
+  let exchange ?hint ?(server_takes = 0.) client peer =
+    let response =
+      match hint with
+      | None -> ok "ok"
+      | Some seconds ->
+        Printf.sprintf
+          "HTTP/1.1 200 OK\r\n\
+           content-length: 2\r\n\
+           keep-alive: timeout=%d\r\n\
+           \r\n\
+           ok"
+          seconds
+    in
+    D.both
+      (fun () ->
+         match fetch client client_request "" with
+         | Ok ({ status = `OK; _ }, "ok") -> ()
+         | Ok _ | Error _ -> Alcotest.fail "no response")
+      (fun () ->
+         expect "request" peer client_head;
+         D.sleep server_takes;
+         write peer response)
+
+  let check_refused client peer =
+    (match fetch client client_request "" with
+    | Error `Connection_closed -> ()
+    | Ok _ | Error _ -> Alcotest.fail "the connection was reused");
+    Alcotest.(check bool) "closed" true (client.is_closed ());
+    check_end "nothing is written" peer
+
+  let reuse_within_hint client peer =
+    exchange ~hint:3 client peer;
+    D.sleep 0.6;
+    (* The response comes after the first deadline. *)
+    exchange ~hint:3 ~server_takes:0.6 client peer;
+    D.sleep 0.6;
+    Alcotest.(check bool) "open after 0.6 s" false (client.is_closed ());
+    let since = Unix.gettimeofday () in
+    check_end "the client closes" peer;
+    check_within "the client closes" 0.7 since;
+    Alcotest.(check bool) "closed after 1 s" true (client.is_closed ());
+    check_refused client peer
+
+  let no_reuse_with_hint_2 client peer =
+    exchange ~hint:2 client peer;
+    check_refused client peer
+
+  let no_reuse_before_timer client peer =
+    exchange ~hint:3 client peer;
+    D.sleep 0.05;
+    (* No timer of this domain runs. *)
+    Unix.sleepf 1.1;
+    check_refused client peer
+
+  let reuse_without_hint client peer =
+    exchange ~hint:3 client peer;
+    exchange client peer;
+    D.sleep 1.2;
+    exchange client peer
+
+  let upgrade_after_hint client peer =
+    exchange ~hint:3 client peer;
+    let received = ref None in
+    client.upgrade
+      (Runtime.make
+         (module Echo)
+         (Echo.create ~pending:"" (fun _ s -> received := Some s)));
+    D.sleep 1.2;
+    write peer "late";
+    Alcotest.(check string) "received" "late" (await received)
+
+  let request_before_response_is_read client peer =
+    let check name result =
+      match await result with
+      | Ok (_, body) -> Alcotest.(check string) name name body
+      | Error e -> client_error_handler e
+    in
+    let first = start client client_request "" in
+    expect "first request" peer client_head;
+    write peer (ok "first");
+    (* The response arrives while this domain does not read it. *)
+    Unix.sleepf 0.05;
+    let second = start client client_request "" in
+    check "first" first;
+    expect "second request" peer client_head;
+    write peer (ok "second");
+    check "second" second
+
+  (* The callback of the first response waits while the write side ends the
+     exchange: the bytes of that response are not stray. *)
+  let reuse_in_callback client peer =
+    let eof = ref false
+    and released = ref false in
+    let out =
+      client.request
+        (Request.create
+           ~headers:
+             (Headers.of_list [ "host", "x"; "transfer-encoding", "chunked" ])
+           `POST
+           "/")
+        ~error_handler:client_error_handler
+        ~response_handler:(fun _ reader ->
+          read_body
+            reader
+            ~on_eof:(fun () ->
+              eof := true;
+              D.in_handler (fun () -> until (fun () -> !released)))
+            ~on_error:(fun () -> Alcotest.fail "response body cut short")
+            ~on_bytes:(fun _ next -> next ()))
+    in
+    let head =
+      "POST / HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n"
+    in
+    Body.Writer.flush out ignore;
+    expect "first request" peer head;
+    write peer (ok "ok");
+    until (fun () -> !eof);
+    Body.Writer.close out;
+    expect "end of the first request" peer "0\r\n\r\n";
+    D.sleep 0.05;
+    D.both
+      (fun () ->
+         match fetch client client_request "" with
+         | Ok (_, "second") -> ()
+         | Ok _ | Error _ -> Alcotest.fail "second request")
+      (fun () ->
+         expect "second request" peer client_head;
+         released := true;
+         write peer (ok "second"))
 
   let with_reset addr =
     with_socket addr (fun socket ->
@@ -1760,6 +1965,27 @@ module Make (D : DRIVER) = struct
       ; ( "client: response bytes on an idle connection are not a response"
         , `Quick
         , stray_bytes )
+      ; ( "client: reused until the Keep-Alive deadline, then closed"
+        , `Quick
+        , with_peer reuse_within_hint )
+      ; ( "client: a hint of 2 s is not reused"
+        , `Quick
+        , with_peer no_reuse_with_hint_2 )
+      ; ( "client: not reused after the deadline, before its timer"
+        , `Quick
+        , with_peer no_reuse_before_timer )
+      ; ( "client: no deadline without a hint"
+        , `Quick
+        , with_peer reuse_without_hint )
+      ; ( "client: an upgrade ends the deadline"
+        , `Quick
+        , with_peer upgrade_after_hint )
+      ; ( "client: a request before the last response is read"
+        , `Quick
+        , with_peer request_before_response_is_read )
+      ; ( "client: reused while a response callback waits"
+        , `Quick
+        , with_peer reuse_in_callback )
       ; ( "Server.run gives an error_handler exception to on_error"
         , `Quick
         , run_error_handler_exception Handler_raises )
