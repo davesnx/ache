@@ -181,7 +181,7 @@ let create
   let handler request request_body =
     match !self with
     | None -> assert false
-    | Some (t, upgrade) ->
+    | Some (t, connection) ->
       t.requests <- t.requests + 1;
       let keep_alive =
         match max_requests_per_connection, keep_alive_timeout with
@@ -198,13 +198,7 @@ let create
       in
       let reqd =
         Request_descriptor.create
-          ~error_handler
-          ~upgrade
-          ~reader:t.reader
-          ~writer
-          ~response_body_buffer
-          ~max_discard_body:config.max_discard_body
-          ~date
+          connection
           ~keep_alive
           ~auto_continue:config.auto_continue
           request
@@ -250,7 +244,17 @@ let create
     ; body_timeout = None
     }
   in
-  self := Some (t, upgrade t);
+  let connection : Request_descriptor.connection =
+    { reader = t.reader
+    ; writer
+    ; response_body_buffer
+    ; error_handler
+    ; upgrade = upgrade t
+    ; max_discard_body = config.max_discard_body
+    ; date
+    }
+  in
+  self := Some (t, connection);
   t
 
 let set_error_and_handle ?request t error =

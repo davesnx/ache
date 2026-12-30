@@ -48,11 +48,31 @@ let test_parse_get () =
   let len = String.length get in
   let input = Bigstring.of_string get ~off:0 ~len in
   let consumed = ref 0 in
-  check "words to parse a GET with three fields" 51 (fun () ->
+  check "words to parse a GET with three fields" 36 (fun () ->
     consumed :=
       Parse.Reader.read_with_more reader input ~off:0 ~len Parse.Incomplete);
   Alcotest.(check int) "whole request read" len !consumed;
   Alcotest.(check int) "every request parsed" (10 + runs) !heads
+
+let test_repeated_get () =
+  let module Server = Server_connection in
+  let response = Response.create `OK in
+  let conn =
+    Server.create (fun reqd ->
+      Request_descriptor.respond_with_string reqd response "")
+  in
+  let len = String.length get in
+  let input = Bigstring.of_string get ~off:0 ~len in
+  let reset () =
+    match Server.next_write_operation conn with
+    | `Write vs ->
+      Server.report_write_result conn (`Ok (Iovec.lengthv vs));
+      if Server.next_read_operation conn <> `Read
+      then Alcotest.fail "connection not reusable"
+    | _ -> Alcotest.fail "missing response"
+  in
+  check ~reset "words to read a GET and respond on keep-alive" 58 (fun () ->
+    if Server.read conn input ~off:0 ~len <> len then Alcotest.fail "short read")
 
 let framing_words ~window header payload =
   let head = "POST / HTTP/1.1\r\nHost: a\r\n" ^ header ^ "\r\n\r\n" in
@@ -125,6 +145,26 @@ let test_mem_hit () =
 let test_mem_miss () =
   check "words of Headers.mem on an absent field" 0 (fun () ->
     Headers.mem headers "transfer-encoding")
+
+let test_persistence () =
+  let case version values expected =
+    let headers = Headers.add_multi headers [ "CoNnEcTiOn", values ] in
+    let request = Request.create ~version ~headers `GET "/" in
+    let persistent () = Request.persistent_connection request in
+    Alcotest.(check bool) "connection persistence" expected (persistent ());
+    check "words to check persistence" 0 persistent
+  in
+  case Version.v1_1 [ "keep-alive" ] true;
+  case Version.v1_1 [ "CLOSE"; "keep-alive" ] false;
+  case Version.v1_0 [ "upgrade, \tKeep-Alive " ] true;
+  case Version.v1_0 [ "upgrade, close"; "Keep-Alive" ] false;
+  case Version.v1_0 [ "x-keep-alive" ] false
+
+let test_unframed_response () =
+  let response = Response.create `OK in
+  let length () = Response.body_length ~request_method:`GET response in
+  Alcotest.(check bool) "close delimited" true (length () = `Close_delimited);
+  check "words to check an empty response head" 0 length
 
 let test_transfer_codings () =
   let headers =
@@ -342,12 +382,15 @@ let test_write_response () =
 
 let tests =
   [ "parse a GET", `Quick, test_parse_get
+  ; "respond to a GET on keep-alive", `Quick, test_repeated_get
   ; "chunk framing", `Quick, test_chunk_framing
   ; "fixed framing", `Quick, test_fixed_framing
   ; "Headers.get hit", `Quick, test_get_hit
   ; "Headers.get miss", `Quick, test_get_miss
   ; "Headers.mem hit", `Quick, test_mem_hit
   ; "Headers.mem miss", `Quick, test_mem_miss
+  ; "connection persistence", `Quick, test_persistence
+  ; "unframed response", `Quick, test_unframed_response
   ; "transfer codings", `Quick, test_transfer_codings
   ; "Date cache hit", `Quick, test_date_hit
   ; "forward a slice", `Quick, test_schedule_iovec

@@ -30,17 +30,21 @@
   ----------------------------------------------------------------------------*)
 
 module Reader = struct
-  type t =
+  type state =
+    | Open
+    | Closed
+    | Failed
+    | Delivered
+
+  type stream =
     { mutable buffer : Bigstring.t
     ; mutable off : int
     ; mutable len : int
-    ; mutable closed : bool
+    ; mutable state : state
     ; mutable read_scheduled : bool
     ; mutable on_eof : unit -> unit
     ; mutable on_error : unit -> unit
-    ; mutable failed : bool
     ; mutable discarding : bool
-    ; mutable eof_has_been_called : bool
     ; mutable on_read : Bigstring.t -> off:int -> len:int -> unit
     ; when_ready_to_read : Optional_thunk.t
     ; release : Bigstring.t -> unit
@@ -49,66 +53,72 @@ module Reader = struct
     ; mutable in_on_read : bool
     }
 
+  type t =
+    | Empty of { mutable delivered : bool }
+    | Stream of stream
+
   let default_on_eof = Sys.opaque_identity (fun () -> ())
   let default_on_error = Sys.opaque_identity (fun () -> ())
   let default_on_read = Sys.opaque_identity (fun _ ~off:_ ~len:_ -> ())
 
   let create ~buffer ~release ~when_ready_to_read =
-    { buffer
-    ; off = 0
-    ; len = 0
-    ; closed = false
-    ; read_scheduled = false
-    ; eof_has_been_called = false
-    ; on_eof = default_on_eof
-    ; on_error = default_on_error
-    ; failed = false
-    ; discarding = false
-    ; on_read = default_on_read
-    ; when_ready_to_read
-    ; release
-    ; on_first_read = Optional_thunk.none
-    ; trailers = Headers.empty
-    ; in_on_read = false
-    }
+    Stream
+      { buffer
+      ; off = 0
+      ; len = 0
+      ; state = Open
+      ; read_scheduled = false
+      ; on_eof = default_on_eof
+      ; on_error = default_on_error
+      ; discarding = false
+      ; on_read = default_on_read
+      ; when_ready_to_read
+      ; release
+      ; on_first_read = Optional_thunk.none
+      ; trailers = Headers.empty
+      ; in_on_read = false
+      }
 
-  let create_empty () =
-    let t =
-      create
-        ~buffer:Bigstring.empty
-        ~release:ignore
-        ~when_ready_to_read:Optional_thunk.none
-    in
-    t.closed <- true;
-    t
+  let create_empty () = Empty { delivered = false }
+  let is_closed = function Empty _ -> true | Stream t -> t.state <> Open
 
-  let is_closed t = t.closed
-  let trailers t = if t.eof_has_been_called then t.trailers else Headers.empty
-  let set_trailers t trailers = t.trailers <- trailers
-  let set_on_first_read t f = t.on_first_read <- f
+  let trailers = function
+    | Stream t when t.state = Delivered -> t.trailers
+    | Empty _ | Stream _ -> Headers.empty
+
+  let set_trailers t trailers =
+    match t with Empty _ -> assert false | Stream t -> t.trailers <- trailers
+
+  let set_on_first_read t f =
+    match t with Empty _ -> () | Stream t -> t.on_first_read <- f
+
   let ready_to_read t = Optional_thunk.call_if_some t.when_ready_to_read
+
+  let grow t len =
+    let buffer = Bigstring.create (Int.max 0x1000 ((2 * t.len) + len)) in
+    Bigstring.blit t.buffer ~src_off:t.off buffer ~dst_off:0 ~len:t.len;
+    t.buffer <- buffer;
+    t.off <- 0
 
   (* Bytes passed to [on_read] are valid until it returns (decision 0025): a
      drained buffer is written from its start again, except while an [on_read]
      runs (a write from inside it must not overwrite its bytes). *)
   let write t bs ~off ~len =
-    if (not t.closed) && (not t.discarding) && len > 0
-    then (
+    match t with
+    | Stream t when t.state = Open && (not t.discarding) && len > 0 ->
       if t.len = 0 && not t.in_on_read then t.off <- 0;
-      if Bigstring.length t.buffer - (t.off + t.len) < len
-      then (
-        let buffer = Bigstring.create (Int.max 0x1000 ((2 * t.len) + len)) in
-        Bigstring.blit t.buffer ~src_off:t.off buffer ~dst_off:0 ~len:t.len;
-        t.buffer <- buffer;
-        t.off <- 0);
-      Bigstring.blit bs ~src_off:off t.buffer ~dst_off:(t.off + t.len) ~len;
-      t.len <- t.len + len)
+      if Bigstring.length t.buffer - (t.off + t.len) < len then grow t len;
+      if len = 1
+      then t.buffer.{t.off + t.len} <- bs.{off}
+      else Bigstring.blit bs ~src_off:off t.buffer ~dst_off:(t.off + t.len) ~len;
+      t.len <- t.len + len
+    | Empty _ | Stream _ -> ()
 
   (* A body that delivered its end gives up its buffer once no [on_read] runs:
      [on_read] bytes are not valid after [on_read] returns (decision 0025). Up
      to 64 KiB, as for the encoder (decision 0022). *)
   let release_buffer t =
-    if t.eof_has_been_called && not t.in_on_read
+    if t.state = Delivered && not t.in_on_read
     then (
       let buffer = t.buffer in
       t.buffer <- Bigstring.empty;
@@ -129,12 +139,16 @@ module Reader = struct
     && off >= 0
     && off <= Bigstring.length bs - len
 
-  let can_deliver t =
-    t.read_scheduled
-    && (not t.closed)
-    && (not t.discarding)
-    && t.len = 0
-    && not t.in_on_read
+  let can_deliver = function
+    | Empty _ -> false
+    | Stream t ->
+      t.read_scheduled
+      && t.state = Open
+      && (not t.discarding)
+      && t.len = 0
+      && not t.in_on_read
+
+  let has_input t = t.len > 0 || t.state <> Open
 
   let rec deliver t on_read bs ~off ~len =
     reset_callbacks t;
@@ -147,8 +161,10 @@ module Reader = struct
       release_buffer t;
       raise exn);
     t.in_on_read <- in_on_read;
-    release_buffer t;
-    (execute_read [@tailcall]) t
+    if has_input t
+    then (
+      release_buffer t;
+      (execute_stream [@tailcall]) t)
 
   and do_execute_read t ~on_error on_eof on_read =
     if t.len > 0
@@ -158,75 +174,94 @@ module Reader = struct
       t.off <- off + len;
       t.len <- 0;
       (deliver [@tailcall]) t on_read t.buffer ~off ~len)
-    else if t.closed
-    then (
-      reset_callbacks t;
-      if not t.eof_has_been_called
-      then (
-        t.eof_has_been_called <- true;
+    else
+      match t.state with
+      | Open | Delivered -> ()
+      | (Closed | Failed) as state ->
+        reset_callbacks t;
+        t.state <- Delivered;
         release_buffer t;
-        if t.failed then on_error () else on_eof ()))
+        if state = Failed then on_error () else on_eof ()
 
-  and execute_read t =
+  and execute_stream t =
     if t.read_scheduled
     then (do_execute_read [@tailcall]) t ~on_error:t.on_error t.on_eof t.on_read
 
-  let deliver_input t bs ~off ~len =
-    (* A read buffer can also contain the next message. *)
-    let input =
-      if off = 0 && len = Bigstring.length bs
-      then bs
-      else Bigarray.Array1.sub bs off len
-    in
-    deliver t t.on_read input ~off:0 ~len
+  let execute_read = function Empty _ -> () | Stream t -> execute_stream t
 
-  let schedule_read t ~on_eof ~on_error ~on_read =
-    if t.read_scheduled
-    then failwith "Body.schedule_read: reader already scheduled";
-    if not (is_closed t)
-    then (
-      t.read_scheduled <- true;
-      t.on_eof <- on_eof;
-      t.on_error <- on_error;
-      t.on_read <- on_read);
-    if Optional_thunk.is_some t.on_first_read
-    then (
-      let f = t.on_first_read in
-      t.on_first_read <- Optional_thunk.none;
-      Optional_thunk.call_if_some f);
-    do_execute_read t ~on_error on_eof on_read;
+  let deliver_input body bs ~off ~len =
+    match body with
+    | Empty _ -> assert false
+    | Stream t ->
+      (* A read buffer can also contain the next message. *)
+      let input =
+        if off = 0 && len = Bigstring.length bs
+        then bs
+        else Bigarray.Array1.sub bs off len
+      in
+      deliver t t.on_read input ~off:0 ~len
+
+  let schedule_read body ~on_eof ~on_error ~on_read =
+    match body with
+    | Empty t ->
+      if not t.delivered
+      then (
+        t.delivered <- true;
+        on_eof ())
+    | Stream t ->
+      if t.read_scheduled
+      then failwith "Body.schedule_read: reader already scheduled";
+      if t.state = Open
+      then (
+        t.read_scheduled <- true;
+        t.on_eof <- on_eof;
+        t.on_error <- on_error;
+        t.on_read <- on_read);
+      if Optional_thunk.is_some t.on_first_read
+      then (
+        let f = t.on_first_read in
+        t.on_first_read <- Optional_thunk.none;
+        Optional_thunk.call_if_some f);
+      if has_input t then do_execute_read t ~on_error on_eof on_read;
+      ready_to_read t
+
+  let finish t state =
+    if t.state = Open then t.state <- state;
+    execute_stream t;
     ready_to_read t
 
-  let close t =
-    t.closed <- true;
-    execute_read t;
-    ready_to_read t
+  let close = function Empty _ -> () | Stream t -> finish t Closed
 
-  let close_with_input t bs ~off ~len =
-    if borrowable bs ~off ~len && can_deliver t
-    then (
-      t.closed <- true;
-      deliver_input t bs ~off ~len;
-      ready_to_read t)
-    else (
-      write t bs ~off ~len;
-      close t)
+  let close_with_input body bs ~off ~len =
+    match body with
+    | Stream t when borrowable bs ~off ~len && can_deliver body ->
+      t.state <- Closed;
+      deliver_input body bs ~off ~len;
+      ready_to_read t
+    | Stream t ->
+      write body bs ~off ~len;
+      finish t Closed
+    | Empty _ -> ()
 
-  let discard t =
-    t.discarding <- true;
-    t.buffer <- Bigstring.empty;
-    t.off <- 0;
-    t.len <- 0
+  let discard = function
+    | Empty _ -> ()
+    | Stream t ->
+      t.discarding <- true;
+      t.buffer <- Bigstring.empty;
+      t.off <- 0;
+      t.len <- 0
 
-  let fail t =
-    if not t.closed
-    then (
-      t.failed <- true;
-      close t)
+  let fail = function
+    | Stream t when t.state = Open -> finish t Failed
+    | Empty _ | Stream _ -> ()
 
-  let has_pending_output t = t.len > 0
-  let is_read_scheduled t = t.read_scheduled
-  let is_discarding t = t.discarding
+  let has_pending_output = function Empty _ -> false | Stream t -> t.len > 0
+
+  let is_read_scheduled = function
+    | Empty _ -> false
+    | Stream t -> t.read_scheduled
+
+  let is_discarding = function Empty _ -> false | Stream t -> t.discarding
 end
 
 module Writer = struct
