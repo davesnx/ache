@@ -74,28 +74,31 @@ module Body_length = struct
 end
 
 type fields =
-  { mutable lengths : string list
-  ; mutable coding : Message.Transfer_encoding.t
-  ; mutable options : string list
+  { lengths : string list
+  ; coding : Message.Transfer_encoding.t
+  ; options : string list
   }
 
-let rec collect_fields f = function
-  | [] -> f
+let rec collect_fields lengths coding options = function
+  | [] -> { lengths; coding; options }
   | (name, value) :: rest ->
     (match String.length name with
     | 14 when Headers.ci_equal name "content-length" ->
-      f.lengths <- value :: f.lengths
+      collect_fields (value :: lengths) coding options rest
     | 17 when Headers.ci_equal name "transfer-encoding" ->
-      f.coding <- Message.Transfer_encoding.prepend value f.coding
+      collect_fields
+        lengths
+        (Message.Transfer_encoding.prepend value coding)
+        options
+        rest
     | 10 when Headers.ci_equal name "connection" ->
-      f.options <- value :: f.options
-    | _ -> ());
-    (collect_fields [@tailcall]) f rest
+      collect_fields lengths coding (value :: options) rest
+    | _ -> collect_fields lengths coding options rest)
 
 let fields headers =
-  collect_fields
-    { lengths = []; coding = Absent; options = [] }
-    (Headers.to_rev_list headers)
+  match Headers.to_rev_list headers with
+  | [] -> { lengths = []; coding = Absent; options = [] }
+  | fields -> collect_fields [] Absent [] fields
 
 (* RFC 9112 §6.1: a Transfer-Encoding field that lists no coding. *)
 let has_empty_transfer_encoding { headers; _ } =
@@ -141,6 +144,7 @@ let body_length ?(proxy = false) ~request_method { status; headers; _ } :
   | None -> length_of_fields ~proxy (fields headers)
 
 let reject fn reason = invalid_arg (Printf.sprintf "%s: %s" fn reason)
+let zero_length = Headers.singleton ("content-length", "0")
 
 let frame ~fn ~request_method ~request_version ~persistent ~length t =
   let add name value t =
@@ -200,6 +204,8 @@ let frame ~fn ~request_method ~request_version ~persistent ~length t =
     | `Close_delimited when has_coding -> close t
     | `Close_delimited ->
       (match length with
+      | Some 0 when Headers.to_rev_list t.headers = [] ->
+        { t with headers = zero_length }, `Fixed 0L
       | Some length ->
         ( add "content-length" (string_of_int length) t
         , `Fixed (Int64.of_int length) )

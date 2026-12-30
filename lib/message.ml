@@ -166,13 +166,19 @@ let accepts_trailers headers =
 let at_least_v1_1 ({ major; minor } : Version.t) =
   major > 1 || (major = 1 && minor >= 1)
 
+let rec persistent_fields keep_alive = function
+  | [] -> keep_alive
+  | (name, value) :: rest ->
+    if Headers.ci_equal name "connection"
+    then
+      (not (has_member_from value "close" 0))
+      && persistent_fields
+           (keep_alive || has_member_from value "keep-alive" 0)
+           rest
+    else persistent_fields keep_alive rest
+
 let persistent_connection version headers =
-  match Headers.get_multi headers "connection" with
-  | [] -> at_least_v1_1 version
-  | options ->
-    if has_member options "close"
-    then false
-    else at_least_v1_1 version || has_member options "keep-alive"
+  persistent_fields (at_least_v1_1 version) (Headers.to_rev_list headers)
 
 let is_digit = function '0' .. '9' -> true | _ -> false
 

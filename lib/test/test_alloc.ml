@@ -126,6 +126,26 @@ let test_mem_miss () =
   check "words of Headers.mem on an absent field" 0 (fun () ->
     Headers.mem headers "transfer-encoding")
 
+let test_persistence () =
+  let case version values expected =
+    let headers = Headers.add_multi headers [ "CoNnEcTiOn", values ] in
+    let request = Request.create ~version ~headers `GET "/" in
+    let persistent () = Request.persistent_connection request in
+    Alcotest.(check bool) "connection persistence" expected (persistent ());
+    check "words to check persistence" 0 persistent
+  in
+  case Version.v1_1 [ "keep-alive" ] true;
+  case Version.v1_1 [ "CLOSE"; "keep-alive" ] false;
+  case Version.v1_0 [ "upgrade, \tKeep-Alive " ] true;
+  case Version.v1_0 [ "upgrade, close"; "Keep-Alive" ] false;
+  case Version.v1_0 [ "x-keep-alive" ] false
+
+let test_unframed_response () =
+  let response = Response.create `OK in
+  let length () = Response.body_length ~request_method:`GET response in
+  Alcotest.(check bool) "close delimited" true (length () = `Close_delimited);
+  check "words to check an empty response head" 0 length
+
 let test_transfer_codings () =
   let headers =
     Headers.of_list
@@ -316,6 +336,8 @@ let tests =
   ; "Headers.get miss", `Quick, test_get_miss
   ; "Headers.mem hit", `Quick, test_mem_hit
   ; "Headers.mem miss", `Quick, test_mem_miss
+  ; "connection persistence", `Quick, test_persistence
+  ; "unframed response", `Quick, test_unframed_response
   ; "transfer codings", `Quick, test_transfer_codings
   ; "Date cache hit", `Quick, test_date_hit
   ; "forward a slice", `Quick, test_schedule_iovec
