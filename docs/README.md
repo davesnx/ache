@@ -808,7 +808,7 @@ that each change fixes.
   opam `faraday` package.
 - There is no gluten. `ache-eio`, `ache-lwt` and `ache-miou` have their own
   I/O loops.
-  `Ache.Runtime.S` is the interface that a runtime drives, and
+  `Ache.Runtime.ENGINE` is the interface that a runtime drives, and
   `Ache.Runtime.make` packs a protocol so that an HTTP upgrade can hand the
   connection to it.
 
