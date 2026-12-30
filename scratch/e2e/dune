@@ -1,0 +1,3 @@
+(executable
+ (name e2e)
+ (libraries ache ache-eio eio eio_main))

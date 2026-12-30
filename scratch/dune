@@ -1,0 +1,4 @@
+(executables
+ (names audit diff)
+ (modules sim diff_echo recorder audit diff)
+ (libraries ache unix))
