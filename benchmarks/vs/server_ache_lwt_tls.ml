@@ -1,3 +1,15 @@
+let ballast =
+  let mib =
+    match Sys.getenv_opt "BALLAST_MB" with
+    | Some s -> int_of_string s
+    | None -> 0
+  in
+  let n = mib * 1024 * 1024 / 160 in
+  let rec go acc i =
+    if i = 0 then acc else go (String.make 128 (Char.chr (i land 255)) :: acc) (i - 1)
+  in
+  ref (go [] n)
+
 let () =
   let s = Vs.settings () in
   let off = if s.timeouts then None else Some None in

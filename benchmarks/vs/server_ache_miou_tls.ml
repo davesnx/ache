@@ -1,3 +1,23 @@
+let () =
+  Sys.set_signal Sys.sigusr2
+    (Sys.Signal_handle
+       (fun _ ->
+         Gc.compact ();
+         let s = Gc.stat () in
+         Printf.eprintf "gcstat live_words=%d heap_words=%d\n%!" s.live_words s.heap_words))
+
+let ballast =
+  let mib =
+    match Sys.getenv_opt "BALLAST_MB" with
+    | Some s -> int_of_string s
+    | None -> 0
+  in
+  let n = mib * 1024 * 1024 / 160 in
+  let rec go acc i =
+    if i = 0 then acc else go (String.make 128 (Char.chr (i land 255)) :: acc) (i - 1)
+  in
+  ref (go [] n)
+
 (* server_ache_miou.ml over TLS (ocaml-tls), with a certificate made at
    start. *)
 let rec clean_up orphans =
