@@ -1,0 +1,3 @@
+(executables
+ (names starve tls_server idle_mem halfclose)
+ (libraries ache ache-lwt ache-lwt-tls ache_test_certs tls tls-lwt lwt lwt.unix unix))
