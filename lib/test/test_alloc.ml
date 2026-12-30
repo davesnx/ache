@@ -48,11 +48,31 @@ let test_parse_get () =
   let len = String.length get in
   let input = Bigstring.of_string get ~off:0 ~len in
   let consumed = ref 0 in
-  check "words to parse a GET with three fields" 48 (fun () ->
+  check "words to parse a GET with three fields" 36 (fun () ->
     consumed :=
       Parse.Reader.read_with_more reader input ~off:0 ~len Parse.Incomplete);
   Alcotest.(check int) "whole request read" len !consumed;
   Alcotest.(check int) "every request parsed" (10 + runs) !heads
+
+let test_repeated_get () =
+  let module Server = Server_connection in
+  let response = Response.create `OK in
+  let conn =
+    Server.create (fun reqd ->
+      Request_descriptor.respond_with_string reqd response "")
+  in
+  let len = String.length get in
+  let input = Bigstring.of_string get ~off:0 ~len in
+  let reset () =
+    match Server.next_write_operation conn with
+    | `Write vs ->
+      Server.report_write_result conn (`Ok (Iovec.lengthv vs));
+      if Server.next_read_operation conn <> `Read
+      then Alcotest.fail "connection not reusable"
+    | _ -> Alcotest.fail "missing response"
+  in
+  check ~reset "words to read a GET and respond on keep-alive" 75 (fun () ->
+    if Server.read conn input ~off:0 ~len <> len then Alcotest.fail "short read")
 
 let framing_words ~window header payload =
   let head = "POST / HTTP/1.1\r\nHost: a\r\n" ^ header ^ "\r\n\r\n" in
@@ -461,6 +481,7 @@ let test_write_response () =
 
 let tests =
   [ "parse a GET", `Quick, test_parse_get
+  ; "respond to a GET on keep-alive", `Quick, test_repeated_get
   ; "chunk framing", `Quick, test_chunk_framing
   ; "fixed framing", `Quick, test_fixed_framing
   ; "Headers.get hit", `Quick, test_get_hit
