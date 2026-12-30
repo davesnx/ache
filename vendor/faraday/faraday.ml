@@ -255,16 +255,37 @@ let write_char t c =
   t.write_pos <- t.write_pos + 1
 
 module LE = struct
+  external set_int16 :
+     Bigstringaf.t
+    -> int
+    -> int
+    -> unit
+    = "%caml_bigstring_set16u"
+
+  external set_int64 :
+     Bigstringaf.t
+    -> int
+    -> int64
+    -> unit
+    = "%caml_bigstring_set64u"
+
+  external bswap16 : int -> int = "%bswap16"
+  external bswap_int64 : int64 -> int64 = "%bswap_int64"
+
   let write_uint16 t i =
     writable_exn t;
     ensure_space t 2;
-    Bigstringaf.unsafe_set_int16_le t.buffer t.write_pos i;
+    if Sys.big_endian
+    then set_int16 t.buffer t.write_pos (bswap16 i)
+    else set_int16 t.buffer t.write_pos i;
     t.write_pos <- t.write_pos + 2
 
   let write_uint64 t i =
     writable_exn t;
     ensure_space t 8;
-    Bigstringaf.unsafe_set_int64_le t.buffer t.write_pos i;
+    if Sys.big_endian
+    then set_int64 t.buffer t.write_pos (bswap_int64 i)
+    else set_int64 t.buffer t.write_pos i;
     t.write_pos <- t.write_pos + 8
 end
 
