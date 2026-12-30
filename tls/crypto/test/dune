@@ -107,3 +107,63 @@
    ACHE_TLS_CRYPTO_SHA256
    best
    (run %{exe:test_sha256.exe}))))
+
+(copy_files#
+ (files ../../ec/test/wycheproof.ml))
+
+(executable
+ (name test_aead_wycheproof)
+ (modules wycheproof test_aead_wycheproof)
+ (libraries tls_crypto))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (deps aes_gcm_test.json chacha20_poly1305_test.json)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_GCM
+   generic
+   (setenv
+    ACHE_TLS_CRYPTO_CHACHA
+    generic
+    (run %{exe:test_aead_wycheproof.exe})))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (deps aes_gcm_test.json chacha20_poly1305_test.json)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_GCM
+   aesni
+   (setenv
+    ACHE_TLS_CRYPTO_CHACHA
+    avx2
+    (run %{exe:test_aead_wycheproof.exe})))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (deps aes_gcm_test.json chacha20_poly1305_test.json)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_GCM
+   clmul
+   (setenv
+    ACHE_TLS_CRYPTO_CHACHA
+    avx512
+    (run %{exe:test_aead_wycheproof.exe})))))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (deps aes_gcm_test.json chacha20_poly1305_test.json)
+ (action
+  (setenv
+   ACHE_TLS_CRYPTO_GCM
+   avx512
+   (setenv
+    ACHE_TLS_CRYPTO_CHACHA
+    avx512
+    (run %{exe:test_aead_wycheproof.exe})))))

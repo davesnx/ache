@@ -99,3 +99,9 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   and parts of `cipher_block.ml`, `aes_generic.c` and `aes_aesni.c`) with
   their tests: the engine uses only AES-GCM and ChaCha20-Poly1305, and GCM
   needs only the encryption direction of AES.
+
+`test/aes_gcm_test.json` and `test/chacha20_poly1305_test.json` are the
+Wycheproof vectors of https://github.com/C2SP/wycheproof at commit
+cb2308fa39a7451e03405ef4796d62dc9924d82d (`testvectors_v1/`), Apache-2.0.
+`test/test_aead_wycheproof.ml` is written for ache; it reads them with the
+`wycheproof.ml` of `../ec/test`.

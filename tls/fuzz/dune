@@ -1,0 +1,18 @@
+(executable
+ (name fuzz)
+ (modules fuzz_tls fuzz)
+ (libraries
+  ache-tls
+  ache-tls.session
+  x509
+  mirage-crypto-rng
+  ptime
+  domain-name))
+
+(rule
+ (alias runtest)
+ (package ache-tls)
+ (deps
+  (glob_files corpus/*))
+ (action
+  (run %{exe:fuzz.exe} corpus)))

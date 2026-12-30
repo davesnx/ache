@@ -42,7 +42,7 @@ jobs:
           ocaml-compiler: 5.3.0
 
       - name: Build the fuzz tests
-        run: opam exec -- dune build --root . lib/test/oracle/oracle.data lib/test/fuzz/fuzz.exe
+        run: opam exec -- dune build --root . lib/test/oracle/oracle.data lib/test/fuzz/fuzz.exe tls/fuzz/fuzz.exe
 
       - name: Run the fuzz tests
         env:
@@ -53,3 +53,4 @@ jobs:
           scale=${SCALE_INPUT:-50}
           echo "ACHE_FUZZ_SEED=$seed ACHE_FUZZ_SCALE=$scale" | tee -a "$GITHUB_STEP_SUMMARY"
           ACHE_FUZZ_SEED=$seed ACHE_FUZZ_SCALE=$scale opam exec -- dune exec --root . lib/test/fuzz/fuzz.exe
+          ACHE_FUZZ_SEED=$seed ACHE_FUZZ_SCALE=$scale opam exec -- dune exec --root . tls/fuzz/fuzz.exe -- tls/fuzz/corpus
