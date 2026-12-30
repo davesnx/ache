@@ -38,9 +38,7 @@ mkdir -p "$out/raw" || exit 1
 
 write_function() {
   case $1 in
-    eio) echo ache_eio_send_dontwait ;;
-    lwt) echo ache_lwt_send_dontwait ;;
-    miou) echo ache_miou_sendmsg ;;
+    eio | lwt | miou) echo ache_unix_sendmsg ;;
     httpun_eio) echo ocaml_uring_submit_writev_native ;;
   esac
 }

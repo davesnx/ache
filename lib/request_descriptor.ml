@@ -55,22 +55,27 @@ module Reader = Parse.Reader
 module Writer = Serialize.Writer
 
 type t =
-  { request : Request.t
+  { connection : connection
+  ; request : Request.t
   ; request_body : Body.Reader.t
-  ; reader : Reader.request
-  ; writer : Writer.t
-  ; response_body_buffer : Body.Writer.buffer
-  ; error_handler : error_handler
-  ; upgrade : t -> Runtime.impl -> unit
-  ; max_discard_body : int
   ; mutable discarded : int
   ; mutable persistent : bool
   ; mutable awaits_continue : bool
   ; mutable response_state : Response_state.t
   ; mutable error_code : [ `Ok | error ]
-  ; date : (unit -> string) option
   ; keep_alive : string
   ; may_switch_protocols : bool
+  }
+
+(* The fields that are the same for every request of a connection. *)
+and connection =
+  { reader : Reader.request
+  ; writer : Writer.t
+  ; response_body_buffer : Body.Writer.buffer
+  ; error_handler : error_handler
+  ; upgrade : t -> Runtime.impl -> unit
+  ; max_discard_body : int
+  ; date : (unit -> string) option
   }
 
 let continue_response = Response.create `Continue
@@ -83,42 +88,25 @@ let expects_continue (request : Request.t) =
 
 let send_continue t =
   match t.response_state, t.error_code with
-  | Waiting, `Ok when not (Writer.is_closed t.writer) ->
+  | Waiting, `Ok when not (Writer.is_closed t.connection.writer) ->
     t.awaits_continue <- false;
-    Writer.write_response t.writer continue_response;
-    Writer.wakeup t.writer
+    Writer.write_response t.connection.writer continue_response;
+    Writer.wakeup t.connection.writer
   | _ -> ()
 
-let create
-      ~error_handler
-      ~upgrade
-      ~reader
-      ~writer
-      ~response_body_buffer
-      ~max_discard_body
-      ~date
-      ~keep_alive
-      ~auto_continue
-      request
-      request_body
-  =
+let create connection ~keep_alive ~auto_continue request request_body =
   let t =
-    { request
+    { connection
+    ; request
     ; request_body
-    ; reader
-    ; writer
-    ; response_body_buffer
-    ; error_handler
-    ; upgrade
-    ; max_discard_body
     ; discarded = 0
-    ; persistent = Message.persistent request.version (Reader.connection reader)
+    ; persistent =
+        Message.persistent request.version (Reader.connection connection.reader)
     ; awaits_continue = expects_continue request
     ; response_state = Waiting
     ; error_code = `Ok
-    ; date
     ; keep_alive
-    ; may_switch_protocols = Reader.is_paused reader
+    ; may_switch_protocols = Reader.is_paused connection.reader
     }
   in
   if
@@ -152,7 +140,10 @@ let response_exn { response_state; _ } =
    that was not sent, counts. *)
 let unread_body_too_large ~complete t =
   (complete || t.awaits_continue || Body.Reader.is_closed t.request_body)
-  && Reader.fixed_body_exceeds t.reader t.request_body t.max_discard_body
+  && Reader.fixed_body_exceeds
+       t.connection.reader
+       t.request_body
+       t.connection.max_discard_body
 
 (* After a CONNECT the next bytes may be tunnel data, so a response that does
    not start the tunnel closes the connection. *)
@@ -191,11 +182,11 @@ let needs_keep_alive t (response : Response.t) ~persists =
 
 let write_response ?prepared ~complete t response =
   let persists = persists_after ~complete t response in
-  (if Writer.is_closed t.writer
+  (if Writer.is_closed t.connection.writer
    then (if Option.is_none prepared then Serialize.check_response response)
    else
      let date =
-       match t.date with
+       match t.connection.date with
        | Some date when needs_date response -> Serialize.date_line (date ())
        | _ -> ""
      in
@@ -203,10 +194,11 @@ let write_response ?prepared ~complete t response =
        if needs_keep_alive t response ~persists then t.keep_alive else ""
      in
      match prepared with
-     | None -> Writer.write_response_with t.writer response ~date ~keep_alive
+     | None ->
+       Writer.write_response_with t.connection.writer response ~date ~keep_alive
      | Some head ->
        Serialize.write_prepared
-         (Writer.encoder t.writer)
+         (Writer.encoder t.connection.writer)
          head
          response.headers
          ~date
@@ -215,17 +207,17 @@ let write_response ?prepared ~complete t response =
 
 let commit_persistence t ~persists =
   t.persistent <- persists;
-  if not persists then Reader.pause t.reader
+  if not persists then Reader.pause t.connection.reader
 
 let close_after t =
   match t.response_state with
   | Upgrade _ -> ()
   | Waiting | Fixed _ | Streaming _ ->
     t.persistent <- false;
-    Reader.pause t.reader
+    Reader.pause t.connection.reader
 
 let has_body t encoding =
-  encoding <> `No_body && not (Writer.is_closed t.writer)
+  encoding <> `No_body && not (Writer.is_closed t.connection.writer)
 
 let respond_with_string t response str =
   if t.error_code <> `Ok
@@ -244,10 +236,10 @@ let respond_with_string t response str =
         response
     in
     let persists = write_response ~complete:true t response in
-    if has_body t encoding then Writer.write_string t.writer str;
+    if has_body t encoding then Writer.write_string t.connection.writer str;
     commit_persistence t ~persists;
     t.response_state <- Fixed response;
-    Writer.wakeup t.writer
+    Writer.wakeup t.connection.writer
   | Streaming _ | Upgrade _ ->
     failwith
       "ache.Request_descriptor.respond_with_string: response already started"
@@ -264,10 +256,11 @@ let respond_with_buffer ~fn ?prepared t response bstr =
       frame ~fn ~length:(Some (Bigstring.length bstr)) ~complete:true t response
     in
     let persists = write_response ?prepared ~complete:true t response in
-    if has_body t encoding then Writer.schedule_bigstring t.writer bstr;
+    if has_body t encoding
+    then Writer.schedule_bigstring t.connection.writer bstr;
     commit_persistence t ~persists;
     t.response_state <- Fixed response;
-    Writer.wakeup t.writer
+    Writer.wakeup t.connection.writer
   | Streaming _ | Upgrade _ -> failwith (fn ^ ": response already started")
   | Fixed _ -> failwith (fn ^ ": response already complete")
 
@@ -315,7 +308,7 @@ let respond_with_informational t (response : Response.t) =
     if Message.at_least_v1_1 t.request.version
     then (
       ignore (write_response ~complete:false t response : bool);
-      Writer.wakeup t.writer)
+      Writer.wakeup t.connection.writer)
   | Streaming _ | Upgrade _ ->
     failwith
       "ache.Request_descriptor.respond_with_informational: response already \
@@ -339,15 +332,16 @@ let unsafe_respond_with_streaming ~fn ~flush_headers_immediately t response =
     let response_body =
       Body.Writer.of_buffer
         ~send_trailers
-        t.response_body_buffer
+        t.connection.response_body_buffer
         ~encoding
-        ~writer:t.writer
+        ~writer:t.connection.writer
     in
     let persists = write_response ~complete:false t response in
-    if Writer.is_closed t.writer then Body.Writer.close_and_drain response_body;
+    if Writer.is_closed t.connection.writer
+    then Body.Writer.close_and_drain response_body;
     commit_persistence t ~persists;
     t.response_state <- Streaming (response, response_body);
-    if flush_headers_immediately then Writer.wakeup t.writer;
+    if flush_headers_immediately then Writer.wakeup t.connection.writer;
     response_body
   | Streaming _ | Upgrade _ -> failwith (fn ^ ": response already started")
   | Fixed _ -> failwith (fn ^ ": response already complete")
@@ -390,19 +384,19 @@ let unsafe_respond_with_upgrade ?status t headers impl =
         Response.create ~headers `Switching_protocols
       | _, Some _ -> invalid_arg (fn ^ ": ~status is for a CONNECT request")
     in
-    let closed = Writer.is_closed t.writer in
+    let closed = Writer.is_closed t.connection.writer in
     let persists = write_response ~complete:true t response in
     commit_persistence t ~persists;
     t.response_state <- Upgrade response;
-    Writer.flush t.writer (function
-      | `Written when not closed -> t.upgrade t impl
+    Writer.flush t.connection.writer (function
+      | `Written when not closed -> t.connection.upgrade t impl
       | `Written | `Closed ->
         let (Runtime.Impl ((module Engine), engine, _)) = impl in
         Engine.shutdown engine;
-        Reader.force_close t.reader;
-        Reader.wakeup t.reader);
+        Reader.force_close t.connection.reader;
+        Reader.wakeup t.connection.reader);
     Body.Reader.close t.request_body;
-    Writer.wakeup t.writer
+    Writer.wakeup t.connection.writer
   | Streaming _ | Upgrade _ ->
     failwith
       "ache.Request_descriptor.respond_with_upgrade: response already started"
@@ -425,7 +419,7 @@ let report_error t error =
     t.error_code <- (error :> [ `Ok | error ]);
     let status = error_status error in
     (match
-       t.error_handler ~request:t.request error (fun headers ->
+       t.connection.error_handler ~request:t.request error (fun headers ->
          let response_body =
            unsafe_respond_with_streaming
              ~fn:"ache.Server_connection.error_handler"
@@ -444,25 +438,25 @@ let report_error t error =
     | () -> ()
     | exception _ ->
       Body.Reader.fail t.request_body;
-      Writer.close_and_drain t.writer;
+      Writer.close_and_drain t.connection.writer;
       Response_state.flush_response_body t.response_state;
-      Reader.force_close t.reader;
-      Reader.wakeup t.reader)
+      Reader.force_close t.connection.reader;
+      Reader.wakeup t.connection.reader)
   | other ->
     Body.Reader.fail t.request_body;
     (match other with
     | Waiting, _ ->
-      Writer.close_and_drain t.writer;
-      Reader.force_close t.reader;
-      Reader.wakeup t.reader
+      Writer.close_and_drain t.connection.writer;
+      Reader.force_close t.connection.reader;
+      Reader.wakeup t.connection.reader
     | Streaming (_response, response_body), `Ok ->
       Body.Writer.force_close response_body;
       Body.Writer.close_and_drain response_body;
-      Reader.wakeup t.reader
+      Reader.wakeup t.connection.reader
     | Streaming (_response, response_body), `Exn _ ->
-      Writer.close_and_drain t.writer;
+      Writer.close_and_drain t.connection.writer;
       Body.Writer.close_and_drain response_body;
-      Reader.wakeup t.reader
+      Reader.wakeup t.connection.reader
     | (Fixed _ | Streaming _ | Upgrade _), _ ->
       (* XXX(seliopou): Once additional logging support is added, log the error
        * in case it is not spurious. *)
@@ -479,7 +473,7 @@ let error_code t =
 
 let persistent_connection t =
   t.persistent
-  && (not (Writer.is_closed t.writer))
+  && (not (Writer.is_closed t.connection.writer))
   &&
   match t.response_state with
   | Streaming (_, response_body) ->
@@ -492,16 +486,16 @@ let persistent_connection t =
 let drops_closed_body t =
   t.persistent
   && Body.Reader.is_closed t.request_body
-  && (not (Reader.is_closed t.reader))
-  && Reader.in_body t.reader t.request_body
+  && (not (Reader.is_closed t.connection.reader))
+  && Reader.in_body t.connection.reader t.request_body
 
 let input_state t : Io_state.t =
   match t.response_state, t.request.meth with
-  | Upgrade _, _ when Reader.is_closed t.reader -> Complete
+  | Upgrade _, _ when Reader.is_closed t.connection.reader -> Complete
   | Upgrade _, _ -> Wait
   | Waiting, _
     when Body.Reader.is_closed t.request_body
-         && (not (Reader.is_closed t.reader))
+         && (not (Reader.is_closed t.connection.reader))
          && t.may_switch_protocols ->
     Wait
   | _ ->
@@ -511,13 +505,13 @@ let input_state t : Io_state.t =
     then Ready
     else Wait
 
-let output_state { response_state; writer; _ } =
+let output_state { response_state; connection = { writer; _ }; _ } =
   Response_state.output_state response_state ~writer
 
 (* The parser is still inside the request body, and its bytes are dropped: the
    connection discards it, or the application closed it. *)
 let drops_body t =
-  Reader.in_body t.reader t.request_body
+  Reader.in_body t.connection.reader t.request_body
   && (Body.Reader.is_discarding t.request_body
      || Body.Reader.is_closed t.request_body)
 
@@ -525,7 +519,7 @@ let drops_body t =
    drops it. *)
 let discard_budget t =
   if drops_body t
-  then Some (Int.max 0 (t.max_discard_body - t.discarded))
+  then Some (Int.max 0 (t.connection.max_discard_body - t.discarded))
   else None
 
 let add_discarded t n = t.discarded <- t.discarded + n

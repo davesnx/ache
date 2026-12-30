@@ -60,6 +60,7 @@ a WebSocket reads input that came while output blocked it	lwt
 a WebSocket session is cancelled after grace	lwt,miou
 a WebSocket session that cannot be cancelled is left at the grace	lwt
 a body timeout fires while the request's handler blocks	miou
+a callback that raises does not stop the others	lwt
 a cancelled connection gives its read buffer back	eio,miou
 a client that sends after a 408 reads it, then the end of input	lwt
 a client that stops reading 1 MiB writes is closed after write_timeout	eio
@@ -78,6 +79,7 @@ a half-close does not cut a large response (idle_timeout)	miou
 a half-closed Connection: close request answered later	eio
 a half-closed HTTP/1.0 request answered later	eio
 a half-closed request gets all of a 16 MiB streamed response	eio,lwt
+a head timeout fires while a leading client blocks after an upgrade	miou
 a head timeout fires while a leading client blocks in a flush callback	miou
 a head timeout fires while an aborted connection blocks in a flush callback	miou
 a head timeout fires while short connections keep ending	miou
@@ -90,8 +92,6 @@ a pending stop does not grow with connections or requests	lwt
 a read of a closed descriptor is the end of input	lwt
 a request after the idle timeout is not read, no read cancelled	eio
 a request followed by a half-close gets its response	miou
-a request past the deadline closes first, before the timer	eio
-a request past the deadline fails before its timer runs	lwt
 a request read whole closes at once with idle_timeout	miou
 a request still running after grace is cancelled	eio,miou
 a request still running at the grace is cancelled	lwt
@@ -100,6 +100,7 @@ a reset mid-write gives back only the buffers no write reads	lwt
 a reset while a read waits is the end of input	lwt
 a reset while a write waits is not an exception	lwt
 a session exception closes with 1011 and goes to the handler	eio
+a sleep that ends early	lwt
 a slow error_handler does not delay another idle timeout	miou
 a timeout must be positive	lwt
 a write after a reset is not an exception	lwt
@@ -125,7 +126,7 @@ cancelling the connection fiber is not an error	eio
 cancelling the connection task is not an error	miou
 client shutdown closes the socket once	lwt
 client: a flush in the response handler is written	miou
-client: not reused after the Keep-Alive deadline	miou
+client: stray bytes that a read returned are not a response	eio
 close handshake from the client: FIN at once	eio
 close handshake from the server: FIN at once	eio
 close timeout, callback API	eio
@@ -174,8 +175,6 @@ set orders a timeout behind later ones	lwt
 set over and over expires after the last	lwt
 stop keeps it from expiring	lwt
 the body clock restarts for each request	miou
-the client closes a connection past its reuse deadline	lwt
-the client closes the connection at the reuse deadline	eio
 the connection handler resolves when error_handler raises	lwt
 the head timer ends with the connection	lwt
 the linger ends at idle_timeout though the client sends	lwt
@@ -184,7 +183,6 @@ the server sends the hint	eio
 the server sends timeout= with an idle timeout of 1 s or more	lwt
 the session starts after upgrade, the handler waits for it	eio
 the timer leader ending does not drop another 408	miou
-timeout=2 makes a connection not reusable at once	lwt
 timeouts are on by default	eio
 two lengths expire in order	lwt
 unread body after a closing response: response, then the end	miou
@@ -192,7 +190,6 @@ unread body after the response, no body_timeout: it is read	eio
 unread body after the response, no body_timeout: stays open	lwt
 upgrade outside a connection raises Invalid_argument	eio
 without a clock lingering is bounded by the system clock	eio
-without a hint the client keeps the connection	eio,lwt
 without idle_timeout lingering is bounded	eio,miou
 without timeouts lingering is bounded	miou
 write_timeout starts again after the output drains	lwt

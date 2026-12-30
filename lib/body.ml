@@ -37,7 +37,7 @@ module Reader_base = struct
     | Failed
     | Delivered (* [on_eof] or [on_error] has been called. *)
 
-  type t =
+  type stream =
     { mutable buffer : Bigstring.t
     ; mutable off : int
     ; mutable len : int
@@ -53,52 +53,58 @@ module Reader_base = struct
     ; mutable in_on_read : bool
     }
 
+  type t =
+    | Empty of { mutable delivered : bool }
+    | Stream of stream
+
   let default_on_eof = Sys.opaque_identity (fun () -> ())
   let default_on_error = Sys.opaque_identity (fun () -> ())
   let default_on_read = Sys.opaque_identity (fun _ ~off:_ ~len:_ -> ())
 
-  let make input ~buffer ~release ~when_ready_to_read =
-    { buffer
-    ; off = 0
-    ; len = 0
-    ; input
-    ; read_scheduled = false
-    ; on_eof = default_on_eof
-    ; on_error = default_on_error
-    ; on_read = default_on_read
-    ; when_ready_to_read
-    ; release
-    ; on_first_read = Optional_thunk.none
-    ; trailers = Headers.empty
-    ; in_on_read = false
-    }
-
   let create ~buffer ~release ~when_ready_to_read =
-    make Open ~buffer ~release ~when_ready_to_read
+    Stream
+      { buffer
+      ; off = 0
+      ; len = 0
+      ; input = Open
+      ; read_scheduled = false
+      ; on_eof = default_on_eof
+      ; on_error = default_on_error
+      ; on_read = default_on_read
+      ; when_ready_to_read
+      ; release
+      ; on_first_read = Optional_thunk.none
+      ; trailers = Headers.empty
+      ; in_on_read = false
+      }
 
-  let create_empty () =
-    make
-      Ended
-      ~buffer:Bigstring.empty
-      ~release:ignore
-      ~when_ready_to_read:Optional_thunk.none
+  let create_empty () = Empty { delivered = false }
 
-  let is_closed t =
+  let stream_is_closed t =
     match t.input with
     | Open | Discarding -> false
     | Ended | Failed | Delivered -> true
 
-  let trailers t = if t.input = Delivered then t.trailers else Headers.empty
-  let set_trailers t trailers = t.trailers <- trailers
-  let set_on_first_read t f = t.on_first_read <- f
+  let is_closed = function Empty _ -> true | Stream t -> stream_is_closed t
+
+  let trailers = function
+    | Stream ({ input = Delivered; _ } as t) -> t.trailers
+    | Stream _ | Empty _ -> Headers.empty
+
+  let set_trailers t trailers =
+    match t with Empty _ -> () | Stream t -> t.trailers <- trailers
+
+  let set_on_first_read t f =
+    match t with Empty _ -> () | Stream t -> t.on_first_read <- f
+
   let ready_to_read t = Optional_thunk.call_if_some t.when_ready_to_read
 
   (* Bytes passed to [on_read] are valid until it returns (decision 0025): a
      drained buffer is written from its start again, except while an [on_read]
      runs (a write from inside it must not overwrite its bytes). *)
   let write t bs ~off ~len =
-    if t.input = Open && len > 0
-    then (
+    match t with
+    | Stream t when t.input = Open && len > 0 ->
       if t.len = 0 && not t.in_on_read then t.off <- 0;
       if Bigstring.length t.buffer - (t.off + t.len) < len
       then (
@@ -107,7 +113,8 @@ module Reader_base = struct
         t.buffer <- buffer;
         t.off <- 0);
       Bigstring.blit bs ~src_off:off t.buffer ~dst_off:(t.off + t.len) ~len;
-      t.len <- t.len + len)
+      t.len <- t.len + len
+    | Stream _ | Empty _ -> ()
 
   (* A body that delivered its end gives up its buffer once no [on_read] runs:
      [on_read] bytes are not valid after [on_read] returns (decision 0025). Up
@@ -134,8 +141,10 @@ module Reader_base = struct
     && off >= 0
     && off <= Bigstring.length bs - len
 
-  let can_deliver t =
-    t.read_scheduled && t.input = Open && t.len = 0 && not t.in_on_read
+  let can_deliver = function
+    | Empty _ -> false
+    | Stream t ->
+      t.read_scheduled && t.input = Open && t.len = 0 && not t.in_on_read
 
   let deliver_end t callback =
     reset_callbacks t;
@@ -155,7 +164,7 @@ module Reader_base = struct
       raise exn);
     t.in_on_read <- in_on_read;
     release_buffer t;
-    (execute_read [@tailcall]) t
+    (execute_stream [@tailcall]) t
 
   and do_execute_read t ~on_error on_eof on_read =
     if t.len > 0
@@ -172,11 +181,13 @@ module Reader_base = struct
       | Failed -> deliver_end t on_error
       | Delivered -> reset_callbacks t
 
-  and execute_read t =
+  and execute_stream t =
     if t.read_scheduled
     then (do_execute_read [@tailcall]) t ~on_error:t.on_error t.on_eof t.on_read
 
-  let deliver_input t bs ~off ~len =
+  let execute_read = function Empty _ -> () | Stream t -> execute_stream t
+
+  let deliver_to_stream t bs ~off ~len =
     (* A read buffer can also contain the next message. *)
     let input =
       if off = 0 && len = Bigstring.length bs
@@ -195,10 +206,13 @@ module Reader_base = struct
       lender.input <- Bigstring.empty;
       raise exn
 
-  let schedule_read t ~on_eof ~on_error ~on_read =
+  let deliver_input t bs ~off ~len =
+    match t with Empty _ -> () | Stream t -> deliver_to_stream t bs ~off ~len
+
+  let schedule_stream t ~on_eof ~on_error ~on_read =
     if t.read_scheduled
     then failwith "Body.schedule_read: reader already scheduled";
-    if not (is_closed t)
+    if not (stream_is_closed t)
     then (
       t.read_scheduled <- true;
       t.on_eof <- on_eof;
@@ -212,33 +226,53 @@ module Reader_base = struct
     do_execute_read t ~on_error on_eof on_read;
     ready_to_read t
 
+  let schedule_read t ~on_eof ~on_error ~on_read =
+    match t with
+    | Stream t -> schedule_stream t ~on_eof ~on_error ~on_read
+    | Empty t ->
+      if not t.delivered
+      then (
+        t.delivered <- true;
+        on_eof ())
+
   let close_as t input =
-    if not (is_closed t) then t.input <- input;
-    execute_read t;
+    if not (stream_is_closed t) then t.input <- input;
+    execute_stream t;
     ready_to_read t
 
-  let close t = close_as t Ended
+  let close = function Empty _ -> () | Stream t -> close_as t Ended
 
   let close_with_input t bs ~off ~len =
-    if borrowable bs ~off ~len && can_deliver t
-    then (
-      t.input <- Ended;
-      deliver_input t bs ~off ~len;
-      ready_to_read t)
-    else (
+    match t with
+    | Stream s when borrowable bs ~off ~len && can_deliver t ->
+      s.input <- Ended;
+      deliver_to_stream s bs ~off ~len;
+      ready_to_read s
+    | Stream _ | Empty _ ->
       write t bs ~off ~len;
-      close t)
+      close t
 
-  let discard t =
-    if t.input = Open then t.input <- Discarding;
-    t.buffer <- Bigstring.empty;
-    t.off <- 0;
-    t.len <- 0
+  let discard = function
+    | Empty _ -> ()
+    | Stream t ->
+      if t.input = Open then t.input <- Discarding;
+      t.buffer <- Bigstring.empty;
+      t.off <- 0;
+      t.len <- 0
 
-  let fail t = if not (is_closed t) then close_as t Failed
-  let has_pending_output t = t.len > 0
-  let is_read_scheduled t = t.read_scheduled
-  let is_discarding t = t.input = Discarding
+  let fail = function
+    | Stream t when not (stream_is_closed t) -> close_as t Failed
+    | Stream _ | Empty _ -> ()
+
+  let has_pending_output = function Empty _ -> false | Stream t -> t.len > 0
+
+  let is_read_scheduled = function
+    | Empty _ -> false
+    | Stream t -> t.read_scheduled
+
+  let is_discarding = function
+    | Empty _ -> false
+    | Stream t -> t.input = Discarding
 end
 
 module Writer = struct

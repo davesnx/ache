@@ -34,6 +34,8 @@ open Lwt.Infix
 include Ache_lwt_intf
 module Buffer = Ache.Ache_private.Runtime.Buffer
 module Upgradable = Ache.Ache_private.Runtime.Upgradable
+module Client_reuse = Ache.Ache_private.Client_reuse
+module Deadlines = Ache.Ache_private.Deadlines
 module Lifecycle = Ache.Ache_private.Lifecycle
 
 module IO_loop = struct
@@ -523,187 +525,104 @@ module Clock = struct
     if t == monotonic then Ache.Ache_private.Clock.monotonic () else t.now ()
 end
 
-module Timeout = struct
-  (* Deadlines are in microseconds, so that a [set] neither allocates nor calls
-     [caml_modify]. They need a 63-bit [int]: ache-lwt is 64-bit only (decision
-     0027). A [set] of a queued timeout only moves [at]; the queue keeps it at
-     [queued_at] until [run] meets it and puts it back in order. The timeouts of
-     a queue have one length, so most deadlines are queued in order. *)
+(* The deadlines that share a clock: one heap, and a sleep that ends at the
+   earliest. With Lwt's [select] and [poll] engines, a cancelled
+   [Lwt_unix.sleep] stays in memory until no other sleep ends before it, so no
+   sleep is cancelled.
+
+   A connection's key in the heap is a time at which to look at it again. A
+   deadline that moves later does not change it. *)
+module Timers = struct
   type t =
-    { queue : queue
-    ; mutable at : int
-    ; mutable queued_at : int
-    ; mutable prev : t
-    ; mutable next : t
-    ; (* The promise of [expired], made by its first call. *)
-      mutable expired : (unit Lwt.t * unit Lwt.u) option
-    ; (* Called when the deadline passes. *)
-      on_expire : t -> unit
-    }
-
-  and queue =
     { clock : Clock.t
-    ; seconds : float
-    ; span : int
-    ; root : t
-    ; mutable wake : int (* a sleep ends then; [max_int] for none *)
+    ; deadlines : (float -> unit) Deadlines.t
+    ; mutable wake : float (* the earliest end of a sleep *)
     }
 
-  (* Keyed on the bits of the length, so that a lookup neither calls the
-     polymorphic hash nor compares boxed floats. *)
-  module Queues = Hashtbl.Make (struct
-      type t = float
+  let all : (Clock.t * t) list ref = ref []
 
-      let equal = Float.equal
-
-      let hash seconds =
-        let bits = Int64.bits_of_float seconds in
-        Int64.to_int (Int64.logxor bits (Int64.shift_right_logical bits 32))
-        land max_int
-    end)
-
-  let queues : (Clock.t * queue Queues.t) list ref = ref []
-
-  let queues_of clock =
-    match List.assq_opt clock !queues with
-    | Some table -> table
+  let get clock =
+    match List.assq_opt clock !all with
+    | Some t -> t
     | None ->
-      let table = Queues.create 2 in
-      queues := (clock, table) :: !queues;
-      table
-
-  (* The queue of the last [create]: a server creates timeouts of a few lengths
-     over and over. *)
-  let last_queue = ref None
-  let no_callback (_ : t) = ()
-
-  (* [expired] of a timeout that expired before anyone asked for it. *)
-  let resolved = Some (Lwt.return_unit, snd (Lwt.wait ()))
-
-  let find_queue clock seconds =
-    match !last_queue with
-    | Some queue when queue.clock == clock && Float.equal queue.seconds seconds
-      ->
-      queue
-    | Some _ | None ->
-      let queues = queues_of clock in
-      let queue =
-        match Queues.find_opt queues seconds with
-        | Some queue -> queue
-        | None ->
-          let rec queue =
-            { clock
-            ; seconds
-            ; span = int_of_float (Float.ceil (seconds *. 1e6))
-            ; root
-            ; wake = max_int
-            }
-          and root =
-            { queue
-            ; at = max_int
-            ; queued_at = max_int
-            ; prev = root
-            ; next = root
-            ; expired = None
-            ; on_expire = no_callback
-            }
-          in
-          Queues.add queues seconds queue;
-          queue
+      let t =
+        { clock; deadlines = Deadlines.create ignore; wake = Float.infinity }
       in
-      last_queue := Some queue;
-      queue
+      all := (clock, t) :: !all;
+      t
+
+  let rec wake_at t ~now at =
+    if at < t.wake
+    then (
+      t.wake <- at;
+      Lwt.on_success
+        (t.clock.sleep (at -. now))
+        (fun () ->
+           if Float.equal t.wake at then t.wake <- Float.infinity;
+           run t))
+
+  and run t =
+    let now = Clock.now t.clock in
+    Deadlines.expire t.deadlines ~now (fun on_due ->
+      try on_due now with exn -> !Lwt.async_exception_hook exn);
+    wake_at t ~now (Deadlines.first t.deadlines)
+
+  let schedule t (e : _ Deadlines.entry) at =
+    if at < e.d.key
+    then (
+      Deadlines.schedule t.deadlines e at;
+      if at < t.wake then wake_at t ~now:(Clock.now t.clock) at)
+end
+
+module Timeout = struct
+  (* [at] can be later than the key of [entry]: [set] then costs no change of
+     the heap. *)
+  type t =
+    { timers : Timers.t
+    ; seconds : float
+    ; at : Deadlines.key
+    ; entry : (float -> unit) Deadlines.entry
+    ; mutable expired : (unit Lwt.t * unit Lwt.u) option
+    }
 
   let create_with ?(clock = Clock.monotonic) seconds on_expire =
     if not (seconds > 0.)
     then invalid_arg "Ache_lwt.Timeout.create: seconds must be positive";
-    let queue = find_queue clock seconds in
-    let rec t =
-      { queue
-      ; at = 0
-      ; queued_at = 0
-      ; prev = t
-      ; next = t
+    let t =
+      { timers = Timers.get clock
+      ; seconds
+      ; at = { key = Float.infinity }
+      ; entry = Deadlines.entry ignore
       ; expired = None
-      ; on_expire
       }
     in
+    t.entry.value <-
+      (fun now ->
+        if t.at.key <= now
+        then (
+          t.at.key <- Float.infinity;
+          (match t.expired with
+          | Some (_, u) -> Lwt.wakeup_later u ()
+          | None ->
+            let ((_, u) as expired) = Lwt.wait () in
+            Lwt.wakeup_later u ();
+            t.expired <- Some expired);
+          on_expire ())
+        else Timers.schedule t.timers t.entry t.at.key);
     t
 
-  let create ?clock seconds = create_with ?clock seconds no_callback
+  let create ?clock seconds = create_with ?clock seconds ignore
 
-  let stop t =
-    t.prev.next <- t.next;
-    t.next.prev <- t.prev;
-    t.prev <- t;
-    t.next <- t
-
-  let[@inline] now queue = int_of_float (Clock.now queue.clock *. 1e6)
-
-  (* Queues [t] in deadline order, from the back: [t] is usually last. *)
-  let enqueue queue t =
-    t.queued_at <- t.at;
-    let rec after p =
-      if p != queue.root && p.queued_at > t.at then after p.prev else p
-    in
-    let p = after queue.root.prev in
-    t.prev <- p;
-    t.next <- p.next;
-    p.next.prev <- t;
-    p.next <- t
-
-  let rec run queue () =
-    let now = now queue in
-    let rec expire () =
-      let t = queue.root.next in
-      if t != queue.root && t.at <> t.queued_at
-      then (
-        (* Set again since it was queued. *)
-        stop t;
-        enqueue queue t;
-        expire ())
-      else if t != queue.root && t.at <= now
-      then (
-        stop t;
-        (match t.expired with
-        | Some (p, u) when Lwt.is_sleeping p -> Lwt.wakeup_later u ()
-        | Some _ -> ()
-        | None -> t.expired <- resolved);
-        (try t.on_expire t with exn -> !Lwt.async_exception_hook exn);
-        expire ())
-    in
-    expire ();
-    if queue.wake <= now then queue.wake <- max_int;
-    let front = queue.root.next in
-    if front != queue.root then wake_at queue now front.at
-
-  and wake_at queue now at =
-    if at < queue.wake
-    then (
-      queue.wake <- at;
-      Lwt.on_success (queue.clock.sleep (float (at - now) /. 1e6)) (run queue))
-
-  let set_at t at =
-    let queue = t.queue in
+  let set t =
     (match t.expired with
     | Some (p, _) when not (Lwt.is_sleeping p) -> t.expired <- None
     | Some _ | None -> ());
-    t.at <- at;
-    if t.next == t
-    then enqueue queue t
-    else if at < t.queued_at
-    then (
-      stop t;
-      enqueue queue t);
-    if at < queue.wake then wake_at queue (now queue) at
+    t.at.key <- Clock.now t.timers.clock +. t.seconds;
+    Timers.schedule t.timers t.entry t.at.key
 
-  let set t = set_at t (now t.queue + t.queue.span)
-
-  (* [deadline] is a time of the clock, rounded up. *)
-  let[@inline] set_until t deadline =
-    let us = deadline *. 1e6 in
-    let at = if us < 1e18 then int_of_float us else 1_000_000_000_000_000_000 in
-    set_at t (if float at < us then at + 1 else at)
+  let stop t =
+    t.at.key <- Float.infinity;
+    Deadlines.remove t.timers.deadlines t.entry
 
   let expired t =
     match t.expired with
@@ -939,17 +858,6 @@ end
 
 let current_date = Ache.Ache_private.Http_date.now
 
-(* A client checks an idle connection for response bytes before it writes a
-   request (undici GHSA-35p6-xmwp-9g52). *)
-module Idle_input = struct
-  let rec has_response_byte buf i stop =
-    i < stop
-    &&
-    match Ache.Bigstring.unsafe_get buf i with
-    | '\r' | '\n' -> (has_response_byte [@tailcall]) buf (i + 1) stop
-    | _ -> true
-end
-
 module Make_with_idle_check
     (Io : IO)
     (Idle : sig
@@ -966,6 +874,7 @@ struct
     type settings =
       { config : Ache.Config.t
       ; clock : Clock.t
+      ; timers : Timers.t
       ; timeouts : Lifecycle.timeouts
       ; limits : Lifecycle.limits
       ; keep_alive_timeout : int option
@@ -978,22 +887,13 @@ struct
         report : bool
       }
 
-    (* One for each clock: the timeouts of a queue have one length. *)
-    type timer_list =
-      | No_timer
-      | Timer of
-          { slot : int
-          ; timeout : Timeout.t
-          ; next : timer_list
-          }
-
     type connection =
       { connection : Ache.Server_connection.t
       ; life : Lifecycle.t
       ; socket : socket
       ; settings : settings
       ; reader : IO_loop.reader
-      ; mutable armed : timer_list
+      ; entry : (float -> unit) Deadlines.entry
       ; (* The last read that did not wait was of a request body. *)
         mutable read_body : bool
       ; (* Ends the write that waits. *)
@@ -1006,29 +906,13 @@ struct
       ; sessions : Sessions.t
       }
 
-    let timer_slot : Lifecycle.input -> int = function
-      | Waiting_idle -> 0
-      | Waiting_head -> 1
-      | Waiting_body -> 2
-      | Waiting_close -> 3
-      | Lingering -> 4
-      | Between_reads | Waiting_untimed | Receive_shut -> 5
-
-    let write_slot = 6
-
-    let rec stop_timers = function
-      | No_timer -> ()
-      | Timer { timeout; next; _ } ->
-        Timeout.stop timeout;
-        stop_timers next
-
     (* Stops the timers and closes the socket, once, then resolves [ended]. What
        waits for the close does not hold the connection and its buffers. *)
     let close c =
       if not c.closing
       then (
         c.closing <- true;
-        stop_timers c.armed;
+        Deadlines.leave c.settings.timers.deadlines c.entry;
         let { sessions; notify_ended; settings = { report; _ }; _ } = c in
         let resolve () =
           match sessions.failure with
@@ -1052,7 +936,17 @@ struct
 
     let now c = c.settings.clock.now
 
-    let rec act c : Lifecycle.action -> unit = function
+    let arm c =
+      let next = Lifecycle.next c.life in
+      if next < c.entry.d.key
+      then Timers.schedule c.settings.timers c.entry next
+
+    (* The socket read stays, to the close. *)
+    let stop_reading c exn =
+      let (_ : bool) = Lifecycle.shut_receive c.life in
+      IO_loop.interrupt c.reader exn
+
+    let act c : Lifecycle.action -> unit = function
       | Keep_waiting -> arm c
       | Drop_input -> IO_loop.interrupt c.reader IO_loop.Interrupted
       | Shut_receive -> stop_reading c IO_loop.Interrupted
@@ -1064,45 +958,13 @@ struct
              Lwt.wakeup_later abort ())
           c.abort_write
 
-    (* The socket read stays, to the close. *)
-    and stop_reading c exn =
-      let (_ : bool) = Lifecycle.shut_receive c.life in
-      IO_loop.interrupt c.reader exn
-
-    (* A [Timeout] rounds its deadline up and its clock down, to a
-       microsecond. *)
-    and fire c =
-      match Lifecycle.expired c.life ~now:(now c () +. 1e-6) with
-      | action -> act c action
-      | exception exn -> stop_reading c exn
-
-    and timer c slot = find_timer c slot c.armed
-
-    and find_timer c slot = function
-      | Timer timer when timer.slot = slot -> timer.timeout
-      | Timer { next; _ } -> find_timer c slot next
-      | No_timer ->
-        let seconds =
-          if slot = write_slot
-          then Option.get c.settings.timeouts.write
-          else Lifecycle.span c.settings.limits (Lifecycle.input c.life)
-        in
-        let timeout =
-          Timeout.create_with
-            ~clock:c.settings.clock
-            seconds
-            (fun (_ : Timeout.t) -> if not c.closing then fire c)
-        in
-        c.armed <- Timer { slot; timeout; next = c.armed };
-        timeout
-
-    and arm c =
-      let deadline = Lifecycle.read_deadline c.life in
-      if deadline < Float.infinity && not c.closing
-      then
-        Timeout.set_until
-          (timer c (timer_slot (Lifecycle.input c.life)))
-          deadline
+    let on_due c now =
+      (if Lifecycle.next c.life <= now
+       then
+         match Lifecycle.expired c.life ~now with
+         | action -> act c action
+         | exception exn -> stop_reading c exn);
+      arm c
 
     module Observed = struct
       type t = connection
@@ -1195,9 +1057,7 @@ struct
           if Lifecycle.write_clock_stopped c.life
           then (
             Lifecycle.start_write_clock c.life ~now:(now c ());
-            Timeout.set_until
-              (timer c write_slot)
-              (Lifecycle.write_deadline c.life));
+            arm c);
           let aborted, abort = Lwt.task ()
           and timed_out = ref false in
           c.abort_write <- Some abort;
@@ -1218,16 +1078,13 @@ struct
       match grace with
       | None -> ()
       | Some seconds ->
-        let timer = Timeout.create ~clock:c.settings.clock seconds in
+        let timer =
+          Timeout.create_with ~clock:c.settings.clock seconds (fun () ->
+            cancel c;
+            Sessions.abort c.sessions)
+        in
         Timeout.set timer;
-        Lwt.on_termination
-          (Lwt.choose [ Timeout.expired timer; ended ])
-          (fun () ->
-             Timeout.stop timer;
-             if Lwt.is_sleeping ended
-             then (
-               cancel c;
-               Sessions.abort c.sessions))
+        Lwt.on_termination ended (fun () -> Timeout.stop timer)
 
     let io = (module Io : IO with type socket = socket)
     let hooks = (module Observed : IO_loop.HOOKS with type t = connection)
@@ -1271,7 +1128,7 @@ struct
           ; socket
           ; settings
           ; reader = IO_loop.reader ()
-          ; armed = No_timer
+          ; entry = Deadlines.entry ignore
           ; read_body = false
           ; abort_write = None
           ; ended
@@ -1280,6 +1137,7 @@ struct
           ; sessions
           }
         in
+        c.entry.value <- on_due c;
         IO_loop.start
           io
           hooks
@@ -1331,6 +1189,7 @@ struct
       let settings =
         { config
         ; clock
+        ; timers = Timers.get clock
         ; timeouts
         ; limits = Lifecycle.limits timeouts
         ; keep_alive_timeout =
@@ -1410,20 +1269,8 @@ struct
     type socket = Io.socket
 
     type t =
-      { connection : Ache.Client_connection.t
-      ; runtime : Upgradable.t
+      { reuse : Client_reuse.t
       ; close : unit -> unit Lwt.t
-      ; socket : socket
-      ; unread : bool ref
-      ; reuse : reuse
-      }
-
-    (* The deadline after which the connection is not reused, from the
-       [Keep-Alive] hint of the last response. *)
-    and reuse =
-      { mutable deadline : float option
-      ; mutable timer : Timeout.t option
-      ; mutable upgraded : bool
       }
 
     let shutdown_runtime runtime close =
@@ -1434,121 +1281,62 @@ struct
         ignore (close () : unit Lwt.t);
         Printexc.raise_with_backtrace exn bt
 
-    let arm reuse connection runtime close =
-      if (not reuse.upgraded) && Option.is_none reuse.deadline
-      then
-        match Ache.Client_connection.reuse_timeout connection with
-        | None -> ()
-        | Some seconds when not (seconds > 0.) ->
-          reuse.deadline <- Some (Ache.Ache_private.Clock.monotonic ());
-          Lwt.async (fun () -> shutdown_runtime runtime close)
-        | Some seconds ->
-          reuse.deadline <-
-            Some (Ache.Ache_private.Clock.monotonic () +. seconds);
-          (* [seconds] is a whole number of at most 598: at most 598 queues. *)
-          let timer = Timeout.create seconds in
-          reuse.timer <- Some timer;
-          Timeout.set timer;
-          Lwt.on_success (Timeout.expired timer) (fun () ->
-            match reuse.timer with
-            | Some armed when armed == timer ->
-              reuse.timer <- None;
-              if
-                Option.is_some (Ache.Client_connection.reuse_timeout connection)
-              then Lwt.async (fun () -> shutdown_runtime runtime close)
-            | Some _ | None -> ())
+    let shutdown t = shutdown_runtime (Client_reuse.runtime t.reuse) t.close
 
     let create_connection ?(config = Ache.Config.default) socket =
-      let connection = Ache.Client_connection.create ~config () in
-      let runtime =
-        Upgradable.create
-          (Ache.Runtime.make (module Ache.Client_connection) connection)
-      in
       let close = IO_loop.close_once Io.close socket in
-      (* [unread]: a read returned response bytes that the connection has not
-         been given yet: the read loop can pause between the two. *)
-      let unread = ref false in
-      let module Io = struct
-        include Io
-
-        let read socket buf ~off ~len =
-          Io.read socket buf ~off ~len >|= fun n ->
-          if Idle_input.has_response_byte buf off (off + n) then unread := true;
-          n
-      end
+      let reuse =
+        Client_reuse.create
+          ~config
+          ~input_waiting:(fun () -> Idle.input_waiting socket)
+          ~close:(fun runtime ->
+            ignore (shutdown_runtime runtime close : unit Lwt.t))
       in
-      let reuse = { deadline = None; timer = None; upgraded = false } in
+      let reader = IO_loop.reader ()
+      and life = Lifecycle.client reuse in
+      let timers = Timers.get Clock.monotonic
+      and entry = Deadlines.entry ignore in
+      let arm () = Timers.schedule timers entry (Lifecycle.next life) in
+      entry.value <-
+        (fun now ->
+          if Lifecycle.next life <= now
+          then ignore (Lifecycle.expired life ~now : Lifecycle.action);
+          arm ());
       let module Observed = struct
         include Upgradable
 
-        let next_read_operation t =
-          let operation = next_read_operation t in
-          arm reuse connection runtime close;
-          operation
+        let reader (_ : t) = reader
+        let now (_ : t) = Clock.monotonic.now
 
-        let read t bs ~off ~len =
-          unread := false;
-          let n = read t bs ~off ~len in
-          arm reuse connection runtime close;
-          n
+        let read_starts (_ : t) =
+          Lifecycle.read_starts life ~now:(Ache.Ache_private.Clock.monotonic ())
 
-        let read_eof t bs ~off ~len =
-          unread := false;
-          let n = read_eof t bs ~off ~len in
-          arm reuse connection runtime close;
-          n
+        let received (_ : t) n =
+          Lifecycle.received life ~now:(Ache.Ache_private.Clock.monotonic ()) n
 
-        let reader =
-          let reader = IO_loop.reader () in
-          fun (_ : t) -> reader
-
-        let life =
-          let life = Lifecycle.client () in
-          fun (_ : t) -> life
-
-        let now (_ : t) () = 0.
-        let read_starts (_ : t) = true
-        let received (_ : t) (_ : int) = true
-        let arm (_ : t) = ()
+        let arm (_ : t) = arm ()
+        let life (_ : t) = life
         let act (_ : t) (_ : Lifecycle.action) = ()
         let pause (_ : t) = IO_loop.pause ()
 
         let close (_ : t) =
-          let closing = close () in
-          Lwt.on_termination closing (fun () ->
-            Option.iter Timeout.stop reuse.timer;
-            reuse.timer <- None);
-          closing
+          Deadlines.leave timers.deadlines entry;
+          close ()
 
-        let on_write_failure (_ : t) =
-          if not reuse.upgraded
-          then Ache.Client_connection.report_write_result connection `Closed
-
+        let on_write_failure (_ : t) = Client_reuse.write_failed reuse
         let half_closes = false
         let failed (_ : t) (_ : exn) = ()
-
-        let release (_ : t) read_buffer =
-          if not reuse.upgraded then Buffer.release read_buffer;
-          Ache.Ache_private.Client_connection.release connection
-
+        let release (_ : t) (_ : Buffer.t) = Client_reuse.release reuse
         let writev (_ : t) iovecs = Io.writev socket iovecs
       end
       in
       IO_loop.start
         (module Io)
         (module Observed)
-        runtime
-        ~read_buffer:
-          (Buffer.acquire
-             ~expected:(fun () ->
-               if reuse.upgraded
-               then -1
-               else
-                 Ache.Ache_private.Client_connection.expected_body_bytes
-                   connection)
-             config.read_buffer_size)
+        (Client_reuse.runtime reuse)
+        ~read_buffer:(Client_reuse.read_buffer reuse)
         socket;
-      Lwt.return { connection; runtime; close; socket; unread; reuse }
+      Lwt.return { reuse; close }
 
     let request
           t
@@ -1557,38 +1345,16 @@ struct
           ~error_handler
           ~response_handler
       =
-      (* Past the [Keep-Alive] deadline, the request gets [`Connection_closed]
-         and nothing is written. *)
-      (match t.reuse.deadline with
-      | Some deadline when Ache.Ache_private.Clock.monotonic () >= deadline ->
-        Upgradable.shutdown t.runtime;
-        Lwt.async t.close
-      | Some _ | None -> ());
-      t.reuse.deadline <- None;
-      Option.iter Timeout.stop t.reuse.timer;
-      t.reuse.timer <- None;
-      (* Response bytes that wait on an idle connection would be taken as the
-         response to this request: close the connection instead. *)
-      if
-        Ache.Ache_private.Client_connection.is_waiting t.connection
-        && (!(t.unread) || Idle.input_waiting t.socket)
-      then Upgradable.shutdown t.runtime;
-      Ache.Client_connection.request
-        t.connection
+      Client_reuse.request
+        t.reuse
+        ~now:Clock.monotonic.now
         ?flush_headers_immediately
         request
         ~error_handler
         ~response_handler
 
-    let shutdown t = shutdown_runtime t.runtime t.close
-    let is_closed t = Upgradable.is_closed t.runtime
-
-    let upgrade t impl =
-      t.reuse.upgraded <- true;
-      t.reuse.deadline <- None;
-      Option.iter Timeout.stop t.reuse.timer;
-      t.reuse.timer <- None;
-      Upgradable.upgrade t.runtime impl
+    let is_closed t = Upgradable.is_closed (Client_reuse.runtime t.reuse)
+    let upgrade t impl = Client_reuse.upgrade t.reuse impl
   end
 end
 
@@ -1634,12 +1400,6 @@ module Io = struct
 
   let written n = Lwt.return (`Ok n)
 
-  external send_dontwait :
-     Unix.file_descr
-    -> Ache.Bigstring.t Ache.Iovec.t list
-    -> int
-    = "ache_lwt_send_dontwait"
-
   let write_with_lwt socket iovecs =
     let lwt_iovecs = Lwt_unix.IO_vectors.create () in
     append_iovecs lwt_iovecs iovecs;
@@ -1652,9 +1412,10 @@ module Io = struct
   let writev socket iovecs =
     match
       Lwt_unix.check_descriptor socket;
-      send_dontwait (Lwt_unix.unix_file_descr socket) iovecs
+      Ache_unix.sendmsg (Lwt_unix.unix_file_descr socket) iovecs
     with
-    | -1 -> write_with_lwt socket iovecs
+    | -1 | (exception Unix.Unix_error (ENOTSOCK, _, _)) ->
+      write_with_lwt socket iovecs
     | n -> written n
     | exception exn when Lwt.Exception_filter.run exn -> write_failed exn
 

@@ -34,6 +34,9 @@
 open Eio.Std
 module Buffer = Ache.Ache_private.Runtime.Buffer
 module Upgradable = Ache.Ache_private.Runtime.Upgradable
+module Client_reuse = Ache.Ache_private.Client_reuse
+module Deadlines = Ache.Ache_private.Deadlines
+module Timerfd = Ache_unix.Timerfd
 module Lifecycle = Ache.Ache_private.Lifecycle
 
 module Time = struct
@@ -78,60 +81,32 @@ let connection_context : connection_context Fiber.key = Fiber.create_key ()
    fiber in the connection's switch to run its action.
 
    The ticker belongs to no switch, so that it outlives the connection that
-   starts it. It runs while the domain has a connection with timers, and ends
+   starts it. It runs while a connection of the domain has a deadline, and ends
    with the last, so that it never holds up the end of the event loop.
 
    A connection's key in the heap is a time at which to look at it again. A
    deadline that moves later does not change it: at the key, the connection is
    scheduled again at the earliest of its deadlines. *)
 module Timers = struct
-  (* A float alone in its record, so that setting it does not allocate.
-     [Float.infinity] when not in the heap. *)
-  type key = { mutable key : float }
-
-  type entry =
-    { d : key
-    ; life : Lifecycle.t
-    ; mutable index : int
-    ; mutable joined : bool (* counted in [live] *)
-    ; mutable removed : bool
-    ; mutable on_due : unit -> unit
-    }
-
   type ticker =
     { mutable sleeping : Eio.Cancel.t option
     ; mutable target : float
-    ; mutable retiring : bool
     }
 
   type t =
     { time : Time.t
+    ; deadlines : (float -> unit) Deadlines.t
     ; (* With the system clock on Linux, the ticker waits for a timerfd: a
          sleeper in Eio's timer queue costs each round of the event loop a
          polymorphic comparison of two [Mtime.t] (eio 1.3). It is open while the
          ticker runs. *)
-      mutable use_timerfd : bool
-    ; mutable timerfd : Unix.file_descr option
-    ; mutable heap : entry array
-    ; mutable size : int
-    ; mutable live : int (* entries scheduled once that did not leave *)
+      mutable timerfd : Unix.file_descr option
     ; mutable ticker : ticker option
     }
 
   (* An earlier key, or the end of the last connection, cancels the ticker's
      sleep with it. *)
   exception Rearm
-
-  external timerfd_create : unit -> Unix.file_descr = "ache_eio_timerfd_create"
-
-  external timerfd_set :
-     Unix.file_descr
-    -> (float[@unboxed])
-    -> unit
-    = "ache_eio_timerfd_set_byte" "ache_eio_timerfd_set"
-
-  external timerfd_clear : Unix.file_descr -> unit = "ache_eio_timerfd_clear"
-  [@@noalloc]
 
   let domain : t list ref Domain.DLS.key = Domain.DLS.new_key (fun () -> ref [])
 
@@ -149,142 +124,29 @@ module Timers = struct
     | None ->
       let t =
         { time
-        ; use_timerfd = time.Time.system
+        ; deadlines = Deadlines.create ignore
         ; timerfd = None
-        ; heap = [||]
-        ; size = 0
-        ; live = 0
         ; ticker = None
         }
       in
       timers := t :: !timers;
       t
 
-  let entry life =
-    { d = { key = Float.infinity }
-    ; life
-    ; index = -1
-    ; joined = false
-    ; removed = false
-    ; on_due = ignore
-    }
-
-  let empty = entry (Lifecycle.client ())
-
-  let[@inline] place t i e =
-    t.heap.(i) <- e;
-    e.index <- i
-
-  let rec sift_up t i e =
-    if i = 0
-    then place t 0 e
-    else
-      let parent = (i - 1) / 2 in
-      let p = t.heap.(parent) in
-      if e.d.key < p.d.key
-      then (
-        place t i p;
-        sift_up t parent e)
-      else place t i e
-
-  let rec sift_down t i e =
-    let left = (2 * i) + 1 in
-    if left >= t.size
-    then place t i e
-    else
-      let right = left + 1 in
-      let child =
-        if right < t.size && t.heap.(right).d.key < t.heap.(left).d.key
-        then right
-        else left
-      in
-      let c = t.heap.(child) in
-      if c.d.key < e.d.key
-      then (
-        place t i c;
-        sift_down t child e)
-      else place t i e
-
-  let remove t e =
-    let i = e.index in
-    if i >= 0
-    then (
-      e.index <- -1;
-      e.d.key <- Float.infinity;
-      t.size <- t.size - 1;
-      let last = t.heap.(t.size) in
-      t.heap.(t.size) <- empty;
-      if i < t.size
-      then
-        if i > 0 && last.d.key < t.heap.((i - 1) / 2).d.key
-        then sift_up t i last
-        else sift_down t i last)
-
   let rearm t k at =
-    k.target <- at;
-    match t.timerfd with
-    | Some fd -> timerfd_set fd at
-    | None ->
-      (match k.sleeping with
-      | Some cc ->
-        k.sleeping <- None;
-        Eio.Cancel.cancel cc Rearm
-      | None -> ())
-
-  (* [schedule t e at] makes sure that the ticker looks at [e] at [at] at the
-     latest. *)
-  let rec schedule t e at =
-    if at < e.d.key && not e.removed
+    if at < k.target
     then (
-      if not e.joined
-      then (
-        e.joined <- true;
-        t.live <- t.live + 1);
-      e.d.key <- at;
-      if e.index < 0
-      then (
-        if t.size = Array.length t.heap
-        then (
-          let heap = Array.make (Int.max 16 (2 * t.size)) empty in
-          Array.blit t.heap 0 heap 0 t.size;
-          t.heap <- heap);
-        t.size <- t.size + 1;
-        sift_up t (t.size - 1) e)
-      else sift_up t e.index e;
-      match t.ticker with
-      | None -> start t
-      | Some k ->
-        if k.retiring
-        then (
-          k.retiring <- false;
-          rearm t k at)
-        else if at < k.target
-        then rearm t k at)
-
-  and start t =
-    let k =
-      { sleeping = None; target = Float.neg_infinity; retiring = false }
-    in
-    t.ticker <- Some k;
-    (if t.use_timerfd && Option.is_none t.timerfd
-     then
-       match timerfd_create () with
-       | fd -> t.timerfd <- Some fd
-       | exception Unix.Unix_error _ -> t.use_timerfd <- false);
-    Effect.perform
-      (Eio.Private.Effects.Fork
-         (Eio.Private.Fiber_context.make_root (), fun () -> tick t k))
-
-  and expire t now =
-    while t.size > 0 && t.heap.(0).d.key <= now do
-      let e = t.heap.(0) in
-      remove t e;
-      let next = Lifecycle.next e.life in
-      if next <= now then e.on_due () else schedule t e next
-    done
+      k.target <- at;
+      match t.timerfd with
+      | Some fd -> Timerfd.set fd at
+      | None ->
+        (match k.sleeping with
+        | Some cc ->
+          k.sleeping <- None;
+          Eio.Cancel.cancel cc Rearm
+        | None -> ()))
 
   (* A fiber without a switch must not raise. *)
-  and tick t k =
+  let tick t k =
     let close () =
       t.ticker <- None;
       match t.timerfd with
@@ -294,33 +156,31 @@ module Timers = struct
       | None -> ()
     in
     let rec loop () =
-      if k.retiring
+      let now = Time.current t.time in
+      Deadlines.expire t.deadlines ~now (fun on_due -> on_due now);
+      let target = Deadlines.first t.deadlines in
+      if target = Float.infinity
       then close ()
-      else
-        let now = Time.current t.time in
-        expire t now;
-        let target = if t.size = 0 then Float.infinity else t.heap.(0).d.key in
+      else (
         (match t.timerfd with
         | Some fd ->
           if not (Float.equal target k.target)
           then (
             k.target <- target;
-            timerfd_set fd target);
+            Timerfd.set fd target);
           Eio_unix.await_readable fd;
-          timerfd_clear fd
+          Timerfd.clear fd
         | None ->
           (match
              Eio.Cancel.sub (fun cc ->
                k.sleeping <- Some cc;
                k.target <- target;
-               if target = Float.infinity
-               then Fiber.await_cancel ()
-               else t.time.sleep (target -. now))
+               t.time.sleep (target -. now))
            with
           | () -> k.sleeping <- None
           | exception Eio.Cancel.Cancelled Rearm -> ());
           k.target <- Float.neg_infinity);
-        loop ()
+        loop ())
     in
     match loop () with
     | () -> ()
@@ -332,21 +192,29 @@ module Timers = struct
       Printexc.(print_raw_backtrace stderr (get_raw_backtrace ()));
       prerr_endline ("ache-eio: the timers failed: " ^ Printexc.to_string exn)
 
-  (* [e] has no deadline any more. The ticker ends with the last connection. *)
-  let leave t e =
-    e.removed <- true;
-    remove t e;
-    if e.joined
+  let start t =
+    let k = { sleeping = None; target = Float.neg_infinity } in
+    t.ticker <- Some k;
+    if t.time.system then t.timerfd <- Timerfd.create ();
+    Effect.perform
+      (Eio.Private.Effects.Fork
+         (Eio.Private.Fiber_context.make_root (), fun () -> tick t k))
+
+  (* [schedule t e at] makes sure that the ticker looks at [e] at [at] at the
+     latest. *)
+  let schedule t (e : _ Deadlines.entry) at =
+    if at < e.d.key
     then (
-      e.joined <- false;
-      t.live <- t.live - 1);
-    if t.live = 0
-    then
-      match t.ticker with
-      | Some k when not k.retiring ->
-        k.retiring <- true;
-        rearm t k Float.neg_infinity
-      | Some _ | None -> ()
+      Deadlines.schedule t.deadlines e at;
+      match t.ticker with None -> start t | Some k -> rearm t k at)
+
+  (* [e] has no deadline any more. The ticker ends with the last deadline. *)
+  let leave t e =
+    Deadlines.leave t.deadlines e;
+    match t.ticker with
+    | Some k when Deadlines.first t.deadlines = Float.infinity ->
+      rearm t k Float.neg_infinity
+    | Some _ | None -> ()
 end
 
 module IO_loop = struct
@@ -423,20 +291,19 @@ module IO_loop = struct
     assert (got > 0 && got <= Cstruct.length buf);
     got
 
-  external send_dontwait :
+  (* [Ache_unix.sendmsg]: a [Cstruct.t] has the fields of an [Iovec.t]. *)
+  external send_cstructs :
      Unix.file_descr
     -> Cstruct.t list
     -> int
-    = "ache_eio_send_dontwait"
+    = "ache_unix_sendmsg"
 
-  external send_iovecs :
-     Unix.file_descr
-    -> Ache.Bigstring.t Ache.Iovec.t list
-    -> int
-    = "ache_eio_send_dontwait"
-
+  (* [-1] also for an error, which the write that follows reports. *)
   let try_send send fd bufs =
-    Eio_unix.Fd.use fd ~if_closed:(fun () -> -1) (fun fd -> send fd bufs)
+    Eio_unix.Fd.use
+      fd
+      ~if_closed:(fun () -> -1)
+      (fun fd -> try send fd bufs with Unix.Unix_error _ -> -1)
 
   (* A socket write of eio_linux runs again only after its io_uring completion,
      and one of eio_posix yields first: a client that gets a closing response
@@ -445,7 +312,7 @@ module IO_loop = struct
      flow, which waits or raises: [may_wait] runs before it. *)
   let single_write fd (Flow (flow, _, (module Sink))) ~may_wait bufs =
     let n =
-      match fd with None -> -1 | Some fd -> try_send send_dontwait fd bufs
+      match fd with None -> -1 | Some fd -> try_send send_cstructs fd bufs
     in
     if n >= 0
     then n
@@ -469,7 +336,6 @@ module IO_loop = struct
     -> ?on_action:(Lifecycle.action -> unit) ref
     -> ?write_calls_back:(t -> bool)
     -> ?on_write_failure:(unit -> unit)
-    -> ?on_read:(Ache.Bigstring.t -> off:int -> len:int -> unit)
     -> t
     -> _ Eio.Flow.two_way
     -> unit
@@ -484,7 +350,6 @@ module IO_loop = struct
      ?on_action
      ?write_calls_back
      ?(on_write_failure = ignore)
-     ?(on_read = fun _ ~off:_ ~len:_ -> ())
      t
      socket ->
     let read_ended = ref false in
@@ -523,14 +388,13 @@ module IO_loop = struct
           cstruct
       in
       let n = single_read flow cstruct in
-      on_read buf ~off ~len:n;
       read_bytes := n;
       k n
     in
     (* The deadlines live in [life]. One later than the key of [entry] in the
        timers of the domain costs nothing. *)
     let timers = Option.map Timers.get time
-    and entry = Timers.entry life in
+    and entry = Deadlines.entry ignore in
     let[@inline] arm () =
       let next = Lifecycle.next life in
       if next < entry.d.key
@@ -644,11 +508,14 @@ module IO_loop = struct
           fun () -> Fiber.with_binding connection_context context fire
         | None -> fire
       in
-      entry.on_due <-
-        (fun () ->
-          Fiber.fork_daemon ~sw (fun () ->
-            fire ();
-            `Stop_daemon))
+      entry.value <-
+        (fun now ->
+          if Lifecycle.next life > now
+          then arm ()
+          else
+            Fiber.fork_daemon ~sw (fun () ->
+              fire ();
+              `Stop_daemon))
     | None -> ());
     let max_write =
       if Option.is_some fd || not (Lifecycle.write_clock_stopped life)
@@ -766,7 +633,7 @@ module IO_loop = struct
           ready := false;
           match Runtime.next_write_operation t with
           | `Write vs as operation ->
-            let n = try_send send_iovecs fd vs in
+            let n = try_send Ache_unix.sendmsg fd vs in
             if n <= 0
             then hand_off operation
             else (
@@ -991,18 +858,14 @@ module IO_loop = struct
 end
 
 module Websocket = struct
+  module Mailbox = Ache.Ache_private.Websocket_mailbox
+
   type t =
-    { connection : Ache.Websocket.t
-    ; messages : Ache.Websocket.message Queue.t
+    { mailbox : Mailbox.t
     ; changed : Eio.Condition.t
-    ; mutable pongs : int
-    ; mutable ended : bool
-    ; mutable client_close : Ache.Websocket.close option
     }
 
-  exception Closed
-
-  let max_queued_messages = 8
+  exception Closed = Mailbox.Closed
 
   let upgrade ?max_message_size ?headers reqd session =
     let context =
@@ -1013,95 +876,52 @@ module Websocket = struct
           "Ache_eio.Websocket.upgrade: not called in a request handler of \
            Ache_eio.Server"
     in
-    let state = ref None in
+    let changed = Eio.Condition.create () in
     match
-      Ache.Websocket.upgrade ?max_message_size ?headers reqd (fun connection ->
-        let t =
-          { connection
-          ; messages = Queue.create ()
-          ; changed = Eio.Condition.create ()
-          ; pongs = 0
-          ; ended = false
-          ; client_close = None
-          }
-        in
-        state := Some t;
-        { on_message =
-            (fun message ->
-              Queue.push message t.messages;
-              if Queue.length t.messages >= max_queued_messages
-              then Ache.Websocket.pause_reading connection;
-              Eio.Condition.broadcast t.changed)
-        ; on_pong =
-            (fun (_ : string) ->
-              t.pongs <- t.pongs + 1;
-              Eio.Condition.broadcast t.changed)
-        ; on_close =
-            (fun close ->
-              t.ended <- true;
-              t.client_close <- close;
-              Eio.Condition.broadcast t.changed)
-        })
+      Mailbox.upgrade ?max_message_size ?headers reqd ~changed:(fun () ->
+        Eio.Condition.broadcast changed)
     with
     | Error _ as error -> error
-    | Ok () ->
-      let t = Option.get !state in
+    | Ok mailbox ->
       Fiber.fork ~sw:context.sw (fun () ->
         (* The fork runs at once: wait until [upgrade] has returned. *)
         Fiber.yield ();
-        match session t with
+        let connection = Mailbox.connection mailbox in
+        match session { mailbox; changed } with
         | () | (exception Closed) ->
           (* Nothing reads the messages any more: close, unless the connection
              already ended. *)
-          Ache.Websocket.close t.connection ~code:1000
+          Ache.Websocket.close connection ~code:1000
         | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
         | exception exn ->
           context.session_failed exn (Printexc.get_raw_backtrace ());
-          Ache.Websocket.close t.connection ~code:1011);
+          Ache.Websocket.close connection ~code:1011);
       Ok ()
 
-  let written t =
+  let send send t message =
+    let connection = Mailbox.connection t.mailbox in
+    send connection message;
     let p, u = Promise.create () in
-    Ache.Websocket.flush t.connection (Promise.resolve u);
+    Ache.Websocket.flush connection (Promise.resolve u);
     match Promise.await p with `Written -> () | `Closed -> raise Closed
 
-  let send_text t message =
-    Ache.Websocket.send_text t.connection message;
-    written t
-
-  let send_binary t message =
-    Ache.Websocket.send_binary t.connection message;
-    written t
+  let send_text t message = send Ache.Websocket.send_text t message
+  let send_binary t message = send Ache.Websocket.send_binary t message
 
   let receive t =
     Eio.Condition.loop_no_mutex t.changed (fun () ->
       Fiber.check ();
-      match Queue.take_opt t.messages with
-      | Some message ->
-        if Queue.length t.messages < max_queued_messages
-        then Ache.Websocket.resume_reading t.connection;
-        Some (Some message)
-      | None when t.ended -> Some None
-      | None ->
-        Ache.Websocket.resume_reading t.connection;
-        None)
+      Mailbox.receive t.mailbox)
 
   let ping t payload =
-    Ache.Websocket.ping t.connection payload;
-    let pongs = t.pongs in
-    Eio.Condition.loop_no_mutex t.changed (fun () ->
-      if t.pongs > pongs
-      then Some ()
-      else if t.ended
-      then raise Closed
-      else None)
+    Eio.Condition.loop_no_mutex t.changed (Mailbox.ping t.mailbox payload)
 
-  let client_close t = t.client_close
+  let client_close t = Mailbox.client_close t.mailbox
 
   let close ?reason t ~code =
-    Ache.Websocket.close ?reason t.connection ~code;
-    Eio.Condition.loop_no_mutex t.changed (fun () ->
-      if t.ended then Some () else None)
+    Eio.Condition.loop_no_mutex
+      t.changed
+      (Mailbox.close ?reason t.mailbox ~code)
 end
 
 module Server = struct
@@ -1350,22 +1170,9 @@ end
 
 module Client = struct
   type t =
-    { connection : Ache.Client_connection.t
-    ; runtime : Upgradable.t
-    ; shutdown_reader : unit -> unit
+    { reuse : Client_reuse.t
     ; shutdown_complete : unit Promise.t
-    ; input_waiting : unit -> bool
-    ; unread : bool ref
-    ; reuse_deadline : float ref
-    ; upgraded : bool ref
     }
-
-  let rec has_response_byte buf i stop =
-    i < stop
-    &&
-    match Ache.Bigstring.unsafe_get buf i with
-    | '\r' | '\n' -> (has_response_byte [@tailcall]) buf (i + 1) stop
-    | _ -> true
 
   let socket_input_waiting fd =
     Eio_unix.Fd.use fd ~if_closed:(fun () -> false) Common.input_waiting
@@ -1375,144 +1182,50 @@ module Client = struct
     | blocking -> not blocking
     | exception _ -> false
 
-  let close_now t =
-    t.shutdown_reader ();
-    Upgradable.shutdown t.runtime
-
   let create_connection
         ?(config = Ache.Config.default)
         ?input_waiting
         ~sw
         socket
     =
-    let connection = Ache.Client_connection.create ~config () in
-    let runtime =
-      Upgradable.create
-        (Ache.Runtime.make (module Ache.Client_connection) connection)
-    in
-    let shutdown_p, shutdown_u = Promise.create () in
-    let read_closed = Promise.create () in
-    (* [unread]: a read returned response bytes that the connection has not been
-       given yet. The read runs in its own fiber, so the read loop gets them
-       later. *)
-    let unread = ref false in
-    let upgraded = ref false in
-    let reuse_deadline = ref Float.infinity
-    and watchdog_target = ref Float.infinity
-    and rearm = Eio.Condition.create () in
-    let t =
-      { connection
-      ; runtime
-      ; shutdown_reader =
-          (fun () ->
-            let cancel_reader, resolve_cancel_reader = read_closed in
-            if not (Promise.is_resolved cancel_reader)
-            then Promise.resolve resolve_cancel_reader ())
-      ; shutdown_complete = shutdown_p
-      ; input_waiting =
+    let shutdown_complete, shutdown_u = Promise.create ()
+    and ((_, close_read) as read_closed) = Promise.create () in
+    let reuse =
+      Client_reuse.create
+        ~config
+        ~input_waiting:
           (match input_waiting, Eio_unix.Resource.fd_opt socket with
           | Some input_waiting, _ -> input_waiting
           | None, Some fd when non_blocking fd ->
             fun () -> socket_input_waiting fd
           | None, (Some _ | None) -> fun () -> false)
-      ; unread
-      ; reuse_deadline
-      ; upgraded
-      }
+        ~close:(fun runtime ->
+          ignore (Promise.try_resolve close_read () : bool);
+          Upgradable.shutdown runtime)
     in
-    (* The server's [Keep-Alive: timeout] hint: the connection is not reused
-       once [reuse_timeout] seconds have passed since the response ended. One
-       watchdog fiber closes it then. *)
-    let observe () =
-      match
-        if Ache.Client_connection.is_closed connection
-        then None (* closed, or upgraded *)
-        else Ache.Client_connection.reuse_timeout connection
-      with
-      | Some seconds when Float.equal !reuse_deadline Float.infinity ->
-        reuse_deadline := Time.current Time.system +. seconds;
-        if !reuse_deadline < !watchdog_target then Eio.Condition.broadcast rearm
-      | Some _ -> ()
-      | None -> reuse_deadline := Float.infinity
-    in
-    let module Observed = struct
-      include Upgradable
-
-      let next_read_operation t =
-        let operation = next_read_operation t in
-        observe ();
-        operation
-
-      let read t bs ~off ~len =
-        unread := false;
-        let n = read t bs ~off ~len in
-        observe ();
-        n
-
-      let read_eof t bs ~off ~len =
-        unread := false;
-        let n = read_eof t bs ~off ~len in
-        observe ();
-        n
-    end
-    in
-    Fiber.fork_daemon ~sw (fun () ->
-      let rec watch () =
-        let deadline = !reuse_deadline in
-        watchdog_target := deadline;
-        (if Float.equal deadline Float.infinity
-         then Eio.Condition.await_no_mutex rearm
-         else
-           let seconds = deadline -. Time.current Time.system in
-           if seconds > 0.
-           then
-             Fiber.first
-               (fun () -> Eio_unix.sleep seconds)
-               (fun () -> Eio.Condition.await_no_mutex rearm));
-        watchdog_target := Float.infinity;
-        if !reuse_deadline <= Time.current Time.system
-        then close_now t
-        else watch ()
-      in
-      Fiber.first watch (fun () -> Promise.await shutdown_p);
-      `Stop_daemon);
     Fiber.fork ~sw (fun () ->
-      let read_buffer =
-        Buffer.acquire
-          ~expected:(fun () ->
-            if !upgraded
-            then -1
-            else
-              Ache.Ache_private.Client_connection.expected_body_bytes connection)
-          config.read_buffer_size
-      in
       let release () =
-        if not !upgraded then Buffer.release read_buffer;
-        Ache.Ache_private.Client_connection.release connection;
+        Client_reuse.release reuse;
         Promise.resolve shutdown_u ()
       in
       Fun.protect ~finally:release (fun () ->
         match
           Switch.run (fun sw ->
             IO_loop.start
-              (module Observed)
-              ~read_buffer
+              (module Upgradable)
+              ~read_buffer:(Client_reuse.read_buffer reuse)
               ~sw
               ~read_closed
-              ~life:(Lifecycle.client ())
-              ~on_write_failure:(fun () ->
-                if not !upgraded
-                then
-                  Ache.Client_connection.report_write_result connection `Closed)
-              ~on_read:(fun buf ~off ~len ->
-                if has_response_byte buf off (off + len) then unread := true)
-              runtime
+              ~time:Time.system
+              ~life:(Lifecycle.client reuse)
+              ~on_write_failure:(fun () -> Client_reuse.write_failed reuse)
+              (Client_reuse.runtime reuse)
               socket)
         with
         | () -> ()
         | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
         | exception _ -> ()));
-    t
+    { reuse; shutdown_complete }
 
   let request
         t
@@ -1521,37 +1234,24 @@ module Client = struct
         ~error_handler
         ~response_handler
     =
-    (* Past the [Keep-Alive] deadline, the request gets [`Connection_closed] and
-       nothing is written. *)
-    if !(t.reuse_deadline) <= Time.current Time.system then close_now t;
-    (* Response bytes that wait on an idle connection would be taken as the
-       response to this request (undici GHSA-35p6-xmwp-9g52): close the
-       connection instead. io_uring completes a read before its fiber runs:
-       yield so that a complete read returns, then look at what reads returned
-       and at the socket. *)
-    let waiting () =
-      Ache.Ache_private.Client_connection.is_waiting t.connection
-    in
-    if waiting ()
+    (* io_uring completes a read before its fiber runs: yield so that a complete
+       read returns. *)
+    if Client_reuse.is_waiting t.reuse
     then (
       Fiber.yield ();
-      Fiber.yield ();
-      if waiting () && (!(t.unread) || t.input_waiting ()) then close_now t);
-    t.reuse_deadline := Float.infinity;
-    Ache.Client_connection.request
-      t.connection
+      Fiber.yield ());
+    Client_reuse.request
+      t.reuse
+      ~now:Time.system.now
       ?flush_headers_immediately
       request
       ~error_handler
       ~response_handler
 
   let shutdown t =
-    close_now t;
+    Client_reuse.close t.reuse;
     t.shutdown_complete
 
-  let is_closed t = Upgradable.is_closed t.runtime
-
-  let upgrade t impl =
-    t.upgraded := true;
-    Upgradable.upgrade t.runtime impl
+  let is_closed t = Upgradable.is_closed (Client_reuse.runtime t.reuse)
+  let upgrade t impl = Client_reuse.upgrade t.reuse impl
 end

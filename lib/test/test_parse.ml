@@ -966,6 +966,40 @@ let next r =
 
 let read_all r chunks = List.fold_left (fun n c -> n + read r c) 0 chunks
 
+let test_empty_readers () =
+  let r, _, bodies = reader () in
+  let zero = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n" in
+  Alcotest.(check int)
+    "whole pipeline"
+    (String.length get + String.length zero)
+    (read r (get ^ zero));
+  let schedule body on_eof =
+    Body.Reader.schedule_read
+      body
+      ~on_eof
+      ~on_error:(Helpers.body_must_complete __LOC__)
+      ~on_read:(fun _ ~off:_ ~len:_ -> Alcotest.fail "empty body got bytes")
+  in
+  let again () = Alcotest.fail "duplicate EOF" in
+  match !bodies with
+  | [ second; first ] ->
+    Alcotest.(check bool) "already closed" true (Body.Reader.is_closed first);
+    Body.Reader.close first;
+    let calls = ref 0 in
+    schedule second (fun () ->
+      incr calls;
+      schedule second again);
+    Alcotest.(check int) "second EOF" 1 !calls;
+    Alcotest.check_raises "first EOF" Exit (fun () ->
+      schedule first (fun () -> raise Exit));
+    schedule first again;
+    schedule second again;
+    Alcotest.(check bool)
+      "no trailers"
+      true
+      (Headers.to_rev_list (Body.Reader.trailers first) = [])
+  | _ -> Alcotest.fail "expected two empty bodies"
+
 let response_queue () =
   let queue = Queue.create () in
   let seen = ref [] in
@@ -1889,6 +1923,7 @@ let tests =
     , `Quick
     , test_empty_transfer_encoding_client )
   ; "pipelined bodies read late", `Quick, test_pipelined_body_read_late
+  ; "empty bodies deliver EOF independently", `Quick, test_empty_readers
   ; "unread body: backpressure", `Quick, test_unread_body_backpressure
   ; "reader: head at every split and byte", `Quick, test_reader_every_split
   ; ( "reader: method and target cut at every byte"

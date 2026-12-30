@@ -74,28 +74,30 @@ module Body_length = struct
 end
 
 type fields =
-  { mutable lengths : string list
-  ; mutable coding : Message.Transfer_encoding.t
-  ; mutable options : string list
+  { lengths : string list
+  ; coding : Message.Transfer_encoding.t
+  ; options : string list
   }
 
-let rec collect_fields f = function
-  | [] -> f
+let no_fields = { lengths = []; coding = Absent; options = [] }
+
+let rec collect_fields lengths coding options = function
+  | [] ->
+    if lengths = [] && options = [] && coding = Message.Transfer_encoding.Absent
+    then no_fields
+    else { lengths; coding; options }
   | (name, value) :: rest ->
     (match String.length name with
     | 14 when Headers.ci_equal name "content-length" ->
-      f.lengths <- value :: f.lengths
+      (collect_fields [@tailcall]) (value :: lengths) coding options rest
     | 17 when Headers.ci_equal name "transfer-encoding" ->
-      f.coding <- Message.Transfer_encoding.prepend value f.coding
+      let coding = Message.Transfer_encoding.prepend value coding in
+      (collect_fields [@tailcall]) lengths coding options rest
     | 10 when Headers.ci_equal name "connection" ->
-      f.options <- value :: f.options
-    | _ -> ());
-    (collect_fields [@tailcall]) f rest
+      (collect_fields [@tailcall]) lengths coding (value :: options) rest
+    | _ -> (collect_fields [@tailcall]) lengths coding options rest)
 
-let fields headers =
-  collect_fields
-    { lengths = []; coding = Absent; options = [] }
-    (Headers.to_rev_list headers)
+let fields headers = collect_fields [] Absent [] (Headers.to_rev_list headers)
 
 (* RFC 9112 §6.1: a Transfer-Encoding field that lists no coding. *)
 let has_empty_transfer_encoding { headers; _ } =

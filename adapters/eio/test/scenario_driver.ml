@@ -4,6 +4,7 @@ let env : Eio_unix.Stdenv.base option ref = ref None
 let switch : Eio.Switch.t option ref = ref None
 let sleep seconds = Eio.Time.sleep (Eio.Stdenv.clock (Option.get !env)) seconds
 let in_handler f = f ()
+let both = Eio.Fiber.both
 
 let run f =
   Eio_main.run (fun e ->
@@ -28,11 +29,11 @@ module Counted_flow = struct
   let single_read t buf =
     match t.fault with
     | Read_fails -> failwith "read failed"
-    | Endless_input { input; yields } when t.reads > 0 ->
+    | Endless_input input when t.reads > 0 ->
       (* As a socket read of eio_linux and eio_posix does. *)
       Eio.Fiber.yield ();
       t.reads <- t.reads + 1;
-      if (not yields) && t.reads > endless_reads then raise End_of_file;
+      check_endless t.reads;
       let len = Int.min (Cstruct.length buf) (String.length input) in
       Cstruct.blit_from_string input 0 buf 0 len;
       len

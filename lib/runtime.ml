@@ -74,25 +74,26 @@ module Upgradable = struct
   let next_read_operation { impl = Impl ((module Engine), engine, _) } =
     Engine.next_read_operation engine
 
-  let read { impl = Impl ((module Engine), engine, _) } = Engine.read engine
+  let read { impl = Impl ((module Engine), engine, _) } bs ~off ~len =
+    Engine.read engine bs ~off ~len
 
-  let read_eof { impl = Impl ((module Engine), engine, _) } =
-    Engine.read_eof engine
+  let read_eof { impl = Impl ((module Engine), engine, _) } bs ~off ~len =
+    Engine.read_eof engine bs ~off ~len
 
-  let yield_reader { impl = Impl ((module Engine), engine, _) } =
-    Engine.yield_reader engine
+  let yield_reader { impl = Impl ((module Engine), engine, _) } k =
+    Engine.yield_reader engine k
 
   let next_write_operation { impl = Impl ((module Engine), engine, _) } =
     Engine.next_write_operation engine
 
-  let report_write_result { impl = Impl ((module Engine), engine, _) } =
-    Engine.report_write_result engine
+  let report_write_result { impl = Impl ((module Engine), engine, _) } result =
+    Engine.report_write_result engine result
 
-  let yield_writer { impl = Impl ((module Engine), engine, _) } =
-    Engine.yield_writer engine
+  let yield_writer { impl = Impl ((module Engine), engine, _) } k =
+    Engine.yield_writer engine k
 
-  let report_exn { impl = Impl ((module Engine), engine, _) } =
-    Engine.report_exn engine
+  let report_exn { impl = Impl ((module Engine), engine, _) } exn =
+    Engine.report_exn engine exn
 
   let is_closed { impl = Impl ((module Engine), engine, _) } =
     Engine.is_closed engine
@@ -111,6 +112,7 @@ module Buffer = struct
     ; mutable base : Bigstring.t
     ; expected : unit -> int
     ; mutable reading : bool
+    ; mutable consuming : bool
     ; mutable last : int
     ; mutable first_k : int -> unit
     ; first_k_read : int -> unit
@@ -135,6 +137,7 @@ module Buffer = struct
       ; base = buffer
       ; expected
       ; reading = false
+      ; consuming = false
       ; last = 0
       ; first_k = no_k
       ; first_k_read =
@@ -215,14 +218,17 @@ module Buffer = struct
   let get t ~f =
     let lender = Buffer_pool.lender () in
     if not t.reading then lender.lendable <- t.buffer;
+    t.consuming <- true;
     let n =
       match f t.buffer ~off:t.off ~len:t.len with
       | n -> n
       | exception exn ->
         let backtrace = Printexc.get_raw_backtrace () in
+        t.consuming <- false;
         settle lender t 0;
         Printexc.raise_with_backtrace exn backtrace
     in
+    t.consuming <- false;
     settle lender t n;
     t.off <- t.off + n;
     t.len <- t.len - n;
