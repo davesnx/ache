@@ -2563,6 +2563,8 @@ let test_server_run_survives_accept_errors () =
           "first response"
           ok
           (Eio.Buf_read.take (String.length ok) first_reader);
+        let tst m = Printf.eprintf "TST %.6f %s\n%!" (Unix.gettimeofday ()) m in
+        tst "first ok";
         let flood =
           List.filter_map
             (fun () ->
@@ -2571,7 +2573,9 @@ let test_server_run_survives_accept_errors () =
                | exception Eio.Io _ -> None)
             (List.init 96 (fun _ -> ()))
         in
+        tst (Printf.sprintf "flood connected %d" (List.length flood));
         let line = Eio.Buf_read.line output in
+        tst line;
         if not (String.starts_with ~prefix:"on_error" line)
         then Alcotest.failf "server output: %s" line;
         Eio.Flow.copy_string get first;
@@ -2581,9 +2585,12 @@ let test_server_run_survives_accept_errors () =
           (match Eio.Buf_read.take (String.length ok) first_reader with
           | response -> response
           | exception End_of_file -> "connection cut");
+        tst "live ok";
         List.iter Eio.Flow.close flood;
+        tst "flood closed";
         Eio.Flow.close first;
         let socket = connect () in
+        tst "new connected";
         Eio.Flow.copy_string
           "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
           socket;

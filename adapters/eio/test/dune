@@ -1,7 +1,7 @@
 (executable
  (name accept_error_server)
  (modules accept_error_server)
- (libraries ache ache-eio eio eio_main))
+ (libraries ache ache-eio eio eio_main unix))
 
 (test
  (name test_ache_eio)

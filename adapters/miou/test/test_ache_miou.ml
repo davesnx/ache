@@ -3383,10 +3383,12 @@ let accept_error_server_env = "ACHE_MIOU_TEST_ACCEPT_ERROR_SERVER"
 
 let accept_error_server () =
   let seen = ref false in
-  Miou_unix.run ~domains:0 (fun () ->
+  Printexc.record_backtrace true;
+  Miou_unix.run ~domains:1 (fun () ->
+    try
     Ache_miou.Server.run
       ~date:false
-      ~domains:1
+      ~domains:2
       ~on_listen:(function
         | ADDR_INET (_, port) -> Printf.printf "listening %d\n%!" port
         | ADDR_UNIX _ -> assert false)
@@ -3401,7 +3403,8 @@ let accept_error_server () =
              `OK)
           (if !seen then "1" else "0"))
       ~error_handler
-      (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))
+      (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+    with exn -> Printf.eprintf "SRV raised %s\n%s%!" (Printexc.to_string exn) (Printexc.get_backtrace ()); raise exn)
 
 let test_server_run_accept_error () =
   let out_r, out_w = Unix.pipe ~cloexec:true () in
