@@ -1,0 +1,3 @@
+(executables
+ (names linger_trickle client_shutdown_write emfile onerror half_close_big)
+ (libraries ache ache-miou miou miou.unix unix))
