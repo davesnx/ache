@@ -12,6 +12,10 @@ on:
         description: Multiplier of the case counts
         required: false
         default: '50'
+      afl_seconds:
+        description: Seconds per target for AFL++ coverage-guided fuzzing
+        required: false
+        default: '120'
 
 env:
   OCAMLRUNPARAM: b
@@ -53,3 +57,87 @@ jobs:
           scale=${SCALE_INPUT:-50}
           echo "ACHE_FUZZ_SEED=$seed ACHE_FUZZ_SCALE=$scale" | tee -a "$GITHUB_STEP_SUMMARY"
           ACHE_FUZZ_SEED=$seed ACHE_FUZZ_SCALE=$scale opam exec -- dune exec --root . lib/test/fuzz/fuzz.exe
+
+  afl:
+    name: Coverage-guided fuzz (AFL++ / Crowbar)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install AFL++
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends afl++
+
+      - name: Setup OCaml with AFL instrumentation
+        uses: ocaml/setup-ocaml@93303b622b2522e4411e295f9e77411a24912ac7 # v3.9.0
+        with:
+          ocaml-compiler: ocaml-variants.5.3.0+options,ocaml-option-afl
+          opam-disable-sandboxing: true
+
+      - name: Install dependencies and Crowbar
+        run: |
+          opam exec -- ocamlopt -config | grep '^afl_instrument: true$'
+          opam install . --deps-only --with-test -y
+          opam install crowbar -y
+
+      - name: Build AFL++ fuzz targets
+        run: opam exec -- dune build --root . --profile=release fuzz/afl_http.exe fuzz/afl_ws.exe fuzz/afl_tls.exe
+
+      - name: Run AFL++ fuzz targets
+        env:
+          AFL_SECONDS: ${{ inputs.afl_seconds || '120' }}
+          AFL_SKIP_CPUFREQ: '1'
+          AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES: '1'
+          AFL_NO_UI: '1'
+        run: |
+          mkdir -p _afl_out
+          for target in http ws tls; do
+            echo "=== Fuzzing $target for ${AFL_SECONDS}s ==="
+            afl-fuzz -V "$AFL_SECONDS" -t 2000+ \
+              -i "fuzz/corpus/$target" \
+              -o "_afl_out/$target" \
+              -- "_build/default/fuzz/afl_${target}.exe" @@
+            if [ -f "_afl_out/$target/default/fuzzer_stats" ]; then
+              {
+                echo "### AFL++ $target"
+                grep -E '^(execs_done|execs_per_sec|corpus_count|saved_crashes|saved_hangs|bitmap_cvg)' "_afl_out/$target/default/fuzzer_stats" || true
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: Check for crashes
+        id: check
+        run: |
+          shopt -s nullglob
+          found=()
+          for target in http ws tls; do
+            for crash in "_afl_out/$target/default/crashes/"*; do
+              base=$(basename "$crash")
+              [ "$base" = "README.txt" ] && continue
+              found+=("$crash")
+            done
+          done
+          if (( ${#found[@]} > 0 )); then
+            echo "Found ${#found[@]} crash(es):"
+            printf '  %s\n' "${found[@]}"
+            echo "crashes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No crashes found."
+            echo "crashes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload crash artifacts
+        if: steps.check.outputs.crashes == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: afl-crashes
+          path: _afl_out
+
+      - name: Fail if crashes were found
+        if: steps.check.outputs.crashes == 'true'
+        run: |
+          echo "AFL++ found crashes; inspect the afl-crashes artifact." >&2
+          exit 1

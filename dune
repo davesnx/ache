@@ -1,0 +1,13 @@
+(env
+ (asan
+  (c_flags
+   (:standard
+    -fsanitize=address,undefined
+    -fno-sanitize-recover=all
+    -fno-omit-frame-pointer
+    -g))
+  (link_flags
+   (:standard -ccopt -fsanitize=address,undefined))
+  (env-vars
+   (ASAN_OPTIONS detect_leaks=0:halt_on_error=1:abort_on_error=1)
+   (UBSAN_OPTIONS print_stacktrace=1:halt_on_error=1))))

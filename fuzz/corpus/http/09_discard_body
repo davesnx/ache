@@ -1,0 +1,7 @@
+POST /drop HTTP/1.1
+Host: example.com
+Content-Length: 10
+
+0123456789GET /after HTTP/1.1
+Host: example.com
+

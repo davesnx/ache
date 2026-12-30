@@ -1,0 +1,55 @@
+name: Sanitizers
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+env:
+  OCAMLRUNPARAM: b
+  ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
+  UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sanitizers-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash -xeuo pipefail {0}
+
+jobs:
+  sanitizers:
+    name: ASan + UBSan
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup OCaml and dependencies
+        uses: ml-in-barcelona/gh-ci-action@2fe3c2cc9a4be30de32a4f137656792682924faa # v1.2.0
+        with:
+          ocaml-compiler: 5.3.0
+
+      - name: Build and run tests under ASan and UBSan
+        run: opam exec -- dune build --root . --profile=asan @runtest
+
+      - name: Verify sanitizer instrumentation
+        run: |
+          for obj in \
+            _build/default/lib/ache_bigstring_stubs.o \
+            _build/default/adapters/eio/ache_eio_stubs.o \
+            _build/default/adapters/miou/ache_miou_stubs.o \
+            _build/default/tls/crypto/src/gcm_fast.o \
+            _build/default/tls/ec/src/p256_stubs.o; do
+            nm -u "$obj" | grep -c '__asan_'
+            nm -u "$obj" | grep -c '__ubsan_'
+          done
+          nm -D _build/default/lib/test/test_ache.exe | grep -c '__asan_init'
+          nm -D _build/default/lib/test/test_ache.exe | grep -c '__ubsan_handle_'

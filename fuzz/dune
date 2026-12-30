@@ -1,0 +1,51 @@
+(library
+ (name fuzz_targets)
+ (modules fuzz_util fuzz_http fuzz_ws fuzz_tls)
+ (libraries
+  ache
+  ache-tls
+  ache-tls.session
+  x509
+  mirage-crypto-rng
+  ptime
+  domain-name))
+
+(library
+ (name fuzz_driver)
+ (modules fuzz_driver)
+ (libraries
+  unix
+  (select
+   fuzz_driver.ml
+   from
+   (crowbar afl-persistent -> fuzz_driver.crowbar.ml)
+   (-> fuzz_driver.nocrowbar.ml))))
+
+(executable
+ (name run_corpus)
+ (modules run_corpus)
+ (libraries fuzz_targets))
+
+(rule
+ (alias runtest)
+ (deps
+  (glob_files corpus/http/*)
+  (glob_files corpus/ws/*)
+  (glob_files corpus/tls/*))
+ (action
+  (run ./run_corpus.exe --all corpus)))
+
+(executable
+ (name afl_http)
+ (modules afl_http)
+ (libraries fuzz_targets fuzz_driver))
+
+(executable
+ (name afl_ws)
+ (modules afl_ws)
+ (libraries fuzz_targets fuzz_driver))
+
+(executable
+ (name afl_tls)
+ (modules afl_tls)
+ (libraries fuzz_targets fuzz_driver))
