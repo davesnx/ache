@@ -13,6 +13,7 @@ let stream_closed : unit Lwt.u option ref = ref None
 (* A chunked response of many small buffers, each its own iovec. *)
 let stream_piece = String.make 64 'x'
 let stream_pieces = 1024
+let large_body = String.make (4 * 1024 * 1024) 'x'
 
 let request_handler (_ : Unix.sockaddr) reqd =
   let request = Request_descriptor.request reqd in
@@ -21,6 +22,9 @@ let request_handler (_ : Unix.sockaddr) reqd =
   | `GET, "/slow" ->
     Body.Reader.close body;
     slow_reqd := Some reqd
+  | `GET, "/large" ->
+    Body.Reader.close body;
+    Request_descriptor.respond_with_string reqd (Response.create `OK) large_body
   | `GET, "/stream-forever" ->
     Body.Reader.close body;
     let response_body =
@@ -874,6 +878,25 @@ let test_write_timeout () =
     then Alcotest.failf "flush got `Closed after %.3f s" elapsed;
     Lwt_unix.close fd)
 
+let test_close_notify_after_large_close_response () =
+  with_server (fun connect ->
+    connect () >>= fun fd ->
+    Lwt_unix.setsockopt_int fd Unix.SO_RCVBUF 4096;
+    raw_client fd >>= fun raw ->
+    raw_write
+      raw
+      "GET /large HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+    >>= fun () ->
+    Lwt_unix.sleep 0.5 >>= fun () ->
+    Lwt_unix.setsockopt_int fd Unix.SO_RCVBUF (1024 * 1024);
+    raw_read_until_eof raw >>= fun (output, ending) ->
+    Alcotest.(check bool)
+      "whole body"
+      true
+      (String.ends_with ~suffix:("\r\n\r\n" ^ large_body) output);
+    Alcotest.(check bool) "close_notify" true (ending = `Close_notify);
+    raw_close raw)
+
 let stray_outcome client =
   let result, resolve = Lwt.wait () in
   let finish r = if Lwt.is_sleeping result then Lwt.wakeup_later resolve r in
@@ -1040,6 +1063,10 @@ let () =
             "a client that stops reading is closed at write_timeout"
             `Quick
             test_write_timeout
+        ; Alcotest.test_case
+            "close_notify after a large response with connection: close"
+            `Quick
+            test_close_notify_after_large_close_response
         ; Alcotest.test_case "idle timeout" `Quick test_idle_timeout
         ; Alcotest.test_case "head timeout" `Quick test_head_timeout
         ; Alcotest.test_case
