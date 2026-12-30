@@ -1073,7 +1073,7 @@ struct
         || Option.is_some close_timeout
       in
       let serve socket client_addr =
-        let timeouts = Common.Read_timeouts.create ()
+        let timeouts = Read_timeouts.create ()
         and read_closed = Read_closed.create ()
         and error_handler_failure = ref None
         and sessions = Sessions.create () in
@@ -1094,12 +1094,12 @@ struct
             ?date:(if date then Some current_date else None)
             ?keep_alive_timeout
             (fun reqd ->
-               Common.Read_timeouts.start_request timeouts;
+               Read_timeouts.start_request timeouts;
                with_sessions (fun () -> request_handler client_addr reqd))
         in
         let interrupt = ref ignore in
         let deadline, ended, expire, observe_write =
-          Common.Read_timeouts.make
+          Read_timeouts.make
             timeouts
             ~current:(fun () -> Clock.now clock)
             ~reset_body_on_expire:true

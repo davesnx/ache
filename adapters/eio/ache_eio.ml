@@ -884,7 +884,7 @@ module Server = struct
       Ache.Ache_private.Server_timeouts.keep_alive idle_timeout
     in
     fun socket client_addr ->
-      let timeouts = Common.Read_timeouts.create ()
+      let timeouts = Read_timeouts.create ()
       and failure = ref None in
       let record_failure exn bt =
         if Option.is_none !failure then failure := Some (exn, bt)
@@ -904,12 +904,12 @@ module Server = struct
           ?date:(if date then Some current_date else None)
           ?keep_alive_timeout
           (fun reqd ->
-             Common.Read_timeouts.start_request timeouts;
+             Read_timeouts.start_request timeouts;
              request_handler client_addr reqd)
       in
       let interrupt = ref ignore in
       let deadline, ended, expire, observe_write =
-        Common.Read_timeouts.make
+        Read_timeouts.make
           timeouts
           ~current:(fun () -> Time.current time)
           ~reset_body_on_expire:false
