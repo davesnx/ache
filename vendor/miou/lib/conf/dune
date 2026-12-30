@@ -1,0 +1,36 @@
+(executable
+ (name discover)
+ (modules discover)
+ (libraries dune-configurator))
+
+(executable
+ (name select)
+ (modules select)
+ (libraries dune-configurator))
+
+(executable
+ (name concat)
+ (modules concat))
+
+(library
+ (name std)
+ (modules std))
+
+; for ocamlbuild
+
+(executable
+ (name cc)
+ (modules cc)
+ (libraries std))
+
+; for ocamlbuild
+
+(executable
+ (name has_ppoll)
+ (modules has_ppoll)
+ (libraries std))
+
+(rule
+ (targets modules.sexp impl.out miou_poll.h)
+ (action
+  (run %{exe:select.exe})))

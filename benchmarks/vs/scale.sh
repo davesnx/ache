@@ -131,7 +131,7 @@ window=$((duration - 2))
 }
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-exe=$root/_build/default/benchmarks/vs/server_ache_$server${tls:+_tls}.exe
+exe=${EXE_DIR:-$root/_build/default/benchmarks/vs}/server_ache_$server${tls:+_tls}.exe
 if [ "${NO_BUILD:-}" != 1 ]; then
   (cd "$root" && ${DUNE:-dune} build --root . --profile release \
     "benchmarks/vs/${exe##*/}") || exit 1

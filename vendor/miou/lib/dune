@@ -1,0 +1,120 @@
+(library
+ (name backoff)
+ (public_name miou.backoff)
+ (wrapped false)
+ (modules miou_backoff))
+
+(library
+ (name sync)
+ (public_name miou.sync)
+ (wrapped false)
+ (modules miou_sync)
+ (libraries miou.backoff))
+
+(library
+ (name bitv)
+ (public_name miou.bitv)
+ (wrapped false)
+ (modules miou_bitv)
+ (foreign_stubs
+  (language c)
+  (flags
+   :standard
+   "-Wall"
+   "-Wshadow"
+   "-Wpointer-arith"
+   "-Wcast-qual"
+   "-Wsign-compare")
+  (names bitv)))
+
+(library
+ (name miou)
+ (public_name miou)
+ (wrapped false)
+ (modules
+  miou_fmt
+  miou
+  miou_gen
+  miou_logs
+  miou_trace
+  miou_vector
+  miou_pqueue
+  miou_sequence
+  miou_queue
+  miou_state)
+ (instrumentation
+  (backend bisect_ppx))
+ (libraries miou.backoff miou.sync))
+
+(library
+ (name miou_runtime_events)
+ (public_name miou.runtime_events)
+ (wrapped false)
+ (modules miou_runtime_events)
+ (libraries miou runtime_events))
+
+(library
+ (name miou_unix)
+ (public_name miou.unix)
+ (wrapped false)
+ (foreign_stubs
+  (language c)
+  (flags
+   :standard
+   "-Wall"
+   "-Wshadow"
+   "-Wpointer-arith"
+   "-Wcast-qual"
+   "-Wsign-compare")
+  (names miou_unix))
+ (modules
+  (:include conf/modules.sexp))
+ (libraries unix miou miou.bitv))
+
+(rule
+ (targets miou_unix.ml)
+ (deps miou_unix.poll.ml miou_unix.select.ml miou_unix.epoll.ml)
+ (action
+  (copy miou_unix.%{read-strings:conf/impl.out}.ml %{targets})))
+
+(rule
+ (targets miou_unix.c)
+ (deps miou_unix.poll.c miou_unix.select.c miou_unix.epoll.c)
+ (action
+  (copy miou_unix.%{read-strings:conf/impl.out}.c %{targets})))
+
+(rule
+ (targets miou_unix.poll.ml)
+ (deps miou_unix.sleep.ml.in miou_unix.poll.ml.in miou_unix.common.ml.in)
+ (action
+  (with-stdout-to
+   %{targets}
+   (run %{exe:conf/concat.exe} %{deps}))))
+
+(rule
+ (targets miou_unix.select.ml)
+ (deps miou_unix.sleep.ml.in miou_unix.select.ml.in miou_unix.common.ml.in)
+ (action
+  (with-stdout-to
+   %{targets}
+   (run %{exe:conf/concat.exe} %{deps}))))
+
+(rule
+ (targets miou_unix.epoll.ml)
+ (deps miou_unix.sleep.ml.in miou_unix.epoll.ml.in miou_unix.common.ml.in)
+ (action
+  (with-stdout-to
+   %{targets}
+   (run %{exe:conf/concat.exe} %{deps}))))
+
+(rule
+ (targets miou_poll_config.ml miou_ppoll.h)
+ (deps conf/has_ppoll.c)
+ (enabled_if
+  (= %{read-strings:conf/impl.out} "poll"))
+ (action
+  (run %{exe:conf/discover.exe})))
+
+(documentation
+ (package miou)
+ (mld_files scheduler))
