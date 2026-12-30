@@ -198,22 +198,77 @@ let transfer_coding_error { version; headers; _ } =
       else None
     | _ -> Some `Bad_request
 
-let received_body_length ({ meth; target; version; headers } as t) =
+let host_seen = 1
+let host_repeated = 2
+let transfer_encoding_seen = 4
+let content_length_seen = 8
+let content_length_repeated = 16
+
+let[@inline] count flags seen repeated =
+  if flags land seen = 0 then flags lor seen else flags lor repeated
+
+let received_body_length_of_flags
+      ({ meth; target; version; _ } as t)
+      flags
+      host
+      content_length
+  =
+  if flags land host_seen = 0 && Version.compare version Version.v1_1 >= 0
+  then Error `Bad_request
+  else if flags land host_repeated <> 0
+  then Error `Bad_request
+  else if flags land host_seen <> 0 && not (is_host_field host)
+  then Error `Bad_request
+  else if not (target_fits_method meth target)
+  then Error `Bad_request
+  else if flags land transfer_encoding_seen <> 0
+  then
+    match transfer_coding_error t with
+    | Some error -> Error error
+    | None ->
+      (match body_length t with
+      | `Error `Bad_request -> Error `Bad_request
+      | (`Fixed _ | `Chunked) as length -> Ok length)
+  else if flags land content_length_seen = 0
+  then Ok (`Fixed 0L)
+  else if
+    flags land content_length_repeated = 0
+    && not (String.contains content_length ',')
+  then
+    let len = Message.content_length_of_string (String.trim content_length) in
+    if len >= 0L then Ok (`Fixed len) else Error `Bad_request
+  else
+    match body_length t with
+    | `Error `Bad_request -> Error `Bad_request
+    | (`Fixed _ | `Chunked) as length -> Ok length
+
+let rec scan_headers t headers flags host content_length =
+  match headers with
+  | [] -> received_body_length_of_flags t flags host content_length
+  | (name, value) :: rest ->
+    (match String.length name with
+    | 4 when Headers.ci_equal name "host" ->
+      scan_headers
+        t
+        rest
+        (count flags host_seen host_repeated)
+        value
+        content_length
+    | 14 when Headers.ci_equal name "content-length" ->
+      scan_headers
+        t
+        rest
+        (count flags content_length_seen content_length_repeated)
+        host
+        value
+    | 17 when Headers.ci_equal name "transfer-encoding" ->
+      scan_headers t rest (flags lor transfer_encoding_seen) host content_length
+    | _ -> scan_headers t rest flags host content_length)
+
+let received_body_length ({ version; headers; _ } as t) =
   if version.major <> 1
   then Error `Http_version_not_supported
-  else
-    match Headers.get_multi headers "host" with
-    | [] when Version.compare version Version.v1_1 >= 0 -> Error `Bad_request
-    | _ :: _ :: _ -> Error `Bad_request
-    | [ host ] when not (is_host_field host) -> Error `Bad_request
-    | _ when not (target_fits_method meth target) -> Error `Bad_request
-    | _ ->
-      (match transfer_coding_error t with
-      | Some error -> Error error
-      | None ->
-        (match body_length t with
-        | `Error `Bad_request -> Error `Bad_request
-        | (`Fixed _ | `Chunked) as length -> Ok length))
+  else scan_headers t (Headers.to_rev_list headers) 0 "" ""
 
 let persistent_connection ?proxy { version; headers; _ } =
   Message.persistent_connection ?proxy version headers
