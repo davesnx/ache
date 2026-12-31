@@ -120,6 +120,19 @@ let queue_for_pipeline t respd =
   in
   Queue.push respd pipeline.unsent
 
+let has_sent_all t =
+  Writer.pending_bytes t.writer = 0
+  &&
+  match t.pipeline with
+  | Some { previous; unsent } ->
+    Queue.is_empty unsent
+    && Response_descriptor.output_state previous = Complete
+  | None ->
+    (match Queue.length t.request_queue with
+    | 0 -> true
+    | 1 -> Response_descriptor.output_state (current_respd_exn t) = Complete
+    | _ -> false)
+
 let request
       t
       ?(flush_headers_immediately = false)
@@ -143,13 +156,14 @@ let request
    then Response_descriptor.report_error respd `Connection_closed
    else
      let handle_now = Queue.is_empty t.request_queue in
+     let sent_all = has_sent_all t in
      Queue.push respd t.request_queue;
      if handle_now
      then Response_descriptor.write_request respd
      else if t.config.max_pipelined_requests > 1
      then queue_for_pipeline t respd;
 
-     if not flush_headers_immediately then Writer.yield t.writer;
+     if sent_all && not flush_headers_immediately then Writer.yield t.writer;
      wakeup_writer t);
   request_body
 
@@ -472,7 +486,9 @@ and _final_write_operation_for t respd =
       Writer.next t.writer
     | Complete ->
       (match Reader.next t.reader with
-      | `Error _ -> Writer.next t.writer
+      | `Error _ ->
+        wakeup_reader t;
+        Writer.next t.writer
       | _ ->
         advance_request_queue t;
         wakeup_reader t;
