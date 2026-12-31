@@ -2515,6 +2515,55 @@ let test_invalid_request_rejected () =
        Alcotest.(check string) "nothing written" "" (drain_output t))
     cases
 
+let start_answered_upload responses =
+  let t = create () in
+  let post =
+    Request.create
+      ~headers:(Headers.of_list [ "transfer-encoding", "chunked" ])
+      `POST
+      "/"
+  in
+  let body =
+    request
+      t
+      post
+      ~flush_headers_immediately:true
+      ~response_handler:(fun _ _ -> ())
+      ~error_handler:no_error_handler
+  in
+  write_request t post;
+  ignore (feed_string t responses : int);
+  reader_yielded t;
+  t, body
+
+let empty_response = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"
+
+let test_unsolicited_response_during_upload () =
+  let t, body = start_answered_upload (empty_response ^ empty_response) in
+  let reader_woken = ref false in
+  yield_reader t (fun () -> reader_woken := true);
+  Body.Writer.close body;
+  write_string t "0\r\n\r\n";
+  ignore (next_write_operation t);
+  Alcotest.(check bool) "reader woken" true !reader_woken;
+  reader_closed t;
+  connection_is_shutdown t
+
+let test_queued_request_does_not_hold_upload () =
+  let t, body = start_answered_upload empty_response in
+  Body.Writer.close body;
+  let next = Request.create `GET "/next" in
+  let next_body =
+    request
+      t
+      next
+      ~response_handler:(fun _ _ -> ())
+      ~error_handler:no_error_handler
+  in
+  write_string t "0\r\n\r\n";
+  write_request t next;
+  Body.Writer.close next_body
+
 let test_unsolicited_101 () =
   let t = create () in
   let ex = send ~headers:[ "upgrade", "x" ] t "/" in
@@ -2758,6 +2807,12 @@ let reuse_tests =
     , `Quick
     , test_request_framing_rejected )
   ; "invalid request rejected", `Quick, test_invalid_request_rejected
+  ; ( "unsolicited response during an upload"
+    , `Quick
+    , test_unsolicited_response_during_upload )
+  ; ( "a queued request does not hold back an upload"
+    , `Quick
+    , test_queued_request_does_not_hold_upload )
   ; "101 to a request without Upgrade", `Quick, test_unsolicited_101
   ; "101 to a CONNECT without Upgrade", `Quick, test_unsolicited_101_to_connect
   ; ( "response bytes on an idle connection close it"
