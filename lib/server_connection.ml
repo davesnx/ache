@@ -88,8 +88,19 @@ let current t f =
   | Serving reqd | Rejecting reqd | Upgraded (reqd, _) -> f reqd
   | Idle -> ()
 
+(* After the end of input, the error of a request that the input cut waits for
+   the responses before it. *)
+let error_waits_for_response t =
+  match t.state with
+  | Serving reqd ->
+    Reader.has_failed t.reader
+    && Request_descriptor.output_state reqd <> Complete
+  | Idle | Rejecting _ | Upgraded _ -> false
+
 let yield_reader t k =
-  if Reader.is_closed t.reader then k () else Reader.on_wakeup t.reader k
+  if Reader.is_closed t.reader && not (error_waits_for_response t)
+  then k ()
+  else Reader.on_wakeup t.reader k
 
 let wakeup_reader t =
   (* Before going through another read loop, give the body a chance to flush its
@@ -457,7 +468,13 @@ let rec _next_write_operation t =
     | Wait -> Writer.next t.writer
     | Ready ->
       Request_descriptor.flush_response_body reqd;
-      Writer.next t.writer
+      (* A response without a body drops its bytes: no write follows. The flush
+         can call the application, which can advance the queue. *)
+      if
+        Writer.pending_bytes t.writer = 0
+        && Request_descriptor.output_state reqd = Complete
+      then (_next_write_operation [@tailcall]) t
+      else Writer.next t.writer
     | Complete -> (_final_write_operation_for [@tailcall]) t reqd)
 
 and _final_write_operation_for t reqd =
@@ -509,7 +526,8 @@ let write_calls_back t =
   || Encoder.has_pending_flushes (Writer.encoder t.writer)
   ||
   match t.state with
-  | Serving reqd -> Request_descriptor.write_calls_back reqd
+  | Serving reqd ->
+    Reader.has_failed t.reader || Request_descriptor.write_calls_back reqd
   | Idle -> Reader.has_failed t.reader
   | Rejecting _ | Upgraded _ -> true
 

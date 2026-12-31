@@ -52,7 +52,7 @@ let () =
        in
        loop ())
   | _ ->
-    Miou_unix.run (fun () ->
+    Miou_unix.run ~domains:0 (fun () ->
       let socket = Miou_unix.tcpv4 () in
       Miou_unix.bind_and_listen ~backlog:512 socket addr;
       ready_unix (Unix.getsockname (Miou_unix.to_file_descr socket));

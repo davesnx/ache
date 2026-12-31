@@ -1692,6 +1692,208 @@ let test_streaming_response_before_reading_entire_body_no_error () =
   (* Ready for the next request *)
   reader_ready t
 
+let test_eof_in_pipelined_head_waits_for_response () =
+  let respond = ref ignore in
+  let conn =
+    Server_connection.create (fun reqd ->
+      respond :=
+        fun () ->
+          Request_descriptor.respond_with_string reqd (Response.create `OK) "")
+  in
+  let feed read s =
+    let len = String.length s in
+    ignore (read conn (Ache.Bigstring.of_string s ~off:0 ~len) ~off:0 ~len)
+  in
+  let next_read = Alcotest.check read_operation in
+  let write status =
+    match Server_connection.next_write_operation conn with
+    | `Write iovecs ->
+      let written = Write_operation.iovecs_to_string iovecs in
+      Alcotest.(check string)
+        "response"
+        status
+        (String.sub written 0 (String.length status));
+      Server_connection.report_write_result conn (`Ok (String.length written))
+    | `Yield | `Close _ -> Alcotest.failf "no %s" status
+  in
+  let request = "GET / HTTP/1.1\r\nhost: x\r\n\r\n" in
+  feed Server_connection.read (request ^ request ^ "GET / HT");
+  !respond ();
+  next_read
+    "the head goes on"
+    `Read
+    (Server_connection.next_read_operation conn);
+  write "HTTP/1.1 200 OK";
+  feed Server_connection.read_eof "";
+  next_read
+    "the error waits for the second response"
+    `Yield
+    (Server_connection.next_read_operation conn);
+  let resumed = ref false in
+  Server_connection.yield_reader conn (fun () -> resumed := true);
+  Alcotest.(check bool) "not resumed before the response" false !resumed;
+  !respond ();
+  Alcotest.(check bool)
+    "the write step calls the error handler"
+    true
+    (Ache_private.Server_connection.write_calls_back conn);
+  write
+    "HTTP/1.1 200 OK\r\n\
+     content-length: 0\r\n\
+     \r\n\
+     HTTP/1.1 400 Bad Request\r\n\
+     connection: close\r\n\
+     \r\n";
+  Alcotest.(check bool) "resumed after the response" true !resumed;
+  next_read "closed" `Close (Server_connection.next_read_operation conn)
+
+let test_streamed_head_response_frees_connection () =
+  let targets = ref [] in
+  let body = ref None in
+  let conn =
+    Server_connection.create (fun reqd ->
+      let { Request.meth; target; _ } = Request_descriptor.request reqd in
+      targets := target :: !targets;
+      match meth with
+      | `HEAD ->
+        body :=
+          Some
+            (Request_descriptor.respond_with_streaming
+               ~flush_headers_immediately:true
+               reqd
+               (Response.create
+                  ~headers:(Headers.of_list [ "content-length", "5" ])
+                  `OK))
+      | _ ->
+        Request_descriptor.respond_with_string reqd (Response.create `OK) "")
+  in
+  let input =
+    "HEAD /1 HTTP/1.1\r\nhost: x\r\n\r\nGET /2 HTTP/1.1\r\nhost: x\r\n\r\n"
+  in
+  let len = String.length input in
+  ignore
+    (Server_connection.read
+       conn
+       (Ache.Bigstring.of_string input ~off:0 ~len)
+       ~off:0
+       ~len);
+  let rec write () =
+    match Server_connection.next_write_operation conn with
+    | `Write iovecs ->
+      let written = Write_operation.iovecs_to_string iovecs in
+      Server_connection.report_write_result conn (`Ok (String.length written));
+      write ()
+    | `Yield -> Server_connection.yield_writer conn write
+    | `Close _ -> ()
+  in
+  write ();
+  let body = Option.get !body in
+  Body.Writer.write_string body "hello";
+  Body.Writer.close body;
+  Alcotest.(check (list string))
+    "the next request is served"
+    [ "/1"; "/2" ]
+    (List.rev !targets)
+
+let test_flush_that_advances_the_queue () =
+  let started = ref [] in
+  let first = ref ignore
+  and second = ref ignore in
+  let conn =
+    Server_connection.create (fun reqd ->
+      let { Request.target; _ } = Request_descriptor.request reqd in
+      started := target :: !started;
+      let stream status =
+        Request_descriptor.respond_with_streaming
+          ~flush_headers_immediately:true
+          reqd
+          (Response.create status)
+      in
+      match target with
+      | "/1" ->
+        let body = stream `No_content in
+        first :=
+          fun () ->
+            Body.Writer.write_string body "x";
+            Body.Writer.flush body (fun _ ->
+              Body.Writer.close body;
+              Body.Reader.close (Request_descriptor.request_body reqd))
+      | "/2" -> second := fun () -> Body.Writer.close (stream `OK)
+      | _ ->
+        Request_descriptor.respond_with_string reqd (Response.create `OK) "")
+  in
+  let input =
+    "POST /1 HTTP/1.1\r\n\
+     host: x\r\n\
+     content-length: 1\r\n\
+     \r\n\
+     aGET /2 HTTP/1.1\r\n\
+     host: x\r\n\
+     \r\n\
+     GET /3 HTTP/1.1\r\n\
+     host: x\r\n\
+     \r\n"
+  in
+  let len = String.length input in
+  ignore
+    (Server_connection.read
+       conn
+       (Ache.Bigstring.of_string input ~off:0 ~len)
+       ~off:0
+       ~len);
+  let rec read () =
+    match Server_connection.next_read_operation conn with
+    | `Yield -> Server_connection.yield_reader conn read
+    | `Read | `Close -> ()
+  in
+  let rec write () =
+    match Server_connection.next_write_operation conn with
+    | `Write iovecs ->
+      let written = Write_operation.iovecs_to_string iovecs in
+      Server_connection.report_write_result conn (`Ok (String.length written));
+      write ()
+    | `Yield -> Server_connection.yield_writer conn write
+    | `Close _ -> ()
+  in
+  write ();
+  read ();
+  !first ();
+  Alcotest.(check (list string))
+    "the third request waits for the second"
+    [ "/1"; "/2" ]
+    (List.rev !started);
+  !second ();
+  Alcotest.(check (list string))
+    "the third request is served"
+    [ "/1"; "/2"; "/3" ]
+    (List.rev !started)
+
+let test_output_dropped_during_write () =
+  let conn =
+    Server_connection.create
+      ~error_handler:(fun ?request:_ _ start_response ->
+        Body.Writer.write_string (start_response Headers.empty) "error")
+      ignore
+  in
+  let input = "GET / HTTP/1.1\r\nhost: x\r\n\r\n" in
+  let len = String.length input in
+  ignore
+    (Server_connection.read
+       conn
+       (Ache.Bigstring.of_string input ~off:0 ~len)
+       ~off:0
+       ~len);
+  Server_connection.report_exn conn Exit;
+  match Server_connection.next_write_operation conn with
+  | `Yield | `Close _ -> Alcotest.fail "no response"
+  | `Write iovecs ->
+    let len = String.length (Write_operation.iovecs_to_string iovecs) in
+    Server_connection.report_exn conn Exit;
+    Server_connection.report_write_result conn (`Ok len);
+    (match Server_connection.next_write_operation conn with
+    | `Close _ -> ()
+    | `Write _ | `Yield -> Alcotest.fail "the write side is open")
+
 let test_failed_request_parse () =
   let error_handler_fired = ref false in
   let error_handler ?request error start_response =
@@ -5859,6 +6061,18 @@ let tests =
     , `Quick
     , test_streaming_response_before_reading_entire_body_no_error )
   ; "failed request parse", `Quick, test_failed_request_parse
+  ; ( "end of input in a pipelined head waits for the response"
+    , `Quick
+    , test_eof_in_pipelined_head_waits_for_response )
+  ; ( "a streamed response to HEAD lets the next request start"
+    , `Quick
+    , test_streamed_head_response_frees_connection )
+  ; ( "a flush that advances the queue does not skip a request"
+    , `Quick
+    , test_flush_that_advances_the_queue )
+  ; ( "output dropped while a write runs"
+    , `Quick
+    , test_output_dropped_during_write )
   ; "bad request", `Quick, test_bad_request
   ; ( "shutdown delivers eof to request bodies"
     , `Quick
