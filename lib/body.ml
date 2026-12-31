@@ -29,6 +29,17 @@
   EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
   ----------------------------------------------------------------------------*)
 
+external whole_chunks :
+   Bigstring.t
+  -> off:(int[@untagged])
+  -> stop:(int[@untagged])
+  -> Bigstring.t
+  -> dst_off:(int[@untagged])
+  -> room:(int[@untagged])
+  -> (int[@untagged])
+  = "ache_whole_chunks_byte" "ache_whole_chunks"
+[@@noalloc]
+
 module Reader_base = struct
   type input =
     | Open
@@ -114,6 +125,19 @@ module Reader_base = struct
         t.off <- 0);
       Bigstring.blit bs ~src_off:off t.buffer ~dst_off:(t.off + t.len) ~len;
       t.len <- t.len + len)
+
+  (* Writes the data of the complete chunks at [off], as far as the buffer has
+     room. The result is that of [ache_whole_chunks]. *)
+  let write_whole_chunks t bs ~off ~stop =
+    if t.input <> Open
+    then whole_chunks bs ~off ~stop t.buffer ~dst_off:(-1) ~room:max_int
+    else (
+      if t.len = 0 && not t.in_on_read then t.off <- 0;
+      let dst_off = t.off + t.len in
+      let room = Bigstring.length t.buffer - dst_off in
+      let read = whole_chunks bs ~off ~stop t.buffer ~dst_off ~room in
+      t.len <- t.len + ((read lsr 20) land 0xfffff);
+      read)
 
   (* A body that delivered its end gives up its buffer once no [on_read] runs:
      [on_read] bytes are not valid after [on_read] returns (decision 0025). Up

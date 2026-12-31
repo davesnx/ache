@@ -4996,7 +4996,7 @@ let test_read_timeouts_of_later_requests () =
 (* Decision 0025: the bytes given to [on_read] are the body's buffer, valid
    until [on_read] returns. A write while [on_read] runs (here, a read from
    inside it) must not overwrite them; a later read may. *)
-let test_on_read_bytes_valid_until_return () =
+let check_on_read_bytes_valid_until_return (name, value) frame =
   let conn = ref None in
   let calls = ref 0 in
   let first = ref None in
@@ -5020,7 +5020,7 @@ let test_on_read_bytes_valid_until_return () =
           "aaaa"
           (Ache.Bigstring.substring bs ~off ~len);
         first := Some (bs, off);
-        force_read_string (Option.get !conn) "bbbb";
+        force_read_string (Option.get !conn) (frame "bbbb");
         check_first "intact after a write during on_read" "aaaa";
         schedule ();
         check_first "intact after a nested on_read" "aaaa"
@@ -5055,16 +5055,19 @@ let test_on_read_bytes_valid_until_return () =
   conn := Some t;
   read_request
     t
-    (Request.create
-       `POST
-       "/"
-       ~headers:(Headers.of_list [ "content-length", "12" ]));
-  read_string t "aaaa";
+    (Request.create `POST "/" ~headers:(Headers.of_list [ name, value ]));
+  read_string t (frame "aaaa");
   check_first "kept after on_read returned" "aaaa";
   Alcotest.(check int) "two reads" 2 !calls;
-  read_string t "cccc";
+  read_string t (frame "cccc");
   Alcotest.(check int) "three reads" 3 !calls;
   check_first "a later read overwrote it" "cccc"
+
+let test_on_read_bytes_valid_until_return () =
+  check_on_read_bytes_valid_until_return ("content-length", "12") Fun.id;
+  check_on_read_bytes_valid_until_return
+    ("transfer-encoding", "chunked")
+    (Printf.sprintf "4\r\n%s\r\n")
 
 let test_upgrade_needs_upgrade_field () =
   let impl () =

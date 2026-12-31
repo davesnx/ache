@@ -115,6 +115,68 @@ value ache_bigstring_memchr_byte(value bs, value off, value chr, value len)
                                         Long_val(len)));
 }
 
+static int hex_value(unsigned char c)
+{
+  if (c >= '0' && c <= '9') return c - '0';
+  c |= 0x20;
+  return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+/* Copies the data of the consecutive chunks at [off] that are complete before
+   [stop], have a size line of 1 to 4 digits without extension, and fit in
+   [room]. [dst_off] < 0 copies nothing. Returns the bytes read, the bytes of
+   data and the number of chunks, as [read << 40 | data << 20 | count]. */
+intnat ache_whole_chunks(value src, intnat off, intnat stop, value dst,
+                         intnat dst_off, intnat room)
+{
+  const unsigned char *s = BS(src) + off, *end = BS(src) + stop;
+  unsigned char *out = dst_off < 0 ? NULL : BS(dst) + dst_off;
+  intnat read = 0, data = 0, count = 0;
+  if (room > 0x3ffff) room = 0x3ffff;
+  while (end - s >= 6) {
+    const unsigned char *first = s;
+    intnat size = 0, line = 0, step, run, left;
+    uint32_t head;
+    int digit;
+    while (line < 4 && (digit = hex_value(s[line])) >= 0) {
+      size = size * 16 + digit;
+      line++;
+    }
+    if (size == 0 || s[line] != '\r' || s[line + 1] != '\n') break;
+    line += 2;
+    step = line + size + 2;
+    memcpy(&head, s, 4);
+    /* Chunks of one size often follow each other: the next size line is
+       compared with this one instead of read. The totals are computed after
+       the run, to keep few values live across memcpy. */
+    left = room - data;
+    while (end - s >= step && left >= size && memcmp(s, &head, 4) == 0 &&
+           memcmp(s + line - 2, "\r\n", 2) == 0 &&
+           memcmp(s + line + size, "\r\n", 2) == 0) {
+      if (out != NULL) {
+        memcpy(out, s + line, size);
+        out += size;
+      }
+      left -= size;
+      s += step;
+    }
+    if (s == first) break;
+    read += s - first;
+    run = room - data - left;
+    data += run;
+    count += (s - first - run) / (line + 2);
+  }
+  return read << 40 | data << 20 | count;
+}
+
+value ache_whole_chunks_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(ache_whole_chunks(argv[0], Long_val(argv[1]),
+                                    Long_val(argv[2]), argv[3],
+                                    Long_val(argv[4]), Long_val(argv[5])));
+}
+
 #include <time.h>
 
 intnat ache_time_seconds(value unit)

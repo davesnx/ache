@@ -1355,38 +1355,21 @@ module Reader = struct
         false)
     | _ -> false
 
-  (* The size and digit count, as [size * 8 + digits], of a chunk that is
-     complete before [stop], with a size line of 1 to 4 digits and no extension.
-     0 when the chunk is anything else, and [section] parses its line. *)
-  let rec whole_chunk bs stop i digits size =
-    if i + 1 >= stop
+  (* Reads the complete chunks at [off] that have a short size line, and returns
+     their length. [section] parses any other chunk. *)
+  let whole_chunks t reader bs off stop =
+    if t.limit < 6
     then 0
     else
-      match Bigstring.unsafe_get bs i with
-      | ('0' .. '9' | 'a' .. 'f' | 'A' .. 'F') as c when digits < 4 ->
-        whole_chunk bs stop (i + 1) (digits + 1) ((size * 16) + hex_value c)
-      | '\r' when size > 0 && Bigstring.unsafe_get bs (i + 1) = '\n' ->
-        let data_end = i + 2 + size in
-        if
-          data_end + 2 <= stop
-          && Bigstring.unsafe_get bs data_end = '\r'
-          && Bigstring.unsafe_get bs (data_end + 1) = '\n'
-        then (size * 8) + digits
-        else 0
-      | _ -> 0
-
-  (* Reads the complete chunks at [off] and returns where they end. *)
-  let rec whole_chunks t reader bs off stop =
-    let chunk = whole_chunk bs stop off 0 0 in
-    let line = (chunk land 7) + 2 in
-    if chunk = 0 || line > t.limit
-    then off
-    else
-      (* The line takes less from the budget than the chunk gives back. *)
-      let size = chunk lsr 3 in
-      t.excess <- Int.max 0 (t.excess + line - 16 - (2 * size));
-      Body.Reader.write reader bs ~off:(off + line) ~len:size;
-      whole_chunks t reader bs (off + line + size + 2) stop
+      let chunks = Body.Reader.write_whole_chunks reader bs ~off ~stop in
+      let read = chunks lsr 40
+      and data = (chunks lsr 20) land 0xfffff
+      and count = chunks land 0xfffff in
+      (* As [chunk_size_line] does, with [line = read - data - (2 * count)]:
+         each of these lines takes less from the budget than its chunk gives
+         back. *)
+      t.excess <- Int.max 0 (t.excess + read - (18 * count) - (3 * data));
+      read
 
   let step t bs ~off ~len more =
     match t.state with
@@ -1408,7 +1391,7 @@ module Reader = struct
     | (Start_line | Fields | Body _) when len = 0 && more = Incomplete -> 0
     | Body { framing = Chunk_size; reader }
       when t.fed = 0 && off >= 0 && len <= Bigstring.length bs - off ->
-      let read = whole_chunks t reader bs off (off + len) - off in
+      let read = whole_chunks t reader bs off (off + len) in
       if read = 0 then section t bs ~off ~len more else read
     | Start_line | Fields | Body { framing = Chunk_size | Trailers; _ } ->
       section t bs ~off ~len more
