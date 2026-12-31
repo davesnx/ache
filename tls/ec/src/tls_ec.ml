@@ -661,12 +661,22 @@ module Make_Fn (P : Parameters) (F : Foreign_n) : Fn = struct
     b_uts tmp
 end
 
+module type Hmac = sig
+  val digest_size : int
+  val hmac : key:string -> string -> string
+end
+
+module Hmac_of_digestif (H : Digestif.S) = struct
+  let digest_size = H.digest_size
+  let hmac ~key msg = H.(to_raw_string (hmac_string ~key msg))
+end
+
 module Make_dsa
     (Param : Parameters)
     (F : Fn)
     (P : Point)
     (S : Scalar)
-    (H : Digestif.S) =
+    (H : Hmac) =
 struct
   type priv = scalar
 
@@ -693,15 +703,39 @@ struct
       Bytes.unsafe_to_string res
 
   (* RFC 6979: compute a deterministic k *)
-  module K_gen (H : Digestif.S) = struct
-    let drbg : 'a Mirage_crypto_rng.generator =
-      let module M = Mirage_crypto_rng.Hmac_drbg (H) in
-      (module M)
+  module K_gen_hmac (H : Hmac) = struct
+    type g =
+      { mutable k : string
+      ; mutable v : string
+      }
 
+    let update g data =
+      g.k <- H.hmac ~key:g.k (g.v ^ data);
+      g.v <- H.hmac ~key:g.k g.v
+
+    (* RFC 6979 3.2, steps b to g *)
     let g ~key msg =
-      let g = Mirage_crypto_rng.create ~strict:true drbg in
-      Mirage_crypto_rng.reseed ~g (S.to_octets key ^ msg);
+      let g =
+        { k = String.make H.digest_size '\x00'
+        ; v = String.make H.digest_size '\x01'
+        }
+      in
+      let seed = S.to_octets key ^ msg in
+      update g ("\x00" ^ seed);
+      update g ("\x01" ^ seed);
       g
+
+    (* Step h.2 *)
+    let generate_octets g =
+      let rec go acc len =
+        if len >= Param.byte_length
+        then String.sub (String.concat "" (List.rev acc)) 0 Param.byte_length
+        else begin
+          g.v <- H.hmac ~key:g.k g.v;
+          go (g.v :: acc) (len + H.digest_size)
+        end
+      in
+      Bytes.unsafe_of_string (go [] 0)
 
     (* Defined in RFC 6979 sec 2.3.2 with - blen = 8 * Param.byte_length - qlen
        = Param.bit_length *)
@@ -725,18 +759,22 @@ struct
     (* take qbit length, and ensure it is suitable for ECDSA (> 0 & < n) *)
     let gen g =
       let rec go () =
-        let b = Bytes.create Param.byte_length in
-        Mirage_crypto_rng.generate_into ~g b Param.byte_length;
         (* truncate to the desired number of bits *)
-        let r = bits2int b in
-        if S.is_in_range r then r else go ()
+        let r = bits2int (generate_octets g) in
+        if S.is_in_range r
+        then r
+        else begin
+          update g "\x00";
+          go ()
+        end
       in
       go ()
 
     let generate ~key buf = gen (g ~key (padded buf))
   end
 
-  module K_gen_default = K_gen (H)
+  module K_gen (H : Digestif.S) = K_gen_hmac (Hmac_of_digestif (H))
+  module K_gen_default = K_gen_hmac (H)
 
   type pub = point
 
@@ -789,7 +827,9 @@ struct
     let rec do_sign g =
       let again () =
         match k with
-        | None -> do_sign g
+        | None ->
+          K_gen_default.update g "\x00";
+          do_sign g
         | Some _ -> invalid_arg "k not suitable"
       in
       let k' = match k with None -> K_gen_default.gen g | Some k -> k in
@@ -1061,7 +1101,7 @@ module P256 : Dh_dsa = struct
   module S = Make_scalar (Params) (P)
   module Dh = Make_dh (Params) (P) (S)
   module Fn = Make_Fn (Params) (Foreign_n)
-  module Dsa = Make_dsa (Params) (Fn) (P) (S) (Digestif.SHA256)
+  module Dsa = Make_dsa (Params) (Fn) (P) (S) (Tls_crypto.SHA256)
 end
 
 module P384 : Dh_dsa = struct
@@ -1262,7 +1302,9 @@ module P384 : Dh_dsa = struct
   module S = Make_scalar (Params) (P)
   module Dh = Make_dh (Params) (P) (S)
   module Fn = Make_Fn (Params) (Foreign_n)
-  module Dsa = Make_dsa (Params) (Fn) (P) (S) (Digestif.SHA384)
+
+  module Dsa =
+    Make_dsa (Params) (Fn) (P) (S) (Hmac_of_digestif (Digestif.SHA384))
 end
 
 module P521 : Dh_dsa = struct
@@ -1468,7 +1510,9 @@ module P521 : Dh_dsa = struct
   module S = Make_scalar (Params) (P)
   module Dh = Make_dh (Params) (P) (S)
   module Fn = Make_Fn (Params) (Foreign_n)
-  module Dsa = Make_dsa (Params) (Fn) (P) (S) (Digestif.SHA512)
+
+  module Dsa =
+    Make_dsa (Params) (Fn) (P) (S) (Hmac_of_digestif (Digestif.SHA512))
 end
 
 module X25519 = struct

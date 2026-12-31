@@ -83,8 +83,8 @@ let to_montgomery ~p ~fe_len be =
   done;
   String.init fe_len (fun i -> Char.chr x.(i))
 
-(* The affine points G, 3G, ..., 127G. *)
-let odd_multiples name ~fe_len (module P : Mirage_crypto_ec.Dh_dsa) =
+(* [multiple k] is the affine point kG, for a big-endian scalar k. *)
+let multiple name ~fe_len (module P : Mirage_crypto_ec.Dh_dsa) =
   let p =
     String.init
       (String.length (modulus name) / 2)
@@ -92,17 +92,39 @@ let odd_multiples name ~fe_len (module P : Mirage_crypto_ec.Dh_dsa) =
          Char.chr (int_of_string ("0x" ^ String.sub (modulus name) (2 * i) 2)))
   in
   let len = String.length p in
-  Array.init 64 (fun i ->
-    let k =
-      String.make (len - 1) '\000' ^ String.make 1 (Char.chr ((2 * i) + 1))
-    in
+  fun k ->
     let point =
       P.Dsa.pub_to_octets
         (P.Dsa.pub_of_priv (Result.get_ok (P.Dsa.priv_of_octets k)))
     in
     assert (String.length point = 1 + (2 * len));
     Array.init 2 (fun c ->
-      to_montgomery ~p ~fe_len (String.sub point (1 + (c * len)) len)))
+      to_montgomery ~p ~fe_len (String.sub point (1 + (c * len)) len))
+
+(* The big-endian scalar j * 2^i, for j < 2^8. *)
+let shifted ~len j i =
+  let k = Bytes.make len '\000' in
+  let v = j lsl (i mod 8)
+  and at = len - 1 - (i / 8) in
+  Bytes.set_uint8 k at (v land 255);
+  if at > 0 then Bytes.set_uint8 k (at - 1) (v lsr 8);
+  Bytes.to_string k
+
+(* The affine points G, 3G, ..., 127G. *)
+let odd_multiples ~len multiple =
+  Array.init 64 (fun i -> multiple (shifted ~len ((2 * i) + 1) 0))
+
+(* The affine points j * 2^(6i) * G of P-256 for j from 1 to 32. The last row
+   has the top 4 bits and a carry: j is up to 16, where 2^256 is reduced by the
+   order, and the other points are not used. *)
+let signed_windows ~len multiple =
+  let two_256 =
+    "\x00\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x43\x19\x05\x52\x58\xe8\x61\x7b\x0c\x46\x35\x3d\x03\x9c\xda\xaf"
+  in
+  Array.init 43 (fun i ->
+    Array.init 32 (fun j ->
+      multiple
+        (if i = 42 && j >= 15 then two_256 else shifted ~len (j + 1) (6 * i))))
 
 let pp_odd_multiples fmt points =
   fprintf
@@ -111,12 +133,32 @@ let pp_odd_multiples fmt points =
     (pp_array (pp_array pp_words))
     points
 
-let print name digest (module P : Mirage_crypto_ec.Dh_dsa) =
+let pp_signed_windows fmt rows =
+  fprintf
+    fmt
+    "@[<2>static const WORD generator_signed_windows[43][32][2][LIMBS] = @,\
+     %a@];@,"
+    (pp_array (pp_array (pp_array pp_words)))
+    rows
+
+let print ?(signed = false) name digest (module P : Mirage_crypto_ec.Dh_dsa) =
   let tables = P.Dsa.Precompute.generator_tables () in
   check_shape tables;
   let fe_len = String.length tables.(0).(0).(0) in
-  let odd = odd_multiples name ~fe_len (module P) in
-  let text = asprintf "%a%a" pp_tables tables pp_odd_multiples odd in
+  let len = String.length (modulus name) / 2 in
+  let multiple = multiple name ~fe_len (module P) in
+  let odd = odd_multiples ~len multiple in
+  let text =
+    if signed
+    then
+      asprintf
+        "%a%a"
+        pp_odd_multiples
+        odd
+        pp_signed_windows
+        (signed_windows ~len multiple)
+    else asprintf "%a%a" pp_tables tables pp_odd_multiples odd
+  in
   check_digest digest text;
   Printf.printf
     {|
@@ -135,8 +177,9 @@ let () =
   match Sys.argv with
   | [| _; "p256" |] ->
     print
+      ~signed:true
       "p256"
-      "55457200c04f9d4cc41d4b3c973cd91473ff2068e5a9f1b88685e1624158bc87"
+      "b46c0cbf087b20712e2855fc42154cfa83e9190d61cc2ccf3edb285be34250a1"
       (module P256)
   | [| _; "p384" |] ->
     print

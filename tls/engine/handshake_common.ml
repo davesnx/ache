@@ -379,8 +379,14 @@ let der_ecdsa_signature (r, s) =
   "\x30" ^ len ^ body
 
 let sign_with_private_key hash ?scheme (key : X509.Private_key.t) data =
-  let ecdsa (module H : Digestif.S) byte_length sign =
-    let d = H.(to_raw_string (digest_string data)) in
+  let ecdsa byte_length sign =
+    let d =
+      match hash with
+      | `SHA256 -> Tls_crypto.SHA256.digest data
+      | hash ->
+        let module H = (val Digestif.module_of_hash' hash) in
+        H.(to_raw_string (digest_string data))
+    in
     let d =
       if String.length d > byte_length then String.sub d 0 byte_length else d
     in
@@ -395,15 +401,14 @@ let sign_with_private_key hash ?scheme (key : X509.Private_key.t) data =
         (fun e -> `Msg (Fmt.to_to_string Tls_ec.pp_error e))
         (ec_private_key_of_x509 key)
     in
-    let h () = Digestif.module_of_hash' hash in
     (match k, scheme with
     | `ED25519 key, (None | Some `ED25519) -> Ok (Tls_ec.Ed25519.sign ~key data)
     | `P256 key, (None | Some `ECDSA) ->
-      Tls_ec.P256.Dsa.(ecdsa (h ()) byte_length (fun d -> sign ~key d))
+      Tls_ec.P256.Dsa.(ecdsa byte_length (fun d -> sign ~key d))
     | `P384 key, (None | Some `ECDSA) ->
-      Tls_ec.P384.Dsa.(ecdsa (h ()) byte_length (fun d -> sign ~key d))
+      Tls_ec.P384.Dsa.(ecdsa byte_length (fun d -> sign ~key d))
     | `P521 key, (None | Some `ECDSA) ->
-      Tls_ec.P521.Dsa.(ecdsa (h ()) byte_length (fun d -> sign ~key d))
+      Tls_ec.P521.Dsa.(ecdsa byte_length (fun d -> sign ~key d))
     | _ -> Error (`Msg "invalid key and signature scheme combination"))
 
 let signed_data version ?context_string data =

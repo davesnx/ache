@@ -13,9 +13,13 @@ let size = 5 + 0x4000 + 0x800
    No read is longer (decision 0030). *)
 let read_size = 5 + 0x4000 + 0x100
 
+(* The largest string of the minor heap: a [size] one for each connection is
+   allocated in the major heap. *)
+let small = 2040
+
 type t =
   { mutable read : Ache.Bigstring.t
-  ; input : Bytes.t
+  ; mutable input : Bytes.t (* [small] bytes at first, then [size] *)
   ; mutable filled : int
   ; mutable spare : Bytes.t
   ; mutable responses : string list
@@ -23,7 +27,7 @@ type t =
 
 let create () =
   { read = Ache.Bigstring.empty
-  ; input = Bytes.create size
+  ; input = Bytes.create small
   ; filled = 0
   ; spare = Bytes.empty
   ; responses = []
@@ -36,6 +40,14 @@ let read_buffer t =
   if Ache.Bigstring.length t.read = 0
   then t.read <- Ache.Ache_private.Buffer_pool.take read_size;
   t.read
+
+(* Makes room for [n] bytes after those in [input]; at most [room t]. *)
+let reserve t n =
+  if t.filled + n > Bytes.length t.input
+  then (
+    let input = Bytes.create size in
+    Bytes.blit t.input 0 input 0 t.filled;
+    t.input <- input)
 
 (* Room in [input]: at most [read_size] bytes buffered, unless a TLS 1.2 record
    is larger. *)
@@ -111,6 +123,7 @@ let rec append t session src_off n =
   then Ok ()
   else
     let k = Int.min n (room t) in
+    reserve t k;
     Ache.Bigstring.unsafe_blit_to_bytes
       t.read
       ~src_off
@@ -139,6 +152,7 @@ let received t session n =
          lor Char.code (Ache.Bigstring.unsafe_get t.read 4))
        = n
   then (
+    reserve t n;
     Ache.Bigstring.unsafe_blit_to_bytes
       t.read
       ~src_off:0
@@ -170,6 +184,7 @@ let decrypt t session buffer ~off ~skip n =
     else
       let wanted = if t.filled < 5 then 5 else record_length t in
       let k = Int.min (wanted - t.filled) (src_end - src) in
+      reserve t k;
       Ache.Bigstring.unsafe_blit_to_bytes
         buffer
         ~src_off:src
@@ -194,7 +209,8 @@ let decrypt t session buffer ~off ~skip n =
    [ready] and the session is not [Tls_session.waiting]. *)
 let rec poll t session ~ready ~feed fd =
   if (not (Tls_session.waiting session)) && ready ()
-  then
+  then (
+    reserve t (room t);
     match Unix.read fd t.input t.filled (room t) with
     | 0 -> Tls_session.set_tcp_eof session
     | n ->
@@ -203,4 +219,4 @@ let rec poll t session ~ready ~feed fd =
         (match records t session 0 with
         | Ok () -> responses t
         | Error error -> Error error);
-      (poll [@tailcall]) t session ~ready ~feed fd
+      (poll [@tailcall]) t session ~ready ~feed fd)

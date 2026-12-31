@@ -8,6 +8,8 @@
 #define WORD uint64_t
 #define LIMBS 5
 
+#include "modinv64.h"
+
 #include <assert.h>
 typedef WORD fe_limb_t;
 
@@ -273,62 +275,30 @@ static void fe_copy_ll(fe_loose *h, const fe_loose *f) {
   memmove(h, f, sizeof(fe_loose));
 }
 
-static void fe_loose_invert(fe *out, const fe_loose *z) {
-  fe t0;
-  fe t1;
-  fe t2;
-  fe t3;
-  int i;
+static const modinv_modulus fe_modinv = {{{
+	INT64_C(0x3fffffffffffffed),
+	INT64_C(0x3fffffffffffffff),
+	INT64_C(0x3fffffffffffffff),
+	INT64_C(0x3fffffffffffffff),
+	INT64_C(0x7f)}},
+	UINT64_C(0x39435e50d79435e5)};
 
-  fe_sq_tl(&t0, z);
-  fe_sq_tt(&t1, &t0);
-  for (i = 1; i < 2; ++i) {
-    fe_sq_tt(&t1, &t1);
-  }
-  fe_mul_tlt(&t1, z, &t1);
-  fe_mul_ttt(&t0, &t0, &t1);
-  fe_sq_tt(&t2, &t0);
-  fe_mul_ttt(&t1, &t1, &t2);
-  fe_sq_tt(&t2, &t1);
-  for (i = 1; i < 5; ++i) {
-    fe_sq_tt(&t2, &t2);
-  }
-  fe_mul_ttt(&t1, &t2, &t1);
-  fe_sq_tt(&t2, &t1);
-  for (i = 1; i < 10; ++i) {
-    fe_sq_tt(&t2, &t2);
-  }
-  fe_mul_ttt(&t2, &t2, &t1);
-  fe_sq_tt(&t3, &t2);
-  for (i = 1; i < 20; ++i) {
-    fe_sq_tt(&t3, &t3);
-  }
-  fe_mul_ttt(&t2, &t3, &t2);
-  fe_sq_tt(&t2, &t2);
-  for (i = 1; i < 10; ++i) {
-    fe_sq_tt(&t2, &t2);
-  }
-  fe_mul_ttt(&t1, &t2, &t1);
-  fe_sq_tt(&t2, &t1);
-  for (i = 1; i < 50; ++i) {
-    fe_sq_tt(&t2, &t2);
-  }
-  fe_mul_ttt(&t2, &t2, &t1);
-  fe_sq_tt(&t3, &t2);
-  for (i = 1; i < 100; ++i) {
-    fe_sq_tt(&t3, &t3);
-  }
-  fe_mul_ttt(&t2, &t3, &t2);
-  fe_sq_tt(&t2, &t2);
-  for (i = 1; i < 50; ++i) {
-    fe_sq_tt(&t2, &t2);
-  }
-  fe_mul_ttt(&t1, &t2, &t1);
-  fe_sq_tt(&t1, &t1);
-  for (i = 1; i < 5; ++i) {
-    fe_sq_tt(&t1, &t1);
-  }
-  fe_mul_ttt(out, &t1, &t0);
+static void fe_invert_bytes(uint8_t s[32]) {
+  uint64_t x[4] = {0};
+  for (int i = 0; i < 32; i++)
+    x[i / 8] |= (uint64_t)s[i] << (8 * (i % 8));
+  modinv(x, x, &fe_modinv);
+  for (int i = 0; i < 32; i++)
+    s[i] = (uint8_t)(x[i / 8] >> (8 * (i % 8)));
+}
+
+static void fe_loose_invert(fe *out, const fe_loose *z) {
+  fe t;
+  uint8_t s[32];
+  fe_carry(&t, z);
+  fe_tobytes(s, &t);
+  fe_invert_bytes(s);
+  fe_frombytes(out, s);
 }
 
 static void fe_invert(fe *out, const fe *z) {
@@ -682,18 +652,10 @@ static void table_select(ge_precomp *t, int pos, signed char b) {
   cmov(t, &minust, bnegative);
 }
 
-// h = a * B
-// where a = a[0]+256*a[1]+...+256^31 a[31]
-// B is the Ed25519 base point (x,4/5) with x positive.
-//
-// Preconditions:
-//   a[31] <= 127
-static void x25519_ge_scalarmult_base(ge_p3 *h, const uint8_t *a) {
-  signed char e[64];
+// a as e[0]+16*e[1]+...+16^63 e[63], with each e[i] between -8 and 8. a[31] is
+// at most 127.
+static void base_digits(signed char e[64], const uint8_t *a) {
   signed char carry;
-  ge_p1p1 r;
-  ge_p2 s;
-  ge_precomp t;
   int i;
 
   for (i = 0; i < 32; ++i) {
@@ -712,6 +674,22 @@ static void x25519_ge_scalarmult_base(ge_p3 *h, const uint8_t *a) {
   }
   e[63] += carry;
   // each e[i] is between -8 and 8
+}
+
+// h = a * B
+// where a = a[0]+256*a[1]+...+256^31 a[31]
+// B is the Ed25519 base point (x,4/5) with x positive.
+//
+// Preconditions:
+//   a[31] <= 127
+static void x25519_ge_scalarmult_base(ge_p3 *h, const uint8_t *a) {
+  signed char e[64];
+  ge_p1p1 r;
+  ge_p2 s;
+  ge_precomp t;
+  int i;
+
+  base_digits(e, a);
 
   ge_p3_0(h);
   for (i = 1; i < 64; i += 2) {
@@ -925,6 +903,11 @@ static void x25519_scalar_mult_generic(uint8_t out[32],
   fe_tobytes(out, &x2);
 }
 
+#include "ec_cpu.h"
+#ifdef HAVE_CURVE25519_ADX
+#include "curve25519_64_adx.h"
+#endif
+
 // The public key of an X25519 private key: the clamped scalar times the
 // Ed25519 base point, by the fixed-base table |x25519_ge_scalarmult_base|,
 // then mapped to the Montgomery u-coordinate u = (Z + Y) / (Z - Y) (RFC 7748,
@@ -938,6 +921,13 @@ static void x25519_public_from_private(uint8_t out[32],
   e[0] &= 248;
   e[31] &= 127;
   e[31] |= 64;
+
+#ifdef HAVE_CURVE25519_ADX
+  if (ec_cpu & EC_CPU_ADX) {
+    x25519_public_adx(out, e);
+    return;
+  }
+#endif
 
   ge_p3 A;
   x25519_ge_scalarmult_base(&A, e);
@@ -1804,11 +1794,6 @@ static void sc_muladd(uint8_t *s, const uint8_t *a, const uint8_t *b,
   s[30] = s11 >> 9;
   s[31] = s11 >> 17;
 }
-
-#include "ec_cpu.h"
-#ifdef HAVE_CURVE25519_ADX
-#include "curve25519_64_adx.h"
-#endif
 
 #include <caml/memory.h>
 

@@ -1,7 +1,7 @@
 (library
  (name tls_ec)
  (public_name ache-tls.ec)
- (libraries eqaf mirage-crypto-rng digestif)
+ (libraries eqaf mirage-crypto-rng digestif ache-tls.crypto)
  (foreign_archives ache_tls_fiat_adx)
  (foreign_stubs
   (language c)

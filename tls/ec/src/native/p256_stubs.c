@@ -9,6 +9,7 @@
 #define WORD uint64_t
 #define WORDSIZE 64
 #include "p256_tables_64.h"
+#define HAVE_SIGNED_WINDOWS 1
 
 #include "mont_mulx.h"
 #if defined(HAVE_MONT_MULX) && LIMBS == 4
@@ -285,46 +286,61 @@ static inline void p256_sub(uint64_t out[4], const uint64_t a[4], const uint64_t
 #define CURVE_DESCRIPTION fiat_p256
 
 #include "point_operations.h"
+#include "modinv64.h"
 
-/* x^-1 * R mod p by Fermat, x^(p-2) in the Montgomery domain, where
-   p-2 = 2^256 - 2^224 + 2^192 + 2^96 - 3. The sequence of squarings and
-   multiplications is fixed: no branch or memory index depends on x. */
-static void fe_sqr_n(WORD out[LIMBS], const WORD in[LIMBS], int n)
+/* [kG] for a 32-byte little-endian k below the order, in constant time: k is the
+   sum of d_i * 2^(6i) with d_i from -31 to 32, and the table has the affine
+   points d * 2^(6i) * G. The sum of the first i terms is below 2^(6i) in
+   absolute value, so |point_add| does not meet two equal points. */
+static void scalar_mult_base_signed(fe x, fe y, fe z, const uint8_t *k)
 {
-	fiat_p256_square(out, in);
-	for (int i = 1; i < n; i++)
-		fiat_p256_square(out, out);
+	fe p[3] = {{0}}, one, zero = {0};
+	WORD carry = 0;
+	fe_one(one);
+	fe_copy(p[0], one);
+	fe_copy(p[1], one);
+	for (int i = 0; i < 43; i++) {
+		const int bit = 6 * i, byte = bit >> 3;
+		WORD w = k[byte] | (WORD)(byte < 31 ? k[byte + 1] : 0) << 8;
+		w = ((w >> (bit & 7)) & 63) + carry;
+		/* All ones for w > 32, where the digit is w - 64. */
+		const WORD negative = modinv_barrier(-((32 - w) >> 63));
+		carry = negative & 1;
+		w = (w & ~negative) | ((64 - w) & negative);
+		fe q[2] = {{0}}, minus;
+		for (WORD j = 1; j <= 32; j++) {
+			const WORD mask = modinv_barrier(-(((j ^ w) - 1) >> 63));
+			for (int l = 0; l < LIMBS; l++) {
+				q[0][l] |= mask & generator_signed_windows[i][j - 1][0][l];
+				q[1][l] |= mask & generator_signed_windows[i][j - 1][1][l];
+			}
+		}
+		fe_sub(minus, zero, q[1]);
+		fe_cmovznz(q[1], negative, q[1], minus);
+		/* The point at infinity, z = 0, for the digit 0. */
+		fe q_z;
+		fe_cmovznz(q_z, w, zero, one);
+		point_add(p[0], p[1], p[2], p[0], p[1], p[2], 1, q[0], q[1], q_z);
+	}
+	fe_copy(x, p[0]);
+	fe_copy(y, p[1]);
+	fe_copy(z, p[2]);
 }
 
-static void fermat_inv(WORD out[LIMBS], const WORD in[LIMBS])
+
+static const modinv_modulus p256_modinv = {{{
+	INT64_C(0x3fffffffffffffff),
+	INT64_C(0x3ffffffff),
+	INT64_C(0x0),
+	INT64_C(0x3fffffc000000040),
+	INT64_C(0xff)}},
+	UINT64_C(0x3fffffffffffffff)};
+
+/* x^-1 * R mod p. */
+static void inversion(WORD out[LIMBS], const WORD in[LIMBS])
 {
-	WORD x[LIMBS], x2[LIMBS], x3[LIMBS], x6[LIMBS], x12[LIMBS], x15[LIMBS],
-		x30[LIMBS], x32[LIMBS], t[LIMBS];
-	fiat_p256_to_montgomery(x, in);
-	fiat_p256_square(t, x);
-	fiat_p256_mul(x2, t, x);
-	fiat_p256_square(t, x2);
-	fiat_p256_mul(x3, t, x);
-	fe_sqr_n(t, x3, 3);
-	fiat_p256_mul(x6, t, x3);
-	fe_sqr_n(t, x6, 6);
-	fiat_p256_mul(x12, t, x6);
-	fe_sqr_n(t, x12, 3);
-	fiat_p256_mul(x15, t, x3);
-	fe_sqr_n(t, x15, 15);
-	fiat_p256_mul(x30, t, x15);
-	fe_sqr_n(t, x30, 2);
-	fiat_p256_mul(x32, t, x2);
-	fe_sqr_n(t, x32, 32);
-	fiat_p256_mul(t, t, x);
-	fe_sqr_n(t, t, 128);
-	fiat_p256_mul(t, t, x32);
-	fe_sqr_n(t, t, 32);
-	fiat_p256_mul(t, t, x32);
-	fe_sqr_n(t, t, 30);
-	fiat_p256_mul(t, t, x30);
-	fe_sqr_n(t, t, 2);
-	fiat_p256_mul(out, t, x);
+	modinv(out, in, &p256_modinv);
+	fiat_p256_to_montgomery(out, out);
 }
 
 #include <caml/memory.h>
@@ -413,7 +429,7 @@ CAMLprim value ache_mc_p256_set_one(value x)
 CAMLprim value ache_mc_p256_inv(value out, value in)
 {
 	CAMLparam2(out, in);
-	fermat_inv((WORD*)Bytes_val(out), (const WORD*)String_val(in));
+	inversion((WORD*)Bytes_val(out), (const WORD*)String_val(in));
 	CAMLreturn(Val_unit);
 }
 
@@ -464,15 +480,14 @@ CAMLprim value ache_mc_p256_select(value out, value bit, value t, value f)
 
 CAMLprim value ache_mc_p256_scalar_mult_base(value out, value s)
 {
-    CAMLparam2(out, s);
-    scalar_mult_base(
-		(WORD *) Bytes_val(Field(out, 0)),
-		(WORD *) Bytes_val(Field(out, 1)),
-		(WORD *) Bytes_val(Field(out, 2)),
-		_st_uint8(s),
-		caml_string_length(s)
-    );
-    CAMLreturn(Val_unit);
+	CAMLparam2(out, s);
+	scalar_mult_base_signed(
+		(WORD*)Bytes_val(Field(out, 0)),
+		(WORD*)Bytes_val(Field(out, 1)),
+		(WORD*)Bytes_val(Field(out, 2)),
+		_st_uint8(s)
+	);
+	CAMLreturn(Val_unit);
 }
 
 CAMLprim value ache_mc_p256_double_scalar_mult_vartime(value out, value a, value q, value b)

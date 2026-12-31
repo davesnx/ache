@@ -86,12 +86,14 @@ let digest msg = finish iv 0 msg
 
 let keyed key byte =
   let key = if String.length key > block_size then digest key else key in
-  let b = Bytes.make block_size (Char.unsafe_chr byte) in
-  for i = 0 to String.length key - 1 do
-    Bytes.unsafe_set
+  let b = Bytes.make block_size '\x00' in
+  Bytes.blit_string key 0 b 0 (String.length key);
+  let pad = Int64.mul (Int64.of_int byte) 0x0101010101010101L in
+  for i = 0 to (block_size / 8) - 1 do
+    Bytes.set_int64_ne
       b
-      i
-      (Char.unsafe_chr (Char.code (String.unsafe_get key i) lxor byte))
+      (8 * i)
+      (Int64.logxor (Bytes.get_int64_ne b (8 * i)) pad)
   done;
   let st = Bytes.of_string iv in
   compress st (Bytes.unsafe_to_string b) 0 1;

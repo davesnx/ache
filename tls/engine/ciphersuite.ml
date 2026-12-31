@@ -120,7 +120,13 @@ let all : ciphersuite list =
   ; `ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
   ]
 
-let of_id id = List.find_opt (fun c -> (suite c).id = id) all
+let rec find_id (id : int) = function
+  | [] -> None
+  | (id', x) :: _ when Int.equal id id' -> Some x
+  | _ :: rest -> find_id id rest
+
+let by_id = List.map (fun c -> (suite c).id, c) all
+let of_id id = find_id id by_id
 let pp_ciphersuite ppf c = Fmt.string ppf (suite c).name
 let allows_key_type key_type c = List.mem key_type (suite c).key_types
 

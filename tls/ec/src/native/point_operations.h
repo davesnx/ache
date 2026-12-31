@@ -214,6 +214,8 @@ static void point_add(fe x3, fe y3, fe z3, const fe x1,
   fe_cmovznz(z3, z2nz, z1, z_out);
 }
 
+/* p256_stubs.c has its own fixed-base multiplication. */
+#ifndef HAVE_SIGNED_WINDOWS
 /* Use a sliding window optimization method for scalar multiplication
      Hard-coded window size = 4
      Implementation inspired from Go's crypto library
@@ -261,6 +263,7 @@ static void scalar_mult_base(fe x2, fe y2, fe z2,
     fe_copy(y2, p_y);
     fe_copy(z2, p_z);
 }
+#endif
 
 /* Width-w NAF of the little-endian scalar: digits are 0 or odd, below 2^(w-1)
    in absolute value, and at most one of w consecutive digits is not 0.
