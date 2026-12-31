@@ -189,6 +189,39 @@ module Server : sig
         [minor_heap_words] is less than 1 or more than [2^28], if [addr] is
         a Unix domain socket address, or for the reasons that
         {!create_connection_handler} gives. *)
+
+  val run_handler :
+     ?domains:int
+    -> ?minor_heap_words:int
+    -> ?backlog:int
+    -> ?tcp_nodelay:bool
+    -> ?stop:unit Miou.Computation.t
+    -> ?on_listen:(Unix.sockaddr -> unit)
+    -> on_error:(exn -> unit)
+    -> handler:(Miou_unix.file_descr -> Unix.sockaddr -> unit)
+    -> Unix.sockaddr
+    -> unit
+  (** [run_handler ~on_error ~handler addr] is {!run} with [handler] for each
+      accepted socket, in the domain that accepted it: the same accept loops,
+      minor heap sizes and errors. It closes the socket when [handler] returns; [handler] must not.
+      [handler] runs in several domains at the same time. To serve TLS with
+      ache-miou-tls:
+      {[
+        Ache_miou.Server.run_handler
+          ?stop
+          ~on_error
+          ~handler:
+            (Ache_miou_tls.Server.create_connection_handler_with_fd
+               ?stop
+               ~tls
+               ~request_handler
+               ~error_handler)
+          addr
+      ]}
+
+      [stop] ends the accept loops, and [run_handler] returns once every
+      [handler] has: give [handler] the same [stop], so that its connections
+      end too. *)
 end
 
 module Client : Client with type socket = Miou_unix.file_descr

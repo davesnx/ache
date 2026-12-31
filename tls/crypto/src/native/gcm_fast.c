@@ -38,10 +38,17 @@ static inline __m128i bswap128 (__m128i x) {
 }
 
 static inline void clmul_acc (__m128i a, __m128i k, __m128i *lo, __m128i *mid, __m128i *hi) {
+#if defined (ARM64_CRYPTO)
+  __m128i swapped = vextq_u8 (a, a, 8);
+  *lo  = xor (*lo, arm64_clmul_0x00 (a, k));
+  *hi  = xor (*hi, arm64_clmul_0x11 (a, k));
+  *mid = xor (*mid, xor (arm64_clmul_0x00 (swapped, k), arm64_clmul_0x11 (swapped, k)));
+#else
   *lo  = xor (*lo, _mm_clmulepi64_si128 (a, k, 0x00));
   *hi  = xor (*hi, _mm_clmulepi64_si128 (a, k, 0x11));
   *mid = xor (*mid, xor (_mm_clmulepi64_si128 (a, k, 0x01),
                          _mm_clmulepi64_si128 (a, k, 0x10)));
+#endif
 }
 
 static inline __m128i reduce128 (__m128i lo, __m128i mid, __m128i hi) {

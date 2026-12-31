@@ -402,6 +402,44 @@ let test_client_pool_server_close () =
       (fun (client, _) -> Ache_miou_tls.Client.shutdown client)
       (Client_pool.remove_all pool))
 
+let test_run_handler () =
+  Miou_unix.run ~domains:1 (fun () ->
+    with_timeout 10.0 @@ fun () ->
+    let stop = Miou.Computation.create ()
+    and listening = Miou.Computation.create () in
+    let server =
+      Miou.async (fun () ->
+        Ache_miou.Server.run_handler
+          ~domains:2
+          ~stop
+          ~on_listen:(resolve listening)
+          ~on_error:raise
+          ~handler:
+            (Ache_miou_tls.Server.create_connection_handler_with_fd
+               ~stop
+               ~tls:server_config
+               ~request_handler
+               ~error_handler)
+          (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)))
+    in
+    let addr = await listening in
+    let connections =
+      List.init 8 (fun _ ->
+        let fd = Miou_unix.tcpv4 () in
+        Miou_unix.connect fd addr;
+        let client = client { fd; closed = false } in
+        let _, body = request client (get "/a") in
+        Alcotest.check body_result "body" (Ok "/a") body;
+        client, fd)
+    in
+    resolve stop ();
+    Miou.await_exn server;
+    List.iter
+      (fun (client, fd) ->
+         Ache_miou_tls.Client.shutdown client;
+         Miou_unix.close fd)
+      connections)
+
 let test_handshake_timeout_reported () =
   stalled_handshake "idle_timeout" ~idle_timeout:0.2 ();
   match !handshake_errors with
@@ -1080,6 +1118,7 @@ let () =
             test_handshake_no_timeout
         ; case "client pool" test_client_pool
         ; case "client pool: the server closes" test_client_pool_server_close
+        ; case "Server.run_handler on 2 domains, with stop" test_run_handler
         ; case "peer `Host" test_peer_host
         ; case "peer `Ip" test_peer_ip
         ; case "peer `Insecure_no_name_check" test_peer_insecure

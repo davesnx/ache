@@ -1582,25 +1582,16 @@ module Server = struct
     in
     go ()
 
-  let run
-        ?config
-        ?(clock = Clock.monotonic)
-        ?idle_timeout
-        ?head_timeout
-        ?body_timeout
-        ?write_timeout
-        ?close_timeout
-        ?date
+  let serve_domains
+        ~caller
         ?domains
         ?minor_heap_words
         ?(backlog = 128)
         ?(tcp_nodelay = false)
         ?stop
-        ?grace
         ?(on_listen = ignore)
         ~on_error
-        ~request_handler
-        ~error_handler
+        ~handler
         addr
     =
     let self = Miou.Domain.self () in
@@ -1614,36 +1605,17 @@ module Server = struct
     if domains < 1 || domains > available
     then
       invalid_arg
-        (Printf.sprintf
-           "Ache_miou.Server.run: domains must be between 1 and %d"
-           available);
-    Common.check_minor_heap_words
-      ~caller:"Ache_miou.Server.run"
-      minor_heap_words;
+        (Printf.sprintf "%s: domains must be between 1 and %d" caller available);
+    Common.check_minor_heap_words ~caller minor_heap_words;
     let set_minor_heap = Common.minor_heap_setter ~domains minor_heap_words in
     let socket =
       match addr with
       | Unix.ADDR_UNIX _ ->
-        invalid_arg "Ache_miou.Server.run: addr must be an Internet address"
+        invalid_arg (caller ^ ": addr must be an Internet address")
       | ADDR_INET (inet_addr, _) ->
         if Unix.is_inet6_addr inet_addr
         then Miou_unix.tcpv6
         else Miou_unix.tcpv4
-    in
-    let handler =
-      create_connection_handler
-        ?config
-        ~clock
-        ?idle_timeout
-        ?head_timeout
-        ?body_timeout
-        ?write_timeout
-        ?close_timeout
-        ?date
-        ?stop
-        ?grace
-        ~request_handler
-        ~error_handler
     in
     let handler =
       if tcp_nodelay
@@ -1782,6 +1754,77 @@ module Server = struct
         (fun (exn, bt) -> Printexc.raise_with_backtrace exn bt)
         (Miou.Computation.cancelled failed)
     | Error exn -> raise exn
+
+  let run_handler
+        ?domains
+        ?minor_heap_words
+        ?backlog
+        ?tcp_nodelay
+        ?stop
+        ?on_listen
+        ~on_error
+        ~handler
+        addr
+    =
+    serve_domains
+      ~caller:"Ache_miou.Server.run_handler"
+      ?domains
+      ?minor_heap_words
+      ?backlog
+      ?tcp_nodelay
+      ?stop
+      ?on_listen
+      ~on_error
+      ~handler
+      addr
+
+  let run
+        ?config
+        ?clock
+        ?idle_timeout
+        ?head_timeout
+        ?body_timeout
+        ?write_timeout
+        ?close_timeout
+        ?date
+        ?domains
+        ?minor_heap_words
+        ?backlog
+        ?tcp_nodelay
+        ?stop
+        ?grace
+        ?on_listen
+        ~on_error
+        ~request_handler
+        ~error_handler
+        addr
+    =
+    let handler =
+      create_connection_handler
+        ?config
+        ?clock
+        ?idle_timeout
+        ?head_timeout
+        ?body_timeout
+        ?write_timeout
+        ?close_timeout
+        ?date
+        ?stop
+        ?grace
+        ~request_handler
+        ~error_handler
+    in
+    serve_domains
+      ~caller:"Ache_miou.Server.run"
+      ?domains
+      ?minor_heap_words
+      ?backlog
+      ?tcp_nodelay
+      ?stop
+      ?on_listen
+      ~on_error
+      ~handler
+      addr
 end
 
 module Websocket = struct

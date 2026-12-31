@@ -50,14 +50,19 @@ static inline __m128i _mm_set_epi32 (int d, int c, int b, int a) {
   ((imm) == 0x4e ? vextq_u8 (x, x, 8) \
                  : vreinterpretq_u8_u32 (vdupq_laneq_u32 (vreinterpretq_u32_u8 (x), 3)))
 
-static inline __m128i arm64_pmull (__m128i a, int i, __m128i b, int j) {
-  poly64x2_t x = vreinterpretq_p64_u8 (a), y = vreinterpretq_p64_u8 (b);
+static inline __m128i arm64_clmul_0x00 (__m128i a, __m128i b) {
   return vreinterpretq_u8_p128 (
-    vmull_p64 (i ? vgetq_lane_p64 (x, 1) : vgetq_lane_p64 (x, 0),
-               j ? vgetq_lane_p64 (y, 1) : vgetq_lane_p64 (y, 0)));
+    vmull_p64 (vgetq_lane_p64 (vreinterpretq_p64_u8 (a), 0),
+               vgetq_lane_p64 (vreinterpretq_p64_u8 (b), 0)));
 }
 
-#define _mm_clmulepi64_si128(a, b, imm) arm64_pmull (a, (imm) & 1, b, ((imm) >> 4) & 1)
+static inline __m128i arm64_clmul_0x11 (__m128i a, __m128i b) {
+  return vreinterpretq_u8_p128 (
+    vmull_high_p64 (vreinterpretq_p64_u8 (a), vreinterpretq_p64_u8 (b)));
+}
+
+/* 0x01 and 0x10 do not compile: clmul_acc in gcm_fast.c swaps the halves of a. */
+#define _mm_clmulepi64_si128(a, b, imm) arm64_clmul_##imm (a, b)
 
 static inline __m128i _mm_aesenc_si128 (__m128i b, __m128i k) {
   return veorq_u8 (vaesmcq_u8 (vaeseq_u8 (b, vdupq_n_u8 (0))), k);
