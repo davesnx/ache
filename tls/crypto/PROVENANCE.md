@@ -32,6 +32,10 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   and the tag in one call, with AES-NI and PCLMULQDQ (8 blocks at a time) or
   with VAES and VPCLMULQDQ on AVX-512 (16 blocks at a time).
   `detect_cpu_features.c` sets `gcm` (0, 1 or 2) from CPUID and XGETBV.
+  On arm64 with the AES and PMULL instructions (HWCAP on Linux, always on
+  macOS), the 8-block code runs through `src/native/arm64_crypto.h`, which
+  defines the SSE and AES-NI intrinsics that it uses with NEON ones, and
+  `aes_aesni.c` makes the key schedule and encrypts single blocks the same way.
   `Modes.GCM_of` takes a second argument, `Block.GCM_accel`, and uses it when
   the key was made with a fast path; `AES.Core` shows its key types inside
   `cipher_block.ml`. The other paths stay as fallbacks. On other
@@ -41,10 +45,12 @@ mirage-crypto of opam (used by x509, mirage-crypto-rng, -pk and -ec):
   path: `avx512` (the best path the CPU has), `clmul` (AES-NI with
   PCLMULQDQ), `aesni` (mirage-crypto's AES-NI and PCLMULQDQ code) or
   `generic` (no CPU extension, for every cipher of this library; SHA-256 has
-  its own switch, `ACHE_TLS_CRYPTO_SHA256`). Other values are ignored. The C function `ache_mc_gcm_impl` returns the active GCM path
+  its own switch, `ACHE_TLS_CRYPTO_SHA256`). On arm64, `aesni` is the same as
+  `generic`. Other values are ignored. The C function `ache_mc_gcm_impl` returns the active GCM path
   (0, 1 or 2); it is not in `tls_crypto.mli`, and only the tests use it.
 - `test/test_gcm_diff.ml` compares AES-GCM with opam's mirage-crypto on
-  random input, once for each path; `bench/bench_gcm.ml` runs AES-GCM in a
+  random input, once for each path, and prints the speed of both on 16 KiB;
+  `bench/bench_gcm.ml` runs AES-GCM in a
   loop for `perf stat`.
 - ChaCha20-Poly1305 is written for ache (not from mirage-crypto):
   `src/native/chacha20_poly1305.c` seals or opens one record in one C call,

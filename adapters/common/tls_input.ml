@@ -14,7 +14,7 @@ let size = 5 + 0x4000 + 0x800
 let read_size = 5 + 0x4000 + 0x100
 
 type t =
-  { read : Ache.Bigstring.t
+  { mutable read : Ache.Bigstring.t
   ; input : Bytes.t
   ; mutable filled : int
   ; mutable spare : Bytes.t
@@ -22,15 +22,20 @@ type t =
   }
 
 let create () =
-  { read = Ache.Bigstring.create read_size
+  { read = Ache.Bigstring.empty
   ; input = Bytes.create size
   ; filled = 0
   ; spare = Bytes.empty
   ; responses = []
   }
 
-(* A read of the TCP flow goes here, at offset 0, at most [read_size] bytes. *)
-let read_buffer t = t.read
+(* A read of the TCP flow goes here, at offset 0, at most [read_size] bytes. The
+   buffer comes from the domain's pool, and [received] gives it back. After a
+   read that fails the connection keeps it. *)
+let read_buffer t =
+  if Ache.Bigstring.length t.read = 0
+  then t.read <- Ache.Ache_private.Buffer_pool.take read_size;
+  t.read
 
 (* Room in [input]: at most [read_size] bytes buffered, unless a TLS 1.2 record
    is larger. *)
@@ -117,8 +122,14 @@ let rec append t session src_off n =
     | Ok () -> (append [@tailcall]) t session (src_off + k) (n - k)
     | Error _ as error -> error
 
-(* [n] bytes were read into [read_buffer t]. The responses of the records come
-   back as one string, as from [Tls_session.feed]. *)
+let release_read t =
+  let read = t.read in
+  t.read <- Ache.Bigstring.empty;
+  Ache.Ache_private.Buffer_pool.give read
+
+(* [n] bytes were read into [read_buffer t], none at the end of the input. The
+   responses of the records come back as one string, as from
+   [Tls_session.feed]. *)
 let received t session n =
   if
     t.filled = 0
@@ -134,11 +145,12 @@ let received t session n =
       t.input
       ~dst_off:0
       ~len:n;
+    release_read t;
     feed_record t session 0 n)
   else
-    match append t session 0 n with
-    | Ok () -> responses t
-    | Error error -> Error error
+    let appended = append t session 0 n in
+    release_read t;
+    match appended with Ok () -> responses t | Error error -> Error error
 
 (* Where a TCP read goes in a buffer of [len] bytes that is larger than a
    record, for [decrypt]: after room for the part of a record in [input]. *)

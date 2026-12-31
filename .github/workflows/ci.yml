@@ -39,6 +39,10 @@ jobs:
         ocaml-compiler:
           - 5.3.0
           - 5.5.2
+        # arm64 has its own AES-GCM code, built with GCC only here.
+        include:
+          - os: ubuntu-24.04-arm
+            ocaml-compiler: 5.5.2
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

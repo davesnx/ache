@@ -148,8 +148,8 @@ module Server : sig
       the minor heap of the calling domain only, and [OCAMLRUNPARAM] sets it
       in every domain of the process.
       Each domain keeps the read and write buffers of ended connections for
-      its next connections: at most 4 sizes of up to 64 KiB, and at most 64
-      buffers and 256 KiB per size. Miou 0.10.2 allocates
+      its next connections: at most 6 sizes of up to 64 KiB, and at most 512
+      buffers and 32 MiB per size. Miou 0.10.2 allocates
       [2 * RLIMIT_NOFILE] bytes for each domain when it starts: lower
       [ulimit -n] (for example to 65536) where it is very large.
 

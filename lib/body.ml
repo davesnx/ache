@@ -93,6 +93,9 @@ module Reader_base = struct
   let set_on_first_read t f = t.on_first_read <- f
   let ready_to_read t = Optional_thunk.call_if_some t.when_ready_to_read
 
+  (* The largest buffer that [release_buffer] keeps for the next body. *)
+  let max_kept = 0x10000
+
   (* Bytes passed to [on_read] are valid until it returns (decision 0025): a
      drained buffer is written from its start again, except while an [on_read]
      runs (a write from inside it must not overwrite its bytes). *)
@@ -102,7 +105,10 @@ module Reader_base = struct
       if t.len = 0 && not t.in_on_read then t.off <- 0;
       if Bigstring.length t.buffer - (t.off + t.len) < len
       then (
-        let buffer = Bigstring.create (Int.max 0x1000 ((2 * t.len) + len)) in
+        let needed = t.len + len in
+        let size = Int.max 0x1000 (t.len + needed) in
+        let size = if needed <= max_kept then Int.min max_kept size else size in
+        let buffer = Bigstring.create size in
         Bigstring.blit t.buffer ~src_off:t.off buffer ~dst_off:0 ~len:t.len;
         t.buffer <- buffer;
         t.off <- 0);
@@ -111,7 +117,8 @@ module Reader_base = struct
 
   (* A body that delivered its end gives up its buffer once no [on_read] runs:
      [on_read] bytes are not valid after [on_read] returns (decision 0025). Up
-     to 64 KiB, as for the encoder (decision 0022). *)
+     to 64 KiB, as for the encoder (decision 0022): [write] grows past that only
+     for more bytes, so that the next body on the connection finds a buffer. *)
   let release_buffer t =
     if t.input = Delivered && not t.in_on_read
     then (
@@ -119,7 +126,7 @@ module Reader_base = struct
       t.buffer <- Bigstring.empty;
       t.off <- 0;
       let length = Bigstring.length buffer in
-      if length > 0 && length <= 0x10000 then t.release buffer)
+      if length > 0 && length <= max_kept then t.release buffer)
 
   let reset_callbacks t =
     t.read_scheduled <- false;

@@ -18,7 +18,7 @@
 let max_size = 0x10000
 let max_bytes = 0x2000000
 let max_buffers = 512
-let max_classes = 5
+let max_classes = 6
 
 type pool =
   { size : int

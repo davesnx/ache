@@ -148,6 +148,91 @@ let tls_signature key_type n () =
       (sigalgs key_type)
   done
 
+let certificate (key : X509.Private_key.t) =
+  let open X509 in
+  let name =
+    Distinguished_name.
+      [ Relative_distinguished_name.singleton
+          (CN (Common_name.v (String.make 60 'a')))
+      ; Relative_distinguished_name.singleton
+          (O (Organization_name.v (String.make 60 'b')))
+      ]
+  in
+  match
+    let ( let* ) = Result.bind in
+    let* request = Signing_request.create name key in
+    Signing_request.sign
+      request
+      ~valid_from:Ptime.epoch
+      ~valid_until:(Option.get (Ptime.of_date (2036, 1, 1)))
+      key
+      name
+  with
+  | Ok c -> c
+  | Error e -> Alcotest.fail (Fmt.to_to_string Validation.pp_signature_error e)
+
+let verify key_type hash n () =
+  let accepted = ref 0
+  and rejected = ref 0 in
+  let check name key signature data =
+    let expected =
+      X509.Public_key.verify
+        hash
+        ~scheme:`ECDSA
+        ~signature
+        (X509.Certificate.public_key key)
+        (`Message data)
+    in
+    (match expected with Ok () -> incr accepted | Error _ -> incr rejected);
+    Alcotest.(check (result unit string))
+      name
+      (Result.map_error (fun (`Msg m) -> m) expected)
+      (Result.map_error
+         (fun (`Msg m) -> m)
+         (H.verify_with_certificate hash ~scheme:`ECDSA ~signature key data))
+  in
+  let private_key = x509_key key_type in
+  let key = certificate private_key
+  and other = certificate (x509_key ~index:1 key_type) in
+  for _ = 1 to n do
+    let data = random 100 in
+    let signature = x509_sign hash private_key data in
+    let flipped =
+      let b = Bytes.of_string signature in
+      let i = Char.code (random 1).[0] mod Bytes.length b in
+      Bytes.set_uint8 b i (Bytes.get_uint8 b i lxor 1);
+      Bytes.to_string b
+    in
+    check "valid" key signature data;
+    check "other key" other signature data;
+    check "other data" key signature (data ^ "x");
+    check "one bit" key flipped data;
+    check "trailing byte" key (signature ^ "\x00") data;
+    check
+      "truncated"
+      key
+      (String.sub
+         signature
+         0
+         (Char.code (random 1).[0] mod String.length signature))
+      data
+  done;
+  List.iter
+    (fun signature -> check "malformed" key signature "data")
+    [ ""
+    ; "\x30"
+    ; "\x30\x00"
+    ; "\x30\x81"
+    ; "\x30\x03\x02\x01\x01"
+    ; "\x30\x06\x02\x01\x00\x02\x01\x00"
+    ; "\x30\x06\x02\x01\x01\x02\x01\x01"
+    ; "\x30\x06\x02\x01\xff\x02\x01\xff"
+    ; "\x30\x08\x02\x02\x00\x01\x02\x02\x00\x01"
+    ; "\x30\x06\x02\x7f\x01\x02\x01\x01"
+    ];
+  Alcotest.(check bool) "accepted" true (!accepted >= n);
+  Alcotest.(check bool) "rejected" true (!rejected >= 3 * n)
+
 let () =
   Mirage_crypto_rng.set_default_generator rng;
   Alcotest.run
@@ -165,6 +250,15 @@ let () =
             "P-521"
             `Quick
             (der `P521 `SHA512 ~keys:8 ~per_key:25)
+        ] )
+    ; ( "verify"
+      , [ Alcotest.test_case "P-256" `Quick (verify `P256 `SHA256 200)
+        ; Alcotest.test_case "P-384" `Quick (verify `P384 `SHA384 50)
+        ; Alcotest.test_case "P-521" `Quick (verify `P521 `SHA512 25)
+        ; Alcotest.test_case
+            "P-256, long digest"
+            `Quick
+            (verify `P256 `SHA512 25)
         ] )
     ; ( "Handshake_common.signature"
       , List.map

@@ -110,9 +110,10 @@ module Client : sig
 
   val shutdown : t -> unit Eio.Promise.t
   val is_closed : t -> bool
+  val is_idle : t -> bool
 
   val upgrade : t -> Ache.Runtime.impl -> unit
-  (** [request], [shutdown], [is_closed] and [upgrade] are as in
+  (** [request], [shutdown], [is_closed], [is_idle] and [upgrade] are as in
       {!Ache_eio.module-Client}. *)
 end
 

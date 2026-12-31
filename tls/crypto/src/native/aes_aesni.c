@@ -1,7 +1,7 @@
 /* Copyright (c) 2015 David Kaloper Meršinjak. All rights reserved.
    See LICENSE.md. */
 
-/* AES using AES-NI and SSE2.
+/* AES using AES-NI and SSE2, or the AES instructions of arm64.
  *
  * References:
  * - Intel Advanced Encryption Standard (AES) New Instructions Set. Shay Gueron.
@@ -9,6 +9,7 @@
  */
 
 #include "mirage_crypto.h"
+#include "arm64_crypto.h"
 #if defined (__mc_ACCELERATE__)
 
 /* xmm: [3, 2, 1, 0] */
@@ -244,7 +245,51 @@ static inline void _mc_aesni_enc_blocks (const uint8_t *src, uint8_t *dst, const
   __blocked_loop (_mc_aesni_enc, _mc_aesni_enc8, src, dst, rk, rounds, blocks);
 }
 
-#endif /* __mc_ACCELERATE__ */
+#elif defined (ARM64_CRYPTO)
+
+#undef _mc_switch_accel
+#define _mc_switch_accel(_FEATURE, GENERIC_CALL, ACCELERATED_CALL) \
+  if (!arm64_crypto) { GENERIC_CALL; } \
+  else { ACCELERATED_CALL; }
+
+static int _mc_aesni_rk_size (uint8_t rounds) {
+  return (rounds + 1) * 16;
+}
+
+/* With four equal columns, ShiftRows changes nothing and AESE is SubWord. */
+static inline uint32_t sub_word (uint32_t w) {
+  uint8x16_t b = vaeseq_u8 (vreinterpretq_u8_u32 (vdupq_n_u32 (w)), vdupq_n_u8 (0));
+  return vgetq_lane_u32 (vreinterpretq_u32_u8 (b), 0);
+}
+
+/* FIPS 197, 5.2, on little-endian words. */
+static void _mc_aesni_derive_e_key (const uint8_t *key, uint8_t *rk, uint8_t rounds) {
+  uint32_t w[60];
+  int nk = rounds - 6, words = 4 * (rounds + 1);
+  uint32_t rcon = 1;
+  memcpy (w, key, 4 * nk);
+  for (int i = nk; i < words; i++) {
+    uint32_t t = w[i - 1];
+    if (i % nk == 0) {
+      t = sub_word ((t >> 8) | (t << 24)) ^ rcon;
+      rcon = (rcon << 1) ^ (rcon >> 7) * 0x11b;
+    } else if (nk == 8 && i % nk == 4)
+      t = sub_word (t);
+    w[i] = w[i - nk] ^ t;
+  }
+  memcpy (rk, w, 4 * words);
+}
+
+static void _mc_aesni_enc_blocks (const uint8_t *src, uint8_t *dst, const uint8_t *rk, uint8_t rounds, size_t blocks) {
+  for (; blocks > 0; blocks--, src += 16, dst += 16) {
+    __m128i b = _mm_xor_si128 (_mm_loadu_si128 (src), _mm_loadu_si128 (rk));
+    for (int i = 1; i < rounds; i++)
+      b = _mm_aesenc_si128 (b, _mm_loadu_si128 (rk + 16 * i));
+    _mm_storeu_si128 (dst, _mm_aesenclast_si128 (b, _mm_loadu_si128 (rk + 16 * rounds)));
+  }
+}
+
+#endif /* __mc_ACCELERATE__ || ARM64_CRYPTO */
 
 CAMLprim value
 ache_mc_aes_rk_size (value rounds) {

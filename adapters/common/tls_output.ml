@@ -16,6 +16,16 @@ let create () = { buffer = Ache.Bigstring.empty }
 (* The records that the last [encrypt] made start at offset 0. *)
 let buffer t = t.buffer
 
+(* The records of the last [encrypt] are written, so nothing reads the buffer.
+   One of a single record goes back to the domain's pool; the connection keeps a
+   larger one. *)
+let written t =
+  if Ache.Bigstring.length t.buffer = room
+  then (
+    let buffer = t.buffer in
+    t.buffer <- Ache.Bigstring.empty;
+    Ache.Ache_private.Buffer_pool.give buffer)
+
 (* [`Records (length, n)]: [length] bytes of [iovecs] are in [n] bytes of
    records. An empty write makes no record. *)
 let encrypt t session iovecs =
@@ -24,7 +34,11 @@ let encrypt t session iovecs =
     room * Int.min max_records (Int.max 1 ((length + 0x3fff) / 0x4000))
   in
   if Ache.Bigstring.length t.buffer < size
-  then t.buffer <- Ache.Bigstring.create size;
+  then
+    t.buffer <-
+      (if size = room
+       then Ache.Ache_private.Buffer_pool.take size
+       else Ache.Bigstring.create size);
   let rec fill iovecs pos taken =
     match
       Tls_session.send_into

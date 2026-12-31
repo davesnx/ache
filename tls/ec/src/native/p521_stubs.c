@@ -150,3 +150,20 @@ CAMLprim value ache_mc_p521_scalar_mult_base(value out, value s)
     );
     CAMLreturn(Val_unit);
 }
+
+CAMLprim value ache_mc_p521_double_scalar_mult_vartime(value out, value a, value q, value b)
+{
+	CAMLparam4(out, a, q, b);
+	double_scalar_mult_vartime(
+		(WORD*)Bytes_val(Field(out, 0)),
+		(WORD*)Bytes_val(Field(out, 1)),
+		(WORD*)Bytes_val(Field(out, 2)),
+		_st_uint8(a),
+		(const WORD*)String_val(Field(q, 0)),
+		(const WORD*)String_val(Field(q, 1)),
+		(const WORD*)String_val(Field(q, 2)),
+		_st_uint8(b),
+		caml_string_length(b)
+	);
+	CAMLreturn(Val_unit);
+}

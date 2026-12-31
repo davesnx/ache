@@ -1514,13 +1514,7 @@ module Client = struct
         | exception _ -> ()));
     t
 
-  let request
-        t
-        ?flush_headers_immediately
-        request
-        ~error_handler
-        ~response_handler
-    =
+  let close_if_stale t =
     (* Past the [Keep-Alive] deadline, the request gets [`Connection_closed] and
        nothing is written. *)
     if !(t.reuse_deadline) <= Time.current Time.system then close_now t;
@@ -1536,7 +1530,20 @@ module Client = struct
     then (
       Fiber.yield ();
       Fiber.yield ();
-      if waiting () && (!(t.unread) || t.input_waiting ()) then close_now t);
+      if waiting () && (!(t.unread) || t.input_waiting ()) then close_now t)
+
+  let is_idle t =
+    close_if_stale t;
+    Ache.Ache_private.Client_connection.is_waiting t.connection
+
+  let request
+        t
+        ?flush_headers_immediately
+        request
+        ~error_handler
+        ~response_handler
+    =
+    close_if_stale t;
     t.reuse_deadline := Float.infinity;
     Ache.Client_connection.request
       t.connection

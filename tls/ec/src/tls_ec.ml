@@ -152,6 +152,13 @@ module type Foreign = sig
   val double_c : out_point -> point -> unit
   val add_c : out_point -> point -> point -> unit
   val scalar_mult_base_c : out_point -> string -> unit
+
+  val double_scalar_mult_vartime_c :
+     out_point
+    -> string
+    -> point
+    -> string
+    -> unit
 end
 
 module type Field_element = sig
@@ -176,6 +183,7 @@ module type Field_element = sig
   val double_point : point -> point
   val add_point : point -> point -> point
   val scalar_mult_base_point : scalar -> point
+  val double_scalar_mult_vartime : scalar -> point -> scalar -> point
 end
 
 module Make_field_element (P : Parameters) (F : Foreign) : Field_element =
@@ -262,6 +270,11 @@ struct
     let tmp = out_point () in
     F.scalar_mult_base_c tmp d;
     out_p_to_p tmp
+
+  let double_scalar_mult_vartime (Scalar a) q (Scalar b) =
+    let tmp = out_point () in
+    F.double_scalar_mult_vartime_c tmp a q b;
+    out_p_to_p tmp
 end
 
 module type Point = sig
@@ -273,9 +286,18 @@ module type Point = sig
   val to_octets : compress:bool -> point -> string
   val to_affine_raw : point -> (field_element * field_element) option
   val x_of_finite_point : point -> string
+
+  val has_x : point -> string -> bool
+  (** [has_x p x] is [true] iff [p] is finite and its affine x is the
+      big-endian [x], below the field's modulus. *)
+
   val params_g : point
   val select : bool -> then_:point -> else_:point -> point
   val scalar_mult_base : scalar -> point
+
+  val double_scalar_mult_vartime : scalar -> point -> scalar -> point
+  (** [double_scalar_mult_vartime a q b] is [aG + bq]. Its time depends on its
+      arguments: only for public values. *)
 end
 
 module Make_point (P : Parameters) (F : Foreign) : Point = struct
@@ -370,6 +392,10 @@ module Make_point (P : Parameters) (F : Foreign) : Point = struct
   let x_of_finite_point p =
     match to_affine p with None -> assert false | Some (x, _) -> rev_string x
 
+  let has_x p x =
+    (not (is_infinity p))
+    && String.equal p.f_x (Fe.mul (Fe.from_be_octets x) (Fe.sqr p.f_z))
+
   let params_g =
     match validate_finite_point ~x:P.g_x ~y:P.g_y with
     | Ok p -> p
@@ -459,6 +485,7 @@ module Make_point (P : Parameters) (F : Foreign) : Point = struct
       | _ -> Error `Invalid_format
 
   let scalar_mult_base = Fe.scalar_mult_base_point
+  let double_scalar_mult_vartime = Fe.double_scalar_mult_vartime
 end
 
 module type Scalar = sig
@@ -815,8 +842,9 @@ struct
           S.of_octets (F.to_be_octets u1), S.of_octets (F.to_be_octets u2)
         with
         | Ok u1, Ok u2 ->
-          let point = P.add (S.scalar_mult_base u1) (S.scalar_mult u2 key) in
-          begin match x_of_finite_point_mod_n point with
+          let point = P.double_scalar_mult_vartime u1 key u2 in
+          P.has_x point r
+          || begin match x_of_finite_point_mod_n point with
           | None -> false (* point is infinity *)
           | Some r' -> String.equal r r'
           end
@@ -962,6 +990,15 @@ module P256 : Dh_dsa = struct
       -> string
       -> unit
       = "ache_mc_p256_scalar_mult_base"
+    [@@noalloc]
+
+    external double_scalar_mult_vartime_c :
+       out_point
+      -> string
+      -> point
+      -> string
+      -> unit
+      = "ache_mc_p256_double_scalar_mult_vartime"
     [@@noalloc]
   end
 
@@ -1154,6 +1191,15 @@ module P384 : Dh_dsa = struct
       -> string
       -> unit
       = "ache_mc_p384_scalar_mult_base"
+    [@@noalloc]
+
+    external double_scalar_mult_vartime_c :
+       out_point
+      -> string
+      -> point
+      -> string
+      -> unit
+      = "ache_mc_p384_double_scalar_mult_vartime"
     [@@noalloc]
   end
 
@@ -1351,6 +1397,15 @@ module P521 : Dh_dsa = struct
       -> string
       -> unit
       = "ache_mc_p521_scalar_mult_base"
+    [@@noalloc]
+
+    external double_scalar_mult_vartime_c :
+       out_point
+      -> string
+      -> point
+      -> string
+      -> unit
+      = "ache_mc_p521_double_scalar_mult_vartime"
     [@@noalloc]
   end
 

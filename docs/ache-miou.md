@@ -236,7 +236,10 @@ Notes for multicore deployments:
 - **Minor heap tuning.** With 8 or more domains, `Server.run` raises each
   serving domain's minor heap to 2M words unless it is already larger. Pass
   `~minor_heap_words` to set a specific size at any domain count, or set
-  `OCAMLRUNPARAM=s=...` for the whole process.
+  `OCAMLRUNPARAM=s=...` for the whole process. `Ache_miou_tls` has no
+  `Server.run`: with your own accept loop on 8 or more domains, start the
+  process with `OCAMLRUNPARAM=s=2M`. With a new TLS connection for each request
+  on 64 domains, this cut server cycles per request by half or more.
 - **Open file limit.** In containers with a very large `RLIMIT_NOFILE`, lower
   the limit before starting (for example `ulimit -n 65536`) so Miou does not
   allocate oversized per-domain tables at startup.
@@ -245,11 +248,12 @@ Notes for multicore deployments:
   between polls: small keep-alive responses gained 11–20% requests per second
   on one domain with Miou 0.10.2. A busy domain notices new input later; an idle
   one still polls at once.
-- **Many cores on Linux.** Above roughly 8 cores with short-lived connections
-  or TLS, running one single-domain process per core
+- **Many cores on Linux.** One single-domain process per core
   (`Miou_unix.run ~domains:0` with `Server.run` on the same port) avoids
-  cross-domain GC pauses and shared lock contention. Processes do not share
-  in-memory state or TLS session caches.
+  cross-domain GC pauses. With a new TLS connection for each request on 64
+  cores and a 2M-word minor heap, one process with 64 domains costs about the
+  same cycles per request. Processes do not share in-memory state or TLS
+  session caches.
 
 ## Timeouts and graceful stop
 

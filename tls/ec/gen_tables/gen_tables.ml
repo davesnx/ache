@@ -50,10 +50,73 @@ let check_digest expected text =
   if not (String.equal actual expected)
   then failwith ("gen_tables: unexpected tables, digest " ^ actual)
 
+let modulus = function
+  | "p256" -> "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
+  | "p384" -> String.make 63 'f' ^ "effffffff0000000000000000ffffffff"
+  | "p521" -> "01" ^ String.make 130 'f'
+  | _ -> assert false
+
+(* [be * 2^(8 * fe_len) mod p], the Montgomery form that the field code uses, as
+   little-endian bytes: 8 * fe_len modular doublings. *)
+let to_montgomery ~p ~fe_len be =
+  let len = String.length be in
+  let limb s i = Char.code s.[len - 1 - i] in
+  let p = Array.init fe_len (fun i -> if i < len then limb p i else 0) in
+  let x = Array.init (fe_len + 1) (fun i -> if i < len then limb be i else 0) in
+  for _ = 1 to 8 * fe_len do
+    let carry = ref 0 in
+    for i = 0 to fe_len do
+      let v = (2 * x.(i)) + !carry in
+      x.(i) <- v land 255;
+      carry := v lsr 8
+    done;
+    let borrow = ref 0 in
+    let reduced =
+      Array.mapi
+        (fun i v ->
+           let v = v - (if i < fe_len then p.(i) else 0) - !borrow in
+           borrow := if v < 0 then 1 else 0;
+           v land 255)
+        x
+    in
+    if !borrow = 0 then Array.blit reduced 0 x 0 (fe_len + 1)
+  done;
+  String.init fe_len (fun i -> Char.chr x.(i))
+
+(* The affine points G, 3G, ..., 127G. *)
+let odd_multiples name ~fe_len (module P : Mirage_crypto_ec.Dh_dsa) =
+  let p =
+    String.init
+      (String.length (modulus name) / 2)
+      (fun i ->
+         Char.chr (int_of_string ("0x" ^ String.sub (modulus name) (2 * i) 2)))
+  in
+  let len = String.length p in
+  Array.init 64 (fun i ->
+    let k =
+      String.make (len - 1) '\000' ^ String.make 1 (Char.chr ((2 * i) + 1))
+    in
+    let point =
+      P.Dsa.pub_to_octets
+        (P.Dsa.pub_of_priv (Result.get_ok (P.Dsa.priv_of_octets k)))
+    in
+    assert (String.length point = 1 + (2 * len));
+    Array.init 2 (fun c ->
+      to_montgomery ~p ~fe_len (String.sub point (1 + (c * len)) len)))
+
+let pp_odd_multiples fmt points =
+  fprintf
+    fmt
+    "@[<2>static const WORD generator_odd_multiples[64][2][LIMBS] = @,%a@];@,"
+    (pp_array (pp_array pp_words))
+    points
+
 let print name digest (module P : Mirage_crypto_ec.Dh_dsa) =
   let tables = P.Dsa.Precompute.generator_tables () in
   check_shape tables;
-  let text = asprintf "%a" pp_tables tables in
+  let fe_len = String.length tables.(0).(0).(0) in
+  let odd = odd_multiples name ~fe_len (module P) in
+  let text = asprintf "%a%a" pp_tables tables pp_odd_multiples odd in
   check_digest digest text;
   Printf.printf
     {|
@@ -73,17 +136,17 @@ let () =
   | [| _; "p256" |] ->
     print
       "p256"
-      "e2a85ebcaf318d266179dc0d792ef13df9c465ed7c86ab12d095591b66f66726"
+      "55457200c04f9d4cc41d4b3c973cd91473ff2068e5a9f1b88685e1624158bc87"
       (module P256)
   | [| _; "p384" |] ->
     print
       "p384"
-      "71e191e9abb8086edd4c40c3df0a018dd61ea676f0b302c142d4b33337665b71"
+      "f23c7befb5fd9dd7c046a767a5773058c20b85b549567b81fede1abb837ba757"
       (module P384)
   | [| _; "p521" |] ->
     print
       "p521"
-      "5b0e7c59f18bd0d13965592f0a3d74a8bfc9b361e4d2ce5b4884b2dcbe0a9ce9"
+      "7d7d005309d4c0b7de05b43b94be2a9c9e8156945c3a4ee37d49889e84658edb"
       (module P521)
   | _ ->
     prerr_endline "Usage: gen_tables (p256 | p384 | p521)";

@@ -63,15 +63,15 @@ end
    (which may call the user's [error_handler] and wait): each connection runs
    its own, so a slow action delays only its connection.
 
-   A task must be cancelled by the task that started it, and a connection may
-   end at any time, so the ticker is a child of the main task of one of the
-   connections of the domain, the leader. When the leader ends, it cancels its
-   ticker and elects another connection that has a deadline. A new leader starts
-   its ticker one round of the scheduler later. The domain cannot wait for
-   events meanwhile, since the leader's main task is ready to run; while leaders
-   keep ending before they start a ticker, each leader that ends looks at the
-   heap. A [run_until] entry (a TLS handshake or write) leads in the same way,
-   from the task that waits in [run_until].
+   A task must be ended by the task that started it, and a connection may end at
+   any time, so the ticker is a child of the main task of one of the connections
+   of the domain, the leader. When the leader ends, it stops its ticker and
+   elects another connection that has a deadline. A new leader starts its ticker
+   one round of the scheduler later. The domain cannot wait for events
+   meanwhile, since the leader's main task is ready to run; while leaders keep
+   ending before they start a ticker, each leader that ends looks at the heap. A
+   [run_until] entry (a TLS handshake or write) leads in the same way, from the
+   task that waits in [run_until].
 
    A connection's key in the heap is a time at which to look at it again. A
    deadline that moves later does not change it: at the key, the connection runs
@@ -104,6 +104,17 @@ module Timers = struct
          while the domain has a leader or a ticker. *)
       mutable timerfd : Unix.file_descr option
     ; mutable tickers : int
+    ; vacant : Signal.t (* the next ticker waits there for the timerfd *)
+    }
+
+  (* [Miou.cancel] takes the lock of the pool of all domains, and leaders end as
+     often as connections. So a ticker that uses the timerfd is not cancelled:
+     it is [retired], the timerfd fires, and it returns. The ticker of the next
+     leader sets the timerfd only after that. *)
+  type ticker =
+    { mutable retired : bool
+    ; mutable holds : Unix.file_descr option (* the timerfd that it waits for *)
+    ; mutable sleeps : bool (* it uses [Clock.sleep], and must be cancelled *)
     }
 
   external timerfd_create : unit -> Unix.file_descr = "ache_miou_timerfd_create"
@@ -152,6 +163,7 @@ module Timers = struct
         ; parked = Signal.create ()
         ; timerfd = None
         ; tickers = 0
+        ; vacant = Signal.create ()
         }
       in
       timers := (clock, t) :: !timers;
@@ -278,27 +290,35 @@ module Timers = struct
       Miou_unix.close (Miou_unix.of_file_descr fd)
     | Some _ | None -> ()
 
-  let tick_timerfd t fd =
+  let tick_timerfd t ticker fd =
     let rec loop () =
-      let now = Clock.now t.clock in
-      expire t now;
-      let target = if t.size = 0 then Float.infinity else t.heap.(0).d.key in
-      if not (Float.equal target t.target)
+      if not ticker.retired
       then (
-        t.target <- target;
-        timerfd_set fd target);
-      Miou_unix.blocking_read fd;
-      timerfd_clear fd;
-      loop ()
+        let now = Clock.now t.clock in
+        expire t now;
+        let target = if t.size = 0 then Float.infinity else t.heap.(0).d.key in
+        if not (Float.equal target t.target)
+        then (
+          t.target <- target;
+          timerfd_set fd target);
+        Miou_unix.blocking_read fd;
+        timerfd_clear fd;
+        loop ())
     in
-    t.tickers <- t.tickers + 1;
-    Fun.protect
-      ~finally:(fun () ->
-        t.tickers <- t.tickers - 1;
-        close_timerfd t)
-      loop
+    Signal.wait_until t.vacant (fun () -> ticker.retired || t.tickers = 0);
+    if not ticker.retired
+    then (
+      t.tickers <- t.tickers + 1;
+      ticker.holds <- Some fd;
+      Fun.protect
+        ~finally:(fun () ->
+          ticker.holds <- None;
+          t.tickers <- t.tickers - 1;
+          Signal.wake t.vacant;
+          close_timerfd t)
+        loop)
 
-  let tick t () =
+  let tick t ticker () =
     let rec loop () =
       let now = Clock.now t.clock in
       expire t now;
@@ -313,7 +333,13 @@ module Timers = struct
       loop ()
     in
     match
-      match timerfd t with Some fd -> tick_timerfd t fd | None -> loop ()
+      if not ticker.retired
+      then
+        match timerfd t with
+        | Some fd -> tick_timerfd t ticker fd
+        | None ->
+          ticker.sleeps <- true;
+          loop ()
     with
     | () -> ()
     | exception (Miou.Cancelled as exn) ->
@@ -328,6 +354,24 @@ module Timers = struct
         Signal.wake leader.main
       | None -> ());
       raise exn
+
+  let start_ticker t =
+    let ticker = { retired = false; holds = None; sleeps = false } in
+    ticker, Miou.async (tick t ticker)
+
+  let stop_ticker t (ticker, task) =
+    ticker.retired <- true;
+    if ticker.sleeps
+    then Miou.cancel task
+    else (
+      (match ticker.holds with
+      | Some fd ->
+        (* [schedule] does not move the timer after this. *)
+        t.target <- 0.;
+        timerfd_set fd 0.
+      | None -> Signal.wake t.vacant);
+      let (_ : (unit, exn) result) = Miou.await task in
+      ())
 
   (* [abdicate t e]: the leader [e] no longer runs the ticker. Another
      connection that has a deadline takes over: the last of the heap, a leaf,
@@ -356,13 +400,37 @@ let sleep_until clock at =
   in
   loop ()
 
-(* [await_stop stop] returns when [stop] is resolved, returned or cancelled.
-   When the calling task is cancelled first, it raises [Miou.Cancelled]. *)
-let await_stop stop =
-  match Miou.Computation.await stop with
-  | Error (exn, bt) when Miou.Computation.is_running stop ->
-    Printexc.raise_with_backtrace exn bt
-  | Ok () | Error _ -> ()
+(* [on_stop stop f] starts a task that runs [f] once [stop] is resolved,
+   returned or cancelled. The function that it returns ends the task, and must
+   be called from the task that called [on_stop]. It cancels only a task that
+   runs [f]: see [Timers.ticker] for the cost of [Miou.cancel]. *)
+let on_stop stop f =
+  let trigger = Miou.Trigger.create ()
+  and ended = ref false
+  and running = ref false in
+  let task =
+    Miou.async (fun () ->
+      (if (not !ended) && Miou.Computation.try_attach stop trigger
+       then
+         match Miou.Trigger.await trigger with
+         | None -> ()
+         | Some (exn, bt) ->
+           Miou.Computation.detach stop trigger;
+           Printexc.raise_with_backtrace exn bt);
+      if not !ended
+      then (
+        running := true;
+        f ()))
+  in
+  fun () ->
+    ended := true;
+    if !running
+    then Miou.cancel task
+    else (
+      Miou.Computation.detach stop trigger;
+      Miou.Trigger.signal trigger;
+      let (_ : (unit, exn) result) = Miou.await task in
+      ())
 
 (* The deadline is an entry in the timers of the domain: [run_until] adds no
    sleeper to Miou's timer heap, unless it is elected to run the ticker. *)
@@ -380,11 +448,10 @@ let run_until ?stop clock at f =
         Signal.wake main)
       @@ f)
   in
-  let watch =
+  let unwatch =
     Option.map
       (fun stop ->
-         Miou.async (fun () ->
-           await_stop stop;
+         on_stop stop (fun () ->
            stopped := true;
            Signal.wake main))
       stop
@@ -407,13 +474,13 @@ let run_until ?stop clock at f =
     else (
       (match !ticker with
       | Some old ->
-        Miou.cancel old;
+        Timers.stop_ticker timers old;
         ticker := None
       | None -> Miou.yield ());
       if entry.lead && not (!ended || !stopped || entry.due)
       then (
         entry.restart <- false;
-        ticker := Some (Miou.async (Timers.tick timers)));
+        ticker := Some (Timers.start_ticker timers));
       wait ())
   in
   let leave () =
@@ -422,8 +489,8 @@ let run_until ?stop clock at f =
     Timers.abdicate timers entry
   in
   let outcome = Fun.protect ~finally:leave wait in
-  Option.iter Miou.cancel !ticker;
-  Option.iter Miou.cancel watch;
+  Option.iter (Timers.stop_ticker timers) !ticker;
+  Option.iter (fun unwatch -> unwatch ()) unwatch;
   match outcome with
   | `Ended ->
     (match Miou.await task with
@@ -931,11 +998,10 @@ struct
         Signal.wake main
       in
       (write_inline := fun () -> write_now defer);
-      let watcher =
+      let unwatch =
         Option.map
           (fun { stop; grace } ->
-             Miou.async (fun () ->
-               await_stop stop;
+             on_stop stop (fun () ->
                (match act (Lifecycle.drain life ~now:(Clock.now clock)) with
                | () -> ()
                | exception (Miou.Cancelled as exn) -> raise exn
@@ -972,11 +1038,11 @@ struct
               && Miou.Computation.is_running stopped
             then (
               entry.restart <- false;
-              ticker := Some (Miou.async (Timers.tick timers)))
+              ticker := Some (Timers.start_ticker timers))
           | Some old when entry.restart ->
             entry.restart <- false;
-            Miou.cancel old;
-            ticker := Some (Miou.async (Timers.tick timers))
+            Timers.stop_ticker timers old;
+            ticker := Some (Timers.start_ticker timers)
           | Some _ -> ()
       in
       (* The action of a deadline runs in its own task: it may wait (the
@@ -1054,7 +1120,7 @@ struct
            leaves the timers first, so that it neither leads them nor is elected
            to. *)
         leave ();
-        Option.iter Miou.cancel !ticker;
+        Option.iter (Timers.stop_ticker timers) !ticker;
         ticker := None;
         (* A write that was cancelled before it returned is lost: tell the core,
            so that the flushes that wait for it get [`Closed]. *)
@@ -1074,7 +1140,7 @@ struct
         in
         ());
       leave ();
-      Option.iter Miou.cancel !ticker;
+      Option.iter (Timers.stop_ticker timers) !ticker;
       ticker := None;
       Option.iter Miou.cancel !action;
       action := None;
@@ -1085,7 +1151,7 @@ struct
              | Miou.Cancelled as exn -> raise exn
              | _ -> ()))
         sessions;
-      Option.iter Miou.cancel watcher;
+      Option.iter (fun unwatch -> unwatch ()) unwatch;
       Option.iter
         (fun (exn, bt) -> Printexc.raise_with_backtrace exn bt)
         !unreported
@@ -1307,20 +1373,13 @@ struct
       ; reuse
       }
 
-    let request
-          t
-          ?flush_headers_immediately
-          request
-          ~error_handler
-          ~response_handler
-      =
+    let close_if_stale t =
       (* Past the [Keep-Alive] deadline, the request gets [`Connection_closed]
          and nothing is written. *)
       (match t.reuse.deadline with
       | Some deadline when deadline <= Ache.Ache_private.Clock.monotonic () ->
         close_idle t.runtime t.read_closed
       | Some _ | None -> ());
-      t.reuse.deadline <- None;
       (* Response bytes that wait on an idle connection would be taken as the
          response to this request (undici GHSA-35p6-xmwp-9g52): close the
          connection instead. The read loop gives the bytes of a read to the
@@ -1328,9 +1387,21 @@ struct
       if
         Ache.Ache_private.Client_connection.is_waiting t.connection
         && Idle.input_waiting t.socket
-      then (
-        Read_closed.close t.read_closed;
-        Upgradable.shutdown t.runtime);
+      then close_idle t.runtime t.read_closed
+
+    let is_idle t =
+      close_if_stale t;
+      Ache.Ache_private.Client_connection.is_waiting t.connection
+
+    let request
+          t
+          ?flush_headers_immediately
+          request
+          ~error_handler
+          ~response_handler
+      =
+      close_if_stale t;
+      t.reuse.deadline <- None;
       Ache.Client_connection.request
         t.connection
         ?flush_headers_immediately
@@ -1489,12 +1560,24 @@ module Server = struct
         | client, client_addr ->
           Some (Miou_unix.of_file_descr ~non_blocking:true client, client_addr)
         | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _) ->
-          let (_ : (unit, exn) result) =
-            Miou.await_first
-              [ Miou.async (fun () -> Miou_unix.blocking_read fd)
-              ; Miou.async (fun () -> await_stop stop)
-              ]
-          in
+          let ended = Signal.create ()
+          and ready = ref false in
+          let reader =
+            Miou.async (fun () ->
+              Fun.protect
+                ~finally:(fun () ->
+                  ready := true;
+                  Signal.wake ended)
+                (fun () -> Miou_unix.blocking_read fd))
+          and unwatch = on_stop stop (fun () -> Signal.wake ended) in
+          Signal.wait_until ended (fun () ->
+            !ready || not (Miou.Computation.is_running stop));
+          unwatch ();
+          if !ready
+          then
+            let (_ : (unit, exn) result) = Miou.await reader in
+            ()
+          else Miou.cancel reader;
           (go [@tailcall]) ()
     in
     go ()

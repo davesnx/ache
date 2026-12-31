@@ -93,6 +93,17 @@ mirage-crypto-ec of opam (used by x509 and ache-tls.engine):
   by a Montgomery multiplication written for ache with MULX
   (`mont_mulx.h`), which gives the same results; other CPUs and platforms
   use the fiat-crypto code as before.
+- With ADX too, the P-256 field multiplication and squaring are inline
+  assembly written for ache in `p256_stubs.c` (`p256_mul_adx`,
+  `p256_square_adx`), and so are field addition and subtraction
+  (`p256_add_x86`, `p256_sub_x86`). `test/test_ec_diff.ml` compares the results with opam's.
+- ECDSA verification computes u1 * G + u2 * Q in one pass
+  (`ache_mc_p*_double_scalar_mult_vartime`, `point_operations.h`): width-8 wNAF
+  over 64 affine odd multiples of G, which `gen_tables.exe` adds to the tables
+  (`generator_odd_multiples`), and width-5 wNAF over odd multiples of Q. It
+  runs in variable time and takes public values only: signing and key exchange
+  do not use it. `Dsa.verify` compares r * Z^2 with X, which needs no field
+  inversion. The generator checks the added tables with their own digests.
 - X25519 shared secrets on x86-64 (ELF or Mach-O, GCC or Clang): when CPUID
   reports BMI2 and ADX, `ache_mc_x25519_scalar_mult_generic` runs
   `x25519_scalar_mult_adx` (4 x 64-bit limbs, field multiplication and

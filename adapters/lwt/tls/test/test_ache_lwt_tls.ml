@@ -212,6 +212,8 @@ module R = struct
   let request client request = Ache_lwt_tls.Client.request client request
   let upgrade = Ache_lwt_tls.Client.upgrade
   let shutdown = Ache_lwt_tls.Client.shutdown
+  let is_idle = Ache_lwt_tls.Client.is_idle
+  let is_closed = Ache_lwt_tls.Client.is_closed
   let truncated = Ache_lwt_tls.Truncated
 
   let is_auth_failure = function
@@ -805,6 +807,7 @@ let () =
         ; case
             "handshake without a timeout waits for the client"
             test_handshake_no_timeout
+        ; case "client pool" test_client_pool
         ; case "peer `Host" test_peer_host
         ; case "peer `Ip" test_peer_ip
         ; case "peer `Insecure_no_name_check" test_peer_insecure

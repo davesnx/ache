@@ -1304,6 +1304,81 @@ module Client_connection : sig
       the connection, rendering it unusable for any further communication. *)
 end
 
+(** Keep-alive connections for reuse. A new TLS connection costs about 20 times
+    the CPU of a request on an open one. *)
+module Client_pool : sig
+  type 'connection t
+  (** Open connections to one server, all with the same TLS configuration and
+      peer. Keep one pool for each origin and identity: any request can get any
+      connection of the pool. Use a pool on one domain.
+
+      With Miou, a connection is a task of the task that created it. One task
+      that outlives the pool must make every call to [create_connection],
+      {!take} and [shutdown]; a task that serves one request must not. *)
+
+  val create :
+     is_idle:('connection -> bool)
+    -> is_closed:('connection -> bool)
+    -> close:('connection -> unit)
+    -> 'connection t
+  (** [create ~is_idle ~is_closed ~close] is an empty pool. [is_idle] and
+      [is_closed] are those of the runtime's [Client]. {!take} calls [close]
+      once with each closed connection that it drops, to close its socket: a
+      client of ache-eio or ache-miou leaves that to its caller. With Miou,
+      [close] must call [Client.shutdown] before it closes the descriptor: the
+      tasks of the connection can still use it, and must be awaited.
+      {[
+        ~close:(fun (client, fd) ->
+          Ache_miou.Client.shutdown client;
+          Miou_unix.close fd)
+      ]}
+      A connection of the pool can be the client with its socket:
+      {[
+        let pool =
+          Client_pool.create
+            ~is_idle:(fun (client, _) -> Ache_eio.Client.is_idle client)
+            ~is_closed:(fun (client, _) -> Ache_eio.Client.is_closed client)
+            ~close:(fun (_, socket) -> Eio.Net.close socket)
+
+        let send request ~error_handler ~response_handler =
+          let ((client, _) as connection) =
+            match Client_pool.take pool with
+            | Some connection -> connection
+            | None -> connect ()
+          in
+          let body =
+            Ache_eio.Client.request
+              client
+              request
+              ~error_handler
+              ~response_handler
+          in
+          Client_pool.add pool connection;
+          body
+      ]} *)
+
+  val take : 'connection t -> 'connection option
+  (** [take t] removes an idle connection from [t] and returns it, the one added
+      last first. It drops the closed connections, and leaves the busy ones. The
+      server can still close the connection before it reads the request: see
+      [`Connection_closed] in {!Client_connection.error} for when the request
+      can be sent again. *)
+
+  val add : 'connection t -> 'connection -> unit
+  (** [add t connection] puts [connection] in [t]. Add a connection right after
+      its request is made: [take] returns it once the response is complete. A
+      connection must be in [t] at most once.
+
+      A pool has no size limit: after a burst it holds as many connections as
+      requests ran at once, until the server or a [Keep-Alive] hint closes
+      them. *)
+
+  val remove_all : 'connection t -> 'connection list
+  (** [remove_all t] empties [t] and returns its connections, idle, busy or
+      closed, to shut them down and close their sockets. It does not call
+      [close]. *)
+end
+
 (** {2 Testing} *)
 
 (** Run a request handler on bytes, without sockets and without a runtime.
@@ -1609,6 +1684,14 @@ module Ache_private : sig
     val pooled : int -> int
     (** [pooled size] is the number of free buffers of [size] bytes in the
         pool of the current domain. *)
+
+    val take : int -> Bigstring.t
+    (** [take size] is a buffer of [size] bytes with any contents, from the pool
+        of the current domain if it has one. *)
+
+    val give : Bigstring.t -> unit
+    (** [give buffer] puts [buffer] in the pool of the current domain. Nothing
+        may read or write [buffer] after that. *)
   end
 
   module Server_timeouts : sig

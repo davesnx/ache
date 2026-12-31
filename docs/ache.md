@@ -324,6 +324,11 @@ Key points when using TLS with ache:
 - **Truncation protection.** If a close-delimited response ends without a TLS
   `close_notify` alert, TLS clients report an error (`Truncated`) instead of
   treating the cut response as complete.
+- **Reuse client connections.** A TLS handshake costs far more CPU than a small
+  request. `Client_pool` keeps the open connections to one server: `take` gives
+  an idle one, and `add` puts a connection back right after its request is made.
+  It works with the `Client` of every runtime. With Miou, one long-lived task
+  must create, take and shut down the pooled connections.
 - **No early data and no renegotiation.** A server skips up to 16384 bytes of
   TLS 1.3 early data and does not give them to the handler: the client must
   send its request after the handshake. Both sides refuse TLS 1.2
