@@ -486,6 +486,8 @@ module Writer = struct
   let report_result t result =
     match result with
     | `Closed -> close_and_drain t
+    (* The output was dropped while this write ran. *)
+    | `Ok _ when is_closed t && pending_bytes t = 0 -> ()
     | `Ok len -> shift t.encoder len
 
   let next t =

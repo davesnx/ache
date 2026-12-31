@@ -362,6 +362,18 @@ let http_cases =
       Server_closes
       [ Request "/partial"; Failed `Bad_request; Body_cut "only ten b" ]
   ; raw
+      "peer closes inside a pipelined head while a response waits"
+      [ Send (get "/a" ^ get "/later" ^ "GET /b HTTP/1.1\r\nhos")
+      ; Expect (ok "/a")
+      ; Half_close
+      ; Settle
+      ; Resume
+      ; Expect
+          (ok "late" ^ "HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n")
+      ]
+      Server_closes
+      [ Request "/a"; Request "/later"; Failed `Bad_request ]
+  ; raw
       "late error response"
       [ Send (get "/raise-later"); Settle; Resume; Expect error_500 ]
       Server_closes
