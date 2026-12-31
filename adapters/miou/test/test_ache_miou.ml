@@ -3316,6 +3316,7 @@ let test_server_run_stop () =
              hello_response
              (take idle (String.length hello_response));
            let busy = connect addr in
+           let sent = Unix.gettimeofday () in
            send busy (get_target "/slow");
            Miou_unix.sleep 0.1;
            let from = Unix.gettimeofday () in
@@ -3334,7 +3335,12 @@ let test_server_run_stop () =
              "run returns"
              (Ok ())
              (await returned);
-           check_elapsed "run returned" ~from ~min:0.2 ~max:1.0;
+           check_elapsed "run returned after stop" ~from ~min:0. ~max:1.0;
+           check_elapsed
+             "run waited for the busy request"
+             ~from:sent
+             ~min:0.39
+             ~max:2.0;
            let socket = Miou_unix.tcpv4 () in
            Fun.protect
              ~finally:(fun () -> Miou_unix.close socket)
