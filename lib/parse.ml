@@ -1485,6 +1485,16 @@ module Reader = struct
 
   let between_messages t = t.state == Between_messages
 
+  let in_head t =
+    match t.state with
+    | Start_line -> t.buffered > 0 && Bigstring.get t.buffer 0 <> '\r'
+    | Fields | Head_done -> true
+    | Between_messages | Body _ | Failed _ | Cancelled -> false
+
+  let reject_unsolicited (t : response) =
+    drop t;
+    t.state <- Failed (`Unsolicited_response, None)
+
   let has_failed t =
     match t.state with
     | Failed _ -> true

@@ -416,6 +416,10 @@ let rec has_response_byte bs i stop =
 let read_with_more t bs ~off ~len more =
   let idle = not (is_active t) in
   let consumed = Reader.read_with_more t.reader bs ~off ~len more in
+  if (not idle) && Reader.in_head t.reader && Option.is_none (reading t)
+  then
+    (* The next request must not get the rest of this response. *)
+    Reader.reject_unsolicited t.reader;
   (if
      Writer.stop_requested t.writer
      && is_active t

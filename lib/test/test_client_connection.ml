@@ -2515,12 +2515,12 @@ let test_invalid_request_rejected () =
        Alcotest.(check string) "nothing written" "" (drain_output t))
     cases
 
-let start_answered_upload responses =
-  let t = create () in
+let start_answered_upload ?config ?(meth = `POST) responses =
+  let t = create ?config () in
   let post =
     Request.create
       ~headers:(Headers.of_list [ "transfer-encoding", "chunked" ])
-      `POST
+      meth
       "/"
   in
   let body =
@@ -2548,6 +2548,52 @@ let test_unsolicited_response_during_upload () =
   Alcotest.(check bool) "reader woken" true !reader_woken;
   reader_closed t;
   connection_is_shutdown t
+
+let test_split_unsolicited_response_during_upload () =
+  let check config meth unsolicited n =
+    let first = String.sub unsolicited 0 n
+    and rest = String.sub unsolicited n (String.length unsolicited - n) in
+    let name = Printf.sprintf "%S then %S" first rest in
+    let t, body =
+      start_answered_upload ~config ~meth (empty_response ^ first)
+    in
+    let error = ref None in
+    let next_body =
+      request
+        t
+        (Request.create `GET "/next")
+        ~response_handler:(fun _ _ -> Alcotest.failf "answered: %s" name)
+        ~error_handler:(fun e -> error := Some e)
+    in
+    Body.Writer.close next_body;
+    Body.Writer.close body;
+    ignore (drain_output t : string);
+    if next_read_operation t = `Read then ignore (feed_string t rest : int);
+    reader_closed t;
+    Alcotest.(check bool) name true (is_closed t);
+    Alcotest.(check (option response_error))
+      name
+      (Some `Connection_closed)
+      !error
+  in
+  List.iter
+    (fun (config, meth) ->
+       for n = 1 to String.length empty_response do
+         check config meth empty_response n
+       done;
+       check config meth ("\r\n" ^ empty_response) 3)
+    [ Config.default, `POST; pipelining, `POST; pipelining, `PUT ]
+
+let test_line_break_after_response_during_upload () =
+  List.iter
+    (fun line_break ->
+       let t, body = start_answered_upload (empty_response ^ line_break) in
+       Body.Writer.close body;
+       write_string t "0\r\n\r\n";
+       writer_yielded t;
+       reader_ready t;
+       Alcotest.(check bool) "connection is open" false (is_closed t))
+    [ "\r"; "\r\n" ]
 
 let test_queued_request_does_not_hold_upload () =
   let t, body = start_answered_upload empty_response in
@@ -2810,6 +2856,12 @@ let reuse_tests =
   ; ( "unsolicited response during an upload"
     , `Quick
     , test_unsolicited_response_during_upload )
+  ; ( "split unsolicited response during an upload"
+    , `Quick
+    , test_split_unsolicited_response_during_upload )
+  ; ( "line break after a response during an upload"
+    , `Quick
+    , test_line_break_after_response_during_upload )
   ; ( "a queued request does not hold back an upload"
     , `Quick
     , test_queued_request_does_not_hold_upload )
