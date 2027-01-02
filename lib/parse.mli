@@ -102,6 +102,13 @@ module Reader : sig
       to the end. It is [false] while a head or body is partly read, after a
       failure, and after a {!force_close} inside a message. *)
 
+  val in_head : _ t -> bool
+  (** [in_head t] is [true] when [t] read a part of a message head. Empty
+      lines before the head do not count. *)
+
+  val reject_unsolicited : response -> unit
+  (** [reject_unsolicited t] fails [t] with [`Unsolicited_response]. *)
+
   val force_close : _ t -> unit
   (** Closes the reader. After a partial head, chunk-size line or trailer
       section, the reader drops the buffered bytes and the bytes of later
