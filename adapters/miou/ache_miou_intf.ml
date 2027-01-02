@@ -198,6 +198,11 @@ module type Client = sig
 
   val is_closed : t -> bool
 
+  val is_idle : t -> bool
+  (** [is_idle t] is [true] when [t] is open, no request waits for a response
+      and [t] can be reused. It first looks at [t] as {!request} does, and
+      closes it for the same reasons. For {!Ache.Client_pool}. *)
+
   val upgrade : t -> Ache.Runtime.impl -> unit
   (** [upgrade t impl] shuts down the HTTP state of [t] and hands reading and
       writing on its socket to [impl]. *)

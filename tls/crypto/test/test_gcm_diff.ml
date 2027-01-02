@@ -309,6 +309,26 @@ let check_key_setup_cost () =
   let us = (Sys.time () -. t0) *. 1e6 /. float_of_int n in
   if us > 100. then fail "GCM key setup costs %.1f us per key" us
 
+(* The reference uses its own acceleration, which it has only on x86-64. *)
+let report_speed () =
+  let key = String.make 16 'k'
+  and nonce = String.make 12 'n'
+  and msg = String.make 16384 'm' in
+  let speed f =
+    let n = 400 in
+    let t0 = Sys.time () in
+    for _ = 1 to n do
+      ignore (Sys.opaque_identity (f msg))
+    done;
+    float_of_int (n * 16384) /. 1e6 /. (Sys.time () -. t0)
+  in
+  let ours = Ours.of_secret key
+  and theirs = Ref.of_secret key in
+  Printf.printf
+    "AES-128-GCM, 16 KiB: %.0f MB/s, mirage-crypto %.0f MB/s\n"
+    (speed (Ours.authenticate_encrypt ~key:ours ~nonce))
+    (speed (Ref.authenticate_encrypt ~key:theirs ~nonce))
+
 let () =
   check_negative_length ();
   check_key_setup_cost ();
@@ -346,4 +366,5 @@ let () =
     path
     !cases
     !failures;
+  report_speed ();
   if !failures > 0 then exit 1

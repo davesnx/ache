@@ -165,42 +165,30 @@ static inline void fiat_cmovznz_u64(uint64_t* out1, fiat_uint1 arg1, uint64_t ar
  *   out1: [[0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff]]
  */
 __attribute__((target("adx,bmi2")))
-static void fe4_add(uint64_t out1[4], const uint64_t arg1[4], const uint64_t arg2[4]) {
-  uint64_t x1;
-  fiat_uint1 x2;
-  uint64_t x3;
-  fiat_uint1 x4;
-  uint64_t x5;
-  fiat_uint1 x6;
-  uint64_t x7;
-  fiat_uint1 x8;
-  uint64_t x9;
-  uint64_t x10;
-  fiat_uint1 x11;
-  uint64_t x12;
-  fiat_uint1 x13;
-  uint64_t x14;
-  fiat_uint1 x15;
-  uint64_t x16;
-  fiat_uint1 x17;
-  uint64_t x18;
-  uint64_t x19;
-  fiat_uint1 x20;
-  fiat_addcarryx_u64(&x1, &x2, 0x0, (arg1[0]), (arg2[0]));
-  fiat_addcarryx_u64(&x3, &x4, x2, (arg1[1]), (arg2[1]));
-  fiat_addcarryx_u64(&x5, &x6, x4, (arg1[2]), (arg2[2]));
-  fiat_addcarryx_u64(&x7, &x8, x6, (arg1[3]), (arg2[3]));
-  fiat_cmovznz_u64(&x9, x8, 0x0, UINT8_C(0x26)); // NOTE: clang 14 for Zen 2 uses sbb, and
-  fiat_addcarryx_u64(&x10, &x11, 0x0, x1, x9);
-  fiat_addcarryx_u64(&x12, &x13, x11, x3, 0x0);
-  fiat_addcarryx_u64(&x14, &x15, x13, x5, 0x0);
-  fiat_addcarryx_u64(&x16, &x17, x15, x7, 0x0);
-  fiat_cmovznz_u64(&x18, x17, 0x0, UINT8_C(0x26)); // NOTE: clang 14 for Zen 2 uses sbb, and
-  fiat_addcarryx_u64(&x19, &x20, 0x0, x10, x18);
-  out1[0] = x19;
-  out1[1] = x12;
-  out1[2] = x14;
-  out1[3] = x16;
+static inline void fe4_add(uint64_t out1[4], const uint64_t arg1[4], const uint64_t arg2[4]) {
+  uint64_t t0 = arg1[0], t1 = arg1[1], t2 = arg1[2], t3 = arg1[3], c;
+  __asm__(
+      "addq (%[b]), %[t0]\n\t"
+      "adcq 8(%[b]), %[t1]\n\t"
+      "adcq 16(%[b]), %[t2]\n\t"
+      "adcq 24(%[b]), %[t3]\n\t"
+      "sbbq %[c], %[c]\n\t"
+      "andl $38, %k[c]\n\t"
+      "addq %[c], %[t0]\n\t"
+      "adcq $0, %[t1]\n\t"
+      "adcq $0, %[t2]\n\t"
+      "adcq $0, %[t3]\n\t"
+      "sbbq %[c], %[c]\n\t"
+      "andl $38, %k[c]\n\t"
+      "addq %[c], %[t0]\n\t"
+      : [t0] "+&r"(t0), [t1] "+&r"(t1), [t2] "+&r"(t2), [t3] "+&r"(t3),
+        [c] "=&r"(c)
+      : [b] "r"(arg2), "m"(*(const uint64_t(*)[4])arg2)
+      : "cc");
+  out1[0] = t0;
+  out1[1] = t1;
+  out1[2] = t2;
+  out1[3] = t3;
 }
 
 /*
@@ -211,50 +199,30 @@ static void fe4_add(uint64_t out1[4], const uint64_t arg1[4], const uint64_t arg
  *   out1: [[0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff]]
  */
 __attribute__((target("adx,bmi2")))
-static void fe4_sub(uint64_t out1[4], const uint64_t arg1[4], const uint64_t arg2[4]) {
-  uint64_t x1;
-  uint64_t x2;
-  fiat_uint1 x3;
-  uint64_t x4;
-  uint64_t x5;
-  fiat_uint1 x6;
-  uint64_t x7;
-  uint64_t x8;
-  fiat_uint1 x9;
-  uint64_t x10;
-  uint64_t x11;
-  fiat_uint1 x12;
-  uint64_t x13;
-  uint64_t x14;
-  fiat_uint1 x15;
-  uint64_t x16;
-  fiat_uint1 x17;
-  uint64_t x18;
-  fiat_uint1 x19;
-  uint64_t x20;
-  fiat_uint1 x21;
-  uint64_t x22;
-  uint64_t x23;
-  fiat_uint1 x24;
-  x1 = (arg2[0]);
-  fiat_subborrowx_u64(&x2, &x3, 0x0, (arg1[0]), x1);
-  x4 = (arg2[1]);
-  fiat_subborrowx_u64(&x5, &x6, x3, (arg1[1]), x4);
-  x7 = (arg2[2]);
-  fiat_subborrowx_u64(&x8, &x9, x6, (arg1[2]), x7);
-  x10 = (arg2[3]);
-  fiat_subborrowx_u64(&x11, &x12, x9, (arg1[3]), x10);
-  fiat_cmovznz_u64(&x13, x12, 0x0, UINT8_C(0x26)); // NOTE: clang 14 for Zen 2 uses sbb, and
-  fiat_subborrowx_u64(&x14, &x15, 0x0, x2, x13);
-  fiat_subborrowx_u64(&x16, &x17, x15, x5, 0x0);
-  fiat_subborrowx_u64(&x18, &x19, x17, x8, 0x0);
-  fiat_subborrowx_u64(&x20, &x21, x19, x11, 0x0);
-  fiat_cmovznz_u64(&x22, x21, 0x0, UINT8_C(0x26)); // NOTE: clang 14 for Zen 2 uses sbb, and
-  fiat_subborrowx_u64(&x23, &x24, 0x0, x14, x22);
-  out1[0] = x23;
-  out1[1] = x16;
-  out1[2] = x18;
-  out1[3] = x20;
+static inline void fe4_sub(uint64_t out1[4], const uint64_t arg1[4], const uint64_t arg2[4]) {
+  uint64_t t0 = arg1[0], t1 = arg1[1], t2 = arg1[2], t3 = arg1[3], c;
+  __asm__(
+      "subq (%[b]), %[t0]\n\t"
+      "sbbq 8(%[b]), %[t1]\n\t"
+      "sbbq 16(%[b]), %[t2]\n\t"
+      "sbbq 24(%[b]), %[t3]\n\t"
+      "sbbq %[c], %[c]\n\t"
+      "andl $38, %k[c]\n\t"
+      "subq %[c], %[t0]\n\t"
+      "sbbq $0, %[t1]\n\t"
+      "sbbq $0, %[t2]\n\t"
+      "sbbq $0, %[t3]\n\t"
+      "sbbq %[c], %[c]\n\t"
+      "andl $38, %k[c]\n\t"
+      "subq %[c], %[t0]\n\t"
+      : [t0] "+&r"(t0), [t1] "+&r"(t1), [t2] "+&r"(t2), [t3] "+&r"(t3),
+        [c] "=&r"(c)
+      : [b] "r"(arg2), "m"(*(const uint64_t(*)[4])arg2)
+      : "cc");
+  out1[0] = t0;
+  out1[1] = t1;
+  out1[2] = t2;
+  out1[3] = t3;
 }
 
 /*
@@ -367,42 +335,15 @@ static void fe4_canon(uint64_t out1[4], const uint64_t arg1[4]) {
   out1[3] = x24;
 }
 
-/*
- * Input Bounds:
- *   arg1: [0x0 ~> 0x1]
- *   arg2: [[0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff]]
- *   arg3: [[0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff]]
- * Output Bounds:
- *   out1: [[0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff]]
- *   out2: [[0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff], [0x0 ~> 0xffffffffffffffff]]
- */
+/* Exchanges a and b if swap is 1, and keeps them if it is 0. Constant time. */
 __attribute__((target("adx,bmi2")))
-static void fe4_cswap(uint64_t out1[4], uint64_t out2[4], fiat_uint1 arg1, const uint64_t arg2[4], const uint64_t arg3[4]) {
-  uint64_t x1;
-  uint64_t x2;
-  uint64_t x3;
-  uint64_t x4;
-  uint64_t x5;
-  uint64_t x6;
-  uint64_t x7;
-  uint64_t x8;
-  // NOTE: clang 14 for Zen 2 uses YMM registers
-  fiat_cmovznz_u64(&x1, arg1, (arg2[0]), (arg3[0]));
-  fiat_cmovznz_u64(&x2, arg1, (arg2[1]), (arg3[1]));
-  fiat_cmovznz_u64(&x3, arg1, (arg2[2]), (arg3[2]));
-  fiat_cmovznz_u64(&x4, arg1, (arg2[3]), (arg3[3]));
-  fiat_cmovznz_u64(&x5, arg1, (arg3[0]), (arg2[0]));
-  fiat_cmovznz_u64(&x6, arg1, (arg3[1]), (arg2[1]));
-  fiat_cmovznz_u64(&x7, arg1, (arg3[2]), (arg2[2]));
-  fiat_cmovznz_u64(&x8, arg1, (arg3[3]), (arg2[3]));
-  out1[0] = x1;
-  out1[1] = x2;
-  out1[2] = x3;
-  out1[3] = x4;
-  out2[0] = x5;
-  out2[1] = x6;
-  out2[2] = x7;
-  out2[3] = x8;
+static inline void fe4_cswap(fe4 a, fe4 b, uint64_t swap) {
+  const uint64_t mask = fiat_value_barrier_u64(-swap);
+  for (int i = 0; i < 4; i++) {
+    const uint64_t x = mask & (a[i] ^ b[i]);
+    a[i] ^= x;
+    b[i] ^= x;
+  }
 }
 
 // The following functions are adaped from crypto/curve25519/curve25519.c
@@ -412,61 +353,9 @@ static void fe4_cswap(uint64_t out1[4], uint64_t out2[4], fiat_uint1 arg1, const
 
 __attribute__((target("adx,bmi2")))
 static void fe4_invert(fe4 out, const fe4 z) {
-  fe4 t0;
-  fe4 t1;
-  fe4 t2;
-  fe4 t3;
-  int i;
-
-  fe4_sq(t0, z);
-  fe4_sq(t1, t0);
-  for (i = 1; i < 2; ++i) {
-    fe4_sq(t1, t1);
-  }
-  fe4_mul(t1, z, t1);
-  fe4_mul(t0, t0, t1);
-  fe4_sq(t2, t0);
-  fe4_mul(t1, t1, t2);
-  fe4_sq(t2, t1);
-  for (i = 1; i < 5; ++i) {
-    fe4_sq(t2, t2);
-  }
-  fe4_mul(t1, t2, t1);
-  fe4_sq(t2, t1);
-  for (i = 1; i < 10; ++i) {
-    fe4_sq(t2, t2);
-  }
-  fe4_mul(t2, t2, t1);
-  fe4_sq(t3, t2);
-  for (i = 1; i < 20; ++i) {
-    fe4_sq(t3, t3);
-  }
-  fe4_mul(t2, t3, t2);
-  fe4_sq(t2, t2);
-  for (i = 1; i < 10; ++i) {
-    fe4_sq(t2, t2);
-  }
-  fe4_mul(t1, t2, t1);
-  fe4_sq(t2, t1);
-  for (i = 1; i < 50; ++i) {
-    fe4_sq(t2, t2);
-  }
-  fe4_mul(t2, t2, t1);
-  fe4_sq(t3, t2);
-  for (i = 1; i < 100; ++i) {
-    fe4_sq(t3, t3);
-  }
-  fe4_mul(t2, t3, t2);
-  fe4_sq(t2, t2);
-  for (i = 1; i < 50; ++i) {
-    fe4_sq(t2, t2);
-  }
-  fe4_mul(t1, t2, t1);
-  fe4_sq(t1, t1);
-  for (i = 1; i < 5; ++i) {
-    fe4_sq(t1, t1);
-  }
-  fe4_mul(out, t1, t0);
+  fe4 t;
+  fe4_canon(t, z);
+  modinv(out, t, &fe_modinv);
 }
 
 __attribute__((target("adx,bmi2")))
@@ -511,8 +400,8 @@ static void x25519_scalar_mult_adx(uint8_t out[32], const uint8_t scalar[32],
     //   x1 is the nonzero x coordinate of the nonzero point (r*P-(r+1)*P)
     unsigned b = 1 & (e[pos / 8] >> (pos & 7));
     swap ^= b;
-    fe4_cswap(x2, x3, swap, x2, x3);
-    fe4_cswap(z2, z3, swap, z2, z3);
+    fe4_cswap(x2, x3, swap);
+    fe4_cswap(z2, z3, swap);
     swap = b;
     // Coq transcription of ladderstep formula (called from transcribed loop):
     // <https://github.com/mit-plv/fiat-crypto/blob/2456d821825521f7e03e65882cc3521795b0320f/src/Curves/Montgomery/XZ.v#L89>
@@ -539,11 +428,109 @@ static void x25519_scalar_mult_adx(uint8_t out[32], const uint8_t scalar[32],
     fe4_mul(z2, tmp1, tmp0);
   }
   // here pos=-1, so r=e, so to_xz (e*P) === if swap then (x3, z3) else (x2, z2)
-  fe4_cswap(x2, x3, swap, x2, x3);
-  fe4_cswap(z2, z3, swap, z2, z3);
+  fe4_cswap(x2, x3, swap);
+  fe4_cswap(z2, z3, swap);
 
   fe4_invert(z2, z2);
   fe4_mul(x2, x2, z2);
   fe4_canon(x2, x2);
   memcpy(out, x2, sizeof(fe4));
+}
+
+typedef struct { fe4 X, Y, Z, T; } ge4;
+
+/* As |table_select|: b times entry |pos| of the base point table, for b from -8
+   to 8, as y + x, y - x and 2dxy. */
+__attribute__((target("adx,bmi2")))
+static void ge4_select(fe4 yplusx, fe4 yminusx, fe4 xy2d, int pos, signed char b) {
+  const uint64_t negative = fiat_value_barrier_u64(-(uint64_t)((uint8_t)b >> 7));
+  const uint64_t abs = ((uint64_t)(int64_t)b ^ negative) - negative;
+  uint64_t t[3][5] = {{1}, {1}, {0}};
+  for (uint64_t i = 1; i <= 8; i++) {
+    /* All ones for i = abs. */
+    const uint64_t mask = fiat_value_barrier_u64(((i ^ abs) - 1) >> 63) * UINT64_MAX;
+    const ge_precomp *p = &k25519Precomp[pos][i - 1];
+    for (int j = 0; j < 5; j++) {
+      t[0][j] ^= mask & (t[0][j] ^ p->yplusx.v[j]);
+      t[1][j] ^= mask & (t[1][j] ^ p->yminusx.v[j]);
+      t[2][j] ^= mask & (t[2][j] ^ p->xy2d.v[j]);
+    }
+  }
+  fe4 r[3], minus;
+  for (int k = 0; k < 3; k++) {
+    r[k][0] = t[k][0] | t[k][1] << 51;
+    r[k][1] = t[k][1] >> 13 | t[k][2] << 38;
+    r[k][2] = t[k][2] >> 26 | t[k][3] << 25;
+    r[k][3] = t[k][3] >> 39 | t[k][4] << 12;
+  }
+  static const fe4 zero = {0};
+  fe4_sub(minus, zero, r[2]);
+  for (int j = 0; j < 4; j++) {
+    const uint64_t swap = negative & (r[0][j] ^ r[1][j]);
+    yplusx[j] = r[0][j] ^ swap;
+    yminusx[j] = r[1][j] ^ swap;
+    xy2d[j] = r[2][j] ^ (negative & (r[2][j] ^ minus[j]));
+  }
+}
+
+/* As |ge_madd| and |x25519_ge_p1p1_to_p3|. */
+__attribute__((target("adx,bmi2")))
+static void ge4_add_base(ge4 *h, int pos, signed char b) {
+  fe4 yplusx, yminusx, xy2d, x, y, z, t, u, v;
+  ge4_select(yplusx, yminusx, xy2d, pos, b);
+  fe4_add(u, h->Y, h->X);
+  fe4_sub(v, h->Y, h->X);
+  fe4_mul(u, u, yplusx);
+  fe4_mul(v, v, yminusx);
+  fe4_mul(xy2d, xy2d, h->T);
+  fe4_sub(x, u, v);
+  fe4_add(y, u, v);
+  fe4_add(t, h->Z, h->Z);
+  fe4_add(z, t, xy2d);
+  fe4_sub(t, t, xy2d);
+  fe4_mul(h->X, x, t);
+  fe4_mul(h->Y, y, z);
+  fe4_mul(h->Z, z, t);
+  fe4_mul(h->T, x, y);
+}
+
+/* As |ge_p2_dbl| and |x25519_ge_p1p1_to_p3|. */
+__attribute__((target("adx,bmi2")))
+static void ge4_double(ge4 *h) {
+  fe4 x, y, z, t, xx, yy;
+  fe4_sq(xx, h->X);
+  fe4_sq(yy, h->Y);
+  fe4_sq(t, h->Z);
+  fe4_add(t, t, t);
+  fe4_add(x, h->X, h->Y);
+  fe4_sq(x, x);
+  fe4_add(y, yy, xx);
+  fe4_sub(z, yy, xx);
+  fe4_sub(x, x, y);
+  fe4_sub(t, t, z);
+  fe4_mul(h->X, x, t);
+  fe4_mul(h->Y, y, z);
+  fe4_mul(h->Z, z, t);
+  fe4_mul(h->T, x, y);
+}
+
+/* As |x25519_public_from_private|, for a clamped scalar. */
+__attribute__((target("adx,bmi2")))
+static void x25519_public_adx(uint8_t out[32], const uint8_t scalar[32]) {
+  signed char e[64];
+  base_digits(e, scalar);
+  ge4 h = {{0}, {1}, {1}, {0}};
+  for (int i = 1; i < 64; i += 2)
+    ge4_add_base(&h, i / 2, e[i]);
+  for (int i = 0; i < 4; i++)
+    ge4_double(&h);
+  for (int i = 0; i < 64; i += 2)
+    ge4_add_base(&h, i / 2, e[i]);
+  fe4 zplusy, zminusy;
+  fe4_add(zplusy, h.Z, h.Y);
+  fe4_sub(zminusy, h.Z, h.Y);
+  fe4_invert(zminusy, zminusy);
+  fe4_mul(zplusy, zplusy, zminusy);
+  fe4_canon(zplusy, zplusy);
+  memcpy(out, zplusy, sizeof(fe4));
 }

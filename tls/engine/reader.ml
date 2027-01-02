@@ -129,6 +129,18 @@ let rec parse_count_list parsef buf acc = function
       (parse_count_list [@tailcall]) parsef buf' (elem :: acc) (pred n)
     | None, buf' -> (parse_count_list [@tailcall]) parsef buf' acc (pred n))
 
+(* [count] 16-bit ids from [off], without those that [of_id] does not know, and
+   the bytes after them. *)
+let parse_id_list of_id buf off count =
+  let rec go acc off = function
+    | 0 -> List.rev acc, shift buf off
+    | n ->
+      (match of_id (String.get_uint16_be buf off) with
+      | Some x -> (go [@tailcall]) (x :: acc) (off + 2) (n - 1)
+      | None -> (go [@tailcall]) acc (off + 2) (n - 1))
+  in
+  go [] off count
+
 let rec parse_list parsef buf acc =
   match String.length buf with
   | 0 -> List.rev acc
@@ -146,13 +158,10 @@ let parse_compression_methods buf =
   parse_count_list parse_compression_method (shift buf 1) [] count
 
 let parse_offered_ciphersuites buf =
-  let parsef buf =
-    Ciphersuite.offered_of_id (String.get_uint16_be buf 0), shift buf 2
-  in
   let count = String.get_uint16_be buf 0 in
   if count mod 2 <> 0
   then raise_wrong_length "ciphersuite list"
-  else parse_count_list parsef (shift buf 2) [] (count / 2)
+  else parse_id_list Ciphersuite.offered_of_id buf 2 (count / 2)
 
 (* RFC 8446 4.1.3: a suite that the client did not offer is an
    illegal_parameter. *)
@@ -201,18 +210,17 @@ let parse_supported_groups buf =
   if count mod 2 <> 0
   then raise_wrong_length "elliptic curve list"
   else
-    let cs, rt = parse_count_list parse_group (shift buf 2) [] (count / 2) in
+    let cs, rt = parse_id_list group_of_id buf 2 (count / 2) in
     if String.length rt <> 0 then raise_trailing_bytes "elliptic curves" else cs
 
 let parse_signature_algorithm buf =
   signature_algorithm_of_id (String.get_uint16_be buf 0)
 
 let parse_signature_algorithms buf =
-  let parsef buf = parse_signature_algorithm buf, shift buf 2 in
   let count = String.get_uint16_be buf 0 in
   if count mod 2 <> 0
   then raise_wrong_length "signature hash"
-  else parse_count_list parsef (shift buf 2) [] (count / 2)
+  else parse_id_list signature_algorithm_of_id buf 2 (count / 2)
 
 let parse_alpn_protocol raw =
   let length = String.get_uint8 raw 0 in
@@ -309,166 +317,156 @@ let parse_psk_key_exchange_modes buf =
   let count = String.get_uint8 buf 0 in
   parse_count_list parse_psk_key_exchange_mode (shift buf 1) [] count
 
-let parse_ext raw =
-  let etype = String.get_uint16_be raw 0
-  and length = String.get_uint16_be raw 2 in
-  etype, length, String.sub raw 4 length
+(* The extensions of [buf] from [off]: [parse] gets the type and the data. *)
+let parse_ext_list parse buf off =
+  let rec go acc off =
+    if off = String.length buf
+    then List.rev acc
+    else
+      let etype = String.get_uint16_be buf off
+      and length = String.get_uint16_be buf (off + 2) in
+      let ext = parse etype (String.sub buf (off + 4) length) in
+      (go [@tailcall]) (ext :: acc) (off + 4 + length)
+  in
+  go [] off
 
-let parse_client_extension raw =
-  let etype, len, buf = parse_ext raw in
-  let data =
-    match int_to_extension_type etype with
-    | Some SERVER_NAME ->
-      (match parse_hostnames buf with
-      | [ name ] ->
-        (match Domain_name.of_string name with
+let parse_client_extension etype buf =
+  match int_to_extension_type etype with
+  | Some SERVER_NAME ->
+    (match parse_hostnames buf with
+    | [ name ] ->
+      (match Domain_name.of_string name with
+      | Error (`Msg err) ->
+        raise_unknown
+          ("unable to canonicalize " ^ name ^ "into a domain name: " ^ err)
+      | Ok domain_name ->
+        (match Domain_name.host domain_name with
         | Error (`Msg err) ->
-          raise_unknown
-            ("unable to canonicalize " ^ name ^ "into a domain name: " ^ err)
-        | Ok domain_name ->
-          (match Domain_name.host domain_name with
-          | Error (`Msg err) ->
-            raise_unknown
-              ("unable to build a hostname from " ^ name ^ ": " ^ err)
-          | Ok hostname -> `Hostname hostname))
-      | _ -> raise_unknown "bad server name indication (multiple names)")
-    | Some SUPPORTED_GROUPS ->
-      let gs = parse_supported_groups buf in
-      `SupportedGroups gs
-    | Some PADDING ->
-      let rec check = function
-        | 0 -> `Padding len
-        | n ->
-          let idx = pred n in
-          if String.get_uint8 buf idx <> 0
-          then raise_unknown "bad padding in padding extension"
-          else (check [@tailcall]) idx
-      in
-      check len
-    | Some SIGNATURE_ALGORITHMS ->
-      let algos, rt = parse_signature_algorithms buf in
-      if String.length rt <> 0
-      then raise_trailing_bytes "signature algorithms"
-      else `SignatureAlgorithms algos
-    | Some APPLICATION_LAYER_PROTOCOL_NEGOTIATION ->
-      let protocols = parse_alpn_protocols buf in
-      `ALPN protocols
-    | Some KEY_SHARE ->
-      let ll = String.get_uint16_be buf 0 in
-      if ll + 2 <> String.length buf
-      then raise_unknown "bad key share extension"
-      else
-        let shares = parse_list parse_keyshare_entry (String.sub buf 2 ll) [] in
-        `KeyShare shares
-    | Some PRE_SHARED_KEY ->
-      let ids = parse_client_presharedkeys buf in
-      `PreSharedKeys ids
-    | Some EARLY_DATA ->
-      if String.length buf <> 0
-      then raise_trailing_bytes "early data"
-      else `EarlyDataIndication
-    | Some SUPPORTED_VERSIONS ->
-      let versions, rt = parse_supported_versions buf in
-      if String.length rt <> 0
-      then raise_trailing_bytes "supported versions"
-      else `SupportedVersions versions
-    | Some POST_HANDSHAKE_AUTH ->
-      if String.length buf = 0
-      then `PostHandshakeAuthentication
-      else raise_unknown "non-empty post handshake authentication"
-    | Some COOKIE ->
-      let c, rt = parse_cookie buf in
-      if String.length rt <> 0 then raise_trailing_bytes "cookie" else `Cookie c
-    | Some PSK_KEY_EXCHANGE_MODES ->
-      let modes, rt = parse_psk_key_exchange_modes buf in
-      if String.length rt <> 0
-      then raise_trailing_bytes "psk key exchange modes"
-      else `PskKeyExchangeModes modes
-    | Some x -> parse_extension buf x
-    | None -> `UnknownExtension (etype, buf)
-  in
-  Some data, shift raw (4 + len)
+          raise_unknown ("unable to build a hostname from " ^ name ^ ": " ^ err)
+        | Ok hostname -> `Hostname hostname))
+    | _ -> raise_unknown "bad server name indication (multiple names)")
+  | Some SUPPORTED_GROUPS ->
+    let gs = parse_supported_groups buf in
+    `SupportedGroups gs
+  | Some PADDING ->
+    let rec check = function
+      | 0 -> `Padding (String.length buf)
+      | n ->
+        let idx = pred n in
+        if String.get_uint8 buf idx <> 0
+        then raise_unknown "bad padding in padding extension"
+        else (check [@tailcall]) idx
+    in
+    check (String.length buf)
+  | Some SIGNATURE_ALGORITHMS ->
+    let algos, rt = parse_signature_algorithms buf in
+    if String.length rt <> 0
+    then raise_trailing_bytes "signature algorithms"
+    else `SignatureAlgorithms algos
+  | Some APPLICATION_LAYER_PROTOCOL_NEGOTIATION ->
+    let protocols = parse_alpn_protocols buf in
+    `ALPN protocols
+  | Some KEY_SHARE ->
+    let ll = String.get_uint16_be buf 0 in
+    if ll + 2 <> String.length buf
+    then raise_unknown "bad key share extension"
+    else
+      let shares = parse_list parse_keyshare_entry (String.sub buf 2 ll) [] in
+      `KeyShare shares
+  | Some PRE_SHARED_KEY ->
+    let ids = parse_client_presharedkeys buf in
+    `PreSharedKeys ids
+  | Some EARLY_DATA ->
+    if String.length buf <> 0
+    then raise_trailing_bytes "early data"
+    else `EarlyDataIndication
+  | Some SUPPORTED_VERSIONS ->
+    let versions, rt = parse_supported_versions buf in
+    if String.length rt <> 0
+    then raise_trailing_bytes "supported versions"
+    else `SupportedVersions versions
+  | Some POST_HANDSHAKE_AUTH ->
+    if String.length buf = 0
+    then `PostHandshakeAuthentication
+    else raise_unknown "non-empty post handshake authentication"
+  | Some COOKIE ->
+    let c, rt = parse_cookie buf in
+    if String.length rt <> 0 then raise_trailing_bytes "cookie" else `Cookie c
+  | Some PSK_KEY_EXCHANGE_MODES ->
+    let modes, rt = parse_psk_key_exchange_modes buf in
+    if String.length rt <> 0
+    then raise_trailing_bytes "psk key exchange modes"
+    else `PskKeyExchangeModes modes
+  | Some x -> parse_extension buf x
+  | None -> `UnknownExtension (etype, buf)
 
-let parse_server_extension raw =
-  let etype, len, buf = parse_ext raw in
-  let data =
-    match int_to_extension_type etype with
-    | Some SERVER_NAME ->
-      (match parse_hostnames buf with
-      | [] -> `Hostname
-      | _ -> raise_unknown "bad server name indication (multiple names)")
-    | Some KEY_SHARE ->
-      (match parse_keyshare_entry buf with
-      | _, xs when String.length xs <> 0 ->
-        raise_trailing_bytes "server keyshare"
-      | None, _ -> raise (Illegal_parameter "key share group")
-      | Some (g, ks), _ -> `KeyShare (g, ks))
-    | Some PRE_SHARED_KEY ->
-      if String.length buf <> 2
-      then raise_trailing_bytes "server pre_shared_key"
-      else `PreSharedKey (String.get_uint16_be buf 0)
-    | Some SUPPORTED_GROUPS | Some SIGNATURE_ALGORITHMS | Some PADDING ->
-      raise_unknown "invalid extension in server hello!"
-    | Some APPLICATION_LAYER_PROTOCOL_NEGOTIATION ->
-      (match parse_alpn_protocols buf with
-      | [ protocol ] -> `ALPN protocol
-      | _ -> raise_unknown "bad ALPN (none or multiple names)")
-    | Some SUPPORTED_VERSIONS ->
-      let version = parse_selected_version buf in
-      `SelectedVersion version
-    | Some x -> parse_extension buf x
-    | None -> `UnknownExtension (etype, buf)
-  in
-  Some data, shift raw (4 + len)
+let parse_server_extension etype buf =
+  match int_to_extension_type etype with
+  | Some SERVER_NAME ->
+    (match parse_hostnames buf with
+    | [] -> `Hostname
+    | _ -> raise_unknown "bad server name indication (multiple names)")
+  | Some KEY_SHARE ->
+    (match parse_keyshare_entry buf with
+    | _, xs when String.length xs <> 0 -> raise_trailing_bytes "server keyshare"
+    | None, _ -> raise (Illegal_parameter "key share group")
+    | Some (g, ks), _ -> `KeyShare (g, ks))
+  | Some PRE_SHARED_KEY ->
+    if String.length buf <> 2
+    then raise_trailing_bytes "server pre_shared_key"
+    else `PreSharedKey (String.get_uint16_be buf 0)
+  | Some SUPPORTED_GROUPS | Some SIGNATURE_ALGORITHMS | Some PADDING ->
+    raise_unknown "invalid extension in server hello!"
+  | Some APPLICATION_LAYER_PROTOCOL_NEGOTIATION ->
+    (match parse_alpn_protocols buf with
+    | [ protocol ] -> `ALPN protocol
+    | _ -> raise_unknown "bad ALPN (none or multiple names)")
+  | Some SUPPORTED_VERSIONS ->
+    let version = parse_selected_version buf in
+    `SelectedVersion version
+  | Some x -> parse_extension buf x
+  | None -> `UnknownExtension (etype, buf)
 
-let parse_encrypted_extension raw =
-  let etype, len, buf = parse_ext raw in
-  let data =
-    match int_to_extension_type etype with
-    | Some SERVER_NAME ->
-      (match parse_hostnames buf with
-      | [] -> `Hostname
-      | _ -> raise_unknown "bad server name indication (multiple names)")
-    | Some SUPPORTED_GROUPS -> `SupportedGroups (parse_supported_groups buf)
-    | Some APPLICATION_LAYER_PROTOCOL_NEGOTIATION ->
-      (match parse_alpn_protocols buf with
-      | [ protocol ] -> `ALPN protocol
-      | _ -> raise_unknown "bad ALPN (none or multiple names)")
-    | Some x ->
-      raise_unknown ("bad encrypted extension " ^ extension_type_to_string x)
-      (* TODO maybe unknown instead? *)
-    | None -> `UnknownExtension (etype, buf)
-  in
-  Some data, shift raw (4 + len)
+let parse_encrypted_extension etype buf =
+  match int_to_extension_type etype with
+  | Some SERVER_NAME ->
+    (match parse_hostnames buf with
+    | [] -> `Hostname
+    | _ -> raise_unknown "bad server name indication (multiple names)")
+  | Some SUPPORTED_GROUPS -> `SupportedGroups (parse_supported_groups buf)
+  | Some APPLICATION_LAYER_PROTOCOL_NEGOTIATION ->
+    (match parse_alpn_protocols buf with
+    | [ protocol ] -> `ALPN protocol
+    | _ -> raise_unknown "bad ALPN (none or multiple names)")
+  | Some x ->
+    raise_unknown ("bad encrypted extension " ^ extension_type_to_string x)
+    (* TODO maybe unknown instead? *)
+  | None -> `UnknownExtension (etype, buf)
 
-let parse_retry_extension raw =
-  let etype, len, buf = parse_ext raw in
-  let data =
-    match int_to_extension_type etype with
-    | Some KEY_SHARE -> begin
-      let group, rt = parse_group buf in
-      if String.length rt <> 0
-      then raise_trailing_bytes "key share"
-      else
-        match group with
-        | None -> raise (Illegal_parameter "key share group")
-        | Some g -> `SelectedGroup g
-      end
-    | Some SUPPORTED_VERSIONS ->
-      let version = parse_selected_version buf in
-      `SelectedVersion version
-    | Some COOKIE ->
-      let c, rt = parse_cookie buf in
-      if String.length rt <> 0 then raise_trailing_bytes "cookie" else `Cookie c
-    | _ -> `UnknownExtension (etype, buf)
-  in
-  Some data, shift raw (4 + len)
+let parse_retry_extension etype buf =
+  match int_to_extension_type etype with
+  | Some KEY_SHARE -> begin
+    let group, rt = parse_group buf in
+    if String.length rt <> 0
+    then raise_trailing_bytes "key share"
+    else
+      match group with
+      | None -> raise (Illegal_parameter "key share group")
+      | Some g -> `SelectedGroup g
+    end
+  | Some SUPPORTED_VERSIONS ->
+    let version = parse_selected_version buf in
+    `SelectedVersion version
+  | Some COOKIE ->
+    let c, rt = parse_cookie buf in
+    if String.length rt <> 0 then raise_trailing_bytes "cookie" else `Cookie c
+  | _ -> `UnknownExtension (etype, buf)
 
 let parse_extensions parse_ext buf =
   let len = String.get_uint16_be buf 0 in
   if String.length buf <> len + 2
   then raise_trailing_bytes "extensions"
-  else parse_list parse_ext (String.sub buf 2 len) []
+  else parse_ext_list parse_ext buf 2
 
 let parse_client_hello buf =
   let client_version = parse_any_version_exn buf in
@@ -623,33 +621,29 @@ let parse_certificate_request_1_2_exn buf =
 
 let parse_certificate_request_1_2 = catch parse_certificate_request_1_2_exn
 
-let parse_certificate_request_extension raw =
-  let etype, len, buf = parse_ext raw in
-  let data =
-    match int_to_extension_type etype with
-    | Some SIGNATURE_ALGORITHMS ->
-      let algos, rt = parse_signature_algorithms buf in
-      if String.length rt <> 0
-      then raise_trailing_bytes "signature algorithms"
-      else `SignatureAlgorithms algos
-    | Some CERTIFICATE_AUTHORITIES ->
-      let cas, rt = parse_cas buf in
-      if String.length rt <> 0
-      then raise_trailing_bytes "certificate authorities"
-      else
-        let cas =
-          List.fold_left
-            (fun cas buf ->
-               match X509.Distinguished_name.decode_der buf with
-               | Ok ca -> ca :: cas
-               | Error _ -> cas)
-            []
-            cas
-        in
-        `CertificateAuthorities (List.rev cas)
-    | _ -> `UnknownExtension (etype, buf)
-  in
-  Some data, shift raw (4 + len)
+let parse_certificate_request_extension etype buf =
+  match int_to_extension_type etype with
+  | Some SIGNATURE_ALGORITHMS ->
+    let algos, rt = parse_signature_algorithms buf in
+    if String.length rt <> 0
+    then raise_trailing_bytes "signature algorithms"
+    else `SignatureAlgorithms algos
+  | Some CERTIFICATE_AUTHORITIES ->
+    let cas, rt = parse_cas buf in
+    if String.length rt <> 0
+    then raise_trailing_bytes "certificate authorities"
+    else
+      let cas =
+        List.fold_left
+          (fun cas buf ->
+             match X509.Distinguished_name.decode_der buf with
+             | Ok ca -> ca :: cas
+             | Error _ -> cas)
+          []
+          cas
+      in
+      `CertificateAuthorities (List.rev cas)
+  | _ -> `UnknownExtension (etype, buf)
 
 let parse_certificate_request_1_3_exn buf =
   let contextlen = String.get_uint8 buf 0 in
@@ -693,9 +687,7 @@ let parse_digitally_signed_1_2 buf =
   | Ok (None, _) -> Error (`Illegal_parameter "unknown signature algorithm")
   | Error (`Decode _) as e -> e
 
-let parse_session_ticket_extension raw =
-  let _, len, _ = parse_ext raw in
-  Some (), shift raw (4 + len)
+let parse_session_ticket_extension _ _ = ()
 
 let parse_session_ticket buf =
   let lifetime = String.get_int32_be buf 0

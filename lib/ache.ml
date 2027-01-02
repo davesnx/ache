@@ -20,6 +20,7 @@ module Body = Body
 module Config = Config
 module Server_connection = Server_connection
 module Client_connection = Client_connection
+module Client_pool = Client_pool
 module Websocket = Websocket
 module Testing = Testing
 
@@ -39,6 +40,8 @@ module Ache_private = struct
 
   module Buffer_pool = struct
     let pooled = Buffer_pool.pooled
+    let take = Buffer_pool.take
+    let give = Buffer_pool.give
   end
 
   module Http_date = Http_date

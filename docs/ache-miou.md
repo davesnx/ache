@@ -236,7 +236,9 @@ Notes for multicore deployments:
 - **Minor heap tuning.** With 8 or more domains, `Server.run` raises each
   serving domain's minor heap to 2M words unless it is already larger. Pass
   `~minor_heap_words` to set a specific size at any domain count, or set
-  `OCAMLRUNPARAM=s=...` for the whole process.
+  `OCAMLRUNPARAM=s=...` for the whole process. This matters most for TLS with
+  many short connections: start a TLS server with
+  `Ache_miou.Server.run_handler`, which sets the minor heap in the same way.
 - **Open file limit.** In containers with a very large `RLIMIT_NOFILE`, lower
   the limit before starting (for example `ulimit -n 65536`) so Miou does not
   allocate oversized per-domain tables at startup.
@@ -245,11 +247,12 @@ Notes for multicore deployments:
   between polls: small keep-alive responses gained 11–20% requests per second
   on one domain with Miou 0.10.2. A busy domain notices new input later; an idle
   one still polls at once.
-- **Many cores on Linux.** Above roughly 8 cores with short-lived connections
-  or TLS, running one single-domain process per core
+- **Many cores on Linux.** One single-domain process per core
   (`Miou_unix.run ~domains:0` with `Server.run` on the same port) avoids
-  cross-domain GC pauses and shared lock contention. Processes do not share
-  in-memory state or TLS session caches.
+  cross-domain GC pauses. With a new TLS connection for each request on 64
+  cores and a 2M-word minor heap, one process with 64 domains costs about the
+  same cycles per request. Processes do not share in-memory state or TLS
+  session caches.
 
 ## Timeouts and graceful stop
 
@@ -346,6 +349,7 @@ Use `ache-miou-tls` for HTTPS servers and clients. Initialize the RNG once with
 `Mirage_crypto_rng_unix.use_default ()` and ignore `SIGPIPE`. As with
 `ache-miou`, your code owns the file descriptor and closes it after the server
 handler returns or after `Client.shutdown`, including when a handshake fails.
+`Ache_miou.Server.run_handler` closes the descriptors that it accepts.
 See [TLS in ache.md](ache.md#tls) for package compatibility notes and how to
 generate local test certificates.
 
@@ -381,15 +385,6 @@ let get_ok = function
 
 let read_file path = In_channel.with_open_bin path In_channel.input_all
 
-let rec clean_up orphans =
-  match Miou.care orphans with
-  | None | Some None -> ()
-  | Some (Some connection) ->
-    (match Miou.await connection with
-    | Ok () -> ()
-    | Error exn -> prerr_endline ("connection error: " ^ Printexc.to_string exn));
-    clean_up orphans
-
 let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   let port = int_of_string Sys.argv.(1) in
@@ -410,25 +405,13 @@ let () =
       ~error_handler
   in
   Miou_unix.run @@ fun () ->
-  let socket = Miou_unix.tcpv4 () in
-  Miou_unix.bind_and_listen
-    ~backlog:128
-    socket
-    Unix.(ADDR_INET (inet_addr_loopback, port));
-  Printf.printf "Listening on https://127.0.0.1:%d\n%!" port;
-  let orphans = Miou.orphans () in
-  let rec accept () =
-    clean_up orphans;
-    let client, client_address = Miou_unix.accept socket in
-    ignore
-      (Miou.async ~orphans (fun () ->
-         Fun.protect
-           ~finally:(fun () -> Miou_unix.close client)
-           (fun () -> handler client client_address))
-       : unit Miou.t);
-    accept ()
-  in
-  accept ()
+  Ache_miou.Server.run_handler
+    ~on_listen:(fun _ ->
+      Printf.printf "Listening on https://127.0.0.1:%d\n%!" port)
+    ~on_error:(fun exn ->
+      prerr_endline ("connection error: " ^ Printexc.to_string exn))
+    ~handler
+    Unix.(ADDR_INET (inet_addr_loopback, port))
 ```
 
 On the client, `Ache_miou_tls.Client.create_connection_with_fd` requires

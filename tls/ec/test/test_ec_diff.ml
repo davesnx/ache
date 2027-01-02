@@ -102,6 +102,43 @@ module P256 = Curve (Tls_ec.P256) (Mirage_crypto_ec.P256) (Digestif.SHA256)
 module P384 = Curve (Tls_ec.P384) (Mirage_crypto_ec.P384) (Digestif.SHA384)
 module P521 = Curve (Tls_ec.P521) (Mirage_crypto_ec.P521) (Digestif.SHA512)
 
+(* Every entry of the table for multiples of the P-256 generator, with either
+   sign: j * 2^(6i) and its opposite, for the 43 windows of 6 bits. *)
+let p256_base_table () =
+  let zero = String.make 32 '\000' in
+  let n =
+    Ohex.decode
+      "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+  in
+  let minus a b =
+    let r = Bytes.create 32
+    and borrow = ref 0 in
+    for i = 31 downto 0 do
+      let v = Char.code a.[i] - Char.code b.[i] - !borrow in
+      borrow := if v < 0 then 1 else 0;
+      Bytes.set_uint8 r i (v land 255)
+    done;
+    Bytes.to_string r
+  in
+  for i = 0 to 42 do
+    for j = 1 to if i = 42 then 15 else 32 do
+      let k = Bytes.of_string zero in
+      let v = j lsl (6 * i mod 8)
+      and at = 31 - (6 * i / 8) in
+      Bytes.set_uint8 k at (v land 255);
+      if at > 0 then Bytes.set_uint8 k (at - 1) (v lsr 8);
+      let k = Bytes.to_string k in
+      List.iter
+        (fun k ->
+           let _, ours = ok "ours" (Tls_ec.P256.Dh.secret_of_octets k) in
+           let _, theirs =
+             ok "theirs" (Mirage_crypto_ec.P256.Dh.secret_of_octets k)
+           in
+           Alcotest.check hex (Ohex.encode k) theirs ours)
+        [ k; minus n k ]
+    done
+  done
+
 let x25519 () =
   for _ = 1 to rounds do
     let a, a_pub = Tls_ec.X25519.gen_key () in
@@ -405,6 +442,7 @@ let () =
         ; Alcotest.test_case "field multiplication" `Quick p256_field_mul
         ; Alcotest.test_case "field squaring" `Quick p256_field_sqr
         ; Alcotest.test_case "scalar multiplication" `Quick p256_scalar_mul
+        ; Alcotest.test_case "generator table" `Quick p256_base_table
         ] )
     ; ( "25519"
       , [ Alcotest.test_case "X25519" `Quick x25519

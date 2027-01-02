@@ -373,6 +373,8 @@ module R = struct
   let request client request = Ache_eio_tls.Client.request client request
   let upgrade = Ache_eio_tls.Client.upgrade
   let shutdown client = Eio.Promise.await (Ache_eio_tls.Client.shutdown client)
+  let is_idle = Ache_eio_tls.Client.is_idle
+  let is_closed = Ache_eio_tls.Client.is_closed
   let truncated = Ache_eio_tls.Truncated
 
   let is_auth_failure = function
@@ -1615,6 +1617,7 @@ let () =
             "peer `Insecure_no_name_check"
             `Quick
             test_peer_insecure
+        ; Alcotest.test_case "client pool" `Quick test_client_pool
         ; Alcotest.test_case "idle timeout" `Quick test_idle_timeout
         ; Alcotest.test_case "head timeout" `Quick test_head_timeout
         ; Alcotest.test_case

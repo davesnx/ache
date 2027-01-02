@@ -52,12 +52,14 @@ mirage-crypto-ec of opam (used by x509 and ache-tls.engine):
   calls the C inversion functions of P-256 of both libraries directly, and
   compares X25519 public keys with opam's and with the ladder on the base
   point.
-- P-256 field and scalar inversion (`ache_mc_p256_inv`,
-  `ache_mc_np256_inv` in `p256_stubs.c` and `np256_stubs.c`) use Fermat's
-  little theorem, x^(p-2) and x^(n-2), with a fixed sequence of fiat-crypto
-  multiplications and squarings, in place of the divstep inversion of
-  `inversion_template.h`. The result is the same (x^-1 * R, and 0 for 0).
-  The divstep inversion is replaced by these Fermat chains, so the
+- Inversion modulo p and n of P-256 (`ache_mc_p256_inv`, `ache_mc_np256_inv`)
+  and modulo 2^255 - 19 (`fe_loose_invert`, `fe4_invert`) use
+  `src/native/modinv64.h`, in place of the divstep inversion of
+  `inversion_template.h` and of BoringSSL's Fermat chain. It is the
+  constant-time safegcd algorithm of Bernstein and Yang, after
+  `src/modinv64_impl.h` of libsecp256k1 (Copyright (c) 2020 Peter Dettman, MIT
+  license) without its vartime variant and debug checks. The result is the same
+  (0 for 0). As P-256 does not use the divstep inversion any more, the
   generated functions that only it used are removed by hand (C warnings
   are errors, and these static functions became unused):
   - `p256_64.h`: `fiat_p256_opp`, `fiat_p256_msat`,
@@ -93,6 +95,31 @@ mirage-crypto-ec of opam (used by x509 and ache-tls.engine):
   by a Montgomery multiplication written for ache with MULX
   (`mont_mulx.h`), which gives the same results; other CPUs and platforms
   use the fiat-crypto code as before.
+- With ADX too, the P-256 field multiplication and squaring are inline
+  assembly written for ache in `p256_stubs.c` (`p256_mul_adx`,
+  `p256_square_adx`), and so are field addition and subtraction
+  (`p256_add_x86`, `p256_sub_x86`). `test/test_ec_diff.ml` compares the results with opam's.
+- ECDSA verification computes u1 * G + u2 * Q in one pass
+  (`ache_mc_p*_double_scalar_mult_vartime`, `point_operations.h`): width-8 wNAF
+  over 64 affine odd multiples of G, which `gen_tables.exe` adds to the tables
+  (`generator_odd_multiples`), and width-5 wNAF over odd multiples of Q. It
+  runs in variable time and takes public values only: signing and key exchange
+  do not use it. `Dsa.verify` compares r * Z^2 with X, which needs no field
+  inversion. The generator checks the added tables with their own digests.
+- P-256 fixed-base multiplication (`scalar_mult_base_signed` in
+  `p256_stubs.c`, for signing and key generation) uses 43 signed 6-bit windows
+  over affine points (`generator_signed_windows`, made by `gen_tables.exe` in
+  place of mirage-crypto-ec's table) and mixed additions. It reads every entry
+  of a window for each digit. P-384 and P-521 use the code of `point_operations.h`
+  as before.
+- The nonces of RFC 6979 come from `K_gen_hmac`, HMAC-DRBG written for ache on a
+  `hmac` function, in place of `Mirage_crypto_rng.Hmac_drbg`: P-256 uses
+  `Tls_crypto.SHA256`, with the SHA extensions. The signatures are the same.
+- X25519 public keys on CPUs with BMI2 and ADX (`x25519_public_adx` in
+  `curve25519_64_adx.h`) use the same table and formulas as
+  `x25519_ge_scalarmult_base` on the 4 x 64-bit field below. In that file
+  `fe4_add` and `fe4_sub` are inline assembly written for ache, and `fe4_cswap`
+  exchanges in place.
 - X25519 shared secrets on x86-64 (ELF or Mach-O, GCC or Clang): when CPUID
   reports BMI2 and ADX, `ache_mc_x25519_scalar_mult_generic` runs
   `x25519_scalar_mult_adx` (4 x 64-bit limbs, field multiplication and

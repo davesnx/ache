@@ -106,11 +106,10 @@ let read_tcp t buffer ~off ~len =
   | n -> n
 
 let pull t =
-  match
+  let n =
     read_tcp t (Tls_input.read_buffer t.input) ~off:0 ~len:Tls_input.read_size
-  with
-  | 0 -> ()
-  | n -> feed t (Tls_input.received t.input t.session n)
+  in
+  feed t (Tls_input.received t.input t.session n)
 
 let ended t = Tls_session.ended t.session
 
@@ -191,6 +190,7 @@ module Io = struct
            (Tls_output.buffer t.records)
        with
       | () ->
+        Tls_output.written t.records;
         release t;
         drain t;
         `Ok length
@@ -350,5 +350,6 @@ module Client = struct
 
   let shutdown t = Client.shutdown t.client
   let is_closed t = Client.is_closed t.client
+  let is_idle t = Client.is_idle t.client
   let upgrade t impl = Client.upgrade t.client impl
 end

@@ -24,15 +24,6 @@ let get_ok = function
 
 let read_file path = In_channel.with_open_bin path In_channel.input_all
 
-let rec clean_up orphans =
-  match Miou.care orphans with
-  | None | Some None -> ()
-  | Some (Some connection) ->
-    (match Miou.await connection with
-    | Ok () -> ()
-    | Error exn -> prerr_endline ("connection error: " ^ Printexc.to_string exn));
-    clean_up orphans
-
 let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   let port = int_of_string Sys.argv.(1) in
@@ -53,22 +44,10 @@ let () =
       ~error_handler
   in
   Miou_unix.run @@ fun () ->
-  let socket = Miou_unix.tcpv4 () in
-  Miou_unix.bind_and_listen
-    ~backlog:128
-    socket
-    Unix.(ADDR_INET (inet_addr_loopback, port));
-  Printf.printf "Listening on https://127.0.0.1:%d\n%!" port;
-  let orphans = Miou.orphans () in
-  let rec accept () =
-    clean_up orphans;
-    let client, client_address = Miou_unix.accept socket in
-    ignore
-      (Miou.async ~orphans (fun () ->
-         Fun.protect
-           ~finally:(fun () -> Miou_unix.close client)
-           (fun () -> handler client client_address))
-       : unit Miou.t);
-    accept ()
-  in
-  accept ()
+  Ache_miou.Server.run_handler
+    ~on_listen:(fun _ ->
+      Printf.printf "Listening on https://127.0.0.1:%d\n%!" port)
+    ~on_error:(fun exn ->
+      prerr_endline ("connection error: " ^ Printexc.to_string exn))
+    ~handler
+    Unix.(ADDR_INET (inet_addr_loopback, port))

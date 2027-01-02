@@ -1550,13 +1550,7 @@ struct
         socket;
       Lwt.return { connection; runtime; close; socket; unread; reuse }
 
-    let request
-          t
-          ?flush_headers_immediately
-          request
-          ~error_handler
-          ~response_handler
-      =
+    let close_if_stale t =
       (* Past the [Keep-Alive] deadline, the request gets [`Connection_closed]
          and nothing is written. *)
       (match t.reuse.deadline with
@@ -1564,15 +1558,28 @@ struct
         Upgradable.shutdown t.runtime;
         Lwt.async t.close
       | Some _ | None -> ());
-      t.reuse.deadline <- None;
-      Option.iter Timeout.stop t.reuse.timer;
-      t.reuse.timer <- None;
       (* Response bytes that wait on an idle connection would be taken as the
          response to this request: close the connection instead. *)
       if
         Ache.Ache_private.Client_connection.is_waiting t.connection
         && (!(t.unread) || Idle.input_waiting t.socket)
-      then Upgradable.shutdown t.runtime;
+      then Upgradable.shutdown t.runtime
+
+    let is_idle t =
+      close_if_stale t;
+      Ache.Ache_private.Client_connection.is_waiting t.connection
+
+    let request
+          t
+          ?flush_headers_immediately
+          request
+          ~error_handler
+          ~response_handler
+      =
+      close_if_stale t;
+      t.reuse.deadline <- None;
+      Option.iter Timeout.stop t.reuse.timer;
+      t.reuse.timer <- None;
       Ache.Client_connection.request
         t.connection
         ?flush_headers_immediately

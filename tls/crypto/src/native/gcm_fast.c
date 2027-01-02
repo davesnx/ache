@@ -1,5 +1,5 @@
-/* AES-GCM in one call: CTR, GHASH and the tag, for AES-NI with PCLMULQDQ
- * and for VAES with VPCLMULQDQ on AVX-512.
+/* AES-GCM in one call: CTR, GHASH and the tag, for AES-NI with PCLMULQDQ,
+ * for VAES with VPCLMULQDQ on AVX-512, and for AES with PMULL on arm64.
  *
  * GHASH works on byte-reversed blocks. The key table holds
  * K_i = H^i * x^-1 mod P, so that the carry-less product of a block and K_i,
@@ -14,10 +14,12 @@
  */
 
 #include "mirage_crypto.h"
+#include "arm64_crypto.h"
 
 #define GCM_TAB_ENTRIES 19
 
-#if defined (__mc_ACCELERATE__) && defined (__x86_64__)
+#if (defined (__mc_ACCELERATE__) && defined (__x86_64__)) || defined (ARM64_CRYPTO)
+#define GCM_ENABLED
 
 #define xor(a, b) _mm_xor_si128 (a, b)
 
@@ -27,14 +29,26 @@ static inline void wipe (void *p, size_t n) {
 }
 
 static inline __m128i bswap128 (__m128i x) {
+#if defined (ARM64_CRYPTO)
+  x = vrev64q_u8 (x);
+  return vextq_u8 (x, x, 8);
+#else
   return _mm_shuffle_epi8 (x, _mm_set_epi8 (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
+#endif
 }
 
 static inline void clmul_acc (__m128i a, __m128i k, __m128i *lo, __m128i *mid, __m128i *hi) {
+#if defined (ARM64_CRYPTO)
+  __m128i swapped = vextq_u8 (a, a, 8);
+  *lo  = xor (*lo, arm64_clmul_0x00 (a, k));
+  *hi  = xor (*hi, arm64_clmul_0x11 (a, k));
+  *mid = xor (*mid, xor (arm64_clmul_0x00 (swapped, k), arm64_clmul_0x11 (swapped, k)));
+#else
   *lo  = xor (*lo, _mm_clmulepi64_si128 (a, k, 0x00));
   *hi  = xor (*hi, _mm_clmulepi64_si128 (a, k, 0x11));
   *mid = xor (*mid, xor (_mm_clmulepi64_si128 (a, k, 0x01),
                          _mm_clmulepi64_si128 (a, k, 0x10)));
+#endif
 }
 
 static inline __m128i reduce128 (__m128i lo, __m128i mid, __m128i hi) {
@@ -205,7 +219,11 @@ static inline __m128i ctr_ghash128 (const aes_keys *ks, int rounds, const __m128
 }
 
 static inline int tag_differs (__m128i a, __m128i b) {
+#if defined (ARM64_CRYPTO)
+  return vmaxvq_u8 (veorq_u8 (a, b)) != 0;
+#else
   return _mm_movemask_epi8 (_mm_cmpeq_epi8 (a, b)) != 0xffff;
+#endif
 }
 
 static inline void __attribute__ ((always_inline))
@@ -283,7 +301,7 @@ static int gcm_dec128 (const uint8_t *rk, int rounds, const uint8_t *tab, const 
   return r;
 }
 
-#if defined (__GNUC__)
+#if defined (__x86_64__) && defined (__GNUC__)
 #define GCM_AVX512_ENABLED
 #define AVX512 __attribute__ ((target ("avx512f,avx512bw,avx512vl,vaes,vpclmulqdq")))
 
@@ -539,17 +557,21 @@ static AVX512 int gcm_dec512 (const uint8_t *rk, int rounds, const uint8_t *tab,
   GCM_ROUNDS_SWITCH (DEC512, rounds, r, rk, tab, iv, ivlen, ad, alen, src, tag, dst, n)
   return r;
 }
-#endif /* __GNUC__ */
+#endif /* __x86_64__ && __GNUC__ */
 
 static int gcm_impl (void) {
+#if defined (ARM64_CRYPTO)
+  return arm64_crypto;
+#else
   int impl = ache_mc_detected_cpu_features.gcm;
 #if !defined (GCM_AVX512_ENABLED)
   if (impl > 1) impl = 1;
 #endif
   return impl;
+#endif
 }
 
-#else /* __mc_ACCELERATE__ && __x86_64__ */
+#else /* GCM_ENABLED */
 
 static int gcm_impl (void) { return 0; }
 
@@ -564,7 +586,7 @@ CAMLprim value ache_mc_gcm_tab_size (__unit ()) {
 }
 
 CAMLprim value ache_mc_gcm_init (value h, value tab) {
-#if defined (__mc_ACCELERATE__) && defined (__x86_64__)
+#if defined (GCM_ENABLED)
   if (gcm_impl () > 0) gcm_init (_st_uint8 (h), _bp_uint8 (tab));
 #else
   (void) h; (void) tab;
@@ -576,7 +598,7 @@ CAMLprim value
 ache_mc_gcm_enc (value rk, value rounds, value tab, value iv, value ad,
                  value src, value src_off, value dst, value dst_off, value tag_off, value len,
                  value trailer) {
-#if defined (__mc_ACCELERATE__) && defined (__x86_64__)
+#if defined (GCM_ENABLED)
 #if defined (GCM_AVX512_ENABLED)
   if (gcm_impl () == 2) {
     gcm_enc512 (_st_uint8 (rk), Int_val (rounds), _st_uint8 (tab),
@@ -603,7 +625,7 @@ CAMLprim value
 ache_mc_gcm_dec (value rk, value rounds, value tab, value iv, value ad,
                  value src, value src_off, value tag_off, value dst, value dst_off, value len) {
   int ok = 0;
-#if defined (__mc_ACCELERATE__) && defined (__x86_64__)
+#if defined (GCM_ENABLED)
 #if defined (GCM_AVX512_ENABLED)
   if (gcm_impl () == 2) {
     ok = gcm_dec512 (_st_uint8 (rk), Int_val (rounds), _st_uint8 (tab),

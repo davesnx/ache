@@ -13,24 +13,41 @@ let size = 5 + 0x4000 + 0x800
    No read is longer (decision 0030). *)
 let read_size = 5 + 0x4000 + 0x100
 
+(* The largest string of the minor heap: a [size] one for each connection is
+   allocated in the major heap. *)
+let small = 2040
+
 type t =
-  { read : Ache.Bigstring.t
-  ; input : Bytes.t
+  { mutable read : Ache.Bigstring.t
+  ; mutable input : Bytes.t (* [small] bytes at first, then [size] *)
   ; mutable filled : int
   ; mutable spare : Bytes.t
   ; mutable responses : string list
   }
 
 let create () =
-  { read = Ache.Bigstring.create read_size
-  ; input = Bytes.create size
+  { read = Ache.Bigstring.empty
+  ; input = Bytes.create small
   ; filled = 0
   ; spare = Bytes.empty
   ; responses = []
   }
 
-(* A read of the TCP flow goes here, at offset 0, at most [read_size] bytes. *)
-let read_buffer t = t.read
+(* A read of the TCP flow goes here, at offset 0, at most [read_size] bytes. The
+   buffer comes from the domain's pool, and [received] gives it back. After a
+   read that fails the connection keeps it. *)
+let read_buffer t =
+  if Ache.Bigstring.length t.read = 0
+  then t.read <- Ache.Ache_private.Buffer_pool.take read_size;
+  t.read
+
+(* Makes room for [n] bytes after those in [input]; at most [room t]. *)
+let reserve t n =
+  if t.filled + n > Bytes.length t.input
+  then (
+    let input = Bytes.create size in
+    Bytes.blit t.input 0 input 0 t.filled;
+    t.input <- input)
 
 (* Room in [input]: at most [read_size] bytes buffered, unless a TLS 1.2 record
    is larger. *)
@@ -106,6 +123,7 @@ let rec append t session src_off n =
   then Ok ()
   else
     let k = Int.min n (room t) in
+    reserve t k;
     Ache.Bigstring.unsafe_blit_to_bytes
       t.read
       ~src_off
@@ -117,8 +135,14 @@ let rec append t session src_off n =
     | Ok () -> (append [@tailcall]) t session (src_off + k) (n - k)
     | Error _ as error -> error
 
-(* [n] bytes were read into [read_buffer t]. The responses of the records come
-   back as one string, as from [Tls_session.feed]. *)
+let release_read t =
+  let read = t.read in
+  t.read <- Ache.Bigstring.empty;
+  Ache.Ache_private.Buffer_pool.give read
+
+(* [n] bytes were read into [read_buffer t], none at the end of the input. The
+   responses of the records come back as one string, as from
+   [Tls_session.feed]. *)
 let received t session n =
   if
     t.filled = 0
@@ -128,17 +152,19 @@ let received t session n =
          lor Char.code (Ache.Bigstring.unsafe_get t.read 4))
        = n
   then (
+    reserve t n;
     Ache.Bigstring.unsafe_blit_to_bytes
       t.read
       ~src_off:0
       t.input
       ~dst_off:0
       ~len:n;
+    release_read t;
     feed_record t session 0 n)
   else
-    match append t session 0 n with
-    | Ok () -> responses t
-    | Error error -> Error error
+    let appended = append t session 0 n in
+    release_read t;
+    match appended with Ok () -> responses t | Error error -> Error error
 
 (* Where a TCP read goes in a buffer of [len] bytes that is larger than a
    record, for [decrypt]: after room for the part of a record in [input]. *)
@@ -158,6 +184,7 @@ let decrypt t session buffer ~off ~skip n =
     else
       let wanted = if t.filled < 5 then 5 else record_length t in
       let k = Int.min (wanted - t.filled) (src_end - src) in
+      reserve t k;
       Ache.Bigstring.unsafe_blit_to_bytes
         buffer
         ~src_off:src
@@ -182,7 +209,8 @@ let decrypt t session buffer ~off ~skip n =
    [ready] and the session is not [Tls_session.waiting]. *)
 let rec poll t session ~ready ~feed fd =
   if (not (Tls_session.waiting session)) && ready ()
-  then
+  then (
+    reserve t (room t);
     match Unix.read fd t.input t.filled (room t) with
     | 0 -> Tls_session.set_tcp_eof session
     | n ->
@@ -191,4 +219,4 @@ let rec poll t session ~ready ~feed fd =
         (match records t session 0 with
         | Ok () -> responses t
         | Error error -> Error error);
-      (poll [@tailcall]) t session ~ready ~feed fd
+      (poll [@tailcall]) t session ~ready ~feed fd)

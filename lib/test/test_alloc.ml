@@ -273,6 +273,65 @@ let test_streamed_refills () =
       (respond ())
   done
 
+let test_chunked_uploads () =
+  let module Server = Server_connection in
+  let chunk = String.make 0x1000 'x' in
+  let chunks = 16 in
+  let input =
+    "POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n"
+    ^ String.concat "" (List.init chunks (fun _ -> "1000\r\n" ^ chunk ^ "\r\n"))
+    ^ "0\r\n\r\n"
+  in
+  let input = Bigstring.of_string input ~off:0 ~len:(String.length input) in
+  let buffers = ref []
+  and received = ref 0 in
+  let conn =
+    Server.create (fun reqd ->
+      let body = Request_descriptor.request_body reqd in
+      let rec read () =
+        Body.Reader.schedule_read
+          body
+          ~on_eof:(fun () ->
+            Request_descriptor.respond_with_string
+              reqd
+              (Response.create
+                 ~headers:(Headers.of_list [ "content-length", "0" ])
+                 `OK)
+              "")
+          ~on_error:ignore
+          ~on_read:(fun buffer ~off:_ ~len ->
+            buffers := buffer :: !buffers;
+            received := !received + len;
+            read ())
+      in
+      read ())
+  in
+  let rec write () =
+    match Server.next_write_operation conn with
+    | `Write vs ->
+      Server.report_write_result conn (`Ok (Iovec.lengthv vs));
+      write ()
+    | `Yield -> ()
+    | `Close _ -> Alcotest.fail "connection closed"
+  in
+  let upload () =
+    buffers := [];
+    received := 0;
+    let len = Bigstring.length input in
+    Alcotest.(check int) "request" len (Server.read conn input ~off:0 ~len);
+    write ();
+    Alcotest.(check int) "body" (chunks * 0x1000) !received;
+    !buffers
+  in
+  let first = upload () in
+  for i = 2 to 4 do
+    List.iter
+      (fun buffer ->
+         if not (List.memq buffer first)
+         then Alcotest.failf "upload %d allocated a body buffer" i)
+      (upload ())
+  done
+
 let test_released_connections () =
   let module Server = Server_connection in
   let size = 0x10000 in
@@ -473,6 +532,7 @@ let tests =
   ; "short writes on a long queue", `Quick, test_short_writes
   ; "one slice per write allocates linearly", `Quick, test_retry_slices
   ; "streamed responses refill from the pool", `Quick, test_streamed_refills
+  ; "chunked uploads reuse the body buffer", `Quick, test_chunked_uploads
   ; ( "closed connections give their pooled buffers back"
     , `Quick
     , test_released_connections )

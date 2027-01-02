@@ -112,9 +112,8 @@ let group_to_id : group -> int = function
   | `X25519 -> 29
 
 let supported_groups : group list = [ `X25519; `P384; `P256; `P521 ]
-
-let group_of_id id =
-  List.find_opt (fun g -> group_to_id g = id) supported_groups
+let groups_by_id = List.map (fun g -> group_to_id g, g) supported_groups
+let group_of_id id = find_id id groups_by_id
 
 let pp_group ppf (g : group) =
   Fmt.string
@@ -185,9 +184,10 @@ let signature_algorithms : signature_algorithm list =
   ; `RSA_PKCS1_SHA512
   ]
 
-let signature_algorithm_of_id id =
-  List.find_opt (fun sa -> (signature_scheme sa).id = id) signature_algorithms
+let signature_algorithms_by_id =
+  List.map (fun sa -> (signature_scheme sa).id, sa) signature_algorithms
 
+let signature_algorithm_of_id id = find_id id signature_algorithms_by_id
 let pp_signature_algorithm ppf sa = Fmt.string ppf (signature_scheme sa).name
 let tls13_sigalg sa = (signature_scheme sa).tls13
 

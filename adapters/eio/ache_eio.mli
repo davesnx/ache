@@ -248,8 +248,8 @@ module Server : sig
       the minor heap of the calling domain only, and [OCAMLRUNPARAM] sets it
       in every domain of the process.
       Each domain keeps the read and write buffers of ended connections for
-      its next connections: at most 4 sizes of up to 64 KiB, and at most 64
-      buffers and 256 KiB per size.
+      its next connections: at most 6 sizes of up to 64 KiB, and at most 512
+      buffers and 32 MiB per size.
 
       When [tcp_nodelay] is [true], [run] sets [TCP_NODELAY] on each
       accepted socket before it is served, so that small writes are sent at
@@ -334,6 +334,11 @@ module Client : sig
 
   val shutdown : t -> unit Eio.Promise.t
   val is_closed : t -> bool
+
+  val is_idle : t -> bool
+  (** [is_idle t] is [true] when [t] is open, no request waits for a response
+      and [t] can be reused. It first looks at [t] as {!request} does, and
+      closes it for the same reasons. For {!Ache.Client_pool}. *)
 
   val upgrade : t -> Ache.Runtime.impl -> unit
   (** [upgrade t impl] shuts down the HTTP state of [t] and hands reading and

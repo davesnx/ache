@@ -622,6 +622,103 @@ let check_body_splits ~summary ~body input =
     ; sized 4097 input
     ]
 
+(* A chunk that is complete in one read takes a shorter path. *)
+let test_complete_and_split_chunks () =
+  let bytes n = String.make n 'x' in
+  List.iter
+    (fun (body, errors, received) ->
+       List.iter
+         (fun chunks ->
+            let s = run_server ~eof:true chunks in
+            let msg = Printf.sprintf "%S" body in
+            Alcotest.(check (list string)) msg errors s.errors;
+            Alcotest.(check (list request_body))
+              msg
+              [ chunked_summary, received ]
+              s.requests)
+         (all_splits (chunked_head ^ body)))
+    [ ( "5\r\nhello\r\nA\r\n0123456789\r\n0a\r\n0123456789\r\n0\r\n\r\n"
+      , []
+      , "hello01234567890123456789" )
+    ; ( "0005\r\nhello\r\n00005\r\nhello\r\n5;a=b\r\nhello\r\n0\r\nT: v\r\n\r\n"
+      , []
+      , "hellohellohello" )
+    ; ( "5\r\nhello\r\n5\r\nhelloX\n0\r\n\r\n"
+      , [ "Bad_request" ]
+      , "incomplete: hellohello" )
+    ; ( "5\r\nhello\r\n5\r\nhello\rX0\r\n\r\n"
+      , [ "Bad_request" ]
+      , "incomplete: hellohello" )
+    ; ( "5\r\nhello\r\n5\rXhello\r\n0\r\n\r\n"
+      , [ "Bad_request" ]
+      , "incomplete: hello" )
+    ; ( "5\r\nhello\r\n\r\nhello\r\n0\r\n\r\n"
+      , [ "Bad_request" ]
+      , "incomplete: hello" )
+    ; "1\r\na\r\n1\r\na\r\n7\r\nb\r\n1\r\nc\r\n0\r\n\r\n", [], "aab\r\n1\r\nc"
+    ; ( "5\r\nhello\r\n5\r\nhello\r\n;\r\nhello\r\n0\r\n\r\n"
+      , [ "Bad_request" ]
+      , "incomplete: hellohello" )
+    ; ( "00a\r\n0123456789\r\n00a\r\n0123456789\r\n00a\rX0123456789\r\n0\r\n\r\n"
+      , [ "Bad_request" ]
+      , "incomplete: 01234567890123456789" )
+    ; ( "1\r\na\r\n1\r\nb\r\n1\r\nc\rX0\r\n\r\n"
+      , [ "Bad_request" ]
+      , "incomplete: abc" )
+    ; ( "00a\r\n\
+         0123456789\r\n\
+         00b\r\n\
+         0123456789a\r\n\
+         00B\r\n\
+         0123456789a\r\n\
+         0\r\n\
+         \r\n"
+      , []
+      , "01234567890123456789a0123456789a" )
+    ; ( "5\r\nhello\r\n5\r\nhello\r\n5 \r\nhello\r\n0\r\n\r\n"
+      , [ "Bad_request" ]
+      , "incomplete: hellohello" )
+    ];
+  (* A complete chunk gives back to the overhead budget as a split one does. *)
+  let padded = "1;" ^ String.make 1000 'e' ^ "\r\nx\r\n" in
+  let repeat n s = String.concat "" (List.init n (fun _ -> s)) in
+  let input =
+    chunked_head
+    ^ repeat 16 padded
+    ^ "200\r\n"
+    ^ bytes 512
+    ^ "\r\n"
+    ^ padded
+    ^ "0\r\n\r\n"
+  in
+  List.iter
+    (fun chunks ->
+       let s = run_server chunks in
+       Alcotest.(check (list string)) "budget" [] s.errors;
+       Alcotest.(check (list request_body))
+         "budget"
+         [ chunked_summary, bytes 529 ]
+         s.requests)
+    [ [ input ]; every_byte input; sized 7 input; sized 600 input ]
+
+(* Chunks of the same size and of other sizes, past the room of the buffer. *)
+let test_chunk_runs () =
+  let body = body_bytes 200_000 in
+  let input sizes = chunked_head ^ chunked_of_sizes body sizes in
+  List.iter
+    (fun sizes ->
+       let input = input sizes in
+       List.iter
+         (fun chunks ->
+            let s = run_server chunks in
+            Alcotest.(check (list string)) "errors" [] s.errors;
+            Alcotest.(check (list request_body))
+              "body"
+              [ chunked_summary, body ]
+              s.requests)
+         [ [ input ]; sized 1000 input; sized 65536 input ])
+    [ [ 256 ]; [ 1; 1; 1; 16; 16; 15 ]; [ 4096; 4096; 4095 ]; [ 65535; 65535 ] ]
+
 let test_large_body_every_split () =
   let body = body_bytes 10_000 in
   check_body_splits
@@ -1525,11 +1622,16 @@ let test_chunk_overhead_budget () =
     (chunked_head
     ^ String.concat "" (List.init 16 (fun _ -> line))
     ^ "0\r\n\r\n");
+  (* A chunk without overhead first does not raise the budget. *)
+  let plain = String.make 512 'x' in
   check_overhead_rejected
     (chunked_head
+    ^ "5\r\nxxxxx\r\n200\r\n"
+    ^ plain
+    ^ "\r\n"
     ^ String.concat "" (List.init 20 (fun _ -> line))
     ^ "0\r\n\r\n")
-    ~body:(String.make 16 'a')
+    ~body:("xxxxx" ^ plain ^ String.make 16 'a')
 
 let test_chunk_overhead_boundary () =
   let config = { Config.default with max_header_size = 0x8000 } in
@@ -1864,7 +1966,11 @@ let tests =
   ; "interleaved connections", `Quick, test_interleaved_connections
   ; "shutdown with a suspended parse", `Quick, test_shutdown_suspended
   ; "10 KB bodies in many splits", `Quick, test_large_body_every_split
+  ; ( "complete and split chunks read the same"
+    , `Quick
+    , test_complete_and_split_chunks )
   ; "100,000 one-byte chunks in one read", `Quick, test_many_small_chunks
+  ; "runs of chunks", `Quick, test_chunk_runs
   ; "chunk overhead budget at every split", `Quick, test_chunk_overhead_budget
   ; ( "chunk overhead budget: 16 KiB, then one byte more"
     , `Quick

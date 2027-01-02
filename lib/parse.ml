@@ -843,6 +843,7 @@ module Reader = struct
     ; mutable buffer : Bigstring.t
     ; mutable buffered : int
     ; mutable paused : bool
+    ; mutable queue_full : bool
     ; mutable closed : bool
     ; mutable wakeup : Optional_thunk.t
     ; mutable spare_body_buffer : Bigstring.t
@@ -867,6 +868,7 @@ module Reader = struct
     ; buffer = Bigstring.empty
     ; buffered = 0
     ; paused = false
+    ; queue_full = false
     ; closed = false
     ; wakeup = Optional_thunk.none
     ; spare_body_buffer = Bigstring.empty
@@ -878,6 +880,7 @@ module Reader = struct
   let is_closed t = t.closed
   let resume t = t.paused <- false
   let pause t = t.paused <- true
+  let set_queue_full t full = t.queue_full <- full
 
   let on_wakeup t k =
     if is_closed t
@@ -1355,6 +1358,22 @@ module Reader = struct
         false)
     | _ -> false
 
+  (* Reads the complete chunks at [off] that have a short size line, and returns
+     their length. [section] parses any other chunk. *)
+  let whole_chunks t reader bs off stop =
+    if t.limit < 6
+    then 0
+    else
+      let chunks = Body.Reader.write_whole_chunks reader bs ~off ~stop in
+      let read = chunks lsr 40
+      and data = (chunks lsr 20) land 0xfffff
+      and count = chunks land 0xfffff in
+      (* As [chunk_size_line] does, with [line = read - data - (2 * count)]:
+         each of these lines takes less from the budget than its chunk gives
+         back. *)
+      t.excess <- Int.max 0 (t.excess + read - (18 * count) - (3 * data));
+      read
+
   let step t bs ~off ~len more =
     match t.state with
     | Failed _ | Body { framing = Chunk_size_done; _ } -> 0
@@ -1367,12 +1386,16 @@ module Reader = struct
       0
     | Head_done -> 0
     | Cancelled -> len
-    | Between_messages when len = 0 || t.paused || t.closed -> 0
+    | Between_messages when len = 0 || t.paused || t.queue_full || t.closed -> 0
     | Between_messages ->
       t.state <- Start_line;
       t.excess <- 0;
       section t bs ~off ~len more
     | (Start_line | Fields | Body _) when len = 0 && more = Incomplete -> 0
+    | Body { framing = Chunk_size; reader }
+      when t.fed = 0 && off >= 0 && len <= Bigstring.length bs - off ->
+      let read = whole_chunks t reader bs off (off + len) in
+      if read = 0 then section t bs ~off ~len more else read
     | Start_line | Fields | Body { framing = Chunk_size | Trailers; _ } ->
       section t bs ~off ~len more
     | Body ({ framing = Until_close; _ } as b) ->
@@ -1466,16 +1489,17 @@ module Reader = struct
 
   let expected_body_bytes t =
     match t.state with
-    | Body { framing = Fixed | Chunk_data; _ } ->
+    | Body { framing = Fixed; _ } ->
       let remaining = t.out.remaining in
       if remaining < 0 then max_int else remaining
-    | Body { framing = Until_close; _ } -> max_int
     | Body
         { framing =
-            ( Chunk_size | Chunk_size_done | Chunk_cr | Chunk_lf | Trailers
-            | Body_done )
+            ( Until_close | Chunk_size | Chunk_size_done | Chunk_data | Chunk_cr
+            | Chunk_lf )
         ; _
-        }
+        } ->
+      max_int
+    | Body { framing = Trailers | Body_done; _ }
     | Between_messages | Start_line | Fields | Head_done | Failed _ | Cancelled
       ->
       0

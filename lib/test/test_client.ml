@@ -1236,6 +1236,34 @@ let release_gives_request_bodies_back () =
     (written + 1)
     (large ())
 
+(* [is_idle] can let another fiber run: here it runs [meanwhile]. *)
+let pool_during_take () =
+  let meanwhile = ref ignore in
+  let pool =
+    Client_pool.create
+      ~is_idle:(fun name ->
+        let f = !meanwhile in
+        meanwhile := ignore;
+        f ();
+        name <> "busy")
+      ~is_closed:(fun _ -> false)
+      ~close:ignore
+  in
+  let taken = Alcotest.(check (option string)) in
+  List.iter (Client_pool.add pool) [ "b"; "a"; "busy" ];
+  (meanwhile :=
+     fun () -> taken "another take" (Some "a") (Client_pool.take pool));
+  taken "this take" (Some "b") (Client_pool.take pool);
+  Client_pool.add pool "a";
+  (meanwhile :=
+     fun () ->
+       Alcotest.(check (list string))
+         "all, with the one looked at"
+         [ "a"; "busy" ]
+         (Client_pool.remove_all pool));
+  taken "none after remove_all" None (Client_pool.take pool);
+  Alcotest.(check (list string)) "empty" [] (Client_pool.remove_all pool)
+
 let tests =
   [ both "response body cut short calls on_error, not on_eof" response_body_end
   ; both "unsolicited response is an error, not an exception" unsolicited
@@ -1319,4 +1347,5 @@ let tests =
   ; ( "a finished request body gives its buffer back"
     , `Quick
     , release_gives_request_bodies_back )
+  ; "pool: calls during a take", `Quick, pool_during_take
   ]

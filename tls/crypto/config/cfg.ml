@@ -25,8 +25,9 @@ let () =
     match defines with (_, Switch true) :: _ -> `macos | _ -> `unknown
   in
   let accelerate_flags =
-    match arch with
-    | `x86_64 -> [ "-DACCELERATE"; "-mssse3"; "-maes"; "-mpclmul" ]
+    match arch, os with
+    | `x86_64, _ -> [ "-DACCELERATE"; "-mssse3"; "-maes"; "-mpclmul" ]
+    | `arm64, `unknown -> [ "-march=armv8-a+crypto" ]
     | _ -> []
   in
   let ent_flags =

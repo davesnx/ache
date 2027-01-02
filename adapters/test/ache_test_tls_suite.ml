@@ -727,6 +727,8 @@ module type RUNTIME = sig
 
   val upgrade : client -> Runtime.impl -> unit
   val shutdown : client -> unit io
+  val is_idle : client -> bool
+  val is_closed : client -> bool
   val truncated : exn
   val is_auth_failure : exn -> bool
   val is_reset : exn -> bool
@@ -948,6 +950,90 @@ module Make (R : RUNTIME) = struct
       in
       Alcotest.check body_result "first" (Ok "/a") a;
       Alcotest.check body_result "second" (Ok "/b") b;
+      return ())
+
+  (* A pool gives an idle connection again, never one that has a request, and
+     closes and forgets the closed ones. *)
+  let test_client_pool () =
+    with_server (fun connect ->
+      let connections = ref 0 in
+      let dropped = ref [] in
+      let pool =
+        Client_pool.create ~is_idle ~is_closed ~close:(fun connection ->
+          dropped := connection :: !dropped)
+      in
+      let take () =
+        match Client_pool.take pool with
+        | Some connection -> return connection
+        | None ->
+          incr connections;
+          let* socket = connect () in
+          client socket
+      in
+      let send connection target =
+        let* _, body = request connection (get target) in
+        Alcotest.check body_result target (Ok target) body;
+        return ()
+      in
+      let* a = take () in
+      let* b = take () in
+      Alcotest.(check int) "both busy" 2 !connections;
+      let* (), () =
+        both
+          (fun () ->
+             let sent = send a "/a" in
+             Client_pool.add pool a;
+             sent)
+          (fun () ->
+             let sent = send b "/b" in
+             Client_pool.add pool b;
+             sent)
+      in
+      let rec again n =
+        if n = 0
+        then return ()
+        else
+          let* connection = take () in
+          let* () = send connection "/again" in
+          Client_pool.add pool connection;
+          again (n - 1)
+      in
+      let* () = again 20 in
+      Alcotest.(check int) "reused" 2 !connections;
+      let* waiting = take () in
+      let answered, answer = promise () in
+      let body =
+        R.request
+          waiting
+          (get "/waiting")
+          ~error_handler:(fun _ -> answer (Error "error"))
+          ~response_handler:(fun _ body ->
+            Body.Reader.close body;
+            answer (Ok "response"))
+      in
+      Body.Writer.close body;
+      Client_pool.add pool waiting;
+      let* other = take () in
+      Alcotest.(check bool) "a busy one stays" false (other == waiting);
+      let* result = await answered in
+      Alcotest.check body_result "its response" (Ok "response") result;
+      let all = other :: Client_pool.remove_all pool in
+      Alcotest.(check bool) "all" true (List.memq waiting all);
+      let* () = iter_s shutdown all in
+      List.iter (Client_pool.add pool) all;
+      Alcotest.(check bool)
+        "no closed one"
+        true
+        (Option.is_none (Client_pool.take pool));
+      Alcotest.(check int)
+        "closed ones are dropped"
+        0
+        (List.length (Client_pool.remove_all pool));
+      Alcotest.(check bool)
+        "each is closed once"
+        true
+        (List.length !dropped = List.length all
+        && List.for_all (fun c -> List.memq c !dropped) all);
       return ())
 
   let test_handler_exception () =

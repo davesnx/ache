@@ -12,11 +12,10 @@ let read_tcp tcp session buffer =
     0
 
 let pull tcp input session ~feed =
-  match
+  let n =
     read_tcp tcp session (Cstruct.of_bigarray (Tls_input.read_buffer input))
-  with
-  | 0 -> ()
-  | n -> feed (Tls_input.received input session n)
+  in
+  feed (Tls_input.received input session n)
 
 (* The session needs input: reads the TCP flow once, and returns the length of
    the data that went to [buf]. *)
@@ -155,6 +154,7 @@ module Client_flow = struct
         Eio.Flow.write
           t.tcp
           [ Cstruct.of_bigarray (Tls_output.buffer t.records) ~off:0 ~len:n ];
+        Tls_output.written t.records;
         length)
 
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
@@ -482,6 +482,7 @@ module Client = struct
 
   let shutdown t = Ache_eio.Client.shutdown t.client
   let is_closed t = Ache_eio.Client.is_closed t.client
+  let is_idle t = Ache_eio.Client.is_idle t.client
   let upgrade t impl = Ache_eio.Client.upgrade t.client impl
 end
 

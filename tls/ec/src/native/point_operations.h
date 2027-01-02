@@ -214,6 +214,8 @@ static void point_add(fe x3, fe y3, fe z3, const fe x1,
   fe_cmovznz(z3, z2nz, z1, z_out);
 }
 
+/* p256_stubs.c has its own fixed-base multiplication. */
+#ifndef HAVE_SIGNED_WINDOWS
 /* Use a sliding window optimization method for scalar multiplication
      Hard-coded window size = 4
      Implementation inspired from Go's crypto library
@@ -260,4 +262,77 @@ static void scalar_mult_base(fe x2, fe y2, fe z2,
     fe_copy(x2, p_x);
     fe_copy(y2, p_y);
     fe_copy(z2, p_z);
+}
+#endif
+
+/* Width-w NAF of the little-endian scalar: digits are 0 or odd, below 2^(w-1)
+   in absolute value, and at most one of w consecutive digits is not 0.
+   Returns the number of digits. */
+#define NAF_DIGITS (8 * sizeof(fe) + 8)
+
+static int wnaf(int8_t naf[NAF_DIGITS], int w, const uint8_t* scalar, size_t len) {
+    int bits = 8 * (int)len, carry = 0, digits = 0;
+#define BIT(i) ((i) < bits ? (scalar[(i) >> 3] >> ((i) & 7)) & 1 : 0)
+    memset(naf, 0, NAF_DIGITS);
+    for (int i = 0; i <= bits;) {
+        if (BIT(i) == carry) {
+            i++;
+            continue;
+        }
+        int word = carry;
+        for (int j = 0; j < w; j++)
+            word += BIT(i + j) << j;
+        carry = word >> (w - 1);
+        naf[i] = (int8_t)(word - (carry << w));
+        digits = i + 1;
+        i += w;
+    }
+#undef BIT
+    return digits;
+}
+
+/* Returns [aG + bQ]. The time depends on [a], [b] and [Q]: only for public
+   values, such as those of a signature verification. */
+static void double_scalar_mult_vartime(fe x, fe y, fe z,
+                                       const uint8_t* a,
+                                       const fe q_x, const fe q_y, const fe q_z,
+                                       const uint8_t* b, size_t len) {
+    int8_t a_naf[NAF_DIGITS], b_naf[NAF_DIGITS];
+    int a_digits = wnaf(a_naf, 8, a, len), b_digits = wnaf(b_naf, 5, b, len);
+    /* odd[i] = (2i + 1)Q */
+    fe odd[8][3], twice[3], p[3] = {{0}}, neg, one, zero = {0};
+    fe_one(one);
+    fe_copy(odd[0][0], q_x);
+    fe_copy(odd[0][1], q_y);
+    fe_copy(odd[0][2], q_z);
+    point_double(twice[0], twice[1], twice[2], q_x, q_y, q_z);
+    for (int i = 1; i < 8; i++)
+        point_add(odd[i][0], odd[i][1], odd[i][2],
+                  odd[i - 1][0], odd[i - 1][1], odd[i - 1][2], 0,
+                  twice[0], twice[1], twice[2]);
+    fe_copy(p[0], one);
+    fe_copy(p[1], one);
+    int digits = a_digits > b_digits ? a_digits : b_digits;
+    for (int i = digits - 1; i >= 0; i--) {
+        if (i < digits - 1)
+            point_double(p[0], p[1], p[2], p[0], p[1], p[2]);
+        int d = a_naf[i], e = b_naf[i];
+        if (d != 0) {
+            const WORD (*g)[LIMBS] = generator_odd_multiples[(d < 0 ? -d : d) >> 1];
+            if (d < 0)
+                fe_sub(neg, zero, g[1]);
+            point_add(p[0], p[1], p[2], p[0], p[1], p[2], 1,
+                      g[0], d < 0 ? neg : g[1], one);
+        }
+        if (e != 0) {
+            fe *q = odd[(e < 0 ? -e : e) >> 1];
+            if (e < 0)
+                fe_sub(neg, zero, q[1]);
+            point_add(p[0], p[1], p[2], p[0], p[1], p[2], 0,
+                      q[0], e < 0 ? neg : q[1], q[2]);
+        }
+    }
+    fe_copy(x, p[0]);
+    fe_copy(y, p[1]);
+    fe_copy(z, p[2]);
 }

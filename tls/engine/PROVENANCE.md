@@ -132,3 +132,6 @@ are left out):
   ServerHello has the suite of the HelloRetryRequest (4.2.4). TLS 1.2
   resumption follows RFC 7627 5.3 on both sides. Tests: `test/refused.ml`,
   `test/regression.ml`.
+- `reader.ml` reads the lists of cipher suites, groups, signature algorithms and
+  extensions by offset. It copied the rest of the message for each element, 40%
+  of what a server allocated for a handshake.

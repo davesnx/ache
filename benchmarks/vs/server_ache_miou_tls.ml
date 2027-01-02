@@ -1,6 +1,5 @@
 (* server_ache_miou.ml over TLS (ocaml-tls), with a certificate made at start.
-   With [--domains N], each of N domains listens on the port with SO_REUSEPORT,
-   as Ache_miou.Server.run does. *)
+   With [--domains N], Ache_miou.Server.run_handler serves on N domains. *)
 let rec clean_up orphans =
   match Miou.care orphans with
   | None | Some None -> ()
@@ -56,28 +55,10 @@ let () =
     accept (handler ()) listening (Miou.orphans ())
   | Some domains ->
     Miou_unix.run ~domains:(domains - 1) @@ fun () ->
-    let serve () =
-      Option.iter
-        (fun n -> Gc.set { (Gc.get ()) with minor_heap_size = n })
-        s.minor_heap_words;
-      let listening = Miou_unix.tcpv4 () in
-      Miou_unix.bind_and_listen
-        ~backlog:4096
-        ~reuseaddr:true
-        ~reuseport:true
-        listening
-        addr;
-      accept (handler ()) listening (Miou.orphans ())
-    in
-    let self = Miou.Domain.self () in
-    let others =
-      List.filter
-        (fun domain -> not (Miou.Domain.Uid.equal domain self))
-        (Miou.Domain.all ())
-    in
-    (match
-       Miou.await_first
-         (Miou.async serve :: List.map (fun pin -> Miou.call ~pin serve) others)
-     with
-    | Ok () -> ()
-    | Error exn -> raise exn)
+    Ache_miou.Server.run_handler
+      ?minor_heap_words:s.minor_heap_words
+      ~backlog:4096
+      ~tcp_nodelay:true
+      ~on_error:(fun exn -> prerr_endline (Printexc.to_string exn))
+      ~handler:(handler ())
+      addr

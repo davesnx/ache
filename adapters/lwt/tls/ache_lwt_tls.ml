@@ -73,7 +73,9 @@ let write_output t len =
   let buffer = Tls_output.buffer t.output in
   let rec write off =
     if off = len
-    then Lwt.return_unit
+    then (
+      Tls_output.written t.output;
+      Lwt.return_unit)
     else
       Lwt_bytes.write t.fd buffer off (len - off) >>= fun n ->
       progress t n;
@@ -164,9 +166,9 @@ let read_tcp t buffer off len =
       | exn -> Lwt.fail exn)
 
 let pull t =
-  read_tcp t (Tls_input.read_buffer t.input) 0 Tls_input.read_size >|= function
-  | 0 -> Tls_session.set_tcp_eof t.session
-  | n -> feed t (Tls_input.received t.input t.session n)
+  read_tcp t (Tls_input.read_buffer t.input) 0 Tls_input.read_size >|= fun n ->
+  if n = 0 then Tls_session.set_tcp_eof t.session;
+  feed t (Tls_input.received t.input t.session n)
 
 let ended t = Tls_session.ended t.session
 
@@ -444,5 +446,6 @@ module Client = struct
 
   let shutdown t = Client.shutdown t.client
   let is_closed t = Client.is_closed t.client
+  let is_idle t = Client.is_idle t.client
   let upgrade t impl = Client.upgrade t.client impl
 end

@@ -379,8 +379,14 @@ let der_ecdsa_signature (r, s) =
   "\x30" ^ len ^ body
 
 let sign_with_private_key hash ?scheme (key : X509.Private_key.t) data =
-  let ecdsa (module H : Digestif.S) byte_length sign =
-    let d = H.(to_raw_string (digest_string data)) in
+  let ecdsa byte_length sign =
+    let d =
+      match hash with
+      | `SHA256 -> Tls_crypto.SHA256.digest data
+      | hash ->
+        let module H = (val Digestif.module_of_hash' hash) in
+        H.(to_raw_string (digest_string data))
+    in
     let d =
       if String.length d > byte_length then String.sub d 0 byte_length else d
     in
@@ -395,15 +401,14 @@ let sign_with_private_key hash ?scheme (key : X509.Private_key.t) data =
         (fun e -> `Msg (Fmt.to_to_string Tls_ec.pp_error e))
         (ec_private_key_of_x509 key)
     in
-    let h () = Digestif.module_of_hash' hash in
     (match k, scheme with
     | `ED25519 key, (None | Some `ED25519) -> Ok (Tls_ec.Ed25519.sign ~key data)
     | `P256 key, (None | Some `ECDSA) ->
-      Tls_ec.P256.Dsa.(ecdsa (h ()) byte_length (fun d -> sign ~key d))
+      Tls_ec.P256.Dsa.(ecdsa byte_length (fun d -> sign ~key d))
     | `P384 key, (None | Some `ECDSA) ->
-      Tls_ec.P384.Dsa.(ecdsa (h ()) byte_length (fun d -> sign ~key d))
+      Tls_ec.P384.Dsa.(ecdsa byte_length (fun d -> sign ~key d))
     | `P521 key, (None | Some `ECDSA) ->
-      Tls_ec.P521.Dsa.(ecdsa (h ()) byte_length (fun d -> sign ~key d))
+      Tls_ec.P521.Dsa.(ecdsa byte_length (fun d -> sign ~key d))
     | _ -> Error (`Msg "invalid key and signature scheme combination"))
 
 let signed_data version ?context_string data =
@@ -447,9 +452,85 @@ let signature
   in
   Ok (Writer.assemble_digitally_signed_1_2 sig_alg signature)
 
-let peer_key = function
+let peer_certificate = function
   | None -> Error (`Fatal (`Bad_certificate "none received"))
-  | Some cert -> Ok (X509.Certificate.public_key cert)
+  | Some cert -> Ok cert
+
+(* The (r, s) of a DER ECDSA signature, or [None] if it is not in the one form
+   that [der_ecdsa_signature] writes. *)
+let ecdsa_signature_of_der der =
+  let n = String.length der in
+  let integer i =
+    if i + 1 >= n || der.[i] <> '\x02'
+    then None
+    else
+      let l = Char.code der.[i + 1] in
+      if l = 0 || l > 0x7f || i + 2 + l > n
+      then None
+      else
+        let zero = Bool.to_int (l > 1 && der.[i + 2] = '\x00') in
+        Some (String.sub der (i + 2 + zero) (l - zero), i + 2 + l)
+  in
+  if n < 2
+  then None
+  else
+    match integer (if der.[1] = '\x81' then 3 else 2) with
+    | None -> None
+    | Some (r, i) ->
+      (match integer i with
+      | Some (s, _) when String.equal (der_ecdsa_signature (r, s)) der ->
+        Some (r, s)
+      | Some _ | None -> None)
+
+(* The subjectPublicKey octets of a certificate (RFC 5280, 4.1). [X509] has
+   already decoded these bytes with the same grammar, so the elements are where
+   they should be. [Mirage_crypto_ec]'s [pub_to_octets] gives the same octets,
+   but at the cost of a field inversion. *)
+let subject_public_key certificate =
+  let der = X509.Certificate.encode_der certificate in
+  let element i =
+    let l = Char.code der.[i + 1] in
+    if l < 0x80
+    then i + 2, i + 2 + l
+    else
+      let start = i + 2 + (l land 0x7f) in
+      let rec length acc j =
+        if j = start
+        then acc
+        else length ((acc lsl 8) lor Char.code der.[j]) (j + 1)
+      in
+      start, start + length 0 (i + 2)
+  in
+  let contents i = fst (element i)
+  and next i = snd (element i) in
+  let first = contents (contents 0) in
+  let serial_number = if der.[first] = '\xa0' then next first else first in
+  let issuer = next (next serial_number) in
+  let subject = next (next issuer) in
+  let start, stop = element (next (contents (next subject))) in
+  String.sub der (start + 1) (stop - start - 1)
+
+let verify_with_certificate hash ~scheme ~signature certificate data =
+  let ecdsa pub_of_octets byte_length verify rs =
+    match pub_of_octets (subject_public_key certificate) with
+    | Error e -> Error (`Msg (Fmt.to_to_string Tls_ec.pp_error e))
+    | Ok key ->
+      let module H = (val Digestif.module_of_hash' hash) in
+      let d = H.(to_raw_string (digest_string data)) in
+      let d =
+        if String.length d > byte_length then String.sub d 0 byte_length else d
+      in
+      if verify ~key rs d then Ok () else Error (`Msg "bad signature")
+  in
+  let key = X509.Certificate.public_key certificate in
+  match key, scheme, ecdsa_signature_of_der signature with
+  | `P256 _, `ECDSA, Some rs ->
+    Tls_ec.P256.Dsa.(ecdsa pub_of_octets byte_length verify rs)
+  | `P384 _, `ECDSA, Some rs ->
+    Tls_ec.P384.Dsa.(ecdsa pub_of_octets byte_length verify rs)
+  | `P521 _, `ECDSA, Some rs ->
+    Tls_ec.P521.Dsa.(ecdsa pub_of_octets byte_length verify rs)
+  | _ -> X509.Public_key.verify hash ~scheme ~signature key (`Message data)
 
 let verify_digitally_signed
       version
@@ -459,7 +540,7 @@ let verify_digitally_signed
       signature_data
       certificate
   =
-  let* pubkey = peer_key certificate in
+  let* certificate = peer_certificate certificate in
   let* sig_alg, signature =
     map_reader_error (Reader.parse_digitally_signed_1_2 data)
   in
@@ -473,12 +554,12 @@ let verify_digitally_signed
     (function
       | `Msg m ->
         `Fatal (`Decrypt_error ("signature verification failed: " ^ m)))
-    (X509.Public_key.verify
+    (verify_with_certificate
        hash
        ~scheme
        ~signature
-       pubkey
-       (`Message (signed_data version ?context_string signature_data)))
+       certificate
+       (signed_data version ?context_string signature_data))
 
 let validate_chain authenticator certificates ip hostname =
   let authenticate authenticator host certificates =
