@@ -1482,8 +1482,8 @@ module Ache_private : sig
 
       val create : expected:(unit -> int) -> int -> t
       (** [create ~expected size] is an empty buffer of [size] bytes.
-          [expected ()] is the number of body bytes that the connection is sure
-          to read next, such as [Server_connection.expected_body_bytes]. While
+          [expected ()] is the number of body bytes that the connection still
+          reads, [max_int] when it is not known, such as [Server_connection.expected_body_bytes]. While
           it is more than [size] and reads bring [size] bytes or more, {!put}
           gets a buffer of up to 64 KiB from the domain's pool, with no room
           past the expected bytes. That buffer goes back to the pool unless
@@ -1668,9 +1668,9 @@ module Ache_private : sig
         first time, or when the writer is open. *)
 
     val expected_body_bytes : Server_connection.t -> int
-    (** The bytes left of the body, or of the chunk, that the connection is
-        reading: [max_int] when only the end of input ends it, [0] when it
-        reads no body, and [-1] once a protocol took over the connection. *)
+    (** The bytes left of the body that the connection is reading: [max_int]
+        when they are not known (a chunked body, or one that the end of input
+        ends), [0] when it reads no body, and [-1] once a protocol took over the connection. *)
 
     val write_calls_back : Server_connection.t -> bool
     (** [write_calls_back t] is [false] when the next
@@ -1752,9 +1752,9 @@ module Ache_private : sig
         response. *)
 
     val expected_body_bytes : Client_connection.t -> int
-    (** The bytes left of the body, or of the chunk, that the connection is
-        reading: [max_int] when only the end of input ends it, [0] when it
-        reads no body. *)
+    (** The bytes left of the body that the connection is reading: [max_int]
+        when they are not known (a chunked body, or one that the end of input
+        ends), [0] when it reads no body. *)
 
     val write_calls_back : Client_connection.t -> bool
     (** [write_calls_back t] is [false] when the next

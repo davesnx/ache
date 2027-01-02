@@ -843,6 +843,7 @@ module Reader = struct
     ; mutable buffer : Bigstring.t
     ; mutable buffered : int
     ; mutable paused : bool
+    ; mutable queue_full : bool
     ; mutable closed : bool
     ; mutable wakeup : Optional_thunk.t
     ; mutable spare_body_buffer : Bigstring.t
@@ -867,6 +868,7 @@ module Reader = struct
     ; buffer = Bigstring.empty
     ; buffered = 0
     ; paused = false
+    ; queue_full = false
     ; closed = false
     ; wakeup = Optional_thunk.none
     ; spare_body_buffer = Bigstring.empty
@@ -878,6 +880,7 @@ module Reader = struct
   let is_closed t = t.closed
   let resume t = t.paused <- false
   let pause t = t.paused <- true
+  let set_queue_full t full = t.queue_full <- full
 
   let on_wakeup t k =
     if is_closed t
@@ -1383,7 +1386,7 @@ module Reader = struct
       0
     | Head_done -> 0
     | Cancelled -> len
-    | Between_messages when len = 0 || t.paused || t.closed -> 0
+    | Between_messages when len = 0 || t.paused || t.queue_full || t.closed -> 0
     | Between_messages ->
       t.state <- Start_line;
       t.excess <- 0;
@@ -1486,16 +1489,17 @@ module Reader = struct
 
   let expected_body_bytes t =
     match t.state with
-    | Body { framing = Fixed | Chunk_data; _ } ->
+    | Body { framing = Fixed; _ } ->
       let remaining = t.out.remaining in
       if remaining < 0 then max_int else remaining
-    | Body { framing = Until_close; _ } -> max_int
     | Body
         { framing =
-            ( Chunk_size | Chunk_size_done | Chunk_cr | Chunk_lf | Trailers
-            | Body_done )
+            ( Until_close | Chunk_size | Chunk_size_done | Chunk_data | Chunk_cr
+            | Chunk_lf )
         ; _
-        }
+        } ->
+      max_int
+    | Body { framing = Trailers | Body_done; _ }
     | Between_messages | Start_line | Fields | Head_done | Failed _ | Cancelled
       ->
       0

@@ -105,6 +105,9 @@ let yield_writer t k =
 let wakeup_writer t = Writer.wakeup t.writer
 let error_status = Request_descriptor.error_status
 
+(* Pipelined requests that wait for the one before them. *)
+let max_queued = 128
+
 let default_error_handler ?request:_ error handle =
   let body = handle Headers.empty in
   Body.Writer.write_string body (Status.to_string (error_status error));
@@ -211,7 +214,12 @@ let create
       | Idle ->
         t.state <- Serving reqd;
         request_handler reqd
-      | Serving _ -> Queue.push reqd t.pipelined
+      | Serving _ ->
+        Queue.push reqd t.pipelined;
+        (* A 64 KiB read can hold thousands of requests. The rest of the input
+           waits until these are served ([advance_request_queue]). *)
+        if Queue.length t.pipelined >= max_queued && not t.input_ended
+        then Reader.set_queue_full t.reader true
       | Rejecting _ | Upgraded _ -> assert false)
   in
   let t =
@@ -282,6 +290,7 @@ let advance_request_queue t =
   match Queue.take_opt t.pipelined with
   | None ->
     t.state <- Idle;
+    Reader.set_queue_full t.reader false;
     if not (Writer.is_closed t.writer) then Reader.resume t.reader
   | Some reqd ->
     t.state <- Serving reqd;
@@ -527,6 +536,7 @@ let read t bs ~off ~len =
 
 let read_eof t bs ~off ~len =
   t.input_ended <- true;
+  Reader.set_queue_full t.reader false;
   match t.state with
   | Idle | Serving _ | Rejecting _ -> read_eof t bs ~off ~len
   | Upgraded (_, Runtime.Impl ((module Engine), engine, _)) ->

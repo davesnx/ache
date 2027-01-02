@@ -61,7 +61,7 @@ module Reader_base = struct
     ; release : Bigstring.t -> unit
     ; mutable on_first_read : Optional_thunk.t
     ; mutable trailers : Headers.t
-    ; mutable in_on_read : bool
+    ; mutable on_reads : int (* Calls of [on_read] that run. *)
     }
 
   let default_on_eof = Sys.opaque_identity (fun () -> ())
@@ -81,7 +81,7 @@ module Reader_base = struct
     ; release
     ; on_first_read = Optional_thunk.none
     ; trailers = Headers.empty
-    ; in_on_read = false
+    ; on_reads = 0
     }
 
   let create ~buffer ~release ~when_ready_to_read =
@@ -104,25 +104,35 @@ module Reader_base = struct
   let set_on_first_read t f = t.on_first_read <- f
   let ready_to_read t = Optional_thunk.call_if_some t.when_ready_to_read
 
-  (* The largest buffer that [release_buffer] keeps for the next body. *)
-  let max_kept = 0x10000
+  (* The size of the buffer, from the pool, for more than 4 KiB. *)
+  let pooled_size = 0x10000
 
   (* Bytes passed to [on_read] are valid until it returns (decision 0025): a
      drained buffer is written from its start again, except while an [on_read]
      runs (a write from inside it must not overwrite its bytes). *)
+  let reserve t len =
+    if t.len = 0 && t.on_reads = 0 then t.off <- 0;
+    if Bigstring.length t.buffer - (t.off + t.len) < len
+    then (
+      let needed = t.len + len in
+      let buffer =
+        if needed <= 0x1000
+        then Bigstring.create 0x1000
+        else if needed <= pooled_size
+        then Buffer_pool.take pooled_size
+        else Bigstring.create (t.len + needed)
+      in
+      let old = t.buffer in
+      Bigstring.blit old ~src_off:t.off buffer ~dst_off:0 ~len:t.len;
+      t.buffer <- buffer;
+      t.off <- 0;
+      (* The next body on the connection starts with it. *)
+      if Bigstring.length old = 0x1000 && t.on_reads = 0 then t.release old)
+
   let write t bs ~off ~len =
     if t.input = Open && len > 0
     then (
-      if t.len = 0 && not t.in_on_read then t.off <- 0;
-      if Bigstring.length t.buffer - (t.off + t.len) < len
-      then (
-        let needed = t.len + len in
-        let size = Int.max 0x1000 (t.len + needed) in
-        let size = if needed <= max_kept then Int.min max_kept size else size in
-        let buffer = Bigstring.create size in
-        Bigstring.blit t.buffer ~src_off:t.off buffer ~dst_off:0 ~len:t.len;
-        t.buffer <- buffer;
-        t.off <- 0);
+      reserve t len;
       Bigstring.blit bs ~src_off:off t.buffer ~dst_off:(t.off + t.len) ~len;
       t.len <- t.len + len)
 
@@ -132,7 +142,7 @@ module Reader_base = struct
     if t.input <> Open
     then whole_chunks bs ~off ~stop t.buffer ~dst_off:(-1) ~room:max_int
     else (
-      if t.len = 0 && not t.in_on_read then t.off <- 0;
+      if t.len + stop - off <= pooled_size then reserve t (stop - off);
       let dst_off = t.off + t.len in
       let room = Bigstring.length t.buffer - dst_off in
       let read = whole_chunks bs ~off ~stop t.buffer ~dst_off ~room in
@@ -140,17 +150,20 @@ module Reader_base = struct
       read)
 
   (* A body that delivered its end gives up its buffer once no [on_read] runs:
-     [on_read] bytes are not valid after [on_read] returns (decision 0025). Up
-     to 64 KiB, as for the encoder (decision 0022): [write] grows past that only
-     for more bytes, so that the next body on the connection finds a buffer. *)
+     [on_read] bytes are not valid after [on_read] returns (decision 0025). The
+     next body on the connection gets a small one (decision 0022). One of
+     [pooled_size] bytes goes to the pool: idle connections hold none. *)
   let release_buffer t =
-    if t.input = Delivered && not t.in_on_read
+    if t.input = Delivered && t.on_reads = 0
     then (
       let buffer = t.buffer in
       t.buffer <- Bigstring.empty;
       t.off <- 0;
       let length = Bigstring.length buffer in
-      if length > 0 && length <= max_kept then t.release buffer)
+      if length = pooled_size
+      then Buffer_pool.give buffer
+      else if length > 0 && length < pooled_size
+      then t.release buffer)
 
   let reset_callbacks t =
     t.read_scheduled <- false;
@@ -166,7 +179,7 @@ module Reader_base = struct
     && off <= Bigstring.length bs - len
 
   let can_deliver t =
-    t.read_scheduled && t.input = Open && t.len = 0 && not t.in_on_read
+    t.read_scheduled && t.input = Open && t.len = 0 && t.on_reads = 0
 
   let deliver_end t callback =
     reset_callbacks t;
@@ -176,15 +189,14 @@ module Reader_base = struct
 
   let rec deliver t on_read bs ~off ~len =
     reset_callbacks t;
-    let in_on_read = t.in_on_read in
-    t.in_on_read <- true;
+    t.on_reads <- t.on_reads + 1;
     (match on_read bs ~off ~len with
     | () -> ()
     | exception exn ->
-      t.in_on_read <- in_on_read;
+      t.on_reads <- t.on_reads - 1;
       release_buffer t;
       raise exn);
-    t.in_on_read <- in_on_read;
+    t.on_reads <- t.on_reads - 1;
     release_buffer t;
     (execute_read [@tailcall]) t
 

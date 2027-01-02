@@ -90,8 +90,8 @@ module Reader : sig
       in a line split across reads. *)
 
   val expected_body_bytes : _ t -> int
-  (** The bytes left of the body or chunk being read: [max_int] when only the
-      end of input ends it, [0] outside of one. *)
+  (** The bytes left of the body being read: [max_int] when they are not known,
+      [0] outside of one. *)
 
   val in_body : _ t -> Body.Reader.t -> bool
   (** [in_body t body] is [true] while [t] reads [body], and after [t] failed
@@ -108,6 +108,9 @@ module Reader : sig
       reads. *)
 
   val is_closed : _ t -> bool
+
+  val set_queue_full : _ t -> bool -> unit
+  (** While it is [true], no message starts, as after {!pause}. *)
 
   val pause : _ t -> unit
   (** Stops parsing at the end of the current message until {!resume}. *)

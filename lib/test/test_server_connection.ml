@@ -5680,6 +5680,209 @@ let test_buffer_resize () =
   Alcotest.(check int) "not given to the pool" before (pooled ());
   check_read "small after it" ~room:16 ~left:(-1) 16
 
+(* One read brings many requests: a part of them waits in the input, and all are
+   served. *)
+let test_pipelined_requests_wait_in_input () =
+  let n = 1000 in
+  let served = ref 0 in
+  let first = ref None in
+  let respond reqd =
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create ~headers:(Headers.encoding_fixed 0) `OK)
+      ""
+  in
+  let t =
+    Raw.create (fun reqd ->
+      incr served;
+      if !first = None then first := Some reqd else respond reqd)
+  in
+  let get = "GET / HTTP/1.1\r\nhost: a\r\n\r\n" in
+  Raw.feed ~chunk:max_int t (String.concat "" (List.init n (fun _ -> get)));
+  Alcotest.(check int) "one served" 1 !served;
+  Alcotest.(check bool)
+    "most requests are not read"
+    true
+    (String.length t.Raw.pending > (n - 200) * String.length get);
+  respond (Option.get !first);
+  let rec go left =
+    ignore (Raw.write_all t);
+    Raw.feed ~chunk:max_int t "";
+    if left > 0 && !served < n then go (left - 1)
+  in
+  go n;
+  Alcotest.(check int) "all served" n !served;
+  Alcotest.(check string) "all read" "" t.Raw.pending
+
+let test_large_body_buffer_goes_to_pool () =
+  let pooled () = Ache.Ache_private.Buffer_pool.pooled 0x10000 in
+  let received = Buffer.create 60_000 in
+  let t =
+    Raw.create (fun reqd ->
+      let body = Request_descriptor.request_body reqd in
+      let rec read () =
+        Body.Reader.schedule_read
+          body
+          ~on_error:ignore
+          ~on_eof:(fun () ->
+            Request_descriptor.respond_with_string
+              reqd
+              (Response.create ~headers:(Headers.encoding_fixed 0) `OK)
+              "")
+          ~on_read:(fun bs ~off ~len ->
+            Buffer.add_string received (Ache.Bigstring.substring bs ~off ~len);
+            read ())
+      in
+      read ())
+  in
+  let chunk = "3e8\r\n" ^ String.make 1000 'x' ^ "\r\n" in
+  let post =
+    "POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n"
+    ^ String.concat "" (List.init 30 (fun _ -> chunk))
+    ^ "0\r\n\r\n"
+  in
+  let post_all () =
+    Raw.feed ~chunk:max_int t post;
+    ignore (Raw.write_all t)
+  in
+  post_all ();
+  let before = pooled () in
+  Alcotest.(check bool) "the pool has the buffer" true (before > 0);
+  post_all ();
+  Alcotest.(check int) "the next body uses it" before (pooled ());
+  Alcotest.(check string)
+    "bodies"
+    (String.make 60_000 'x')
+    (Buffer.contents received)
+
+(* The last input lifts the limit on waiting requests: a runtime does not offer
+   it again. *)
+let test_pipelined_requests_at_eof () =
+  let served = ref 0 in
+  let first = ref None in
+  let respond reqd =
+    Request_descriptor.respond_with_string
+      reqd
+      (Response.create ~headers:(Headers.encoding_fixed 0) `OK)
+      ""
+  in
+  let conn =
+    Server_connection.create (fun reqd ->
+      incr served;
+      if !first = None
+      then first := Some reqd
+      else
+        let body = Request_descriptor.request_body reqd in
+        let rec read () =
+          Body.Reader.schedule_read
+            body
+            ~on_error:ignore
+            ~on_eof:(fun () -> respond reqd)
+            ~on_read:(fun _ ~off:_ ~len:_ -> read ())
+        in
+        read ())
+  in
+  let offer read s =
+    let len = String.length s in
+    read conn (Ache.Bigstring.of_string s ~off:0 ~len) ~off:0 ~len
+  in
+  let rec write_all () =
+    match Server_connection.next_write_operation conn with
+    | `Write iovecs ->
+      Server_connection.report_write_result conn (`Ok (Iovec.lengthv iovecs));
+      write_all ()
+    | `Yield | `Close _ -> ()
+  in
+  let gets n =
+    String.concat
+      ""
+      (List.init n (fun _ -> "GET / HTTP/1.1\r\nhost: a\r\n\r\n"))
+  in
+  let input =
+    gets 128 ^ "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 4\r\n\r\nab"
+  in
+  Alcotest.(check int)
+    "all read"
+    (String.length input)
+    (offer Server_connection.read input);
+  respond (Option.get !first);
+  write_all ();
+  let rest = "cd" ^ gets 3 in
+  Alcotest.(check int)
+    "the last input read"
+    (String.length rest)
+    (offer Server_connection.read_eof rest);
+  write_all ();
+  Alcotest.(check int) "all served" 132 !served
+
+type _ Effect.t += Suspend : (unit -> unit) ref -> unit Effect.t
+
+let fiber f =
+  Effect.Deep.try_with
+    f
+    ()
+    { effc =
+        (fun (type a) (e : a Effect.t) ->
+          match e with
+          | Suspend resume ->
+            Some
+              (fun (k : (a, unit) Effect.Deep.continuation) ->
+                resume := fun () -> Effect.Deep.continue k ())
+          | _ -> None)
+    }
+
+(* Two [on_read] that wait, as on Eio and Miou, and end in the order they
+   started: the buffer of the second stays out of the pool. *)
+let test_body_buffer_kept_while_on_read_waits () =
+  let pooled () = Ache.Ache_private.Buffer_pool.pooled 0x10000 in
+  let body = ref None in
+  let conn =
+    Server_connection.create (fun reqd ->
+      body := Some (Request_descriptor.request_body reqd))
+  in
+  let feed s =
+    let len = String.length s in
+    let n =
+      Server_connection.read
+        conn
+        (Ache.Bigstring.of_string s ~off:0 ~len)
+        ~off:0
+        ~len
+    in
+    Alcotest.(check int) "read" len n
+  in
+  let chunk c = "1770\r\n" ^ String.make 6000 c ^ "\r\n" in
+  feed
+    ("POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n"
+    ^ chunk 'a');
+  let schedule on_read =
+    Body.Reader.schedule_read
+      (Option.get !body)
+      ~on_eof:ignore
+      ~on_error:ignore
+      ~on_read
+  in
+  let resume_first = ref ignore in
+  let resume_second = ref ignore in
+  let seen = ref "" in
+  let second bs ~off ~len =
+    schedule (fun _ ~off:_ ~len:_ -> ());
+    Effect.perform (Suspend resume_second);
+    seen := Ache.Bigstring.substring bs ~off ~len
+  in
+  let first _ ~off:_ ~len:_ =
+    schedule second;
+    Effect.perform (Suspend resume_first)
+  in
+  fiber (fun () -> schedule first);
+  fiber (fun () -> feed (chunk 'b'));
+  !resume_first ();
+  let before = pooled () in
+  Server_connection.shutdown conn;
+  Alcotest.(check int) "not in the pool" before (pooled ());
+  !resume_second ();
+  Alcotest.(check string) "its own bytes" (String.make 6000 'b') !seen
+
 let test_expected_body_bytes () =
   let expected framing input =
     let t =
@@ -5706,13 +5909,17 @@ let test_expected_body_bytes () =
     97
     (expected "content-length: 100" "abc");
   Alcotest.(check int)
-    "the rest of a chunk"
-    13
+    "no bound inside a chunk"
+    max_int
     (expected "transfer-encoding: chunked" "10\r\nabc");
   Alcotest.(check int)
-    "nothing between chunks"
-    0
+    "nor between chunks"
+    max_int
     (expected "transfer-encoding: chunked" "3\r\nabc\r\n");
+  Alcotest.(check int)
+    "nothing after the last chunk"
+    0
+    (expected "transfer-encoding: chunked" "3\r\nabc\r\n0\r\n");
   Alcotest.(check int)
     "nothing after the body"
     0
@@ -5745,6 +5952,18 @@ let tests =
   [ "release gives the write buffer back", `Quick, test_release_write_buffer
   ; "read buffer resize", `Quick, test_buffer_resize
   ; "expected body bytes", `Quick, test_expected_body_bytes
+  ; ( "pipelined requests wait in the input"
+    , `Quick
+    , test_pipelined_requests_wait_in_input )
+  ; ( "pipelined requests at the end of input"
+    , `Quick
+    , test_pipelined_requests_at_eof )
+  ; ( "body buffer kept while on_read waits"
+    , `Quick
+    , test_body_buffer_kept_while_on_read_waits )
+  ; ( "large body buffer goes to the pool"
+    , `Quick
+    , test_large_body_buffer_goes_to_pool )
   ; ( "a grown response body buffer serves the next responses"
     , `Quick
     , test_grown_response_body_buffer_kept )
